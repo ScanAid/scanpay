@@ -1,6 +1,7 @@
 //! `shared` domain (chunk 1). Specification: Shared draft 0.7 (Claude Docs).
 //!
-//! No tables, commands or events yet; see this crate's README for the Open
+//! Built so far: `create_organization` (`db`, with its request rules in
+//! `domain`). See this crate's README for the Open
 //! decisions that block parts of it (rule OPEN-CODE, 06 §2A). Other domains
 //! are reached only through their commands, events and contract views,
 //! never their tables.

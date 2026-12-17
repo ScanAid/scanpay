@@ -24,7 +24,7 @@ const TABLES: [&str; 5] = [
     "otp_challenges",
 ];
 const FUNCTIONS: [&str; 5] = [
-    "issue_otp",
+    "request_otp",
     "verify_otp",
     "user_by_phone",
     "session_by_access_token",
@@ -172,6 +172,14 @@ async fn auth_tables_are_owned_by_scanpay_owner_with_rls_forced() {
 #[tokio::test]
 async fn auth_functions_are_definer_owned_by_shared_auth_for_shared_producer_only() {
     let mut conn = superuser().await;
+    let unlimited: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = 'shared' AND p.proname = 'issue_otp')",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(!unlimited, "issue_otp, which had no limits, is gone");
     for function in FUNCTIONS {
         let (owner, definer, config): (String, bool, Option<Vec<String>>) = sqlx::query_as(
             "SELECT pg_get_userbyid(p.proowner)::text, p.prosecdef, p.proconfig \
@@ -539,13 +547,11 @@ async fn a_refresh_token_lookup_reports_rotation() {
 async fn an_otp_verifies_once_with_at_most_five_attempts() {
     let mut conn = producer("shared", None).await;
     let issue = |challenge: u32, identifier: u32, valid_for: &'static str| {
-        sqlx::query_scalar::<_, String>(
-            "SELECT shared.issue_otp($1::uuid, $2, 'sign_in', $3, $4::interval)::text",
-        )
-        .bind(id(challenge))
-        .bind(hash(identifier))
-        .bind(hash(42))
-        .bind(valid_for)
+        sqlx::query_scalar::<_, String>("SELECT shared.request_otp($1::uuid, $2, $3, $4::interval)")
+            .bind(id(challenge))
+            .bind(hash(identifier))
+            .bind(hash(42))
+            .bind(valid_for)
     };
     let verify = |challenge: u32, identifier: u32, attempt: u32| {
         sqlx::query_scalar::<_, String>("SELECT shared.verify_otp($1::uuid, $2, $3)")
@@ -559,7 +565,7 @@ async fn an_otp_verifies_once_with_at_most_five_attempts() {
             .fetch_one(&mut conn)
             .await
             .unwrap(),
-        id(20)
+        "issued"
     );
     assert_eq!(
         verify(20, 501, 42).fetch_one(&mut conn).await.unwrap(),
@@ -608,5 +614,68 @@ async fn an_otp_verifies_once_with_at_most_five_attempts() {
         code(issue(23, 504, "11 minutes").fetch_one(&mut conn).await).as_deref(),
         Some("23514"),
         "no OTP lives longer than ten minutes"
+    );
+}
+
+/// 60 s between codes for one phone, and at most 5 in an hour (05 §4,
+/// Proposed 17 Dec 2026). Earlier challenges are seeded as superuser with
+/// past times, since the cooldown stops issuing them quickly.
+#[tokio::test]
+async fn otp_requests_are_limited_per_phone() {
+    let mut conn = producer("shared", None).await;
+    let request = |challenge: u32, identifier: u32| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT shared.request_otp($1::uuid, $2, $3, interval '5 minutes')",
+        )
+        .bind(id(challenge))
+        .bind(hash(identifier))
+        .bind(hash(42))
+    };
+
+    assert_eq!(
+        request(30, 600).fetch_one(&mut conn).await.unwrap(),
+        "issued"
+    );
+    assert_eq!(
+        request(31, 600).fetch_one(&mut conn).await.unwrap(),
+        "cooldown",
+        "a second code within 60 s"
+    );
+    assert_eq!(
+        request(32, 601).fetch_one(&mut conn).await.unwrap(),
+        "issued",
+        "another phone is not affected"
+    );
+
+    let mut admin = superuser().await;
+    for (n, minutes_ago) in [(33, 50), (34, 40), (35, 30), (36, 20), (37, 10)] {
+        sqlx::query(
+            "INSERT INTO shared.otp_challenges \
+             (id, identifier_hash, purpose, code_hash, created_at, expires_at) \
+             VALUES ($1::uuid, $2, 'sign_in', $3, clock_timestamp() - $4::interval, \
+                     clock_timestamp() - $4::interval + interval '5 minutes')",
+        )
+        .bind(id(n))
+        .bind(hash(602))
+        .bind(hash(42))
+        .bind(format!("{minutes_ago} minutes"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        request(38, 602).fetch_one(&mut conn).await.unwrap(),
+        "rate_limited",
+        "five codes in the last hour"
+    );
+    sqlx::query("UPDATE shared.otp_challenges SET created_at = created_at - interval '11 minutes', expires_at = expires_at - interval '11 minutes' WHERE id = $1::uuid")
+        .bind(id(33))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(39, 602).fetch_one(&mut conn).await.unwrap(),
+        "issued",
+        "the oldest one left the hour"
     );
 }

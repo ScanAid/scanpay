@@ -6,9 +6,17 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+base64 = "0.22.1"
 scanpay-config.workspace = true
 scanpay-db.workspace = true
+scanpay-shared = { path = "../../crates/domains/shared" }
 scanpay-telemetry.workspace = true
+scanpay-tx.workspace = true
+scanpay-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tower.workspace = true
 tower-http.workspace = true
@@ -16,6 +24,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+scanpay-tx = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["io-util"] }
 
 [lints]

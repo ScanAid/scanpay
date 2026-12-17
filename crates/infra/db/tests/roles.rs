@@ -346,7 +346,7 @@ async fn adr017_runtime_roles_pass_the_schema_check() {
 /// every deployment including local (ADR-017 A6).
 #[tokio::test]
 async fn adr017_a_superuser_is_refused_at_connect() {
-    let url = std::env::var("SCANPAY_TEST_ADMIN_URL").unwrap();
+    let url = common::admin_url();
     let env =
         std::collections::HashMap::from([("DATABASE_URL", url.as_str()), ("SCANPAY_ENV", "local")]);
     let config = scanpay_config::DbConfig::from_env(&env).unwrap();

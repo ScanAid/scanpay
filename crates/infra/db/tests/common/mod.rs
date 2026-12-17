@@ -5,12 +5,21 @@ use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, postgres::PgConnec
 
 const BOOTSTRAP: &str = include_str!("../../../../../ops/postgres/bootstrap.sql");
 
+/// `SCANPAY_TEST_ADMIN_URL` from the environment (CI), else the workspace
+/// `.env` (local runs from any shell).
+pub fn admin_url() -> String {
+    let dotenv = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.env"));
+    scanpay_tx::testing::admin_url_from(std::env::var("SCANPAY_TEST_ADMIN_URL").ok(), dotenv)
+        .expect(
+            "SCANPAY_TEST_ADMIN_URL must be a superuser URL for a disposable PostgreSQL 17 \
+             (for example the local compose database), set in the environment or in the \
+             workspace .env; these tests need real PostgreSQL",
+        )
+}
+
 fn admin_options() -> PgConnectOptions {
-    let url = std::env::var("SCANPAY_TEST_ADMIN_URL").expect(
-        "SCANPAY_TEST_ADMIN_URL must be a superuser URL for a disposable PostgreSQL 17 \
-         (for example the local compose database); these tests need real PostgreSQL",
-    );
-    url.parse()
+    admin_url()
+        .parse()
         .expect("SCANPAY_TEST_ADMIN_URL is not a valid PostgreSQL URL")
 }
 

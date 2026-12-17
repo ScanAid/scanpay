@@ -1,0 +1,472 @@
+//! `CommandTx` (05 §4 TX-2, TX-6 to TX-9). This first slice runs commands
+//! that come before any organization exists (`create_organization`; decided
+//! 17 Dec 2026). Commands in an organization need organization's membership
+//! view for their authorization (TX-5) and come with it.
+//!
+//! The runner owns every step, so none can be skipped or reordered: role,
+//! timeout and context; authorization; the command key, then a savepoint;
+//! the handler; then the audit record, the events and the key's outcome, all
+//! in one transaction. The handler only decides.
+
+use std::{marker::PhantomData, time::Duration};
+
+use scanpay_types::{IdempotencyKey, OrganizationId, new_id};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::{
+    FromRow, PgPool, Postgres, Transaction,
+    postgres::{PgArguments, PgRow},
+    query::{Query, QueryScalar},
+};
+use uuid::Uuid;
+
+use crate::{Domain, SignedIn, TRANSACTION_TIMEOUT, domain::Shared, sealed::Sealed};
+
+/// TX-6, Proposed (TX-12 item 6): attempts in all, for serialization
+/// failures and deadlocks only.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// A versioned hash of the request in its canonical form (TX-7). The version
+/// changes whenever the command's canonical form does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint {
+    version: i16,
+    hash: [u8; 32],
+}
+
+impl Fingerprint {
+    /// # Panics
+    /// If `version` is not positive: versions are constants in code.
+    pub fn new(version: i16, canonical: &[u8]) -> Self {
+        assert!(version > 0, "fingerprint versions start at 1");
+        Self {
+            version,
+            hash: Sha256::digest(canonical).into(),
+        }
+    }
+}
+
+/// One command as received: what it is, its idempotency key, its request
+/// fingerprint and the request id that correlates its records.
+#[derive(Debug, Clone)]
+pub struct Command {
+    kind: &'static str,
+    key: IdempotencyKey,
+    fingerprint: Fingerprint,
+    correlation_id: String,
+}
+
+impl Command {
+    pub fn new(
+        kind: &'static str,
+        key: IdempotencyKey,
+        fingerprint: Fingerprint,
+        correlation_id: &str,
+    ) -> Self {
+        Self {
+            kind,
+            key,
+            fingerprint,
+            correlation_id: correlation_id.to_owned(),
+        }
+    }
+}
+
+/// The audit record a successful command writes (R9). Actor, session,
+/// organization, outcome and time are filled in by the runner.
+#[derive(Debug, Clone)]
+pub struct Audit {
+    action: &'static str,
+    target_type: &'static str,
+    target_id: Uuid,
+}
+
+impl Audit {
+    pub fn new(action: &'static str, target_type: &'static str, target_id: Uuid) -> Self {
+        Self {
+            action,
+            target_type,
+            target_id,
+        }
+    }
+}
+
+/// An event for the outbox (04 §8.0.6). Id, producer, organization, time,
+/// correlation, causation (the command key) and actor are filled in by the
+/// runner.
+#[derive(Debug, Clone)]
+pub struct Event {
+    event_type: &'static str,
+    event_version: i32,
+    aggregate_type: &'static str,
+    aggregate_id: Uuid,
+    aggregate_version: i64,
+    payload: Value,
+}
+
+impl Event {
+    pub fn new(
+        event_type: &'static str,
+        event_version: i32,
+        aggregate_type: &'static str,
+        aggregate_id: Uuid,
+        aggregate_version: i64,
+        payload: Value,
+    ) -> Self {
+        Self {
+            event_type,
+            event_version,
+            aggregate_type,
+            aggregate_id,
+            aggregate_version,
+            payload,
+        }
+    }
+}
+
+/// What a handler decided.
+#[derive(Debug, Clone)]
+pub enum Decision {
+    /// Keep the work: the audit record is required, and the events are
+    /// written with it.
+    Commit {
+        result: Value,
+        audit: Audit,
+        events: Vec<Event>,
+    },
+    /// A business refusal: the handler's work is rolled back to the
+    /// savepoint, and the refusal is stored so a retry returns it (TX-8).
+    Refuse { code: &'static str },
+}
+
+/// A command's stored outcome, the same on every replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded(Value),
+    Refused(String),
+}
+
+/// The outcome, and whether it was stored by an earlier request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completed {
+    pub outcome: Outcome,
+    pub replayed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// The session no longer stands (the user is closed or gone).
+    #[error("not authenticated")]
+    Unauthenticated,
+    /// An authorization refusal. Not stored: access may change, so a retry is
+    /// checked again (TX-8).
+    #[error("refused: {0}")]
+    Refused(&'static str),
+    /// Same key, different request (R-07).
+    #[error("idempotency_conflict")]
+    IdempotencyConflict,
+    /// Everything rolled back, key included; a retry runs afresh, and after
+    /// a lost connection the outcome is unknown until the caller retries.
+    #[error("database error")]
+    Database(#[from] sqlx::Error),
+}
+
+/// A write transaction as domain `D`'s producer role, open only inside the
+/// runner, after authorization and the command key.
+pub struct CommandTx<D: Domain> {
+    tx: Transaction<'static, Postgres>,
+    organization_id: OrganizationId,
+    user_id: Uuid,
+    session_id: Uuid,
+    key_id: Uuid,
+    _domain: PhantomData<D>,
+}
+
+impl<D: Domain> CommandTx<D> {
+    /// The organization the command runs in. Before an organization exists,
+    /// the id the new organization must take: generated by the server.
+    pub fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    /// Runs a statement; returns the rows affected.
+    pub async fn execute<'q>(
+        &mut self,
+        query: Query<'q, Postgres, PgArguments>,
+    ) -> Result<u64, sqlx::Error> {
+        Ok(query.execute(&mut *self.tx).await?.rows_affected())
+    }
+
+    /// Runs a query that returns one value.
+    pub async fn fetch_scalar<'q, O>(
+        &mut self,
+        query: QueryScalar<'q, Postgres, O, PgArguments>,
+    ) -> Result<O, sqlx::Error>
+    where
+        O: Send + Unpin,
+        (O,): Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_one(&mut *self.tx).await
+    }
+
+    async fn write_audit(
+        &mut self,
+        audit: &Audit,
+        correlation_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO shared.audit_records \
+             (id, organization_id, producer, actor_kind, actor_ref, session_ref, action, \
+              target_type, target_id, outcome, correlation_id, occurred_at) \
+             VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, $8, 'succeeded', $9, clock_timestamp())",
+        )
+        .bind(new_id())
+        .bind(self.organization_id.as_uuid())
+        .bind(D::NAME)
+        .bind(self.user_id)
+        .bind(self.session_id)
+        .bind(audit.action)
+        .bind(audit.target_type)
+        .bind(audit.target_id)
+        .bind(correlation_id)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn write_event(
+        &mut self,
+        event: &Event,
+        correlation_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO shared.outbox_events \
+             (event_id, event_type, event_version, producer, organization_id, aggregate_type, \
+              aggregate_id, aggregate_version, occurred_at, correlation_id, causation_id, \
+              actor_kind, actor_ref, payload) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), $9, $10, 'user', $11, $12)",
+        )
+        .bind(new_id())
+        .bind(event.event_type)
+        .bind(event.event_version)
+        .bind(D::NAME)
+        .bind(self.organization_id.as_uuid())
+        .bind(event.aggregate_type)
+        .bind(event.aggregate_id)
+        .bind(event.aggregate_version)
+        .bind(correlation_id)
+        .bind(self.key_id)
+        .bind(self.user_id)
+        .bind(&event.payload)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+}
+
+impl CommandTx<Shared> {
+    /// Runs a command that comes before any organization exists, keyed to the
+    /// signed-in user (05 TX-7). The handle's organization id is generated
+    /// here, for the organization the command creates. Serialization
+    /// failures and deadlocks rerun the whole command, so the handler must
+    /// have no effect outside its transaction (R-09).
+    pub async fn run_before_organization<F>(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        command: Command,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: AsyncFnMut(&mut CommandTx<Shared>) -> Result<Decision, sqlx::Error>,
+    {
+        let mut attempt = 1;
+        loop {
+            match Self::attempt(pool, signed_in, &command, &mut handler).await {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt<F>(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: AsyncFnMut(&mut CommandTx<Shared>) -> Result<Decision, sqlx::Error>,
+    {
+        let organization_id =
+            OrganizationId::try_from(new_id()).expect("a new UUIDv7 is never nil");
+        let user_id = signed_in.user_id();
+
+        // TX-2 steps 2 to 5.
+        let mut tx = pool.begin().await?;
+        sqlx::query(Shared::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "SELECT set_config('app.organization_id', $1, true), \
+             set_config('app.user_id', $2, true)",
+        )
+        .bind(organization_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        // Step 6: authorize. Any signed-in user may, unless held (04 §8.0.4).
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM shared.users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match status.as_deref() {
+            Some("active") => {}
+            Some("held") => return Err(CommandError::Refused("user_held")),
+            _ => return Err(CommandError::Unauthenticated),
+        }
+
+        // Step 7: the key first, then the savepoint. A concurrent duplicate
+        // waits here on the unique index until the first ends (shr_04).
+        let key_id = new_id();
+        let inserted = sqlx::query(
+            "INSERT INTO shared.command_keys \
+             (id, organization_id, user_id, command_kind, key, fingerprint_version, fingerprint, \
+              created_at) \
+             VALUES ($1, NULL, $2, $3, $4, $5, $6, clock_timestamp()) \
+             ON CONFLICT (user_id, command_kind, key) WHERE organization_id IS NULL DO NOTHING",
+        )
+        .bind(key_id)
+        .bind(user_id)
+        .bind(command.kind)
+        .bind(command.key.as_uuid())
+        .bind(command.fingerprint.version)
+        .bind(command.fingerprint.hash.as_slice())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return replay(
+                sqlx::query_as(
+                    "SELECT fingerprint_version, fingerprint, outcome, refusal_code, result \
+                     FROM shared.command_keys \
+                     WHERE organization_id IS NULL AND user_id = $1 \
+                       AND command_kind = $2 AND key = $3",
+                )
+                .bind(user_id)
+                .bind(command.kind)
+                .bind(command.key.as_uuid())
+                .fetch_one(&mut *tx)
+                .await?,
+                command.fingerprint,
+            );
+        }
+        sqlx::query("SAVEPOINT command").execute(&mut *tx).await?;
+
+        let mut handle = CommandTx {
+            tx,
+            organization_id,
+            user_id,
+            session_id: signed_in.session_id(),
+            key_id,
+            _domain: PhantomData,
+        };
+        let decision = handler(&mut handle).await?;
+        handle.complete(decision, &command.correlation_id).await
+    }
+
+    async fn complete(
+        mut self,
+        decision: Decision,
+        correlation_id: &str,
+    ) -> Result<Completed, CommandError> {
+        let outcome = match decision {
+            Decision::Commit {
+                result,
+                audit,
+                events,
+            } => {
+                self.write_audit(&audit, correlation_id).await?;
+                for event in &events {
+                    self.write_event(event, correlation_id).await?;
+                }
+                sqlx::query(
+                    "UPDATE shared.command_keys \
+                     SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() \
+                     WHERE id = $1",
+                )
+                .bind(self.key_id)
+                .bind(&result)
+                .execute(&mut *self.tx)
+                .await?;
+                Outcome::Succeeded(result)
+            }
+            Decision::Refuse { code } => {
+                sqlx::query("ROLLBACK TO SAVEPOINT command")
+                    .execute(&mut *self.tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE shared.command_keys \
+                     SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() \
+                     WHERE id = $1",
+                )
+                .bind(self.key_id)
+                .bind(code)
+                .execute(&mut *self.tx)
+                .await?;
+                Outcome::Refused(code.to_owned())
+            }
+        };
+        self.tx.commit().await?;
+        Ok(Completed {
+            outcome,
+            replayed: false,
+        })
+    }
+}
+
+type StoredKey = (i16, Vec<u8>, Option<String>, Option<String>, Option<Value>);
+
+/// The stored outcome for a duplicate, or a conflict if the request differs.
+/// The open transaction is dropped, so nothing of this attempt commits.
+fn replay(stored: StoredKey, fingerprint: Fingerprint) -> Result<Completed, CommandError> {
+    let (version, hash, outcome, refusal_code, result) = stored;
+    if version != fingerprint.version || hash.as_slice() != fingerprint.hash.as_slice() {
+        return Err(CommandError::IdempotencyConflict);
+    }
+    let outcome = match (outcome.as_deref(), refusal_code, result) {
+        (Some("succeeded"), _, Some(result)) => Outcome::Succeeded(result),
+        (Some("refused"), Some(code), _) => Outcome::Refused(code),
+        // The commit-time check makes this unreachable.
+        _ => {
+            return Err(CommandError::Database(sqlx::Error::Protocol(
+                "a committed command key has no outcome".into(),
+            )));
+        }
+    };
+    Ok(Completed {
+        outcome,
+        replayed: true,
+    })
+}
+
+/// Serialization failure or deadlock: everything rolled back, safe to rerun.
+fn is_retryable(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code == "40001" || code == "40P01")
+}
+
+/// 10 to 49 ms, from the random bits of a new UUIDv7.
+fn jitter() -> Duration {
+    Duration::from_millis(10 + (Uuid::now_v7().as_u128() % 40) as u64)
+}

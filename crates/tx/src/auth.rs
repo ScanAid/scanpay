@@ -1,0 +1,195 @@
+//! Authentication (05 §4 TX-2 step 1): an access token resolves to a live
+//! session through the `shared_auth` lookup function, never to anything a
+//! request says about itself.
+//!
+//! Access tokens are opaque and checked in the database on every request;
+//! only their SHA-256 hash is stored (decided 17 Dec 2026). A token is
+//! random, so a fast hash is enough: there is nothing to guess.
+
+use std::{fmt, str::FromStr};
+
+use scanpay_types::OrganizationId;
+use sha2::{Digest, Sha256};
+use sqlx::{
+    FromRow, PgPool, Postgres, Transaction,
+    postgres::{PgArguments, PgRow},
+    query::{Query, QueryAs, QueryScalar},
+};
+use uuid::Uuid;
+
+use crate::{Authenticated, TRANSACTION_TIMEOUT, domain::Shared, sealed::Sealed};
+
+/// An access token as presented by a client. Its text never appears in
+/// `Debug` output, logs or errors.
+#[derive(Clone)]
+pub struct AccessToken(String);
+
+/// The shape every token must have before it reaches the database: 32 to 128
+/// characters of the URL-safe base64 alphabet (Proposed, with session issue).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("access token is malformed")]
+pub struct MalformedAccessToken;
+
+impl FromStr for AccessToken {
+    type Err = MalformedAccessToken;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let well_formed = (32..=128).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        well_formed
+            .then(|| Self(s.to_owned()))
+            .ok_or(MalformedAccessToken)
+    }
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessToken(..)")
+    }
+}
+
+impl AccessToken {
+    /// The value stored as `user_sessions.access_token_hash`.
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.0.as_bytes()).into()
+    }
+}
+
+/// A user with a live session. The organization is the one bound to the
+/// session by `select_organization` (R-01), if any.
+#[derive(Debug, Clone)]
+pub struct SignedIn {
+    user_id: Uuid,
+    session_id: Uuid,
+    organization_id: Option<OrganizationId>,
+}
+
+impl SignedIn {
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+
+    /// The tenant context for this session, or `None` before
+    /// `select_organization`: such a session reaches no tenant data.
+    pub fn organization(&self) -> Option<Authenticated> {
+        self.organization_id.map(|organization_id| Authenticated {
+            organization_id,
+            user_id: self.user_id,
+        })
+    }
+}
+
+/// Resolves a token to its live session: not rotated, not revoked, access
+/// unexpired, user `active`. Anything else is `None`, with no detail, so a
+/// caller can't tell an unknown token from an expired one.
+pub async fn authenticate(
+    pool: &PgPool,
+    token: &AccessToken,
+) -> Result<Option<SignedIn>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(Shared::SET_ROLE).execute(&mut *tx).await?;
+    sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+    let row: Option<(Uuid, Uuid, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT session_id, user_id, organization_id, user_status \
+         FROM shared.session_by_access_token($1)",
+    )
+    .bind(token.hash().as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(row.filter(|(.., status)| status == "active").map(
+        |(session_id, user_id, organization_id, _)| SignedIn {
+            user_id,
+            session_id,
+            // A stored organization id is never nil.
+            organization_id: organization_id.and_then(|id| OrganizationId::try_from(id).ok()),
+        },
+    ))
+}
+
+/// A sign-in transaction (ADR-017 A2, decided 17 Dec 2026: lookup, then
+/// context). It runs as `shared_producer` and never has an organization
+/// context. It starts with no user context, so only the `shared_auth`
+/// functions reach anything; once the domain's lookup has found or created
+/// the user, `act_as_user` sets `app.user_id`, and from then on row-level
+/// security limits it to that user's rows. The user is chosen once.
+///
+/// The user id comes from the domain's lookup, not from this type: review
+/// every caller for that (05 TX-5 residual risk).
+pub struct AuthTx {
+    tx: Transaction<'static, Postgres>,
+    user_id: Option<Uuid>,
+}
+
+impl AuthTx {
+    pub async fn begin(pool: &PgPool) -> Result<Self, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(Shared::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        Ok(Self { tx, user_id: None })
+    }
+
+    /// Sets the user context. Calling it again with the same user is
+    /// harmless; another user is refused.
+    pub async fn act_as_user(&mut self, user_id: Uuid) -> Result<(), sqlx::Error> {
+        match self.user_id {
+            Some(current) if current == user_id => Ok(()),
+            Some(_) => Err(sqlx::Error::Protocol(
+                "an auth transaction acts as one user only".into(),
+            )),
+            None => {
+                sqlx::query("SELECT set_config('app.user_id', $1, true)")
+                    .bind(user_id.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                self.user_id = Some(user_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs a statement; returns the rows affected.
+    pub async fn execute<'q>(
+        &mut self,
+        query: Query<'q, Postgres, PgArguments>,
+    ) -> Result<u64, sqlx::Error> {
+        Ok(query.execute(&mut *self.tx).await?.rows_affected())
+    }
+
+    /// Runs a query that returns one value.
+    pub async fn fetch_scalar<'q, O>(
+        &mut self,
+        query: QueryScalar<'q, Postgres, O, PgArguments>,
+    ) -> Result<O, sqlx::Error>
+    where
+        O: Send + Unpin,
+        (O,): Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_one(&mut *self.tx).await
+    }
+
+    /// Runs a query that returns at most one row.
+    pub async fn fetch_optional<'q, O>(
+        &mut self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+    ) -> Result<Option<O>, sqlx::Error>
+    where
+        O: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_optional(&mut *self.tx).await
+    }
+
+    /// Commits. Dropping the transaction instead rolls it back.
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}

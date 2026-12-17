@@ -293,6 +293,23 @@ The values below are proposals to confirm with security before G0 passes; the st
 | Support role | Support can start recovery and revoke devices. Support can never set credentials, skip the waiting period or change a payout destination without second-person approval; every action is audit-logged. |
 | Logout / uninstall | Local keys are deleted and the device is revoked server-side on logout; tokens left on an uninstalled device expire and cannot be refreshed. |
 
+**Built (17 Dec 2026): enrollment and refresh.** Scoped by Mwapsam the same day; every value below is **Proposed** until security confirms it before G0.
+
+- **Endpoints and refusals.** Every error body is `{code, message, request_id}`.
+
+  | Endpoint | Success | Refusals |
+  | --- | --- | --- |
+  | `POST /v1/auth/otp` `{phone}` | `202 {challenge_id, expires_in}` | `400 invalid_request`, `400 invalid_phone`, `429 otp_cooldown` (`Retry-After: 60`), `429 rate_limited` (`Retry-After: 3600`), `503 otp_unavailable`, `503 otp_not_sent` |
+  | `POST /v1/auth/otp/verify` `{challenge_id, phone, code, device_public_key, device_proof, display_name?}` | `200 {user_id, session_id, new_user, access_token, access_expires_in, refresh_token, refresh_expires_in}`, `Cache-Control: no-store` | `400 invalid_request`, `400 device_key_invalid`, `401 otp_invalid` (one answer for a wrong, expired, used or unknown challenge), `429 otp_locked`, `403 account_unavailable` |
+  | `POST /v1/sessions/refresh` `{refresh_token}` | `200`, same body as verify | `401 unauthenticated` for anything else (spent, expired, revoked, malformed) |
+
+- **Values.** OTP: six digits, valid 5 minutes, 5 attempts, one code per phone every 60 s and five per hour (enforced in `shared.request_otp`, migration `20261217000014`). Access token 15 minutes; refresh token 30 days, absolute for the family (rotation never extends it). Per-address limits are the edge proxy's.
+- **Token format.** Access and refresh tokens are 32 random bytes, base64url without padding; only their SHA-256 is stored. Phones and codes are stored as HMAC-SHA256 under `AUTH_HASH_KEY` (base64, at least 32 random bytes; required at startup).
+- **Device key.** ECDSA P-256; the public key is sent as SPKI DER (base64). Enrollment proves possession by signing `scanpay-enroll-v1:{challenge_id}` (DER signature, base64); the proof is checked before the code is spent.
+- **Code delivery.** A `CodeSender` port in the API. No real sender exists until the SMS vendor and the channel (02, Open) are chosen, so outside `local` the OTP endpoint answers `503 otp_unavailable` and stores nothing. `AUTH_LOCAL_OTP_CODE` gives a fixed code only when `SCANPAY_ENV=local`, and config refuses it anywhere else. Codes, tokens and phones are never logged.
+- **Refresh.** Rotation under `FOR UPDATE`, so concurrent refreshes with one token rotate once. Reusing a spent token revokes the whole family and is logged on the `security` target (ids only).
+- **Not built yet:** challenge-signature sign-in on a registered device, step-up, logout and device revocation (`DELETE /v1/sessions/{id}`), the new-device notification, lockout notifications, refresh-token binding to a device signature, recovery.
+
 ### Legal and provider conditions (Phase 5; replaces the BoZ sandbox controls)
 
 The exact controls depend on the conditions in the legal confirmation (V6) and the provider approvals (V7 and equivalents). The system is built so that they are configuration, not code changes.
@@ -328,7 +345,7 @@ This is the implementation specification for the guarantees in 04 §8.0.8. 04 §
 - `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
 - Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
 - Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
-- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` connects and checks the role (refinement, 17 Dec 2026, Proposed: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing). Built as `crates/tx` (`scanpay-tx`), starting with `ReadTx`. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
+- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` alone creates the pool, connects and checks the role; the transaction crate never connects, and is the only place that begins a transaction and sets its role, tenant context and timeout (refinement **decided 17 Dec 2026 by Mwapsam**: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing; a dependency from the transaction crate on `scanpay-db` was rejected because it breaks this item's rule). Built as `crates/tx` (`scanpay-tx`): `ReadTx`, then `authenticate` and `CommandTx` for commands that come before an organization exists (17 Dec 2026); organization-scoped commands come with organization's membership view. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
 - **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
 
 #### TX-2 `CommandTx` lifecycle
@@ -376,7 +393,7 @@ The API is typed so the steps can't be skipped or reordered. `begin` returns a h
 #### TX-5 Tenant context and authorization
 
 - `app.organization_id` and `app.user_id` are set only by the transaction crate, only with `SET LOCAL`, and only from an `Authenticated` value built from server-side records.
-- **Every RLS policy reads the setting with `current_setting('app.organization_id', true)`.** A missing setting is NULL, the comparison is never true, and no tenant row is visible or writable. A missing setting never raises an error that someone could catch and route around. Tested by `shr_01`.
+- **Every RLS policy reads the setting with `current_setting('app.organization_id', true)`.** A missing setting is NULL, the comparison is never true, and no tenant row is visible or writable. On a pooled connection that once had the setting, it reads as `''` instead, so every policy and view reads it as `nullif(current_setting(…, true), '')::uuid`; a bare `::uuid` would raise `22P02` (fixed in migration `20261217000013`; checked for every policy and view by `crates/infra/db/tests/context_reset.rs`). A missing setting never raises an error that someone could catch and route around. Tested by `shr_01`.
 - **Membership authorizes the cashier session** (04 §8.0.1). A valid user credential alone never authorizes anyone to operate an organization's till:
 
 | Check (every POS command, inside the transaction) | Refusal |
@@ -404,7 +421,7 @@ The API is typed so the steps can't be skipped or reordered. `begin` returns a h
 #### TX-7 Idempotency
 
 This applies the existing rule (§2 "Idempotency") inside the transaction:
-- **Scope:** each domain's `command_keys` table, UNIQUE (`organization_id`, `command_kind`, `key`). A key used by another organization never collides and never leaks a result. For POS sales the key is the device-generated sale id.
+- **Scope:** each domain's `command_keys` table, UNIQUE (`organization_id`, `command_kind`, `key`). A key used by another organization never collides and never leaks a result. **Commands that run before an organization exists** (`create_organization`) are keyed to the authenticated user instead: UNIQUE (`user_id`, `command_kind`, `key`), with the same request fingerprint and stored outcome. The organization, its key record, audit record and outbox event are written in one transaction; later commands use the organization scope (decided 17 Dec 2026 by Mwapsam). For POS sales the key is the device-generated sale id.
 - **Insert first:** `INSERT … ON CONFLICT DO NOTHING RETURNING`, before any other effect.
 - **Concurrent duplicates:** a second transaction with the same key waits on the unique index until the first ends.
   - If the first committed, the second finds the stored row and returns its outcome: the result, or the refusal. It never executes.
@@ -447,7 +464,7 @@ A constraint failure that a domain maps to a refusal (for example a unique recei
 
 #### TX-11 Testing
 
-All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated. **Built 17 Dec 2026** in `crates/tx`: `shr_16`, `tx_02`, `tx_05` (for `ReadTx`) and `tx_09`; the rest come with `CommandTx` and the shared tables:
+All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated. **Built 17 Dec 2026** in `crates/tx`: `shr_16`, `tx_02`, `tx_05` and `tx_09`; then, for commands that come before an organization exists (`create_organization`), `tx_01` (compile-fail doc test), `shr_04` to `shr_07`, `shr_19`, `tx_05`, `tx_08` and `tx_11`, with `shr_21` in `scanpay-shared`. The rest come with organization-scoped commands, devices and cashier sessions. Access tokens are 32 to 128 URL-safe characters, hashed with SHA-256 (Proposed, with session issue):
 
 | Test | Covers |
 | --- | --- |

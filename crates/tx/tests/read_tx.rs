@@ -47,13 +47,7 @@ static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
 async fn prepared() -> PgConnectOptions {
     PREPARED
         .get_or_init(|| async {
-            let admin: PgConnectOptions = std::env::var("SCANPAY_TEST_ADMIN_URL")
-                .expect(
-                    "SCANPAY_TEST_ADMIN_URL must be a superuser URL for a disposable \
-                     PostgreSQL 17; these tests need real PostgreSQL",
-                )
-                .parse()
-                .expect("SCANPAY_TEST_ADMIN_URL is not a valid PostgreSQL URL");
+            let admin = scanpay_tx::testing::admin_options();
             let mut conn = PgConnection::connect_with(&admin).await.unwrap();
             conn.execute(sqlx::raw_sql(
                 "DROP DATABASE IF EXISTS scanpay_tx_test WITH (FORCE)",

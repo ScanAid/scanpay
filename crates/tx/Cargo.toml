@@ -7,14 +7,26 @@ publish = false
 # The transaction primitives (05 §4, TX-1). Depends on sqlx and scanpay-types
 # only, never on crates/infra/* (TX-12 item 1).
 [dependencies]
+# Only with test-support: the database tests read SCANPAY_TEST_ADMIN_URL from
+# the workspace .env when the environment doesn't set it.
+dotenvy = { workspace = true, optional = true }
 scanpay-types.workspace = true
-sqlx.workspace = true
+serde_json.workspace = true
+# Already in the tree through sqlx-postgres; hashes access tokens and request
+# fingerprints.
+sha2 = "0.11.1"
+sqlx = { workspace = true, features = ["json", "uuid"] }
+thiserror.workspace = true
+# Only for the jittered pause between automatic retries (TX-6).
+tokio = { workspace = true, features = ["time"] }
 uuid.workspace = true
 
 [features]
-# Exposes `Authenticated::for_tests`. Only tests enable it: production code
-# gets an `Authenticated` only from authentication (TX-2 step 1).
-test-support = []
+# Exposes `Authenticated::for_tests` and the `testing` module (a disposable
+# migrated database, a scanpay_app pool, seeded users). Only tests enable it:
+# production code gets an `Authenticated` only from authentication (TX-2
+# step 1).
+test-support = ["dep:dotenvy"]
 
 [dev-dependencies]
 scanpay-tx = { path = ".", features = ["test-support"] }

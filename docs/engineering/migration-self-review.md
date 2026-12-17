@@ -81,3 +81,57 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new file; no earlier migration is changed |
 | 9 | 04 §8.0 (built note and column changes), ADR-017 implementation status, the shared README, 06 decision log, `CLAUDE.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20261217000012`: shared command keys
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Decided with it (Mwapsam, 17 Dec 2026):** one table with two scopes; `create_organization` keyed to the signed-in user (05 TX-7).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000012_shared_command_keys.sql` creates objects in `shared` only, with no foreign keys |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard; the table and its trigger function are owned by `scanpay_owner`. Test: `command_keys_is_owned_by_scanpay_owner_with_rls_forced_for_shared_only` |
+| 3 | No role created. `shared_producer` only: SELECT and INSERT, and UPDATE on `outcome`, `refusal_code`, `result` and `completed_at`; no DELETE (retention is N12). No other producer, login role or `shared_auth` gets anything. Test: the same, plus the `42501` on updating `key` in `a_key_commits_only_with_its_outcome_and_the_outcome_is_final` |
+| 4 | RLS enabled and forced. Organization keys need `app.organization_id`; user-scoped keys (organization null, `create_organization` only, by CHECK) need `app.user_id`. Both settings are read with `nullif(…, '')`, so a pooled connection whose context was reset matches nothing rather than raising. Tests: `keys_are_visible_and_writable_only_in_their_own_scope` (another user, another organization, no context), `an_organization_key_is_unique_per_organization`, `a_user_scoped_key_is_unique_per_user_and_only_for_create_organization` |
+| 5 | Not append-only, but the outcome is set once and never changes (`shared.set_once`), and a deferred constraint trigger refuses a commit that leaves a key without an outcome. Tests: `a_key_commits_only_with_its_outcome_and_the_outcome_is_final`, `an_outcome_is_either_a_result_or_a_refusal_code` |
+| 6 | The 6 tests in `crates/infra/db/tests/command_keys.rs` were written first and failed (`42P01`, the table didn't exist) before the migration; all pass against PostgreSQL 17. `CommandTx`'s 16 tests (`crates/tx/tests/command_tx.rs`) and the shared crate's 4 use it through the real roles |
+| 7 | Built only what is decided: the two scopes (owner, 17 Dec 2026), insert first and stored refusals (05 TX-7, TX-8). Retention (N12) is not decided, so nothing deletes keys. The in-progress `202` of 05 §2 rule 4 is not needed: a key never commits without an outcome |
+| 8 | A new file; no earlier migration is changed |
+| 9 | 04 §8.0.2 `command_keys` row, 05 TX-11, the shared and transaction-crate READMEs, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000013`: shared policies and `organization_v1` read the context through `nullif`
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Why (asked for by Mwapsam, 17 Dec 2026):** on a pooled connection that once ran `SET LOCAL app.*`, the setting reads as `''`, and the bare `::uuid` casts in `20261217000010` and `20261217000011` raised `22P02` instead of matching nothing. Not reachable through `scanpay-tx`, which always sets both settings, but 05 TX-5 says a missing setting never raises.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000013_shared_context_reset_guard.sql` changes objects in `shared` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. It replaces `organization_v1` as `shared_contract` (held by `scanpay_owner` with SET only, from `bootstrap.sql`), then returns to `scanpay_owner`; owner, security barrier and grants are kept. Test: `organization_v1_keeps_its_owner_barrier_and_grants_after_the_replace` (a regression guard, green from the start), plus `shared_tables.rs`'s owner test |
+| 3 | No role created and no grant changed: `ALTER POLICY` and `CREATE OR REPLACE VIEW` only |
+| 4 | The 27 objects change only how the setting is read: `organizations` (2 policies), the 20 producer insert policies on `audit_records` and `outbox_events`, `own_user` on the four user tables, and `organization_v1`. Who may see or write what is unchanged. Tests: `every_policy_and_view_reads_settings_through_nullif` (catalog check over every policy and view), `reads_after_a_reset_return_no_rows_without_an_error`, `writes_after_a_reset_are_refused_by_row_level_security` (`42501`, not `22P02`); the earlier suites (`shared_tables.rs`, `auth_tables.rs`, `command_keys.rs`, `crates/tx`, `scanpay-shared`) still pass |
+| 5 | Audit and outbox stay INSERT only; no grant changed |
+| 6 | The first three tests in `crates/infra/db/tests/context_reset.rs` were written first and failed: the catalog check listed all 27 objects, the read raised `invalid input syntax for type uuid`, and the insert failed with `22P02`. All pass against PostgreSQL 17 |
+| 7 | No Open decision involved |
+| 8 | A new migration. `20261217000010` and `20261217000011` are approved but not merged; they are left as approved rather than edited, so the approvals stay true to the files |
+| 9 | 05 TX-5, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000014`: OTP limits per phone (`request_otp` replaces `issue_otp`)
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is to be completed on the pull request.
+- **Why (sign-in slice, scoped by Mwapsam 17 Dec 2026):** `issue_otp` from `20261217000011` had no limit, so a caller could send unlimited codes to one phone. 05 §4 Lockout values (Proposed): at most one code every 60 seconds and five per hour per phone.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000014_shared_otp_limits.sql` changes objects in `shared` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The index belongs to `scanpay_owner` with its table; the function is dropped and created as `shared_auth` (held by `scanpay_owner` with SET only), then the migration returns to `scanpay_owner`. Test: `auth_functions_are_definer_owned_by_shared_auth_for_shared_producer_only` (now lists `request_otp` and asserts `issue_otp` is gone) |
+| 3 | No role created. `request_otp`: EXECUTE revoked from PUBLIC and granted to `shared_producer` only, as `issue_otp` was. `SECURITY DEFINER` with `search_path = pg_catalog` and schema-qualified names |
+| 4 | Only `shared_auth`'s functions reach `otp_challenges` (unchanged). The function returns only `issued`, `cooldown` or `rate_limited`, never a row, a hash or another phone's state. Concurrent requests for one phone are serialized by a transaction-scoped advisory lock on the identifier hash; the evaluation instant is `clock_timestamp()` taken after the lock. Tests: `otp_requests_are_limited_per_phone`, `otp_challenges_are_reached_only_through_functions`, `an_otp_verifies_once_with_at_most_five_attempts` |
+| 5 | No audit or outbox change |
+| 6 | The `auth_tables.rs` changes were written first and failed (`function shared.request_otp(...) does not exist`); all 13 pass against PostgreSQL 17, and the shared crate's `sign_in` suite (11) and the API's sign-in tests use the function |
+| 7 | Values are Proposed (05 §4), to confirm with security before G0 as 05 already requires. No Open decision is coded as decided: per-address limits stay at the edge proxy (owner, 17 Dec 2026) |
+| 8 | A new migration; `20261217000011` is left unchanged so its approval stays true to the file. Dropping `issue_otp` is safe: nothing is deployed and no code calls it |
+| 9 | 05 §4, 04 §8.0, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |

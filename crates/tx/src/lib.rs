@@ -1,15 +1,33 @@
 //! Transaction primitives (05 §4, TX-1 to TX-12; Draft 0.1, Proposed).
 //!
-//! `ReadTx` (and, next, `CommandTx`) are the only way domain code reaches
-//! PostgreSQL. A handle sets the domain's producer role, the transaction
-//! timeout and the organization context itself; domain code never runs
-//! `SET`, `SET ROLE` or `set_config` (checked by `tests/boundaries.rs`).
+//! `ReadTx` and `CommandTx` are the only way domain code reaches PostgreSQL.
+//! A handle sets the domain's producer role, the transaction timeout and the
+//! organization context itself; domain code never runs `SET`, `SET ROLE` or
+//! `set_config` (checked by `tests/boundaries.rs`).
 //!
-//! **Not built yet:** authentication and authorization (TX-2 steps 1 and 6,
-//! TX-5) need the shared and organization tables. Until they exist, no
-//! production code can build an [`Authenticated`], so no handle can be opened
-//! outside tests. `CommandTx` follows with the command-key, audit and outbox
-//! tables.
+//! **Built:** `authenticate` (an access token to its live session, through
+//! `shared_auth`), and `CommandTx` for commands that run before an
+//! organization exists (`create_organization`). **Not built yet:**
+//! authorization inside an organization (TX-5) needs organization's
+//! membership view, so no production code can build an [`Authenticated`]
+//! with permissions checked, and organization-scoped commands wait for it.
+//!
+//! A handle can't be built outside this crate:
+//!
+//! ```compile_fail,E0451
+//! // tx_01: no handle without the runner, which authorizes first.
+//! let _ = scanpay_tx::CommandTx::<scanpay_tx::domain::Shared> { tx: todo!() };
+//! ```
+
+mod auth;
+mod command;
+#[cfg(feature = "test-support")]
+pub mod testing;
+
+pub use auth::{AccessToken, AuthTx, MalformedAccessToken, SignedIn, authenticate};
+pub use command::{
+    Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, Outcome,
+};
 
 use std::marker::PhantomData;
 
@@ -38,33 +56,43 @@ pub mod domain {
     pub struct Support;
 
     impl Sealed for Shared {
+        const NAME: &'static str = "shared";
         const SET_ROLE: &'static str = "SET LOCAL ROLE shared_producer";
     }
     impl Sealed for Organization {
+        const NAME: &'static str = "organization";
         const SET_ROLE: &'static str = "SET LOCAL ROLE organization_producer";
     }
     impl Sealed for Workflow {
+        const NAME: &'static str = "workflow";
         const SET_ROLE: &'static str = "SET LOCAL ROLE workflow_producer";
     }
     impl Sealed for Messaging {
+        const NAME: &'static str = "messaging";
         const SET_ROLE: &'static str = "SET LOCAL ROLE messaging_producer";
     }
     impl Sealed for Commerce {
+        const NAME: &'static str = "commerce";
         const SET_ROLE: &'static str = "SET LOCAL ROLE commerce_producer";
     }
     impl Sealed for Payments {
+        const NAME: &'static str = "payments";
         const SET_ROLE: &'static str = "SET LOCAL ROLE payments_producer";
     }
     impl Sealed for Retail {
+        const NAME: &'static str = "retail";
         const SET_ROLE: &'static str = "SET LOCAL ROLE retail_producer";
     }
     impl Sealed for Finance {
+        const NAME: &'static str = "finance";
         const SET_ROLE: &'static str = "SET LOCAL ROLE finance_producer";
     }
     impl Sealed for Notifications {
+        const NAME: &'static str = "notifications";
         const SET_ROLE: &'static str = "SET LOCAL ROLE notifications_producer";
     }
     impl Sealed for Support {
+        const NAME: &'static str = "support";
         const SET_ROLE: &'static str = "SET LOCAL ROLE support_producer";
     }
 
@@ -83,6 +111,8 @@ pub mod domain {
 mod sealed {
     /// Not nameable outside this crate, so neither is `SET_ROLE`.
     pub trait Sealed {
+        /// The `producer` value of its audit records and events.
+        const NAME: &'static str;
         const SET_ROLE: &'static str;
     }
 }

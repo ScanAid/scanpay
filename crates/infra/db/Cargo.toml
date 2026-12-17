@@ -12,6 +12,9 @@ tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# Only for testing::admin_url_from: SCANPAY_TEST_ADMIN_URL from the
+# environment, else the workspace .env. scanpay-tx never depends on this crate.
+scanpay-tx = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

@@ -23,6 +23,11 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 
 | `20261217000011` | shared: `users`, `user_identifiers`, `user_credentials` (no PIN), `user_sessions` (opaque access token and rotating refresh token, hashes only), `otp_challenges`; RLS keyed to the user; five `shared_auth` definer lookup functions, EXECUTE for `shared_producer` only. Comes with a role-script change (`shared_auth` granted to `scanpay_owner`, SET only) | [Approved](migration-self-review.md#20261217000011-shared-users-identifiers-credentials-sessions-and-otp-challenges) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
 
+| `20261217000012` | shared: `command_keys`, one table with two scopes (organization keys; user keys for `create_organization`); RLS by scope; outcome set once and required at commit; `shared_producer` only, no DELETE | [Approved](migration-self-review.md#20261217000012-shared-command-keys) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
+
+| `20261217000013` | shared: every policy (organizations, the 20 producer insert policies on audit and outbox, `own_user` on the four user tables) and `organization_v1` read the context through `nullif(…, '')`, so a reset context matches nothing instead of raising `22P02`. No grant or access rule changes | [Approved](migration-self-review.md#20261217000013-shared-policies-and-organization_v1-read-the-context-through-nullif) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
+| `20261217000014` | shared: `request_otp` replaces `issue_otp`, adding per-phone limits (one code per 60 s, five per hour; Proposed) under an advisory lock, plus an index on `(identifier_hash, created_at)`. EXECUTE to `shared_producer` only, as before | Awaiting approval ([self-review](migration-self-review.md#20261217000014-otp-limits-per-phone-request_otp-replaces-issue_otp)) | — | No | Pending (due before G1) |
+
 ## Also in scope for the independent review
 
 - **ADR-017** and `ops/postgres/bootstrap.sql`: the roles, memberships and database grants.

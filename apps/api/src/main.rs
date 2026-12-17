@@ -1,4 +1,5 @@
 mod config;
+mod sign_in;
 
 use std::{
     future::{Future, IntoFuture},
@@ -21,7 +22,10 @@ use tower_http::{
 };
 use tracing::{Level, error, info, info_span, warn};
 
-use crate::config::ApiConfig;
+use crate::{
+    config::ApiConfig,
+    sign_in::{OtpDelivery, SignInState},
+};
 
 const SERVICE: Service = Service {
     name: "scanpay-api",
@@ -38,13 +42,13 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 /// before SIGKILL.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
-/// The HTTP router. Every request gets an `x-request-id`: the caller's own if
+/// The HTTP router: `/health` plus `routes`. Every request gets an `x-request-id`: the caller's own if
 /// it is safe to log (see [`is_loggable_request_id`]), otherwise a new UUID.
 /// It is recorded on an `http.request` span with method and path (never
 /// headers or bodies, which can carry tokens and personal data), and echoed
 /// in the response. Each request span is a trace root, so every request is
 /// its own trace.
-fn app() -> Router {
+fn app(routes: Router) -> Router {
     let trace = TraceLayer::new_for_http()
         .make_span_with(|request: &Request<_>| {
             let request_id = request
@@ -62,13 +66,16 @@ fn app() -> Router {
         })
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    Router::new().route("/health", get(health)).layer(
-        ServiceBuilder::new()
-            .layer(MapRequestLayer::new(drop_unloggable_request_id))
-            .layer(SetRequestIdLayer::new(X_REQUEST_ID, MakeRequestUuid))
-            .layer(trace)
-            .layer(PropagateRequestIdLayer::new(X_REQUEST_ID)),
-    )
+    Router::new()
+        .route("/health", get(health))
+        .merge(routes)
+        .layer(
+            ServiceBuilder::new()
+                .layer(MapRequestLayer::new(drop_unloggable_request_id))
+                .layer(SetRequestIdLayer::new(X_REQUEST_ID, MakeRequestUuid))
+                .layer(trace)
+                .layer(PropagateRequestIdLayer::new(X_REQUEST_ID)),
+        )
 }
 
 /// A caller's id goes into every log line and span of its request, so only
@@ -115,6 +122,7 @@ fn main() -> ExitCode {
 /// traffic once it can serve it; then bind and serve until shutdown.
 async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
+    let (auth_key, local_otp_code) = (config.auth_key, config.local_otp_code);
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -133,7 +141,22 @@ async fn run(config: ApiConfig) -> ExitCode {
         };
         info!(%bind_addr, "listening");
 
-        match serve(listener, app(), shutdown_signal(), SHUTDOWN_GRACE).await {
+        let delivery = match local_otp_code {
+            Some(code) => {
+                warn!("sign-in codes are fixed (AUTH_LOCAL_OTP_CODE, local only)");
+                OtpDelivery::LocalFixed(code)
+            }
+            None => {
+                warn!("no sign-in code sender: POST /v1/auth/otp answers otp_unavailable");
+                OtpDelivery::Unavailable
+            }
+        };
+        let sign_in = sign_in::routes(SignInState {
+            pool: pool.clone(),
+            key: auth_key.clone(),
+            delivery,
+        });
+        match serve(listener, app(sign_in), shutdown_signal(), SHUTDOWN_GRACE).await {
             Ok(()) => {
                 info!("stopped");
                 ExitCode::SUCCESS
@@ -254,7 +277,9 @@ mod tests {
                 "done"
             })
         };
-        let router = Router::new().route("/held", route).merge(app());
+        let router = Router::new()
+            .route("/held", route)
+            .merge(app(Router::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -335,7 +360,7 @@ mod tests {
     }
 
     async fn response_request_id(request_ids: &[&str]) -> String {
-        let response = app()
+        let response = app(Router::new())
             .oneshot(request("/health", request_ids))
             .await
             .unwrap();
@@ -351,7 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_endpoint_returns_ok() {
-        let response = app()
+        let response = app(Router::new())
             .oneshot(request("/health", &[]))
             .await
             .expect("router should respond");

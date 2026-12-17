@@ -1,1 +1,124 @@
 //! Pure domain logic for `shared`: types, state machines, policy rules. No I/O.
+
+pub mod auth;
+
+use serde::Serialize;
+
+/// The longest legal or trading name, in characters (04 §8.0.2; the table's
+/// CHECK says the same).
+const NAME_MAX_CHARS: usize = 200;
+
+/// A validated `create_organization` request (04 §8.0.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewOrganization {
+    legal_name: String,
+    trading_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OrganizationError {
+    #[error("a legal name is required")]
+    LegalNameRequired,
+    #[error("the legal name is longer than 200 characters")]
+    LegalNameTooLong,
+    #[error("the trading name is longer than 200 characters")]
+    TradingNameTooLong,
+    #[error("a name contains a control character")]
+    ControlCharacter,
+}
+
+impl NewOrganization {
+    /// Trims both names; a blank trading name means none.
+    pub fn parse(legal_name: &str, trading_name: Option<&str>) -> Result<Self, OrganizationError> {
+        let legal_name = name(legal_name, OrganizationError::LegalNameTooLong)?
+            .ok_or(OrganizationError::LegalNameRequired)?;
+        let trading_name = match trading_name {
+            Some(t) => name(t, OrganizationError::TradingNameTooLong)?,
+            None => None,
+        };
+        Ok(Self {
+            legal_name,
+            trading_name,
+        })
+    }
+
+    pub fn legal_name(&self) -> &str {
+        &self.legal_name
+    }
+
+    pub fn trading_name(&self) -> Option<&str> {
+        self.trading_name.as_deref()
+    }
+
+    /// The request in canonical form, for its fingerprint (05 TX-7):
+    /// version 1 is this struct as JSON, fields in declaration order.
+    pub fn canonical(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("two strings always serialize")
+    }
+}
+
+/// A trimmed name, `None` if blank.
+fn name(raw: &str, too_long: OrganizationError) -> Result<Option<String>, OrganizationError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(OrganizationError::ControlCharacter);
+    }
+    if trimmed.chars().count() > NAME_MAX_CHARS {
+        return Err(too_long);
+    }
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_trimmed_and_an_empty_trading_name_is_none() {
+        let org = NewOrganization::parse("  Kabwe Traders Ltd ", Some("   ")).unwrap();
+        assert_eq!(org.legal_name(), "Kabwe Traders Ltd");
+        assert_eq!(org.trading_name(), None);
+    }
+
+    #[test]
+    fn a_legal_name_is_required_and_at_most_200_characters() {
+        assert_eq!(
+            NewOrganization::parse("   ", None),
+            Err(OrganizationError::LegalNameRequired)
+        );
+        assert!(NewOrganization::parse(&"é".repeat(200), None).is_ok());
+        assert_eq!(
+            NewOrganization::parse(&"a".repeat(201), None),
+            Err(OrganizationError::LegalNameTooLong)
+        );
+    }
+
+    #[test]
+    fn a_trading_name_is_at_most_200_characters() {
+        assert_eq!(
+            NewOrganization::parse("Kabwe Traders", Some(&"a".repeat(201))),
+            Err(OrganizationError::TradingNameTooLong)
+        );
+    }
+
+    #[test]
+    fn control_characters_are_refused() {
+        assert_eq!(
+            NewOrganization::parse("Kabwe\nTraders", None),
+            Err(OrganizationError::ControlCharacter)
+        );
+        assert_eq!(
+            NewOrganization::parse("Kabwe", Some("Corner\u{7}")),
+            Err(OrganizationError::ControlCharacter)
+        );
+    }
+
+    #[test]
+    fn the_canonical_form_ignores_surrounding_whitespace_and_tells_requests_apart() {
+        let a = NewOrganization::parse("Kabwe Traders", None).unwrap();
+        let b = NewOrganization::parse(" Kabwe Traders ", Some("")).unwrap();
+        let c = NewOrganization::parse("Kabwe Traders", Some("Corner")).unwrap();
+        assert_eq!(a.canonical(), b.canonical());
+        assert_ne!(a.canonical(), c.canonical());
+    }
+}

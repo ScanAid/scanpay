@@ -45,6 +45,10 @@ The image runs its init scripts only on an empty volume.
 
 Running `migrate` as the compose superuser now fails on purpose: each schema migration refuses to run unless the session's current role is `scanpay_owner`. The guard checks `current_user`. It refuses any role, a superuser included, that runs the migrations as itself. It does **not** stop a superuser who first runs `SET ROLE scanpay_owner`, because a superuser can become any role; that case is controlled by who holds superuser credentials (this runbook, servers section), not by the migrations. Tested by `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`.
 
+## Local: running the tests
+
+The database tests take `SCANPAY_TEST_ADMIN_URL` from the environment if it is set (CI sets it in the workflow), and otherwise read it from the workspace `.env` without loading the file into the environment (`scanpay_tx::testing::admin_url_from`). So locally, with the value in `.env`, plain `cargo test` works from any shell. Use a disposable or development cluster only: the tests drop and recreate their own databases.
+
 ## Servers (staging, production)
 
 1. Connect as a superuser to each Scanpay database and run the script:
