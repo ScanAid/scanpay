@@ -1,6 +1,6 @@
 # Scanpay 01 — Product Requirements Document
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## Document control
 
@@ -9,15 +9,23 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 | Field | Value |
 | --- | --- |
 | Document | 01 of 6 — Product Requirements Document |
-| Version | 1.2 draft (21 Oct 2026: aligned with the approved UI and Architecture Baseline 2.0) |
+| Version | 1.3 draft (17 Dec 2026: POS-first, provider-agnostic, backend-only repo) |
 | Audience | Business executives and the engineering team |
-| Scope | Full product: fourteen capability areas (§2), built on ten technical domains (Baseline 2.0 §5) |
-| Initial priority | Payments; MTN Mobile Money first, then Airtel Money, Zamtel Kwacha and cards (00 GD-1) |
+| Scope | One POS platform with industry modules (§2), built on ten technical domains (Baseline 2.0 §5); other capability areas deferred but kept |
+| Initial priority | Retail POS (Phase 1), cash only; payment integrations in Phase 5 (MTN, then Airtel, then Zamtel) |
 | Backend direction | Rust-first, PostgreSQL |
-| First release gate | Payment integrity (G0) |
+| First release gate | POS core (G0) |
 | Status | Proposed for review |
 
-**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. Four governing decisions apply to the whole set. Scanpay is a multi-provider platform (GD-1). The controlled pilot is intended to run within the Bank of Zambia Regulatory Sandbox framework, subject to acceptance and its conditions (GD-2). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
+**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. **Conflict to resolve (17 Dec 2026):** 00 still states GD-2, under which the pilot runs within the Bank of Zambia Regulatory Sandbox. On 15 Dec 2026 the product owner removed the BoZ licence and the BoZ sandbox as product requirements. This PRD follows that decision, and 00's owner is asked to change GD-2 (06 §6). Until 00 changes, its invariants still govern. Scanpay is a multi-provider platform (GD-1). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
+
+**What changed in 1.3 (17 Dec 2026).**
+- **POS-first and provider-agnostic.** Scanpay is one POS platform with industry modules: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
+- **Regulatory position** (§3.10) replaces the BoZ sandbox constraints.
+- **New POS requirements.** POS-01 to POS-25 replace the old POS-01 to POS-05; the old MTN tender behaviour is now POS-25.
+- **Phases and gates** are restated (§6), with the register in §9.
+- **This repo is the backend only.** Requirements are stated as API guarantees.
+- **The test for every Phase 1–4 requirement:** Scanpay must be a useful, complete POS product even if no payment provider ever integrates with it.
 
 **What changed in 1.2.** Since 1.1 the full UI has been designed and approved for architecture work, and the architecture has been drafted. This version brings the requirements into line with both:
 
@@ -48,46 +56,49 @@ Companion documents: [Architecture Baseline 2.0](https://claude.ai/artifact/3Taq
 
 ## 1. Executive summary and vision
 
-*Business summary.* Scanpay is to become a Zambia-first platform where customers pay businesses and the payment becomes the start of an ongoing relationship: **Pay. Connect. Grow.** We rebuild in gated stages, starting with payments that are provably correct, because trust in every transaction is the foundation for everything else.
+*Business summary.* Scanpay is a Zambia-first **POS platform**: one sales engine that retail shops, restaurants, fuel stations and bus operators run their daily trading on. We start with a retail POS that works with cash, pilot it with real merchants, and add industries. Payment integrations come last, behind legal and provider approval.
 
-Customers will pay businesses, keep useful records, communicate with businesses and access services. Businesses will receive payments, manage customers, issue invoices, monitor activity and adopt further digital tools over time.
+> **The test for every Phase 1–4 requirement:** Scanpay must be a useful, complete POS product even if no payment provider ever integrates with it.
 
-The backend is rebuilt in Rust. The first engineering priority is payment correctness, security, ledger integrity, reliable provider integration and transaction recovery — not raw request throughput.
+> **Regulatory position:** Scanpay is POS software. During Phases 1–4, Scanpay does not initiate payment transactions, receive or hold customer funds. Before any Phase 5 payment integration is enabled beyond sandbox, written legal confirmation and the relevant provider approvals are required.
+
+Businesses will manage products, sales, cash, stock, receipts, cashiers and reports in one place. Later they'll be able to take electronic payments through licensed providers and use the deferred tools (invoicing, conversations).
+
+The backend is rebuilt in Rust, in this repo, as efficient and secure APIs. Clients live in separate repos. The first engineering priorities are sales correctness, tenant isolation, idempotent APIs and auditability.
 
 ### Vision
 
-Make digital payments more useful by connecting each transaction to the relationships, records and tools that customers and businesses need to transact and grow.
+Give every business, whatever its industry, one dependable system for selling and running its operations. Payments, relationships and growth tools are built on top of that foundation.
 
 ### Product principles
 
-1. **Correctness before speed.** A fast incorrect payment is a failure.
+1. **Correctness before speed.** A fast incorrect sale or payment is a failure.
 2. **One financial truth.** Every posted financial movement is traceable and auditable.
 3. **Explicit transaction states.** A timeout or missing callback never automatically means a payment failed.
 4. **Security by design.** Authentication, authorization, tenant isolation and sensitive-data protection are foundational.
-5. **Useful connections.** Messaging, contacts and notifications serve real customer–business workflows.
+5. **A complete POS without providers.** No POS feature depends on a payment provider (V22).
 6. **Progressive delivery.** A feature ships only when its dependencies and acceptance criteria are met.
 7. **Verified claims.** Marketing and executive reporting distinguish implemented, tested, pilot-validated and planned capabilities.
 
 ### Business objectives
 
-- Establish a trustworthy payment experience for customers and merchants.
-- Reduce uncertainty when a payment is initiated, completed, delayed or disputed.
-- Give customers and businesses a reliable record of every transaction.
-- Increase repeat transactions and ongoing customer–business relationships.
-- Introduce merchant tools with a clear path to sustainable revenue.
-- Expand payment methods and services only when commercially and operationally justified.
+- Give merchants a POS they can run their daily trading and cash-up on.
+- Give businesses a reliable, auditable record of every sale, return and cash movement.
+- Prove operational use with real merchants (pilot after G1).
+- Extend to restaurants, fuel stations and bus operators on the same engine.
+- Introduce payment integrations and further tools only when commercially, legally and operationally justified.
 
 ## 2. Users and scope
 
-**Business summary.** All fourteen capability areas are in scope. The first controlled payments release needs payments, ledger, user management, the business workspace and team roles, business KYC, collection eligibility, approvals, conversations with payment cards, and critical notifications.
+**Business summary.** The POS foundation and its industry modules come first. Payments are Phase 5. Conversations, invoicing, status posts and calls are deferred but stay in scope.
 
 ### Target users
 
 | User group | What they need from Scanpay |
 | --- | --- |
-| Customers | Pay businesses, confirm who they are paying, get receipts, review history, save contacts, talk to businesses |
-| Merchants and business owners | Receive payments, monitor collections, issue invoices, track records, manage customers and staff |
-| Business staff and finance operators | Act within granted permissions, review transactions, reconcile discrepancies, support customers |
+| Merchants and business owners (retail first; then restaurants, fuel stations, bus operators) | Run sales, products, stock, cash and staff; see reports; export their data |
+| Cashiers and supervisors | Open tills, record sales, voids, returns and refunds within their permissions; cash-up |
+| Customers (of merchants) | Get a correct receipt; later, pay electronically (Phase 5) |
 | Scanpay operations and support | Investigate payment issues, review audit trails, run onboarding and KYC review, monitor platform health |
 
 **Assumption:** these are intended groups, not evidence of an existing user base. User interviews and the pilot must confirm their needs.
@@ -96,37 +107,42 @@ Make digital payments more useful by connecting each transaction to the relation
 
 | Area | Intended capability | Priority | Technical domain (Baseline 2.0) |
 | --- | --- | --- | --- |
-| Payments | QR payments, recipient confirmation, payment requests, provider confirmation, receipts, recovery | P0 | `payments` |
-| Ledger and reconciliation | Financial accounts, immutable postings, reversals, statement matching, reconciliation cases | P0 | `finance` |
-| User management | Registration, sign-in, devices, sessions, step-up, account security | P0 | `shared` |
-| Business workspace and team | Business accounts, members, four roles, invitations, permissions | P0 | `organization` |
-| Business KYC | Evidence collection, review workflow, verification status | P0 for merchant onboarding | `organization` |
-| Collection eligibility and limits | Whether a business may collect, restrictions, limits | P0 | `organization` (policy), `payments` (enforcement) |
-| Approvals | Independent second approval for sensitive actions | P0 | `workflow` |
-| Conversations | Text chat between customers and businesses, with invoice, payment and receipt cards | P0 for the first slice (text and cards only) | `messaging` |
-| Notifications | Payment and account events, delivery tracking, preferences | P0 for critical events | `notifications` |
-| Refunds | Merchant-initiated refunds, approved and provider-confirmed | P0 (G1); blocked for MTN until its refund API is confirmed | `payments` |
-| Contacts and invoicing | Saved contacts, verified identities, commercial invoices | P1 | `commerce` |
-| Point of sale and cash | Tills, sales, tenders, returns, cash-up | P1 | `retail` |
+| Point of sale and cash | Tills, devices, sessions, sales, cash tenders, voids, receipts, reprints; then returns, cash refunds, cash-up | P0 (Phase 1–2) | `retail` |
+| Product catalogue and inventory | Products and prices (minimum contract), then stock and barcode lookup | P0 (Phase 1 catalogue; Phase 2 stock) | `commerce` or `retail` (V4a, V4b) |
+| User management | Registration, sign-in, devices, sessions, step-up, account security | P0 (Phase 1) | `shared` |
+| Business workspace, branches and team | Business accounts, branches, members, roles, permissions | P0 (Phase 1) | `organization`, `shared` |
+| Reporting and export | Sales, products, cashiers, branches; data export | P0 (Phase 2) | read models |
+| Approvals | Supervisor approval for refunds and cash-up variances | P0 (Phase 2 minimum) | `workflow` |
+| POS reliability | Offline cash sales, sync, device management | P1 (Phase 3) | `retail`, `shared` |
+| Industry modules | Restaurant, fuel, transport | P1 (Phase 4) | `retail` (V2 for transport) |
+| Customers | Customer records and purchase history | P1 (Phase 2+, V24) | `commerce` |
+| Payments | Provider-backed tenders, verification, receipts, recovery | P2 (Phase 5) | `payments` |
+| Ledger and reconciliation | Accounts, postings, statement matching | P2 (Phase 5; V27) | `finance` |
+| Business KYC, collection eligibility and limits | Provider-facing merchant controls | P2 (Phase 5) | `organization`, `payments` |
+| Refunds through providers | Provider-confirmed refunds | P2 (Phase 5; V10) | `payments` |
+| Conversations | Text chat with record cards | Deferred | `messaging` |
+| Notifications | Account and payment events | Deferred (as needed) | `notifications` |
+| Invoicing and contacts | Commercial invoices, saved contacts | Deferred | `commerce` |
 | Status posts, Discover, support | Business and user status updates, discovery, moderation, disputes and support cases | P2 (status, Discover); P1 (support) | `messaging`, `support` |
 | Voice notes, calls and conferences | Audio and video communication | P2, staged | `messaging` (to be designed) |
 
-P0 = required for the first controlled payments release (G1). P1 = next functional expansion (G2–G3). P2 = needs extra infrastructure or policy (G4). The priorities of the new areas are **Proposed** and need product confirmation. See section 6 for gates.
+P0 = Phases 1–2 (G0–G1). P1 = Phases 3–4 (G2–G3). P2 = Phase 5 (G4–G5). Deferred = not yet scheduled. The phase order is decided (V1, V22); individual priorities are **Proposed**. See §6 for gates.
 
-### Explicit exclusions from the first payments release
+### Explicit exclusions from Phases 1–4
 
-- Treating an unverified provider callback as proof of payment.
-- Marking a payout complete before the provider confirms it.
-- Treating an unresolved timeout as a definite failure.
+- Initiating, receiving or holding customer funds (Phases 1–4).
+- Any POS feature that depends on a payment provider.
+- Calling a cashier-recorded or simulated tender "verified".
+- Treating an unverified provider callback as proof of payment, or an unresolved timeout as a definite failure (Phase 5 rules, kept).
 - Advertising messaging, video, invoicing or third-party services before they are built and accepted.
 - Claiming ZRA Smart Invoice compliance before eligibility, integration and certification are established.
 - Enabling Airtel Money, Zamtel Kwacha or card payments for users before each passes its own integration gate.
 
 ## 3. Functional requirements
 
-Requirement IDs (PAY-01, LED-01…) are referenced by 02–06. Each requirement's priority is its domain priority (§2); its acceptance criteria, verification method, evidence and owner are recorded in the traceability table in 06 §5, which must be complete for a requirement before its gate closes.
+Requirement IDs (POS-01, PAY-01, LED-01…) are referenced by 02–06. **Phase labels:** §3.3, §3.12 and §3.16 are Phases 1–4. §3.14 is a Phase 2 minimum. §3.1, §3.2, §3.4, §3.9, §3.13, §3.15 (provider refunds) and §3.17 are Phase 5. §3.5–§3.8, §3.11 and §3.18 are deferred. Phase 5 and deferred requirements are kept unchanged as design input. Each requirement's priority is its domain priority (§2); its acceptance criteria, verification method, evidence and owner are recorded in the traceability table in 06 §5, which must be complete for a requirement before its gate closes.
 
-### 3.1 Payments (P0)
+### 3.1 Payments (Phase 5)
 
 **Customer**
 
@@ -161,7 +177,7 @@ Requirement IDs (PAY-01, LED-01…) are referenced by 02–06. Each requirement'
 - **PAY-22** A business cannot create a payment request unless it is currently eligible to collect, no restriction blocks it, and the amount is within its limits; when any of these cannot be established, the request is refused (Baseline R10).
 - **PAY-23** One open payment request per invoice, and one electronic tender per sale (Baseline R2).
 
-### 3.2 Ledger and wallets (P0)
+### 3.2 Ledger and wallets (Phase 5; V27 decides any earlier scope)
 
 - LED-01 Keep authoritative double-entry records for every supported account type.
 - LED-02 Every journal entry balances; every posting is traceable to its cause.
@@ -173,7 +189,7 @@ Requirement IDs (PAY-01, LED-01…) are referenced by 02–06. Each requirement'
 
 A displayed balance is never a substitute for the underlying financial record.
 
-### 3.3 User management (P0)
+### 3.3 User management (Phase 1)
 
 - USR-01 Customer and business registration.
 - USR-02 Secure authentication and session management.
@@ -184,7 +200,7 @@ A displayed balance is never a substitute for the underlying financial record.
 
 **Open decision:** authentication factors and recovery rules (05 §4).
 
-### 3.4 Business KYC (P0 for merchant onboarding)
+### 3.4 Business KYC (Phase 5, for provider-facing merchant onboarding)
 
 - KYC-01 Collect required business and representative information.
 - KYC-02 Store verification evidence securely with restricted access.
@@ -195,7 +211,7 @@ A displayed balance is never a substitute for the underlying financial record.
 
 **Assumption:** document requirements and retention periods must be validated against Zambian obligations and MTN's merchant arrangements.
 
-### 3.5 Notifications (P0 for critical events)
+### 3.5 Notifications (deferred)
 
 - NOT-01 Deliver critical payment-status and security notifications by push and in-app.
 - NOT-02 Track delivery attempts and failures where the channel allows.
@@ -203,14 +219,14 @@ A displayed balance is never a substitute for the underlying financial record.
 - NOT-04 Keep sensitive details off lock screens.
 - NOT-05 Use durable, retryable event delivery for critical notifications.
 
-### 3.6 Contacts (P1)
+### 3.6 Contacts (deferred)
 
 - CON-01 Find and save customer or business identities.
 - CON-02 Resolve recipients by verified identifiers and merchant records.
 - CON-03 Distinguish verified businesses from unverified names.
 - CON-04 Respect discovery permissions and privacy settings; never expose a user's contact list.
 
-### 3.7 Invoicing (P1, after payment integrity)
+### 3.7 Invoicing (deferred)
 
 - INV-01 Create and edit draft invoices, and issue them. An issued invoice is never edited: changes are adjustments or cancellations, recorded as new records and approved by an Owner (DEC-25 Open).
 - INV-02 Record line items, quantities, prices, taxes and totals.
@@ -221,7 +237,7 @@ A displayed balance is never a substitute for the underlying financial record.
 
 **Tax distinction.** A Scanpay commercial invoice is not a certified ZRA Smart Invoice. ZRA eligibility, VSDC integration and certification are a separate workstream (06 §3).
 
-### 3.8 Messaging and calling (text and payment cards P0; voice and calls P2)
+### 3.8 Messaging and calling (deferred)
 
 - MSG-01 Text conversations between authorized users.
 - MSG-02 Voice notes: record, upload, deliver, play.
@@ -236,7 +252,7 @@ A displayed balance is never a substitute for the underlying financial record.
 
 Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are decided in 05 §5.
 
-### 3.9 Payment methods (GD-1)
+### 3.9 Payment methods (Phase 5; GD-1)
 
 - PMT-01 One shared payment domain owns states, idempotency, ledger posting, audit, reconciliation and recovery for every method (00 §2–4).
 - PMT-02 Each provider is reached through its own adapter that respects that provider's verified contract.
@@ -244,30 +260,34 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 - PMT-04 Customers see only methods enabled for them; unavailable methods are not advertised.
 - PMT-05 Card payments follow the same lifecycle; card data is handled by the selected acquirer or processor so Scanpay stays out of card-data scope where possible (to confirm when the partner is chosen).
 
-### 3.10 Regulatory and sandbox constraints (GD-2)
+### 3.10 Regulatory position
 
-- REG-01 Pilot activities, users, payment methods, transaction limits and duration are limited to what BoZ approves for the sandbox.
-- REG-02 Limits and eligibility rules are configurable and enforced server-side (00 I11).
-- REG-03 Customer disclosures, consent, complaints handling and escalation follow BoZ conditions once specified; no regulatory wording is invented in advance.
-- REG-04 Reporting required by BoZ is producible from Scanpay's records.
-- REG-05 Sandbox participation is not assumed to remove licensing, partnership, consumer-protection, AML/CFT, data-protection or tax obligations; each is confirmed with BoZ and qualified Zambian counsel.
+> Scanpay is POS software. During Phases 1–4, Scanpay does not initiate payment transactions, receive or hold customer funds. Before any Phase 5 payment integration is enabled beyond sandbox, written legal confirmation and the relevant provider approvals are required.
 
-### 3.11 Conversations as the business record (P0 for the first slice)
+- **REG-01** In Phases 1–4 no API initiates, receives or holds customer funds. Merchants receive their customers' payments directly.
+- **REG-02** Limits and eligibility rules (Phase 5) are configurable and enforced server-side (00 I11).
+- **REG-03** Customer disclosures, consent and complaints handling follow the conditions in the legal confirmation (V6) and the provider approvals. No regulatory wording is invented in advance.
+- **REG-04** Reporting required by a provider or regulator is producible from Scanpay's records.
+- **REG-05** Nothing here claims Scanpay needs no authorisation for Phase 5. Licensing, consumer protection, AML/CFT, data protection and tax are each confirmed with qualified Zambian counsel (V6). A provider approval is never a legal opinion, and a legal opinion is never a provider approval.
+- **REG-06** ZRA: a receipt position (Smart Invoice) is required for pilot merchants before the pilot (V26). No ZRA compliance is claimed before eligibility, integration and certification are established.
+
+### 3.11 Conversations as the business record (deferred)
 
 - **CNV-01** Every conversation, invoice, payment, receipt and ledger entry for a customer links back to the same business and, where it started in chat, the same conversation. A report line can be traced to its origin.
 - **CNV-02** Invoice, payment and receipt cards in a conversation show the authoritative state from payments; a card never shows paid before the payment is verified, and an older update never overwrites a newer one.
 - **CNV-03** A business conversation can be assigned to a member; who sent each business message is recorded (DEC-32 Open: acting as yourself or as the business).
 
-### 3.12 Business workspace, team and roles (P0)
+### 3.12 Business workspace, team and roles (Phase 1)
 
-- **TEAM-01** Four roles: Owner, Finance, Cashier, Viewer, as drawn in the approved UI (DEC-31 Open; proposed). Custom roles are deferred.
+- **TEAM-01** Roles: the POS needs cashier, supervisor and admin permissions. Today's proposal is Owner, Finance, Cashier and Viewer, which has no supervisor role (DEC-31 Open). Custom roles are deferred.
+- **TEAM-07** Branches belong to a business, and tills belong to branches (U6 Open: `branch_ref` stays nullable until it's decided).
 - **TEAM-02** Every action is authorized on the server against the member's current role. Hiding a button is not enforcement.
 - **TEAM-03** Invitations are sent by SMS, expire (proposed 7 days, N6 Open), and can be accepted only by the person who owns the invited phone number.
 - **TEAM-04** A business always has at least one active Owner. The last Owner cannot leave, be removed or be demoted until another Owner exists.
 - **TEAM-05** Promoting someone to Owner or Finance needs another Owner's approval and step-up verification.
 - **TEAM-06** Scanpay staff use a separate operations console and sign-in; staff are never business members.
 
-### 3.13 Collection eligibility, restrictions and limits (P0)
+### 3.13 Collection eligibility, restrictions and limits (Phase 5)
 
 - **ELG-01** Whether a business may collect is an explicit decision recorded by compliance staff and approved by a second staff member. With no decision, the business cannot collect.
 - **ELG-02** Collecting while KYB is still under review is off by default (DEC-34 Open).
@@ -275,7 +295,7 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 - **ELG-04** Limits per transaction, per day, per month and in total, by payment method where needed. Values are configuration (DEC-35 Open). If no applicable limits are defined, collection is refused.
 - **ELG-05** Changes to eligibility, restrictions and limits can be scheduled ahead and cancelled before they start; their full history is kept, so any past decision can be reproduced.
 
-### 3.14 Approvals (P0)
+### 3.14 Approvals (Phase 2 minimum: refunds and cash-up variances)
 
 - **APR-01** Sensitive actions need an independent approver: refunds, invoice adjustments and cancellations, reconciliation decisions, promotions to Owner or Finance, and every staff eligibility, restriction, limit and settlement-account change.
 - **APR-02** Nobody approves their own request, including through a second account or role.
@@ -283,28 +303,69 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 - **APR-04** Thresholds, expiry times and which actions need step-up are configurable policy (DEC-23 Open).
 - **APR-05** A business with a single Owner has no second approver for its own refunds (N1 Open). Until N1 is decided, such refunds cannot be approved.
 
-### 3.15 Refunds and reversals (P0, G1)
+### 3.15 Refunds and reversals through providers (Phase 5; cash refunds are POS-15)
 
 - **RFD-01** A **refund** is money a business chooses to send back to a customer. A **reversal** is money the provider takes back and reports to Scanpay (C1 Open; proposed wording).
 - **RFD-02** Several partial refunds are allowed up to the verified payment amount; refunds in progress count against that amount.
 - **RFD-03** A refund that times out stays pending until the provider answers; silence never marks it refunded or failed.
 
-### 3.16 Point of sale and cash (P1)
+### 3.16 Point of sale (Phases 1–4): the core of the product
 
-- **POS-01** A cashier opens a till, rings up sales and takes cash or MTN payment; each sale has at most one electronic payment.
-- **POS-02** A sale waiting on an MTN payment is held: it cannot be abandoned, and its till cannot close until the payment is resolved.
-- **POS-03** Cash cannot be taken for a sale while its MTN payment is still unresolved (DEC-37 Open; proposed).
-- **POS-04** Cash-up records the counted cash and any difference. Float rules, acceptable differences and cash refunds are DEC-37 Open.
-- **POS-05** Returns with a refund go through approval (§3.14).
+Each requirement is stated as what the **API guarantees**: this repo is the backend only, and screens belong to the client repos. Every requirement is Proposed. Its acceptance and API tests are named in 06 §5 and written before the code (TDD).
 
-### 3.17 Reconciliation (P0, with the ledger)
+**Phase 1: POS core**
+- **POS-01** A cashier with permission (DEC-31) opens a session on a registered till and device, and records sales against it. Tills and devices have an identity of their own, separate from cashier accounts.
+- **POS-02** A sale is submitted in one request: its lines and its allocations, in one transaction. Each line captures the product id, name and unit price at the moment of sale.
+- **POS-03** **Phase 1 is cash only** (until V25). Amount payable, cash received, cash applied and change given are recorded separately. Change never exceeds received minus payable. Overpayment is change, never applied to the sale.
+- **POS-04** A sale is **completed** only when the server finds that its allocations equal the payable amount the server computed itself. An underpaid submission is refused and nothing is recorded. A client's claim that the sale was paid is never accepted (V29).
+- **POS-05** A completed sale is never edited. Every correction is a new, audited record (R3, R9).
+- **POS-06** A void cancels a sale before any tender. It needs a reason, keeps the original record and is audited. A sale with a tender can't be voided (V20).
+- **POS-07** The device generates the sale id: a UUID v7, which is also the idempotency key. Same id with the same body returns the original result; same id with a different body is refused. The id identifies the sale and grants nothing. On every submission the server checks the device, till, open session and permission, and takes the organization from the authenticated session, never from the body.
+- **POS-08** Receipt numbers are human-readable, issued by the server and unique within the organization (proposed format: branch–till–sequence). They are separate from the sale id. A client never creates a final receipt number (V28).
+- **POS-09** A reprint is a recorded event: who, when and which till, referencing the original receipt. It never creates a sale or a new identity. The receipt data marks it as a reprint.
+- **POS-10** The minimum product catalogue: id, organization, name, active flag, unit price (integer ngwee plus currency), an optional SKU or barcode, and an optional category reference. Which domain owns it is V4a.
+- **POS-11** Walk-in sales need no customer record. Customers come later (V24).
+- **POS-12** Tax lines wait for V23. Until then prices are stored as entered, with no tax breakdown.
+
+**Phase 2: retail operations**
+- **POS-13** Inventory: stock levels, adjustments and movements (V4b). Lookup by barcode.
+- **POS-14** A return references the original sale and the specific lines and quantities. It is authorized and audited, and **never creates a refund by itself**.
+- **POS-15** A cash refund references one authorized return and can't exceed its remaining refundable amount. This is checked under lock, and the refund carries an idempotency key. Authorization and cash payout are separately audited steps, and the requester never authorizes their own refund (R7). A refund is completed only when its payout is recorded, and the payout records a till cash movement. Until DEC-37 is decided, every refund needs supervisor approval.
+- **POS-16** Cash-up records expected cash, counted cash and the variance. Expected cash counts only cash retained (received − change − returned − refunded). A variance needs supervisor approval (DEC-37 sets the threshold; safe default: every variance).
+- **POS-17** Reports (sales, products, cashiers, branches) are served from read models.
+- **POS-18** Merchants can export their sales, products and operational records.
+- **POS-19** Split tenders and `recorded_external` tenders are enabled only after V25 is decided. A recorded tender is labelled "recorded by cashier" and never counted as verified.
+- **POS-20** Once split tenders exist, a sale with partial allocations stays open. An abandoned partial sale records the cash returned to the customer.
+
+**Phase 3: reliability**
+- **POS-21** An offline sync endpoint accepts cash sales submitted late, idempotently by sale id, within a maximum offline age (V17).
+- **POS-22** Sync conflicts are never silently dropped. A changed price or a deactivated product is accepted at the price paid and flagged. A sale older than the maximum age, or from a revoked device or closed session, goes to a review queue (V17).
+- **POS-23** An offline receipt carries a provisional reference, unique per device. The final number is assigned at sync, and the two stay linked (V28).
+- **POS-24** Device registration, revocation and audit trails for every sensitive POS action (R9).
+
+**Phase 4: industry modules.** Restaurant (open orders, tables, kitchen tickets; V5), fuel (volume-based sales, shifts, pump-to-till reconciliation; V3), and transport (routes, trips, seats, tickets; V2). All of them use the same sales engine, and none creates a separate transaction system.
+
+**Phase 5.**
+- **POS-25** An electronic tender through a provider (formerly POS-01–POS-03's MTN behaviour). At most one electronic tender per sale (R2). A sale waiting on a provider tender is held. No cash may be taken while its provider tender is unresolved (DEC-37).
+
+**Statuses.** These are four separate concepts, and none implies another:
+- **sale status:** open, completed, voided
+- **tender status**
+- **payment verification:** cash needs none; non-cash only from Phase 5, by the provider's verified answer
+- **settlement status:** Phase 5
+
+**Tender origins.** There are four, never interchangeable: `cash`, `recorded_external` (after V25), `simulated` (test, staging and demo only) and `provider_verified` (Phase 5).
+
+**Voids, returns, refunds and reversals** are distinct operations, defined in 04 §8.4.
+
+### 3.17 Reconciliation (Phase 5)
 
 - **REC-01** Import provider statements and match each line to a payment or refund.
 - **REC-02** A mismatch opens a reconciliation case. One Finance member proposes a decision and another approves it (an Owner may approve when no Finance member exists: N3 Open).
 - **REC-03** A statement line is evidence only: it never itself marks a payment completed or failed (C3 Open; proposed).
 - **REC-04** Payment operations staff may close an unresolved payment from the provider's written answer, with a second staff member approving (C2 Open; proposed).
 
-### 3.18 Status posts, Discover and support (P1–P2)
+### 3.18 Status posts, Discover and support (deferred)
 
 - **STS-01** Businesses, and users where allowed, post status updates that their contacts can see; the poster chooses how long a post stays up.
 - **STS-02** Posts can be reported; reported posts go to a moderation queue. Discover ranking, boosting and moderation rules are DEC-36 Open.
@@ -316,8 +377,11 @@ Numeric targets are set from baseline measurement, provider constraints and load
 
 | Area | Requirement |
 | --- | --- |
-| Correctness | Duplicate requests and callbacks never create duplicate postings. |
-| Availability | Service-level objectives defined for payment initiation, status lookup and other critical APIs. |
+| Correctness | Duplicate requests never create duplicate sales, refunds or postings; the server recomputes every total. |
+| API contract | Every endpoint is defined in the published contract: schemas, auth, refusal codes, idempotency, pagination, versioning (05 §2). |
+| Tenant isolation | No merchant can read or write another's data; tested on every endpoint with the real roles (R8). |
+| Engineering | TDD mandatory; SOLID and KISS (CLAUDE.md). |
+| Availability | Service-level objectives defined for sale submission, sync and other critical APIs. |
 | Performance | p95 and p99 latency targets per API category; provider latency measured separately. |
 | Security | Managed secrets, strong authentication, least privilege, encryption in transit and at rest, audit trails. |
 | Consistency | A defined database transaction and concurrency control for every financial state transition. |
@@ -340,11 +404,12 @@ Rust gives efficient execution, memory safety and strong concurrency, but it doe
 
 ## 5. Success criteria
 
-*Business summary.* We measure verified outcomes, not features shipped. Numeric targets are set before the pilot, each with a measurement window, data source and owner, and within any limits set by the BoZ sandbox approval. No adoption, revenue, conversion or performance figures are assumed in this document.
+*Business summary.* We measure verified outcomes, not features shipped. Numeric targets are set before the pilot, each with a measurement window, data source and owner, and within any conditions set by legal confirmation and provider approvals (Phase 5). No adoption, revenue, conversion or performance figures are assumed in this document.
 
 | Category | Measures |
 | --- | --- |
-| Payment reliability | Provider-confirmed success rate, duplicate-posting incidents (target: zero), age of unresolved payments, reconciliation discrepancies |
+| POS operations (pilot) | Daily active merchants and tills, cash-up accuracy (variance against counted cash), owners using reports, duplicate-sale incidents (target: zero) |
+| Payment reliability (Phase 5) | Provider-confirmed success rate, duplicate-posting incidents (target: zero), age of unresolved payments, reconciliation discrepancies |
 | Customer experience | Time to confirmed outcome, receipt availability, recovery of failed payments, repeat usage |
 | Merchant value | Active merchants, transactions per active merchant, repeat customers, invoicing adoption |
 | Operational readiness | Incident frequency, time to detect and resolve, support load, reconciliation completion |
@@ -354,16 +419,27 @@ Rust gives efficient execution, memory safety and strong concurrency, but it doe
 
 The scope is full; delivery is gated by risk and dependency. Finishing a feature does not open the next gate — its tests, operational controls, security requirements and acceptance criteria must also pass. Detailed exit criteria are in 06 §5.
 
-1. **G0 Foundation — payment integrity and security.** Shared payment domain, provider abstraction, ledger invariants, idempotency, concurrency, auditability and crash recovery proven deterministically against a simulated provider (00 §3–5).
-2. **G1 Payments (MTN) — first provider end to end.** Scan, confirm recipient, initiate, verify outcome, post once, receipt, recover uncertain outcomes, payouts as approved and reconciliation, against MTN's verified contract. \*\*G1+ Provider expansion\*\* then adds Airtel Money, Zamtel Kwacha and cards as independent sub-gates through the same architecture, ordered by sandbox scope, provider access, commercial terms and testability.
-3. **G2 Connections — contacts and engagement.** Saved contacts, status posts and Discover, built on verified identities. Text conversations with payment cards move into G1, because the first build slice requests payment from a conversation.
-4. **G3 Merchant tools — invoicing and business operations.** Commercial invoices, catalogue and orders, point of sale and cash-up, reporting; separate ZRA path. Team roles and approvals are needed earlier, in G1.
-5. **G4 Expansion — services and advanced communications.** Selected services; voice notes, audio, video and conferences when infrastructure and cost are justified.
-6. **G5 Pilot — controlled pilot readiness.** Within the BoZ Regulatory Sandbox: application accepted, conditions mapped to controls, and monitoring, support, onboarding, recovery runbooks, privacy controls and measurable release criteria verified for the approved pilot scope.
+1. **G0 POS core (Phase 1).** Business accounts, branches, users, roles, tills, devices, sessions, the minimum catalogue, cash-only sales, voids, receipts and reprints. Proven end to end on staging, with tests written first and evidence reviewed.
+2. **G1 Retail operations (Phase 2).** Inventory, returns, controlled cash refunds, cash-up, reports and export. Split and recorded tenders only after V25; customers only after V24.
+3. **G2 POS reliability (Phase 3).** Offline cash sales and sync, duplicate protection, device management (V17, V28 decided first).
+4. **G3 Industry modules (Phase 4).** Restaurant, fuel and transport, one sub-gate each, on the same sales engine.
+5. **G4 Payment integrations (Phase 5).** Per provider (MTN, then Airtel, then Zamtel): simulated F1–F15, then sandbox, then a declared settlement model.
+6. **G5 Production money (Phase 5).** Legal confirmation (V6), provider approval (V7 or equivalent), controls, restore drill, pen test, and the two-approver initiation switch (00 §8).
 
-G0 and G1 are proven by the MVP, the first build slice (06 §2A); no real customer money moves before G5.
+**Nothing unlocks automatically** when a phase begins: each capability needs its decision and its passing tests.
 
-The pilot scope is whatever BoZ approves within the sandbox. The pilot is what G5 authorizes, so it begins only once G5 has passed for that scope; G5 may follow G1 directly (06 §1), so the pilot can start right after G1 if BoZ has accepted the application. It need not include every payment method or later gate. Every included feature must be complete and supportable end to end; users are never exposed to half-built functionality.
+**Merchant pilot (V26, Proposed).**
+- **When:** after G1.
+- **Scope:** **cash only** unless V25 is decided. Scanpay never touches the money.
+- **Entry conditions:**
+  - DEC-31 roles
+  - a ZRA receipt position
+  - a tested restore
+  - data-protection basics
+  - tenant-isolation tests passing with the real roles
+- **Its aim:** to prove businesses can run on Scanpay as their POS.
+
+**Money rule:** no Scanpay-initiated or Scanpay-held money before G5. Every included feature must be complete and supportable end to end.
 
 ## 7. Business model hypotheses
 
@@ -385,10 +461,12 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | Exposed credentials | Secret rotation, managed secret store, restricted access |
 | Over-broad first delivery | Release gates, feature flags, bounded first release |
 | Costly messaging infrastructure | Staged delivery, media cost estimates, capacity tests |
-| Wrong regulatory assumptions | Validate with authorities and MTN before launch |
+| Wrong regulatory assumptions | Phases 1–4 move no money; V6 legal confirmation before Phase 5 goes beyond sandbox |
 | Old system keeps moving money after the new one goes live | Revoke legacy credentials now; disable old payment initiation before go-live (00 §6) |
 | Performance work breaking correctness | Financial invariants as non-negotiable test conditions |
-| Sandbox not accepted, or conditions narrow the pilot | Engage BoZ early in discovery; configurable limits; pilot plan adaptable to approved scope |
+| Pilot merchants need ZRA Smart Invoice receipts | ZRA position before the pilot (V26) |
+| Building before decisions settle (no freeze gate) | OPEN-CODE: safe defaults only; V21; migration review |
+| POS accidentally depends on a provider | V22 rule; the dependency boundary in 04 §8.4; the review test in §1 |
 | Provider behaviour differs between MTN, Airtel, Zamtel and cards | Shared domain with per-provider adapters; each passes the 00 §4 failure matrix before enablement |
 
 ## 9. Assumptions and open decisions
@@ -400,31 +478,61 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | Backend language | Rust | Decided |
 | Primary datastore | PostgreSQL | Proposed |
 | Architecture | Modular monolith with separable domain boundaries | Proposed |
-| Mobile app | New React Native app with Expo, Android and iOS (GD-4) | Decided |
+| Mobile app | New React Native app with Expo, Android and iOS (GD-4), in a separate client repo | Decided |
 | Legacy data | None migrated; users re-register; old obligations settled outside the new ledger (GD-3, 00 §6) | Decided |
 | Hosting | Infratel Zambia, subject to confirming arrangement, data location, security controls, backups and DR (GD-4) | Selected — confirmation pending |
 | ZRA integration | Confirm eligibility and certification before live tax submission | Open |
 | Launch targets | Set from pilot size, baselines and business constraints | Open |
-| Integration model | Evaluate direct integrations vs a payment aggregator in discovery; Instacom Payment Solutions was previously considered but is not selected or verified | Open — blocks G1+ |
+| Integration model | Evaluate direct integrations vs a payment aggregator in discovery; Instacom Payment Solutions was previously considered but is not selected or verified | Open — blocks G4 |
 | Card acquirer or processor | Select partner; confirm card-data scope | Open — blocks card sub-gate |
-| Pilot regulatory pathway | BoZ Regulatory Sandbox, subject to acceptance and conditions (GD-2) | Decided as intent; acceptance pending — blocks G5 |
-| Pilot scope | Set by approved sandbox scope; earliest after G1 | Open — owner: product + compliance |
+| Regulatory pathway | BoZ licence and BoZ sandbox removed as product requirements (15 Dec 2026); V6 legal confirmation and provider approvals before Phase 5 goes beyond sandbox | Decided (product owner); 00 GD-2 to be updated by its owner |
+| Pilot scope | Cash-only merchant pilot after G1 (V26) | Proposed — product + compliance |
 | Database operation | PostgreSQL run by Scanpay itself, not a provider-managed service | Decided 21 Oct 2026 |
-| Business roles (DEC-31) | Owner, Finance, Cashier, Viewer; custom roles deferred | Open — product + security |
+| Business roles (DEC-31) | Owner, Finance, Cashier, Viewer; the POS also needs a supervisor permission; custom roles deferred | Open — product + security |
 | Collecting during KYB review (DEC-34) | Off by default | Open — product + compliance |
 | Limit structure and values (DEC-35) | Per transaction, daily, monthly, cumulative; values as configuration; refuse when undefined | Open — product + compliance |
 | Approval policy and sole-Owner businesses (DEC-23, N1) | Versioned policies; sole-Owner fallback only if explicitly approved | Open — product + security; N1 blocks refunds for most pilot merchants |
 | Refund vs reversal wording; payment labels (C1, C5, C6) | As in RFD-01 and PAY-05 | Open — product |
-| Till, float, cash differences, cash refunds (DEC-37) | Block cash while an MTN payment on the sale is unresolved | Open — product + finance |
+| Till, float, cash differences, cash refunds (DEC-37) | No rounding; supervisor approval for every refund and variance; block cash while a provider tender is unresolved (Phase 5) | Open — product + finance |
 | Status expiry, Discover, moderation (DEC-36) | Separate policies before G2 | Open — product |
-| Chart of accounts; whether Scanpay holds funds (DEC-01, DEC-18) | Evaluate operating without holding customer funds first | Open — finance + regulatory |
+| Chart of accounts; whether Scanpay holds funds (DEC-01, DEC-18) | Phases 1–4 hold no funds. Phase 5 intended MTN design: held in transit, not operational before V6 + V7 (design notes) | DEC-18 decided as intended design; DEC-01 Open — finance |
 
-**Dependencies:** written provider contracts (MTN first), completed provider capability matrices (00 §4), finance sign-off on the ledger and settlement model, Infratel hosting confirmation; confirmation of MTN callback authentication and status-enquiry support; applicable KYC, privacy, payments and tax requirements; an operating budget, pilot scope and support capacity.
+### POS-first register (copied word for word from 06 §6)
+
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026).
+
+**Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
+
+| ID | Decision | Owner | Blocks | Safe default until decided |
+| --- | --- | --- | --- | --- |
+| V4a | Product catalogue and prices: commerce or retail. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | Product tables only | — (tables wait) |
+| V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
+| V20 | Void policy: who may void, reason codes | Product | Void code | Void only before tender; reason required |
+| V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |
+| V23 | Sales tax: inclusive or exclusive; rates; exempt items | Product + finance | Tax lines | Prices as entered; no tax breakdown |
+| V24 | Customer records: owner and data-protection basis | Product + security | Customers (Phase 2+) | Walk-in sales only |
+| V25 | Recording non-cash tenders: who, evidence, label | Product | Recorded tenders, pilot included | Cash only |
+| V28 | Receipt numbering scope, format, offline provisional references, reprints | Product + engineering | Before Phase 3 | Server-issued, organization-unique, online only |
+| V17 | Offline sync contract and conflict resolution | Product + engineering | Phase 3 | Online only |
+| U6 | Branches | Product | Branch tables | `branch_ref` nullable |
+| DEC-31 | Roles: cashier, supervisor, admin | Product + security | Permissions | — (Phase 1 waits) |
+| DEC-37 | Till and cash rules: rounding, variance and refund thresholds | Product | Cash-up and refunds | No rounding; supervisor approval for every refund and variance |
+| V26 | Merchant pilot: entry conditions, success measures, ZRA | Product + compliance | The pilot | No pilot |
+| V27 | Ledger scope before Phase 5 | Product + finance | Finance posting | No posting; reports from read models |
+| V21 | Migration stream until G5: resettable or forward-only | Engineering lead + security | Migration policy | Strictly forward-only |
+| V5 | Restaurant open orders | Product + engineering | Phase 4 restaurant | — |
+| V3 | Fractional quantities (fuel volume) | Product + engineering | Phase 4 fuel | Integer quantities |
+| V2 | Where transport ticketing lives (ten-domain rule) | Engineering lead + product | Phase 4 transport | — |
+
+**Phase 5 only** (design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`; none blocks Phases 1–4): SM and DEC-18 (decided as intended design) · V6 legal confirmation · V7 MTN written approval · V8–V16 payout, float, refund, commission, Zamtel, safeguarding, rounding, fraud · V18 Airtel · MTN refund support · DEC-34, DEC-35.
+
+
+**Dependencies for Phases 1–4:** the Phase 1 decisions in the register above, ADR-017, Infratel hosting confirmation, a ZRA position for the pilot. **Dependencies for Phase 5:** written provider contracts (MTN first), completed provider capability matrices (00 §4), finance sign-off on the ledger and settlement model, Infratel hosting confirmation; confirmation of MTN callback authentication and status-enquiry support; applicable KYC, privacy, payments and tax requirements; an operating budget, pilot scope and support capacity.
 
 ## 10. Acceptance criteria for this PRD
 
-- [ ] All capability areas (§2) and their priorities agreed, including the 1.2 additions.
-- [ ] The first payments release explicitly bounded.
+- [ ] The POS-first scope, phases and priorities (§2, §6) agreed.
+- [ ] Phase 1 explicitly bounded (cash only; no customers; no split tenders).
 - [ ] Financial and security invariants accepted by business and engineering.
 - [ ] Release gates and success measures agreed.
 - [ ] Every regulatory and provider assumption has a named owner.
@@ -435,7 +543,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 - **00 Product and Financial Integrity Contract** — canonical states, commit boundary, provider failure matrix, invariants; governs 01–06.
 
 * **02 Application Flow** — journeys, transaction states, retries, failures, recovery.
-* **03 Design Brief** — brand, UX, accessibility, screens.
+* **03 Design Brief** — brand, UX, accessibility, screens (owned by the client repos).
 * **04 Backend Schema** — entities, ledger invariants, constraints, data ownership.
 * **05 TRD** — Rust architecture, APIs, security, performance, integrations.
 * **06 Implementation Plan** — sequence, testing, dependencies, gate criteria.

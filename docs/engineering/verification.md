@@ -15,7 +15,7 @@ The objective is to prevent unsupported claims, incomplete implementations, regr
 
 1. **Inspect before changing.** Read the relevant source, specifications, existing implementation, tests, and repository instructions before proposing or making changes.
 2. **Requirements before implementation.** Identify the applicable requirement IDs, user journey, data model, security controls, and acceptance criteria.
-3. **Respect freeze gates.** Do not implement domain database changes or production migrations before the applicable chunk passes freeze gate 1.
+3. **Respect Open decisions (rule OPEN-CODE, 06 §2A).** There is no freeze gate (removed 15 Dec 2026). Never code an Open decision as if decided: leave the behaviour unbuilt, or build its documented safe default behind configuration with a test proving that default. A table whose shape depends on an Open decision waits for it.
 4. **Evidence before claims.** Never claim a test passed, a requirement is satisfied, a migration is safe, or a feature is complete without supporting evidence.
 5. **Test the failure paths.** Happy-path success is insufficient for financial operations, concurrency, authorization, retries, and external integrations.
 6. **Use the real boundary when it matters.** Mocks may test isolated logic, but they cannot establish the behaviour of PostgreSQL transactions, roles, row-level security, or provider integration.
@@ -25,6 +25,7 @@ The objective is to prevent unsupported claims, incomplete implementations, regr
 10. **Report limitations honestly.** A test not run is not a passing test. A mock is not a real integration. A local result is not staging verification.
 11. **Keep specifications and implementation aligned.** Changes to contracts, states, schemas, permissions, or journeys require corresponding specification updates and review.
 12. **Never bypass a gate to obtain a green result.** Do not disable, weaken, skip, or misrepresent a failing check to make a change appear verified.
+13. **Test first (TDD, mandatory).** Red → green → refactor: a failing test that demanded the behaviour exists before the production code, and was seen failing. Requirement IDs go on acceptance and API tests or the test module; unit tests use plain descriptive names. A behaviour change without a test is refused in review.
 
 ## 3. Establish the verification plan
 
@@ -32,17 +33,17 @@ Before implementation, record or identify:
 
 - The requirement ID or IDs in `01` and applicable acceptance criteria.
 - The relevant journey and failure/recovery paths in `02`.
-- The applicable UX rules and approved design in `03`.
+- The API contract for the endpoints touched (05); `03` and the UI live in the client repos, as this repo is backend only.
 - The relevant schema, ownership rules, and invariants in `04`.
 - The applicable architecture, security, API, idempotency, and operational requirements in `05`.
-- The phase, freeze gate, exit criteria, and test matrix in `06`.
+- The phase, Open decisions (OPEN-CODE), exit criteria, and test matrix in `06`.
 - Relevant requirements in the Product and Financial Integrity Contract (`00`), Architecture Baseline, accepted ADRs, and approved domain drafts.
 - Any Open decisions, unresolved conflicts, and required approvals.
 - The tests and other evidence needed to establish correctness.
 
 Use the actual repository paths and document versions. Do not assume filenames, commands, approved decisions, or implemented functionality without checking them.
 
-If a required decision or freeze gate is missing, do not silently proceed as though it were approved.
+If a required decision is missing, do not silently proceed as though it were approved.
 
 ## 4. Evidence levels
 
@@ -87,7 +88,7 @@ Database changes require evidence appropriate to their risk.
 
 Before any production migration or domain table creation:
 
-- Verify that the relevant domain chunk has passed freeze gate 1.
+- Verify that no Open decision the table's shape depends on is still Open (OPEN-CODE), and that a second engineer will review the migration.
 - Verify the approved schema design, ownership boundaries, and applicable decisions.
 - Confirm that the change follows the domain's table ownership and producer-role rules.
 - Check constraints, indexes, foreign-key policy, transaction boundaries, and rollback or recovery implications.
@@ -96,7 +97,7 @@ Before any production migration or domain table creation:
 - Test upgrade and deployment behaviour relevant to the change.
 - Confirm that migrations do not silently destroy, rewrite, or reinterpret existing business records.
 
-Where database changes are prohibited by the current freeze status, use only an explicitly permitted disposable spike. Do not retain spike schema or code as production implementation.
+Where a question can only be answered by a build before the design is settled, use an explicitly permitted disposable spike. Do not retain spike schema or code as production implementation.
 
 #### Required real-PostgreSQL testing
 

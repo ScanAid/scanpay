@@ -1,16 +1,21 @@
 # Scanpay 02 — Application Flow
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## Purpose, actors and conventions
 
 This document defines every Scanpay journey, step by step, including what happens when things go wrong; it is the behavioural contract between the PRD (01) and the schema (04) and APIs (05).
 
-**Governed by 00.** States, transitions, evidence rules and recovery come from the 00 Product and Financial Integrity Contract; this document shows them as journeys and may not redefine them. Flows are written provider-neutrally: MTN Mobile Money is the first adapter (G1); Airtel Money, Zamtel Kwacha and cards use the same flows once their adapters pass their gates. Pilot flows are subject to BoZ sandbox conditions (00 GD-2). These are the journeys the new system must implement from scratch; no legacy behaviour is assumed (00 GD-3).
+**Governed by 00.** States, transitions, evidence rules and recovery come from the 00 Product and Financial Integrity Contract; this document shows them as journeys and may not redefine them. Flows are written provider-neutrally: MTN Mobile Money is the first adapter (G1); Airtel Money, Zamtel Kwacha and cards use the same flows once their adapters pass their gates. Phase 5 payment flows are subject to the conditions of legal confirmation and provider approval (V6, V7; 00 GD-2 is to be updated by its owner). These are the journeys the new system must implement from scratch; no legacy behaviour is assumed (00 GD-3).
 
 *Business summary.* A customer must always know where their money is. Every journey below ends in a definite state, and every uncertain state has an owner and a recovery path.
 
-**Version 1.2 (21 Oct 2026).** Aligned with PRD 1.2, the approved UI and [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS). New journeys: payment requests from a conversation (§1A), team and approvals (§5), point of sale and refunds (§6), status posts (§7). Merchant onboarding now separates KYB approval from permission to collect. Status: draft for review; nothing here is built. 21 Oct 2026: consistency fix (§2 lead no longer implies KYB approval enables collection).
+**Version 1.3 (17 Dec 2026): POS-first.**
+- **Core journeys.** The POS journeys (§6) are the core of Phases 1–4. Each step names its API call and its possible answers. Screens are owned by the client repos, because this repo is the backend only.
+- **Phase 5.** The payment journeys (§1, §1A and the provider refund) are kept unchanged as Phase 5 design.
+- **Deferred.** Conversations (§1A, §3), status posts (§7) and the other deferred areas are kept unchanged.
+
+**Version 1.2 (21 Oct 2026). Aligned with PRD 1.2, the approved UI and [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS). New journeys: payment requests from a conversation (§1A), team and approvals (§5), point of sale and refunds (§6), status posts (§7). Merchant onboarding now separates KYB approval from permission to collect. Status: draft for review; nothing here is built. 21 Oct 2026: consistency fix (§2 lead no longer implies KYB approval enables collection).
 
 ### State and label alignment (Open)
 
@@ -53,7 +58,7 @@ This document keeps the state names defined in 00, which governs. Baseline 2.0 a
 - Every client write carries an idempotency key; replays return the original result (05 §2).
 - Assumptions about MTN behaviour are marked and must be checked against current MTN API documentation.
 
-## 1. Customer pays a merchant (PAY-01 to PAY-17)
+## 1. Customer pays a merchant (PAY-01 to PAY-17): Phase 5
 
 A payment moves through eight states; only a verified MTN outcome can make it `succeeded` or `failed`, and every timeout lands in `uncertain`, never `failed`.
 
@@ -106,7 +111,7 @@ Branches the table above does not show, all governed by 00 §4:
 
 **Assumption (per provider):** each provider, starting with MTN, supports a status query by Scanpay's reference for collections, payouts and refunds, and documents its callback authentication; rows it cannot support get a documented compensating control, and its callback authentication method is documented. To be confirmed in 05 §3.
 
-### 1A. Business requests payment from a conversation (PAY-20, PAY-21, CNV-01, CNV-02) — G1
+### 1A. Business requests payment from a conversation (PAY-20, PAY-21, CNV-01, CNV-02): deferred
 
 This is the journey the first build slice proves end to end.
 
@@ -148,13 +153,13 @@ The original payment stays `succeeded`; its net position is derived from linked 
 | Confirmation delayed | Confirming screen persists; push or poll updates it; history shows the item pinned as unconfirmed |
 | Offline history | Cached items are labelled with last-updated time and never shown as live confirmation |
 
-### Sandbox-specific steps (GD-2, when BoZ specifies them)
+### Conditions from legal confirmation and provider approval (Phase 5; replaces the BoZ sandbox steps)
 
 - Eligibility check for pilot users and merchants before onboarding completes.
 - Required disclosures and consent captured and recorded before first payment.
 - Transaction and volume limits enforced at validation (`rejected` with a clear reason).
 - Complaints and escalation path available from every payment detail and receipt.
-- Exact wording and limits are inserted only once BoZ conditions are confirmed.
+- Exact wording and limits are inserted only once the V6 and V7 conditions are confirmed.
 
 ## 2. Onboarding, authentication and business KYC (USR, KYC)
 
@@ -199,7 +204,7 @@ Customers can pay within minutes of sign-up; merchants can receive payments only
 
 These flows build on verified payments and identities; none of them can change a payment's state.
 
-### Notifications (NOT-01 to NOT-05) — G1
+### Notifications (NOT-01 to NOT-05): deferred
 
 1. A state change commits together with an outbox event in the same transaction.
 2. A worker reads the outbox and creates notification jobs per recipient and channel.
@@ -207,14 +212,14 @@ These flows build on verified payments and identities; none of them can change a
 4. Delivery result is recorded; failures retry with backoff, then fall back to in-app inbox.
 5. The app always reads payment state from the API, never from the notification (NOT-03).
 
-### Contacts (CON-01 to CON-04) — G2
+### Contacts (CON-01 to CON-04): deferred
 
 1. After a successful payment, the customer may save the merchant as a contact.
 2. Customer searches businesses by name, Scanpay ID or QR; results show verification badges (CON-03).
 3. Customer–customer discovery by phone number is opt-in on both sides; no contact list is uploaded without explicit consent (CON-04).
 4. Paying a saved contact still re-resolves and shows the verified identity before confirmation (PAY-02).
 
-### Invoicing and payment requests (INV-01 to INV-06) — G3
+### Invoicing and payment requests (INV-01 to INV-06): deferred
 
 1. Merchant creates an invoice in `draft`: customer, line items, taxes, due date (INV-01, INV-02).
 2. Merchant issues it → `issued`; the customer gets a notification and an invoice card in their conversation. An issued invoice is never edited: a change is an adjustment, requested by any invoicing member and approved by an Owner (INV-06, DEC-25 Open).
@@ -225,7 +230,7 @@ These flows build on verified payments and identities; none of them can change a
 
 A failed or uncertain payment never changes invoice status. ZRA Smart Invoice submission is not part of this flow until the separate ZRA workstream is approved (06 §3).
 
-### Messaging and calling (MSG-01 to MSG-10) — G1 text and cards, G4 media
+### Messaging and calling (MSG-01 to MSG-10): deferred
 
 **Text and record cards (G1)**
 
@@ -285,7 +290,7 @@ Every uncertain or disputed payment becomes an owned case with an audit trail; n
 
 The operations console has its own sign-in. Staff roles are payment operations, compliance, risk, support and platform admin (DEC-31 Open); each final payment state, eligibility decision, restriction and limit change needs a second staff member. Every view of KYC documents and every financial action is audit-logged with actor, reason and time (PAY-17).
 
-## 5. Team, approvals and business controls (TEAM, APR, ELG) — G1
+## 5. Team, approvals and business controls (TEAM: Phase 1; APR: Phase 2 minimum; ELG: Phase 5)
 
 ### Approval of a sensitive action
 
@@ -315,17 +320,110 @@ The operations console has its own sign-in. Staff roles are payment operations, 
 2. The change can take effect now or at a set future time; a scheduled change can be cancelled, with approval, before it starts.
 3. A collections pause stops new payment requests and voids requests not yet sent to MTN; payments already with MTN still complete or resolve; refunds, provider reversals and reconciliation continue.
 
-## 6. Point of sale (POS) — G3, and refunds (RFD) — G1
+## 6. Point of sale (POS-01 to POS-25): Phases 1–4, the core of the product
 
-### Point of sale
+Every step names the API call it makes (05 §2) and the answers it can get:
+- **success**
+- **stored refusal:** a retry with the same key returns the same refusal
+- **conflict:** the same key with a different body is refused (`idempotency_conflict`)
+- **retry:** after a lost connection, the client resends with the same key; the server returns the stored result or performs the command once
 
-1. A cashier opens their till with a starting float (rules: DEC-37 Open).
-2. They ring up a sale and choose cash or MTN. Cash completes the sale at once.
-3. For MTN, a payment request is sent for the sale; the sale is held until the payment is verified. While it is unresolved the sale cannot be abandoned, cash cannot be taken for it, and the till cannot close.
-4. At cash-up the cashier counts the drawer; the expected amount, the count and any difference are recorded, and the till closes.
-5. A return with a refund goes through approval (§5).
+Screens belong to the client repos. The server checks the device binding, the open session and the permission on every call, and takes the organization from the session.
 
-### Refund
+**API statuses keep four concepts apart:**
+
+| Concept | Values |
+| --- | --- |
+| Sale status | open, completed, voided |
+| Tender status | |
+| Payment verification | Cash: none. Recorded: "recorded by cashier". Provider: Phase 5 |
+| Settlement status | Phase 5 |
+
+Nothing is reported as just "paid".
+
+### 6.1 Open till (Phase 1)
+
+1. Register the device once, as an admin: `POST /v1/devices`. Refusal: `device_already_bound`.
+2. Open a session as a cashier, on a bound device, with a float: `POST /v1/tills/{id}/sessions`. Refusals: `session_already_open`, `device_not_bound`, `permission_denied`.
+
+### 6.2 Cash sale (Phase 1)
+
+1. The device generates the sale id (UUID v7) and builds the lines from the product catalogue it has cached.
+2. It submits the whole sale in one request, with the lines and one cash allocation (cash received, applied and change): `POST /v1/sales`.
+3. The server recomputes the payable amount, applied amount and change from current prices.
+   - **Refusals:** `underpaid` (nothing recorded), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `product_inactive`, `session_closed`.
+   - **Success:** the sale is **completed**, a receipt number is issued (branch–till–sequence), and the till's expected cash rises by the net retained amount.
+4. **Lost connection:** the device resends with the same sale id and gets the stored sale and receipt. The same sale id with a different body gets `idempotency_conflict`.
+5. **Example:** goods K85, cash K100: applied K85, change K15, net retained K85.
+
+### 6.3 Void (Phase 1)
+
+1. Void a sale that is still open, with a reason: `POST /v1/sales/{id}/void`.
+2. **Refusals:**
+   - `sale_has_tender`: a completed sale can't be voided. In Phase 1 there is no correction path; returns arrive in Phase 2.
+   - `reason_required`
+   - `permission_denied` (V20)
+3. The voided sale keeps its record and audit trail.
+
+### 6.4 Reprint (Phase 1)
+
+1. Record a reprint: `POST /v1/receipts/{number}/reprints`.
+2. The server records who, when and which till, and returns the receipt data flagged as a reprint, with the original reference. No new sale and no new number.
+
+### 6.5 Return and cash refund (Phase 2): three separately audited steps
+
+1. **Return authorization:** `POST /v1/returns` names the original sale and the specific lines and quantities.
+   - Refusal: `exceeds_sold_quantity`, checked under lock.
+   - A return never creates a refund by itself.
+2. **Refund authorization:** `POST /v1/cash-refunds` (with a key), then `POST /v1/cash-refunds/{id}/authorize`.
+   - Refusals: `exceeds_refundable` (checked under lock), and `self_approval` (R7).
+   - Until DEC-37 is decided, every refund needs supervisor approval.
+3. **Cash execution:** `POST /v1/cash-refunds/{id}/execute` records the till cash movement out.
+   - The refund is completed only after this step.
+   - An execution that is abandoned or fails leaves the refund authorized, never reported as completed.
+
+### 6.6 Cash-up (Phase 2)
+
+1. Count the drawer: `POST /v1/till-sessions/{id}/close` with the counted cash.
+2. The server computes expected cash: float + net retained − refunds paid out. It records counted cash and the variance.
+3. **Refusal:** `variance_needs_approval`, until a supervisor approves (DEC-37; safe default: every variance).
+
+### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)
+
+1. While V25 is Open, the API refuses non-cash allocations with `tender_kind_disabled`.
+2. Once V25 is enabled:
+   - A non-cash allocation is recorded with origin `recorded_external` and labelled "recorded by cashier". It is never counted as verified.
+   - A sale with partial allocations stays **open**.
+   - An abandoned partial sale records the cash returned to the customer.
+
+### 6.8 Offline sync (Phase 3, V17 and V28 decided first)
+
+1. Submit late cash sales: `POST /v1/sync/sales`, with per-item results.
+2. **Per item:**
+   - **Duplicate sale id:** idempotent.
+   - **Price changed while offline:** accepted at the price paid and flagged.
+   - **Product deactivated while offline:** accepted and flagged.
+   - **Older than the maximum age, from a revoked device or a closed session:** goes to the review queue.
+   - Nothing is silently dropped.
+3. The offline receipt's provisional reference (device code + sequence) is linked to the final number assigned at sync.
+
+### 6.9 Industry modules (Phase 4; outline)
+
+All three use the same sales engine:
+- **Restaurant (V5):** open orders, tables and kitchen tickets, ending in an ordinary sale.
+- **Fuel (V3):** volume-based lines (fractional quantities), shifts, and pump-to-till reconciliation.
+- **Transport (V2):** route, trip, seat and ticket sale, with passenger records.
+
+### 6.10 Provider tender (Phase 5)
+
+1. A sale with a provider tender is held until the provider's verified answer arrives. While it is unresolved, the sale can't be abandoned, no cash can be added, and the till can't close (POS-25, DEC-37).
+2. The retail–payments event rules (04 §8.4) apply:
+   - Cash never enters payments.
+   - Payment requests have their own keys.
+   - Duplicate or late answers are harmless.
+   - An undelivered event leaves the allocation "verification pending" with an alert.
+
+### Refund through a provider (Phase 5)
 
 1. A member requests a refund of a completed payment, up to the amount not already refunded or being refunded.
 2. An Owner approves with step-up (§5).
@@ -335,7 +433,7 @@ The operations console has its own sign-in. Staff roles are payment operations, 
 
 Whether MTN Zambia supports refunds through its API is still being confirmed (MTN questionnaire); until it is, this flow is blocked for MTN.
 
-## 7. Status posts and Discover — G2
+## 7. Status posts and Discover: deferred
 
 1. A business Owner, or a member the Owner has allowed, posts a status update and picks how long it stays up.
 2. The business's contacts see it in Status; it ends at the chosen time or when the author removes it.
@@ -346,13 +444,14 @@ Whether MTN Zambia supports refunds through its API is still being confirmed (MT
 
 - [ ] For each provider (MTN first): callback authentication, status-query rate limits, refund support and statement format.
 - [ ] What are the status-enquiry deadline and maximum attempts before `under_review`? (Set per provider from testing; recorded as stop rules in 00 §4.)
-- [ ] Merchant settlement: instant payout per payment, or scheduled batch? Affects ledger accounts and payout flow.
+- [ ] Merchant settlement (Phase 5): see `docs/findings/2026-12-15-payment-settlement-design-notes.md` (V8).
+- [ ] POS decisions that shape these journeys: V20 voids, V25 recorded tenders, V28 receipt numbering, V17 offline conflicts, DEC-37 cash rules (01 §9).
 - [ ] Refund policy: who can initiate, within what window, and who bears fees?
 - [ ] Customer authentication factors and recovery checks.
 - [ ] KYC document list and limits per tier.
-- [ ] BoZ sandbox conditions: eligibility, limits, disclosures, consent, complaints and reporting.
+- [ ] Phase 5 legal and provider conditions (V6, V7): eligibility, limits, disclosures, consent, complaints and reporting.
 
 * One vocabulary for states and for refund and reversal (N13, above).
 * Who approves a refund in a business with a single Owner (N1).
 
-**Cross-references:** requirements in 01 §3 · screens for each state in 03 §4 · state enums and tables in 04 §3 · idempotency, callbacks and enquiry design in 05 §2–3 · test cases for every row of the failure tables in 06 §5.
+**Cross-references:** requirements in 01 §3 · API contract in 05 §2 · client screens in the client repos (03) · state enums and tables in 04 §3 · idempotency, callbacks and enquiry design in 05 §2–3 · test cases for every row of the failure tables in 06 §5.

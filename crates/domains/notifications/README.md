@@ -1,6 +1,6 @@
 # notifications (chunk 9)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Deferred; only what Phases 1–4 need (none planned). No tables yet.
 
 **Specification:** 04 §8.6
 

@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Owner:** Engineering lead, with security sign-off
-- **Decision deadline or gate:** Before shared 0.7 is frozen (freeze gate 1). Every domain's grants and its gate 2 tests depend on it.
+- **Decision deadline or gate:** Before the first domain migration (the freeze gate was removed on 15 Dec 2026; 06 §2A). Every domain's grants and its implementation-acceptance tests depend on it, and so does the merchant pilot (V26: tenant-isolation tests with the real roles).
 - **Date:** 22 Oct 2026
 
 ## Context
@@ -15,7 +15,7 @@ Two role layouts are on record, and they disagree:
   - `scanpay_app` and `scanpay_worker` are the service roles;
   - `scanpay_ops_read` is read-only.
 - **ADR-012** (accepted) and **Baseline 2.0** give each of the ten domains its own schema and producer role.
-- **Organization 0.4** assumes `organization_producer` owns schema `organization` and its tables, and `organization_contract` owns the contract views and functions. Shared 0.7 §2 is cited as the source but is not frozen.
+- **Organization 0.4** assumes `organization_producer` owns schema `organization` and its tables, and `organization_contract` owns the contract views and functions. Shared 0.7 §2 is cited as the source but is still a draft.
 
 The Organization 0.4 layout makes the runtime role the table owner. 00 §5 forbids that, and two PostgreSQL facts show why it matters:
 

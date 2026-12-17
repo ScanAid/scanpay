@@ -1,16 +1,22 @@
 # Scanpay 04 — Backend Schema
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## 1. Conventions and domain boundaries
 
-This is the proposed PostgreSQL data model for the new, greenfield Rust modular monolith; nothing is inherited from the old database (00 GD-3). It is a design to review, and the ledger part is frozen only after finance signs off the accounting model (00 §5).
+This is the proposed PostgreSQL data model for the new, greenfield Rust modular monolith; nothing is inherited from the old database (00 GD-3). It is a design to review. The ledger part is built only after finance signs off the accounting model (00 §5), in Phase 5 (V27).
 
-**Governed by 00.** States, commit boundary (T1–T4) and invariants I1–I11 are defined in the 00 Product and Financial Integrity Contract; this schema is how they are enforced. Payment tables are provider-neutral (00 GD-1): MTN Mobile Money is the first adapter; Airtel Money, Zamtel Kwacha and cards add rows, not tables. Limits and eligibility for the BoZ sandbox pilot are configuration (00 GD-2).
+**Governed by 00.** States, commit boundary (T1–T4) and invariants I1–I11 are defined in the 00 Product and Financial Integrity Contract; this schema is how they are enforced. Payment tables are provider-neutral (00 GD-1): MTN Mobile Money is the first adapter; Airtel Money, Zamtel Kwacha and cards add rows, not tables. Limits and eligibility (Phase 5) are configuration (00 GD-2).
 
 *Business summary.* Money is recorded in a double-entry ledger that cannot be edited, only added to. Every payment, payout and reversal can be traced from the customer's tap to the ledger line and the MTN reference.
 
-**Version 1.2 (21 Oct 2026).** The data model is now organized by the ten domains of [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS). Sections 2–6 keep the payment, ledger and integrity design from 1.1, which 00 governs, but their module names predate the domains: the mapping below governs wherever they differ. Section 7 indexes the detailed domain drafts; section 8 specifies the seven domains not yet drafted, at design level. Nothing here is frozen or approved for migration; each chunk passes its own freeze gate (06 §2A). PostgreSQL is self-managed by Scanpay. 21 Oct 2026: consistency fixes (cross-schema FKs removed from §3 SQL, tenant column, overdue derived, messaging gate).
+**Version 1.3 (17 Dec 2026): POS-first.**
+- **Retail first.** Retail (§8.4) is the core of Phases 1–4 and owns the sale and its allocations.
+- **Phase 5 tables.** The payment, ledger and settlement tables (§3, §8.1, §8.3) are kept unchanged as Phase 5 design.
+- **Settlement design.** Collect-then-disburse, payables and disbursements are **not** in these tables. They are Phase 5 input in `docs/findings/2026-12-15-payment-settlement-design-notes.md`, added only when a provider integration is built.
+- **No freeze gate.** Rule OPEN-CODE applies (06 §2A).
+
+**Version 1.2 (21 Oct 2026).** The data model is now organized by the ten domains of [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS). Sections 2–6 keep the payment, ledger and integrity design from 1.1, which 00 governs, but their module names predate the domains: the mapping below governs wherever they differ. Section 7 indexes the detailed domain drafts; section 8 specifies the seven domains not yet drafted, at design level. Nothing here is approved for migration; each domain is built under rule OPEN-CODE (06 §2A). PostgreSQL is self-managed by Scanpay. 21 Oct 2026: consistency fixes (cross-schema FKs removed from §3 SQL, tenant column, overdue derived, messaging gate).
 
 ### Module-to-domain mapping (governs)
 
@@ -84,7 +90,9 @@ Users are people; businesses are tenants that users join through memberships wit
 
 **Assumption:** the KYC document types and tier limits are configuration (`kyc.tier_policies`), not hard-coded, until confirmed against Zambian requirements and MTN terms.
 
-## 3. Payments and ledger
+## 3. Payments and ledger (Phase 5)
+
+> **Phase 5 design.** Kept as input; nothing here is built in Phases 1–4. Settlement models, payables and disbursements are in the design notes, not here.
 
 The ledger is the single financial truth: balanced, append-only journal entries, written in the same transaction as the payment state change that causes them, with database constraints that make a double posting impossible.
 
@@ -294,7 +302,7 @@ Cross-cutting tables make retries safe and every action traceable.
 | `ops.reconciliation_breaks` | Mismatches found | Type, references, state, linked case |
 | platform.limit\_policies | Configurable limits: per transaction, per day, per user, per merchant, per provider, per sandbox cohort | Versioned; changes audit-logged and dual-approved (I11) |
 | platform.pilot\_eligibility | Users and businesses admitted to the sandbox pilot, with consent and disclosure records | Consent timestamp and disclosure version required |
-| platform.regulatory\_reports | Generated reports required by BoZ, once specified | Immutable once submitted; source query and data hash stored |
+| platform.regulatory\_reports | Generated reports required by a regulator or provider, once specified | Immutable once submitted; source query and data hash stored |
 
 ### Index and partitioning plan
 
@@ -328,21 +336,23 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 | Chunk | Domain | Specification | State |
 | --- | --- | --- | --- |
-| 1 | shared | Shared draft 0.7 (owned separately; its text was not available to the architecture review) | Not frozen; CR-1 to CR-11 pending |
+| 1 | shared | Shared draft 0.7 (owned separately; its text was not available to the architecture review) | Draft; CR-1 to CR-11 pending |
 | 2 | organization | [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) | Proposed; reviewed twice |
 | 3 | commerce | §8.2 | Design level, Draft 0.1 |
 | 4 | workflow | [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72) | Proposed; reviewed twice |
-| 5 | retail | §8.4 | Design level, Draft 0.1 |
+| 5 | retail | §8.4 | Design level, Draft 0.2 (17 Dec 2026, POS-first) |
 | 6 | payments | §3 (intent, evidence, refund, payout tables) and §8.1 | Design level, Draft 0.1 |
 | 7 | finance | §3 (ledger) and §8.3 | Design level, Draft 0.1 |
 | 8 | messaging | §8.5 | Design level, Draft 0.1 |
 | 9 | notifications, support | §8.6 | Design level, Draft 0.1 |
 
-"Design level" means records, key fields, constraints, states, events and open decisions. Each design-level domain still needs a full draft in the form of Organization 0.4 (field types, command contracts, contract views, error classes, acceptance tests) before its freeze gate. Every domain follows the shared conventions set there: command keys with stored refusals (§3.8), one evaluation instant per command, forced row-level security, owner-privilege contract views, and start-dated series for time-based policy.
+"Design level" means records, key fields, constraints, states, events and open decisions. Each design-level domain still needs a full draft in the form of Organization 0.4 (field types, command contracts, contract views, error classes, acceptance tests) before its tables are built. The acceptance tests are written before the code (TDD), and Open decisions are built only as safe defaults (OPEN-CODE). Every domain follows the shared conventions set there: command keys with stored refusals (§3.8), one evaluation instant per command, forced row-level security, owner-privilege contract views, and start-dated series for time-based policy.
 
 ## 8. Remaining domains (design level, Draft 0.1)
 
-### 8.1 payments (chunk 6)
+### 8.1 payments (chunk 6): Phase 5, except recorded tenders
+
+> From Phase 2, after V25 is decided, the only payments table in use is `payment_transactions`, with origin `recorded_external`: one row per attempt to record a non-cash allocation, never verified. Everything else below is Phase 5.
 
 Owns payment intents, attempts, evidence, escalations, refunds, provider reversals, receipts, QR codes, and limit reservations. Builds on the §3 tables; the changes and additions are below. State names follow 00 until N13 is decided.
 
@@ -385,7 +395,9 @@ Owns customers and contacts, products and prices, invoices, adjustments and allo
 
 **Open:** DEC-25, DEC-26, DEC-17, C4, N9. **Tests:** Baseline COM-01–COM-04; to be expanded in the full draft.
 
-### 8.3 finance (chunk 7)
+### 8.3 finance (chunk 7): Phase 5 (V27)
+
+> Before Phase 5, operational reports come from read models and nothing is posted to a ledger (V27, safe default). The `pos_sale.completed` and `till.closed` posting sources below apply only if V27 decides otherwise, or once Phase 5 starts.
 
 Owns the ledger (§3 tables, renamed to schema `finance`), statement imports, matching and reconciliation. Account names wait for DEC-01 and DEC-18.
 
@@ -402,18 +414,130 @@ Owns the ledger (§3 tables, renamed to schema `finance`), statement imports, ma
 
 **Events:** `posting.created`, `recon.case.opened`, `recon.case.decision_approved`, `recon.case.closed`. **Open:** DEC-01, DEC-18, DEC-17, C3, N3. **Tests:** Baseline FIN-01–FIN-06; ledger invariant suites (06 §5).
 
-### 8.4 retail (chunk 5)
+### 8.4 retail (chunk 5): Phases 1–4, the core of the product
+
+**Version 1.3 (17 Dec 2026).**
+- Retail is the POS sales engine (01 §3.16, POS-01 to POS-25). It owns the sale and its allocations, and it never depends on a payment provider (V22).
+- Everything here is **Proposed**, at design level. Field types, command contracts and acceptance tests come in the full draft, tests first (TDD).
+- An Open decision named below is built only as its safe default (OPEN-CODE).
+
+**Dependency boundary (governs):**
+
+```
+retail        sales · allocations (tenders) · cash · receipts        ← owns the sale
+   │  outbox events / commands through a stable contract
+   ▼
+payments      payment transactions · verification · provider orchestration   (Phase 2: recorded_external; Phase 5: providers)
+   │  adapter boundary
+   ▼
+infra         provider-sim · mtn-momo · (airtel, zamtel later)
+```
+
+**Rules across the boundary:**
+- **Ownership.** payments never writes retail tables, and never decides whether a sale may be recorded.
+- **No direct links.** There are no cross-schema foreign keys, and each side reads the other only through contract views.
+- **No dependency cycle.** The retail crate never depends on `scanpay-payments` or `crates/infra/*`.
+
+**Payment event semantics (05 §2; tested per 06):**
+1. **Cash stays in retail.** Cash allocations are recorded and completed entirely inside retail and emit no payment request.
+2. **Only non-cash allocations** may emit a payment-processing request (`allocation.requested`, a working name until N13).
+3. **Separate keys.** Payment processing has its own idempotency key, separate from the sale's key. Resubmitting a sale never creates a second attempt, and a payment retry never touches the sale.
+4. **Duplicates.** Duplicate events or callbacks produce no duplicate verification records; consumers deduplicate by event id (R6).
+5. **Late answers.** A late answer never overwrites a newer state. Transitions are checked against the aggregate version and the state machine.
+6. **Failed attempts.** A failed or timed-out attempt never changes the sale or the allocation amount. A new attempt or a different tender is an explicit new command.
+7. **Undelivered events.** The request event and the allocation are written in one transaction. An event not consumed within a configured age leaves the allocation "verification pending" and raises an alert. Nothing is assumed paid or failed (R1). The runbook goes in `docs/runbooks/`.
+
+**Abstraction:**
+
+| Concept | Meaning | Owner |
+| --- | --- | --- |
+| `PaymentMethod` | cash, mobile money, card, bank transfer | Reference data |
+| `PaymentAllocation` = `tenders` | The amount allocated to a sale through one method. Phase 1 has one cash allocation per sale | retail |
+| `PaymentTransaction` | One attempt to process or record a **non-cash** allocation; one allocation may have several attempts. **Cash has none** | payments (§8.1) |
+| `PaymentProvider` | The provider adapter trait. **Not introduced before Phase 5** (KISS: it needs two real implementations) | `crates/infra/*` |
+
+**Tables (design level):**
 
 | Table | Key fields | Constraints and rules |
 | --- | --- | --- |
-| `tills` | `organization_id`, `branch_ref` (nullable while branches are out of scope, U6), name, status | — |
-| `till_sessions` | `till_id`, `opened_by_membership_ref`, `float_minor`, `state` (`open`, `counting`, `closed`), `expected_cash_minor`, `counted_cash_minor`, `difference_minor`, `closed_at` | One open session per till (partial UNIQUE). Cannot close while any sale in it is `held` (trigger). Float and acceptable-difference rules DEC-37 Open |
-| `pos_sales` | `till_session_id`, `customer_ref` (nullable), `state` (`cart`, `tendering`, `completed`, `held`, `abandoned`), `total_minor`, `correlation_id` | Cannot move to `abandoned` while an electronic tender is `pending` (trigger) |
-| `sale_lines` | `sale_id`, `product_ref`, quantity, `unit_price_minor`, `line_total_minor` | Frozen once tendering starts |
-| `tenders` | `sale_id`, `kind` (`cash`, `electronic`), `amount_minor`, `state` (`pending`, `confirmed`, `failed`, `cancelled`), `payment_intent_ref` | Partial UNIQUE (`sale_id`) WHERE kind = electronic AND state <> cancelled. A cash tender cannot be added while an electronic tender on the sale is pending (DEC-37 proposed). An electronic tender is confirmed only by `payment.verified` |
-| `returns` | `sale_id`, lines, `amount_minor`, `approval_request_ref`, `refund_ref`, `state` | A refund goes through workflow and payments; cash refunds DEC-37 Open |
+| `tills` | `organization_id`, `branch_ref` (nullable until U6), `code`, name, status | UNIQUE (`organization_id`, `code`). The till code appears in receipt numbers |
+| `devices` | Owned by **shared** (device registration and credentials); retail reads `device_binding_v1` | A device is bound to one organization and till; it can be revoked |
+| `till_sessions` | `till_id`, `device_ref`, `opened_by_membership_ref`, `float_minor`, `state` (`open`, `counting`, `closed`), `expected_cash_minor`, `counted_cash_minor`, `variance_minor`, `variance_approval_ref`, `closed_at` | One open session per till (partial UNIQUE). Expected cash = float + net retained cash − cash refunds paid out. A variance needs approval (DEC-37; safe default: every variance) |
+| `pos_sales` | `id` (device-generated UUID v7), `organization_id`, `till_session_id`, `receipt_number`, `provisional_ref` (Phase 3), `state` (`open`, `completed`, `voided`), `payable_minor`, `void_reason`, `correlation_id`, `version` | UNIQUE (`organization_id`, `id`). Completed only when the sum of allocations = `payable_minor`, as computed by the server (trigger). Never edited after `completed` (trigger). Void only from `open` with no allocation, and with a reason (V20) |
+| `sale_lines` | `sale_id`, `line_no`, `product_ref`, `product_name`, quantity, `unit_price_minor`, `line_total_minor` | The price and name are snapshotted at sale time. Quantities are integers until V3. No tax columns until V23 |
+| `tenders` (`PaymentAllocation`) | `sale_id`, `origin` (`cash`, `recorded_external`, `simulated`, `provider_verified`), `amount_minor` (applied), `cash_received_minor`, `change_minor`, `cash_returned_minor`, `verification_state`, `payment_transaction_ref` (non-cash only) | Phase 1 has `cash` only. `recorded_external` waits for V25; `simulated` is refused outside test and staging; `provider_verified` waits for Phase 5. CHECK: change ≤ received − applied. `payment_transaction_ref` must be null for cash |
+| `receipts` (retail) | `organization_id`, `sale_id`, `number`, `issued_at` | UNIQUE (`organization_id`, `number`). The number is issued by the server, branch–till–sequence (V28) |
+| `receipt_reprints` | `receipt_id`, `printed_by_membership_ref`, `till_id`, `printed_at` | Append-only; never a new sale or number |
+| `returns` (Phase 2) | `sale_id`, lines and quantities, `authorized_by`, `state` | Can't exceed the quantity sold minus earlier returns (checked under lock) |
+| `cash_refunds` (Phase 2) | `return_id`, `amount_minor`, `idempotency_key`, `requested_by`, `authorization_ref`, `executed_by`, `executed_at`, `state` (`requested`, `authorized`, `executed`, `abandoned`) | Never exceeds the return's remaining refundable amount (under lock). The requester never authorizes (R7). Completed only when executed. Execution records a `cash_movements` row |
+| `cash_movements` | `till_session_id`, `kind` (`sale_in`, `change_out`, `returned_out`, `refund_out`, `float_in`, `drop_out`), `amount_minor`, `source_ref` | Append-only. The source for expected cash |
 
-**Events:** `pos_sale.completed`, `till.closed`, `return.requested`. **Consumes:** `payment.*`, `refund.*`, `approval.decided`. **Open:** DEC-37, U6. **Tests:** Baseline RET-01–RET-03.
+**Sale completion and cash semantics (V29; Proposed safe defaults):**
+
+| Rule | Detail |
+| --- | --- |
+| Separate amounts | Payable, cash received, cash applied, change given and cash returned are separate fields. Net retained = received − change − returned |
+| Example | Goods K85, cash K100: applied K85, change K15, the till's net cash +K85. Cash-up uses net retained cash only |
+| Underpayment | Phase 1: the submission is refused and nothing is recorded. Once split tenders exist (Phase 2), an abandoned partial sale records the cash returned, so its net retained cash is zero |
+| Overpayment | Overpayment is change, never applied to the sale |
+| Server totals | The server recomputes every total; a client's claim is never accepted |
+| Rounding | No rounding; exact ngwee (DEC-37) |
+
+**Sale identity and receipt numbers (V28):**
+
+- **Sale id.** A UUID v7 generated by the device, which is also the sale's idempotency key.
+  - **Format.** It is validated as a UUID v7, with a timestamp inside an accepted window (online: minutes; offline: up to the V17 maximum age).
+  - **Retries.** Same id with the same body returns the stored result. Same id with a different body is refused (`idempotency_conflict`).
+  - **Trust.** The id identifies the sale and grants nothing. On every submission the server checks the device, till, open session and permission. The organization always comes from the authenticated session.
+- **Receipt number.** Unique within the organization, issued by the server, branch–till–sequence (for example `B01-T03-000123`).
+  - **Offline.** An offline receipt carries a provisional reference unique per device (device code + sequence). The final number is assigned at sync, and both stay linked.
+  - **Reprints.** A reprint is a recorded event marked as a reprint, carrying the original receipt reference. It never creates a sale or a new number.
+  - **Timing.** V28 must be decided before Phase 3 offline work.
+
+**Voids, returns, refunds and reversals** are distinct operations:
+
+| Operation | Meaning | Phase |
+| --- | --- | --- |
+| Void | Cancel a sale before any tender; the original record and its audit trail are kept | 1 |
+| Return | Goods come back; a new record (R3); never a refund by itself | 2 |
+| Refund | Money goes back. Cash: linked to an authorized return (three audited steps: return authorization, refund authorization, cash execution). Provider-backed: Phase 5 (V10) | 2 (cash), 5 (provider) |
+| Reversal | Correction of a recorded financial transaction | 5 |
+
+**Phase 3 (V17, decided before work starts).** A sync endpoint accepts late cash sales within the maximum offline age. Conflicts are handled as follows:
+- a changed price is accepted at the price paid and flagged
+- a deactivated product is accepted and flagged
+- a sale that is too old, or comes from a revoked device or a closed session, goes to a review queue
+- a duplicate id is idempotent
+
+Nothing is silently dropped.
+
+**Phase 4.** Restaurant open orders (V5), fuel volumes (V3), and transport ticketing (V2) extend these tables or add modules on the same engine. There is no second transaction system.
+
+**Phase 5.** A provider tender is held while pending. No cash may be added while it is unresolved (DEC-37), and it is confirmed only by the provider's verified answer (POS-25).
+
+**Events:**
+- **Published:** `pos_sale.completed`, `pos_sale.voided`, `till.closed`, `return.authorized`, `cash_refund.executed`, `allocation.requested` (non-cash only). Event names are working names until N13.
+- **Consumed:** `payment_transaction.*` (verification outcome, recorded on the allocation), `approval.decided`.
+- **Contract views:** `sale_summary_v1` (for reports and payments).
+
+**Open:** V4a, V20, V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2.
+
+**Tests:** Baseline RET-01–RET-03, plus 06 P01–P14, written first.
+
+**Minimum Phase 1 product contract (V4a decides the owner; Proposed):**
+
+| Field | Rule |
+| --- | --- |
+| `id` | Identifier |
+| `organization_id` | The owning organization |
+| `name` | Text |
+| `active` | Boolean |
+| `unit_price_minor` + `currency` | Integer ngwee + `CHAR(3)` |
+| `sku` / `barcode` | Optional |
+| `category_ref` | **Optional**; null in Phase 1. The category model follows V4a |
+
+- **Later:** variants and price lists.
+- **Access:** whichever domain owns it, retail reads it through a contract view (`product_catalog_v1`).
 
 ### 8.5 messaging (chunk 8)
 

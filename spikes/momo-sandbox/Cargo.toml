@@ -1,0 +1,16 @@
+[package]
+name = "spike-momo-sandbox"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway spike (06 §2A): its own workspace, never part of the product.
+[workspace]
+
+[dependencies]
+base64 = "0.22.1"
+jiff = "0.2"
+reqwest = { version = "0.13.5", features = ["blocking"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+url = "2.5.8"
+uuid = { version = "1.28.0", features = ["v4"] }

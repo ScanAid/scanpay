@@ -1,6 +1,6 @@
 # messaging (chunk 8)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Deferred (after Phase 5). No tables yet.
 
 **Specification:** 04 §8.5
 

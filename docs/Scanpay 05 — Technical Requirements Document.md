@@ -1,14 +1,35 @@
 # Scanpay 05 — Technical Requirements Document
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## 1. Architecture and Rust stack
 
 Scanpay is rebuilt as a single Rust modular monolith on PostgreSQL, deployed as two process types (API and workers); this is the simplest design that can guarantee payment correctness, and modules can be split out later if measurements justify it.
 
-**Governed by 00.** The commit boundary (T1–T4), provider failure matrix (F1–F15), state-and-evidence matrix (00 §2.9), stop rules and invariants are defined in the 00 Product and Financial Integrity Contract; this document specifies how the Rust system implements and operates them. Scanpay is multi-provider (00 GD-1) and the pilot is planned within the BoZ Regulatory Sandbox, subject to acceptance (00 GD-2). This is a greenfield build: Rust backend, React Native (Expo) app and Infratel Zambia hosting, with no legacy code, schema or data carried forward (00 GD-3, GD-4).
+**Governed by 00.** The commit boundary (T1–T4), provider failure matrix (F1–F15), state-and-evidence matrix (00 §2.9), stop rules and invariants are defined in the 00 Product and Financial Integrity Contract; this document specifies how the Rust system implements and operates them. Scanpay is multi-provider (00 GD-1). The BoZ sandbox pathway of 00 GD-2 was removed as a product requirement on 15 Dec 2026, and 00's owner is asked to update it (06 §6). This is a greenfield build: a Rust backend (this repo, **backend only**), client apps in separate repos, and Infratel Zambia hosting, with no legacy code, schema or data carried forward (00 GD-3, GD-4).
 
 *Business summary.* One well-structured system is cheaper to build, test and operate than many small services, and it keeps every payment change in one database transaction. Rust is chosen for safety and efficiency; correctness comes from the design, not the language alone.
+
+**Version 1.3 (17 Dec 2026): POS-first, provider-agnostic, backend only.** The first build is the POS (01 §3.16). Its API contract and API rules are in §2, and the retail–payments dependency boundary is in 04 §8.4. Provider integration (§3) is Phase 5. The adapter trait arrives only then, when there are two real implementations. This repo is the backend only. Clients depend on the published API contract, and their security rules (§4, mobile) are listed for the client repos.
+
+### Engineering principles (always applied; owner, 17 Dec 2026)
+
+- **TDD is mandatory.**
+  - **Cycle.** Red → green → refactor: write a failing test, watch it fail, write the minimum code to pass, then refactor with the tests green. No production code without a failing test that demanded it; review refuses behaviour without a test.
+  - **Test names.** Requirement IDs go on acceptance and API tests (for example `pos_01_sale_completes_only_when_fully_paid`) or on the test module. Unit tests use plain descriptive names.
+  - **What runs where.** Pure logic in `src/domain/` is unit-tested without I/O. Database, roles, RLS and concurrency are tested against real PostgreSQL with the real roles.
+  - **CI.** CI fails on any failing test, clippy warning or formatting error. No test is skipped or ignored to get a green build.
+- **SOLID, applied to Rust.**
+  - **Single responsibility:** handlers parse, authorise and call the domain; a `src/db/` module touches only its own schema.
+  - **Open/closed:** new industries and providers are new modules or adapters, not edits to the sales engine.
+  - **Liskov:** every implementation of a trait passes the same contract test suite.
+  - **Interface segregation:** small, role-specific traits.
+  - **Dependency inversion:** domains define the traits they need, and infrastructure implements them. Domain crates never depend on `crates/infra/*`.
+- **KISS and YAGNI.**
+  - The simplest design that meets the requirement and its invariants.
+  - No speculative abstraction.
+  - Plain functions and enums before traits; a trait only with two real implementations or a needed test seam.
+  - Explicit over clever.
 
 **Version 1.2 (21 Oct 2026).** The domain architecture is now defined in [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS), with two domains detailed in [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) and [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72). This TRD now points to them rather than restating them. Main changes: ten domains with one PostgreSQL schema and one writer each (§7); tenant context, contract views and the evaluation-instant rule (§4); per-domain command keys replacing one platform idempotency table (§2); approvals as their own domain (§7); text conversations moved to G1 (§5); PostgreSQL self-managed by Scanpay (§6). Everything remains Proposed unless marked Decided.
 
@@ -30,7 +51,7 @@ Clients reach the API through the edge; workers make the slow and retryable call
 | Observability | tracing + OpenTelemetry | Structured logs, traces, metrics | log + custom |
 | Background jobs | Postgres-backed queue (shared 0.7 jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
 | Config and secrets | Environment + managed secret store; no secrets in repo | Rotation, audit | — |
-| Mobile client | React Native with Expo, Android and iOS, built new (decided) | One codebase for both platforms; typed client generated from the OpenAPI contract; Expo build and update tooling | — |
+| Mobile client | React Native with Expo, Android and iOS, built new (decided), **in a separate client repo** | One codebase for both platforms; typed client generated from the API contract; Expo build and update tooling | — |
 | Ops console | Separate web app with its own sign-in; framework open. The business web workspace is a second web app; its framework is also open | Internal users only | — |
 
 ### Code structure
@@ -44,10 +65,44 @@ Clients reach the API through the edge; workers make the slow and retryable call
 
 Every state-changing request is idempotent and every response states the true current state; clients never infer outcomes.
 
+### The API contract is a first-class deliverable
+
+The contract is the agreement between this backend and the client apps. It lives in this repo, is reviewed like code, and is kept in step with 02. For every endpoint it defines:
+- request and response schemas
+- authentication and the permission required
+- success codes and every refusal code
+- idempotency (same key and body; same key, different body)
+- pagination and filtering
+- retry guidance
+- concurrency and conflict responses
+- version compatibility: only additive changes within a version; a breaking change gets a new version with a deprecation window
+
+Contract tests are written first (TDD), and the server must pass them in CI.
+
+### API rules every POS endpoint meets
+
+- **Secure:**
+  - Authentication, then a server-side permission check on every command (DEC-31).
+  - The organization comes from the authenticated session, never from the request body. `SET LOCAL app.organization_id` is set, and RLS is forced (R8).
+  - A cross-organization test runs on every endpoint.
+  - Inputs are parsed at the edge into `crates/types` values.
+  - No personal data in logs or spans.
+  - Rate limits per device and per organization.
+  - Sensitive commands are audited in `shared` (R9).
+- **Correct under retries:**
+  - Every write takes an idempotency key; the device-generated sale id is the sale's key.
+  - Command key first, then a savepoint; refusals are stored.
+  - The server recomputes totals, tax and change and never trusts client figures.
+- **Efficient:**
+  - Cursor pagination with bounded page sizes.
+  - Reports from read models, never from scans of live tables per request.
+  - Indexed lookups by organization and branch.
+  - A sale (lines and allocations) is one request and one transaction.
+
 ### Conventions
 
 - JSON over HTTPS; resource-oriented REST under `/v1`. Breaking changes require `/v2`; additive changes don't.
-- OpenAPI specification generated from code and published to the client teams; contract tests in CI.
+- The API contract (OpenAPI) is published to the client teams, with contract tests in CI.
 - Errors use a stable shape: `{ "code": "merchant_inactive", "message": "…", "request_id": "…" }`. Codes are documented; messages are not parsed by clients.
 - Pagination by cursor, not offset.
 - All money as `{ "amount_minor": 125000, "currency": "ZMW" }`.
@@ -64,7 +119,43 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 6. A retry after an uncertain result resumes the existing operation; it never creates a new intent or provider request.
 7. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
 
-### Core G1 endpoints (illustrative)
+### Phase 1 POS endpoints (illustrative; the contract governs)
+
+Every endpoint here is tested, before its handler exists, for:
+- success
+- each refusal code
+- idempotent retry
+- same key with a different body
+- a cross-organization denial
+- a permission denial
+
+| Method and path | Purpose | Permission · idempotency · refusal codes (examples) |
+| --- | --- | --- |
+| `POST /v1/auth/otp` · `POST /v1/auth/otp/verify` · `POST /v1/sessions/refresh` | Sign-in and sessions | Rate-limited per phone and IP |
+| `POST /v1/devices` · `DELETE /v1/devices/{id}` | Register or revoke a till device (shared) | Admin · key · `device_already_bound` |
+| `POST /v1/tills` · `GET /v1/tills` | Tills per branch | Admin · key · `till_code_taken` |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Open and close a till session | Cashier · key · `session_already_open`, `variance_needs_approval` (Phase 2) |
+| `GET /v1/products?cursor=…` · `POST /v1/products` | Minimum product catalogue (V4a decides the owning domain) | Admin for writes · key · `price_invalid` |
+| `POST /v1/sales` | Submit a whole sale: lines and cash allocation, keyed by the device's sale id | Cashier · sale id · `underpaid`, `total_mismatch`, `change_mismatch`, `product_inactive`, `session_closed`, `device_not_bound`, `idempotency_conflict` |
+| `POST /v1/sales/{id}/void` | Void before any tender, with a reason | Per V20 · key · `sale_has_tender`, `reason_required` |
+| `GET /v1/sales/{id}` · `GET /v1/sales?cursor=…` | Sale, allocations and receipt | Cashier or above; organization from session |
+| `GET /v1/receipts/{number}` · `POST /v1/receipts/{number}/reprints` | Receipt data; record a reprint | Cashier · key · — |
+| Phase 2: `POST /v1/returns`, `POST /v1/cash-refunds`, `POST /v1/cash-refunds/{id}/authorize`, `POST /v1/cash-refunds/{id}/execute`, `GET /v1/reports/*`, `GET /v1/exports/*` | Returns, three-step cash refunds, reports, export | Per DEC-31/DEC-37 · key · `exceeds_refundable`, `self_approval` |
+| Phase 3: `POST /v1/sync/sales` | Offline cash sales (V17) | Cashier · sale id per item · `too_old` (review queue), `device_revoked`, per-item results |
+
+**Device and sale-id trust.**
+- A device-generated UUID v7 is an identifier only.
+- On every submission the server checks the device credential, its binding to the organization and till, the open session for the authenticated cashier, and the permission.
+- The id's timestamp must fall inside an accepted window.
+- Receipt numbers are issued only by the server (04 §8.4).
+
+**Retail–payments boundary.** The rules are in 04 §8.4:
+- Cash never leaves retail.
+- Payment requests are outbox events with their own keys.
+- Duplicate or late answers are harmless.
+- Undelivered events leave the allocation "verification pending" and raise an alert.
+
+### Deferred and Phase 5 endpoints (illustrative)
 
 | Method and path | Purpose | Notes |
 | --- | --- | --- |
@@ -90,17 +181,19 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 - Business-scoped queries always filter by `organization_id` from the authenticated membership, never from the request body (USR-05).
 - Ops endpoints live on a separate host, require SSO + MFA, and are audit-logged.
 
-## 3. Payment provider integration (multi-provider; MTN first)
+## 3. Payment provider integration (Phase 5; multi-provider; MTN first)
+
+> **Phase 5.** Nothing in this section is built in Phases 1–4. Provider documents received so far are summarised in `docs/providers/`; none is a confirmation. Settlement design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`. Platform facts from the Ericsson Open API doc (PA9) to carry into the adapter once MTN Zambia confirms them: callbacks are sent once with no retry, so every pending item is polled; errors arrive as HTTP 500 with codes; a duplicate reference returns 409.
 
 A callback is treated as a hint, not proof: Scanpay acts only on an outcome it has confirmed by querying MTN directly.
 
-**Assumption to verify before G0 exit:** the description below follows the general shape of MTN's MoMo Open API (collection request-to-pay with a client-supplied reference ID, a status query by that ID, an optional callback URL, and a separate disbursement product). The current version, Zambia-specific behaviour, callback authentication, rate limits and sandbox fidelity must be confirmed from MTN documentation and our commercial agreement.
+**Assumption to verify before G4:** the description below follows the general shape of MTN's MoMo Open API (collection request-to-pay with a client-supplied reference ID, a status query by that ID, an optional callback URL, and a separate disbursement product). The current version, Zambia-specific behaviour, callback authentication, rate limits and sandbox fidelity must be confirmed from MTN documentation and our commercial agreement.
 
 Generic MoMo documentation is not assumed to match MTN Zambia's current contract or sandbox behaviour; Phase 0 confirms them in writing. The same confirmation is required for every later provider before its adapter is built.
 
 ### Provider adapter
 
-- A `PaymentProvider` Rust trait: `request_collection`, `query_collection`, `request_disbursement`, `query_disbursement`, `parse_callback`. MTN is the first implementation; a fake provider with scripted failures is used in tests (06 §5).
+- A `PaymentProvider` Rust trait: `request_collection`, `query_collection`, `request_disbursement`, `query_disbursement`, `parse_callback`. It is introduced in Phase 5, when MTN and the simulated provider give it two real implementations (KISS). Both pass the same contract test suite (Liskov), including scripted failures (06 §5).
 - The client-generated provider reference (UUID) is stored on the intent **before** the outbound call, so a timeout can always be queried.
 - Outbound calls have explicit connect and total timeouts; retries only on safe operations (queries), never by re-sending a collection request with a new reference.
 - Provider credentials and API keys live in the secret store, are rotated on a schedule, and are never logged.
@@ -195,13 +288,13 @@ The values below are proposals to confirm with security before G0 passes; the st
 | Support role | Support can start recovery and revoke devices. Support can never set credentials, skip the waiting period or change a payout destination without second-person approval; every action is audit-logged. |
 | Logout / uninstall | Local keys are deleted and the device is revoked server-side on logout; tokens left on an uninstalled device expire and cannot be refreshed. |
 
-### BoZ sandbox controls (GD-2)
+### Legal and provider conditions (Phase 5; replaces the BoZ sandbox controls)
 
-The exact controls depend on the conditions BoZ approves; the system is built so they are configuration, not code changes.
+The exact controls depend on the conditions in the legal confirmation (V6) and the provider approvals (V7 and equivalents). The system is built so that they are configuration, not code changes.
 
 - **Limits and eligibility:** defined in the organization domain (limit definitions, limit requirements, eligibility decisions; Organization 0.4 §4) and enforced by payments, which reserves limit capacity atomically when a request is created; changes need a second staff approver and are audit-logged.
 - **Disclosures and consent:** versioned disclosure text served by the API; consent recorded with version and timestamp.
-- **Reporting:** reports BoZ requires generated from source data, stored immutably with query and data hash.
+- **Reporting:** reports a regulator or provider requires are generated from source data and stored immutably with their query and data hash.
 - **Monitoring:** dashboards for pilot volume against approved limits; alerts before a limit is approached.
 - **Access:** pilot configuration changes restricted to named roles with MFA.
 - **Deployment:** pilot cohort, enabled providers and limits set per environment through reviewed configuration; nothing outside the approved scope is enabled in production.
@@ -220,7 +313,9 @@ The exact controls depend on the conditions BoZ approves; the system is built so
 - Errors are classified: business refusals are stored after rolling back to a savepoint; serialization failures, deadlocks, timeouts and connection loss roll back the whole transaction (Organization 0.4 §3.8).
 - Where a transaction duration bound is used (Workflow 0.3 §6.0): PostgreSQL 17's `transaction_timeout` ends the whole session, can fire mid-statement, and when set with `SET LOCAL` mid-transaction counts from the `SET`, not from `BEGIN` (observed on 17.10, 21 Oct 2026). Clients treat the resulting connection loss as an unknown outcome and check the command key.
 
-### Mobile app security (React Native with Expo)
+### Mobile app security (React Native with Expo; requirements for the client repos)
+
+> This repo is the backend only. These rules are listed for the client repos. The backend never relies on them: every rule that matters for money or data is enforced on the server.
 
 - Tokens and device keys are kept in the platform keystore (iOS Keychain, Android Keystore) via secure storage, never in plain async storage.
 - Biometrics only unlock the device key; no biometric data leaves the device.
@@ -230,7 +325,7 @@ The exact controls depend on the conditions BoZ approves; the system is built so
 
 ## 5. Real-time messaging and calling
 
-Messaging ships in two steps — text with record cards over WebSocket at G1, because the first slice requests payment from a conversation; media and calls at G4 — and the G4 build starts only after a cost estimate and a provider decision.
+**Deferred (POS-first, 15 Dec 2026).** Messaging and calling are not scheduled. The design below is kept as input. When scheduled, text with record cards comes first; media and calls only after a cost estimate and a provider decision.
 
 ### G1: text messaging and record cards
 
@@ -269,11 +364,11 @@ Targets are set from measurement during G0–G1, not guessed; the first job is t
 
 ### Operations
 
-- Environments: local, CI, staging (MTN sandbox), production. Infrastructure as code.
+- Environments: local, CI, staging (the simulated provider; the MTN sandbox from Phase 5), production. Infrastructure as code.
 - Hosting: Infratel Zambia (selected; confirmation of data locations, network and physical security and the disaster-recovery site still pending). PostgreSQL is self-managed by Scanpay (decided 21 Oct 2026): Scanpay installs and runs it, including the btree\_gist extension, WAL archiving, point-in-time recovery and backups. Set RPO and RTO targets and prove them with a restore drill.
 - Backups: PITR enabled; restore drill before pilot; RPO/RTO targets set in 06.
 - Deploys: CI builds a reproducible container; migrations run before rollout; feature flags for gated features; blue-green or rolling deploy.
-- Runbooks: uncertain payment backlog, MTN outage, reconciliation break, credential rotation, incident communication.
+- Runbooks: restore of a merchant's data (before the pilot), credential rotation, incident communication, offline sync review queue (Phase 3), allocation stuck in "verification pending" (Phase 2+); Phase 5: uncertain payment backlog, MTN outage, reconciliation break, settlement delays, provider termination (MTN 30 days, Zamtel 2 months).
 
 ### Durable jobs and outbox
 
@@ -321,7 +416,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-014 | Approvals in a separate workflow domain with an execution contract | Proposed |
 | ADR-015 | Cross-domain reads through owner-privilege contract views, forced row-level security | Proposed; depends on shared 0.7 (CR-7) |
 | ADR-016 | Web framework for the business workspace and the operations console | Open |
-| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Proposed; owner engineering lead with security, before shared 0.7 freeze |
+| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Proposed; owner engineering lead with security, before the first domain migration |
 
 Each proposed or open ADR gets an owner, alternatives, decision criteria, consequences and a decision deadline in Phase 0. Provider-integration and ledger ADRs are decided on verified capability, accounting and failure behaviour, not coding convenience.
 

@@ -1,12 +1,12 @@
 # organization (chunk 2)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Phase 1 (business profile, settings, branches). No tables yet. KYB, eligibility, limits and settlement accounts are Phase 5.
 
 **Specification:** Organization Draft 0.4 (Claude Docs)
 
 **Owns:** Memberships and roles, invitations, KYB cases, collection eligibility, restrictions, limit definitions, settlement accounts.
 
-**Blocking decisions:** DEC-31, 34, 35, 23, 28–30; N1, N2, N5, N6, N7, N12; KYB evidence list.
+**Open decisions and what they block (OPEN-CODE):** U6 blocks branch tables; DEC-31 blocks roles. Phase 5 only: DEC-34 (safe default off), 35, 23, 28–30; N1, N2, N5, N6, N7, N12; KYB evidence list.
 
 ## Rules
 

@@ -1,12 +1,12 @@
 # shared (chunk 1)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Phase 1 (foundation: users, credentials, devices, sessions, organizations, audit, outbox). No tables yet.
 
 **Specification:** Shared draft 0.7 (Claude Docs)
 
 **Owns:** Users, credentials, devices, sessions, organizations, documents, audit log, outbox and jobs.
 
-**Blocking decisions:** 0.7 freeze checklist; CR-1 to CR-11.
+**Open decisions and what they block (OPEN-CODE):** CR-1 to CR-11 block the shared tables they govern; ADR-017 (role layout) blocks the first migration; DEC-31 blocks permissions; device registration and credentials follow the sale-id trust policy (04 §8.4).
 
 ## Rules
 

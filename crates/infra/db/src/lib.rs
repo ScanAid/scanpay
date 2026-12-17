@@ -296,11 +296,4 @@ mod tests {
             sqlx::Error::Protocol("password authentication failed for user \"app\"".into());
         assert!(!describe_connect_error(&protocol).contains("app"));
     }
-
-    #[test]
-    fn this_build_embeds_no_migrations_yet() {
-        // No chunk is frozen (06 §2A). This fails the day a migration is added,
-        // as a prompt to check that its chunk has passed freeze gate 1.
-        assert_eq!(MIGRATOR.iter().count(), 0);
-    }
 }

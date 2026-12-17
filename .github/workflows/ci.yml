@@ -25,5 +25,5 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # No database is needed yet: nothing in the workspace connects to one in
       # tests. Real-PostgreSQL tests with the real roles join when ADR-017 is
-      # accepted and the first chunk is frozen.
+      # accepted and the first domain migration lands.
       - run: cargo test --workspace

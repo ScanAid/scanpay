@@ -1,13 +1,18 @@
 # Scanpay
 
-Scanpay is a Zambia-first business operating system: customers and businesses chat, invoice, take payments and run their books in one place ("Pay. Connect. Grow."). Payments start with MTN Mobile Money; Airtel Money, Zamtel Kwacha and cards follow, each behind its own gate. This is a greenfield rebuild: no legacy code, schema or data is carried forward.
+Scanpay is a Zambia-first **POS platform**: one sales engine for retail first, then restaurants, fuel stations and bus operators, each as an industry module on the same foundation (V1, decided 15 Dec 2026). It is **provider-agnostic**: the POS must be a useful, complete product even if no payment provider ever integrates with it (V22). Payment integrations (MTN first, then Airtel, then Zamtel) are Phase 5. Chat, invoicing, status posts and calls are deferred but stay in the specs. This is a greenfield rebuild: no legacy code, schema or data is carried forward.
+
+**This repo is the backend only**: APIs, the worker and migrations. Cashier and business clients live in separate repos and depend only on the published API contracts (05). State every requirement here as what the API guarantees, never as screen or device behaviour.
+
+> Regulatory position (verbatim in 01, 06 and here): Scanpay is POS software. During Phases 1–4, Scanpay does not initiate payment transactions, receive or hold customer funds. Before any Phase 5 payment integration is enabled beyond sandbox, written legal confirmation and the relevant provider approvals are required.
 
 ## Project status (read first)
 
 - **Pre-development.** The specifications exist; the code is a Phase 0 skeleton: a `/health` API, validated startup config (`crates/config`), validated value types (`crates/types`: use these, don't write new money or phone types), telemetry startup (`crates/telemetry`), database startup (`crates/infra/db`), and empty domain and infra crates. No domain logic or tables exist. Nothing is verified yet. Local development runs as a PostgreSQL superuser, so R8 tenant isolation does not hold there (see Open decisions: database role layout).
-- **No database changes before freeze.** Do not write production migrations or create tables for a domain until that domain's chunk has passed freeze gate 1 (06 §2A). As of 21 Oct 2026, no chunk is frozen. A throwaway spike may use a disposable database to answer PostgreSQL, SQLx or MTN-sandbox questions; its schema and code are not kept.
-- **Building starts with the MVP**, the first build slice (06 §2A): shared, organization, minimum workflow, payments (MTN collection) and finance posting. It proves G0 on the simulated provider, then G1 on the MTN sandbox. It is blocked until shared 0.7 is frozen (CR-1 to CR-11) and payments has a full draft.
-- **No real customer money before G5** (BoZ sandbox approval plus the two-approver initiation switch). Before then: simulated provider, MTN sandbox, or a closed internal trial if BoZ allows it. Whether such a trial may move real money is Open (06 §6); until decided, it does not.
+- **No freeze gate; rule OPEN-CODE instead** (freeze process removed by the owner, 15 Dec 2026). Code and tables may be built for any domain designed in 04, but an **Open** decision is never coded as if decided: either the behaviour is not built, or it is built with its documented safe default behind configuration and a test proving that default. A table whose shape depends on an Open decision waits for it. Each domain README lists its Open decisions and the code they block. Every migration is still reviewed by a second engineer.
+- **Approval of the 17 Dec 2026 documentation rewrite implies no implementation.** Building starts when the rewritten specs are reviewed and approved.
+- **Building starts with Phase 1, POS core** (06 §2A): business accounts, branches, users, roles, tills and devices, sessions, the minimum product catalogue, cash-only sales, voids before tender, receipts and reprints. Phase 2 retail operations, Phase 3 reliability (offline), Phase 4 industries, Phase 5 payment integrations. Nothing unlocks automatically when a phase begins: each capability waits for its decision and its tests.
+- **No Scanpay-initiated or Scanpay-held money before G5.** Merchants may pilot the POS with cash after G1 (V26, Proposed); Scanpay never touches that money. Non-cash tenders recorded by a cashier wait for V25.
 - **Status words mean specific things.** Proposed = recommended, awaiting approval. Open = needs a named owner's decision. Accepted = approved. Verified = proven by passing tests and independently reviewed. Never mark anything Verified because code or docs exist.
 
 ## Documents
@@ -21,14 +26,14 @@ The six pre-development documents are in `docs/` (check that folder for exact fi
 | 03 | Design Brief | Brand, UX rules, payment status labels and copy, accessibility; points to the approved UI |
 | 04 | Backend Schema | Data model by domain: payment and ledger tables, invariants I1–I11, module-to-domain mapping, design-level specs for each domain |
 | 05 | Technical Requirements Document | Rust architecture, API and idempotency rules, provider integration, security, tenant isolation, operations, ADRs |
-| 06 | Implementation Plan | Phase 0, architecture freeze gates, G0–G5 exit criteria, test matrix, decision and open-decision registers |
+| 06 | Implementation Plan | Phases 1–5, architecture design and verification gates, G0–G5 exit criteria, test matrix, decision and open-decision registers |
 
 Related documents, held outside this repo (Claude Docs):
 
-- **00 Product and Financial Integrity Contract** governs 01–06: payment states, commit boundary (T1–T4), provider failure matrix (F1–F15), evidence rules, invariants. Where a document disagrees with 00, 00 wins until changed.
-- **Architecture Baseline 2.0**: the ten domains, ownership, events, permissions, full decision register (§15) and freeze gates (§16).
+- **00 Product and Financial Integrity Contract** governs 01–06: payment states, commit boundary (T1–T4), provider failure matrix (F1–F15), evidence rules, invariants. Where a document disagrees with 00, 00 wins until changed. **Known conflict (17 Dec 2026):** 00 still describes the payments-first product (GD-2 and the BoZ framing) and has no POS tender origins; 01–06 now follow the POS-first decision. The changes 00 needs are listed in 06 §6 for its owner; until 00 changes, its invariants (R1–R10, I1–I11) still govern.
+- **Architecture Baseline 2.0**: the ten domains, ownership, events, permissions, full decision register (§15) and freeze gates (§16, now removed in this repo; listed for its owner).
 - **Organization Draft 0.4** (chunk 2) and **Workflow Draft 0.3** (chunk 4): the reference level of detail for every domain draft.
-- **Shared draft 0.7** (chunk 1): identity, organizations, documents, audit, outbox. Not yet frozen; contract requests CR-1 to CR-11 are pending.
+- **Shared draft 0.7** (chunk 1): identity, organizations, documents, audit, outbox. Contract requests CR-1 to CR-11 are pending; the shared tables they govern wait for them.
 
 If two documents conflict, do not pick one silently. Point out the conflict and which document governs.
 
@@ -36,14 +41,14 @@ If two documents conflict, do not pick one silently. Point out the conflict and 
 
 - Backend: Rust modular monolith (Tokio, Axum, SQLx proposed). API and worker processes.
 - Database: PostgreSQL, self-managed by Scanpay, one schema per domain.
-- Mobile and tablet: React Native with Expo. Web business workspace and operations console: frameworks undecided (ADR-016).
+- Clients (separate repos, not here): mobile and tablet in React Native with Expo; web business workspace and operations console frameworks undecided (ADR-016).
 - Hosting: Infratel Zambia (confirmation pending).
 - Only the backend talks to MTN, SMS and KYB providers; clients never hold provider credentials.
 
 ## Repository layout
 
 - `apps/api`, `apps/worker`, `apps/migrate`: the three binaries (05 §1). Keep handlers thin; logic lives in domain crates.
-- `crates/domains/<domain>`: one crate per domain (`scanpay-<domain>`). `src/domain/` is pure logic with no I/O; `src/db/` touches only that domain's schema. Each README states the chunk, its status and blocking decisions; update it when the chunk's status changes.
+- `crates/domains/<domain>`: one crate per domain (`scanpay-<domain>`). `src/domain/` is pure logic with no I/O; `src/db/` touches only that domain's schema. Each README states the chunk, its phase and its Open decisions with the code each one blocks; update it when a decision lands.
 - `crates/infra/<service>`: clients for external services (`mtn-momo`, `provider-sim`, `sms`, `storage`, `push`) and `db` (pool, role check, migrations). No business rules, no domain tables.
 - `crates/types` (`scanpay-types`): validated value types — `Money`, `Currency`, `PhoneE164`, `IdempotencyKey`, `OrganizationId`, `new_id()`. Parse at the edge and pass these types inward; never raw strings or floats.
 - `crates/config` (`scanpay-config`): startup configuration. `Env` is where values come from (the process, or a `HashMap` in tests); `DbConfig` is the database settings; `Deployment` is `SCANPAY_ENV` (`local`, `dev`, `staging`, `production`). No output of its own. Every problem is reported together; secrets never appear in messages, and `DbConfig`'s `Debug` shows host, port, database and pool size only, never the user or password.
@@ -100,13 +105,13 @@ Migrations are applied only by `apps/migrate`. The API and worker refuse to star
 
 ## `spikes/`
 
-- Throwaway pre-freeze spikes, outside the workspace, on disposable databases.
-- Findings are recorded in `docs/findings/`, then carried into the chunk draft, 05 or an ADR; only then is the spike deleted (06 §2A).
-- Spike code is never reused. The 21 Oct PostgreSQL findings were carried into Organization 0.4 and Workflow 0.3 on 22 Oct and the spike deleted; no spike is active.
+- Throwaway spikes, outside the workspace, on disposable databases or provider sandboxes.
+- Findings are recorded in `docs/findings/`, then carried into the chunk draft, 05 or an ADR; only then is the spike deleted.
+- Spike code is never reused. The 21 Oct PostgreSQL spike was carried into Organization 0.4 and Workflow 0.3 and deleted. `spikes/momo-sandbox/` is active (Phase 5 input; see `spikes/README.md`).
 
 ## `migrations/`
 
-One forward-only stream, `<timestamp>_<domain>_<description>.sql`. Empty until a chunk is frozen.
+One stream, `<timestamp>_<domain>_<description>.sql`, applied only by `apps/migrate`. Strictly forward-only until V21 is decided (Open: resettable until G5 is recommended). The first migration creates the service roles (ADR-017). Every migration gets a second-engineer review.
 
 ## `docs/`
 
@@ -149,6 +154,20 @@ A crate depends on another domain only through its published commands, events or
 
 > **Vocabulary note (N13 is Open).** `payment.verified`, `refund.verified` and `payment.reversed` are placeholder event names used to state R5. The final state and event vocabulary is decided by N13; when it lands, rename these in code, docs and contract views together. Do not use the placeholder names as evidence that the refund-vs-reversal question is settled.
 
+## Engineering principles (always; owner, 17 Dec 2026)
+
+- **TDD is mandatory.** Red → green → refactor: write a failing test, watch it fail, write the minimum code to pass, then refactor with the tests green. No production code without a failing test that demanded it; a change that adds behaviour without a test is refused in review. Requirement IDs go on acceptance and API tests (for example `pos_01_sale_completes_only_when_fully_paid`) or on the test module; low-level unit tests use plain descriptive names. Every API endpoint gets tests, written before the handler, for success, each refusal code, idempotent retry, same key with a different body, a cross-organization denial and a permission denial. Tests are never skipped or ignored to make CI green.
+- **SOLID, applied to Rust.** Single responsibility: a handler only parses, authorises and calls the domain; a `src/db/` module touches only its own schema. Open/closed: new industries and providers are new modules or adapters, not edits to the sales engine. Liskov: every implementation of a trait passes the same contract test suite. Interface segregation: small, role-specific traits (reader separate from writer), no "god" repositories. Dependency inversion: domain logic depends on traits it defines; infrastructure implements them; domain crates never depend on `crates/infra/*`.
+- **KISS and YAGNI.** The simplest design that meets the requirement and its invariants. No speculative abstraction, framework or configuration. Plain functions and enums before traits; a trait only with two real implementations or a needed test seam (so `PaymentProvider` arrives in Phase 5, not before). Explicit over clever; comments only for the non-obvious why.
+- See also `docs/ENGINEERING_PHILOSOPHY.md` and `docs/engineering/verification.md`.
+
+## API rules (05)
+
+- **Secure:** authenticate, then check permission on the server for every command; the organization comes from the authenticated session, never the request body; RLS forced (R8) with a cross-organization test on every endpoint; parse inputs at the edge into `crates/types`; no personal data in logs; rate limits per device and organization; sensitive commands audited in `shared` (R9).
+- **Correct under retries:** every write takes an idempotency key (the device-generated sale id is the sale's key); same key and body returns the stored result, same key with a different body is refused; the server recomputes totals, tax and change and never trusts client figures.
+- **Efficient:** cursor pagination with bounded pages; reports from read models; a sale (lines and allocations) is one request and one transaction.
+- **The API contract is a first-class deliverable**, kept in this repo and in step with 02: schemas, auth and permission, success and refusal codes, idempotency, pagination, retries, conflicts, versioning. Contract tests are written first.
+
 ## Coding conventions
 
 - Money: integer minor units (`BIGINT`) plus `CHAR(3)` currency. Never floating point.
@@ -162,17 +181,24 @@ A crate depends on another domain only through its published commands, events or
 
 ## Open decisions: do not assume an answer
 
-These are Open until a named owner signs them off (full register: Baseline 2.0 §15, 06 §6). Code and docs must keep them visible, not settle them by implementation.
+These are Open until a named owner signs them off (full register: 06 §6 and 01 §9; Baseline 2.0 §15 still holds the older register). Code and docs must keep them visible, not settle them by implementation (OPEN-CODE).
+
+**Phases 1–4** (safe default in brackets): **V4a** catalogue owner, before the product tables only [minimum product contract in 04] · **V4b** inventory owner, Phase 2 · **V20** void policy [void only before tender, reason required] · **V29** sale completion and cash semantics [04 retail defaults] · **V23** sales tax [prices as entered, no tax breakdown] · **V24** customer records [walk-in only] · **V25** recording non-cash tenders [cash only, pilot included] · **V28** receipt numbering, before Phase 3 [server-issued, organization-unique] · **V17** offline sync, before Phase 3 [online only] · **U6** branches · **DEC-31** roles · **DEC-37** till and cash rules [no rounding; supervisor approval for every refund and variance] · **V26** pilot · **V27** ledger scope before Phase 5 [no posting] · **V21** migration stream [forward-only] · **V2 / V3 / V5** transport, fuel quantities, restaurant orders (Phase 4).
+
+**Cross-cutting:**
+
+- **Database role layout.** 00 §5 lists five roles (`scanpay_owner`, `scanpay_ledger`, `scanpay_app`, `scanpay_worker`, `scanpay_ops_read`); Baseline 2.0 and Organization 0.4 assume `<domain>_producer` / `<domain>_contract` roles from Shared 0.7 §2. Owner: engineering lead with security, before the first domain migration; proposal in `docs/adr/ADR-017-database-role-layout.md` (Proposed: option B, which also resolves a conflict between Organization 0.4, where the producer owns its tables, and 00 §5, where running services never own tables). Until then local development connects as the compose superuser with `SCANPAY_ENV=local` and `DATABASE_ALLOW_PRIVILEGED_ROLE=true`, and **R8/I9 do not hold at runtime there**: row-level security does not apply to a superuser. Config refuses the opt-in unless `SCANPAY_ENV=local` (tested for unset, dev, staging and production), and the binaries refuse such a role without it.
+
+**Phase 5 only** (design input in `docs/findings/2026-12-15-payment-settlement-design-notes.md`):
 
 - **N13** One vocabulary for payment states and for refund vs reversal. Until decided, use 00's state names (`uncertain`, `under_review`, `succeeded`…) in code and APIs; 02 has the mapping to UI labels. Event names in R5 are placeholders (see note above).
 - **N1** Who approves refunds in a business with a single Owner. Until decided, such requests cannot be created.
-- **Database role layout.** 00 §5 lists five roles (`scanpay_owner`, `scanpay_ledger`, `scanpay_app`, `scanpay_worker`, `scanpay_ops_read`); Baseline 2.0 and Organization 0.4 assume `<domain>_producer` / `<domain>_contract` roles from Shared 0.7 §2. Owner: engineering lead with security, before Shared 0.7 is frozen; proposal in `docs/adr/ADR-017-database-role-layout.md` (Proposed: option B, which also resolves a conflict between Organization 0.4, where the producer owns its tables, and 00 §5, where running services never own tables). Until then local development connects as the compose superuser with `SCANPAY_ENV=local` and `DATABASE_ALLOW_PRIVILEGED_ROLE=true`, and **R8/I9 do not hold at runtime there**: row-level security does not apply to a superuser. Config refuses the opt-in unless `SCANPAY_ENV=local` (tested for unset, dev, staging and production), and the binaries refuse such a role without it.
-- **Closed internal trial before G5:** whether it may move real money, whose, and under which BoZ condition (06 §6). Owner: product with compliance. Until decided, no trial moves real money.
-- **DEC-31** business and staff roles · **DEC-34** collecting during KYB review — safe default is **off** until decided · **DEC-35** limit values · **DEC-23** approval thresholds and expiry · **DEC-37** till and cash rules · **DEC-01 / DEC-18** chart of accounts and whether Scanpay holds funds · **C2 / C3** operator resolution, statement lines as evidence · **DEC-27** direct MTN vs aggregator · MTN refund API support.
+- **SM, DEC-18, V6–V16, V18, V19:** settlement model per provider, legal confirmation (V6), MTN approval (V7) and the payout questions. Provider documents received so far are summarised in `docs/providers/` (MTN: unsigned contract template and the platform Open API doc; Zamtel: agreement not fully executed); none is a confirmation.
+- **DEC-34** collecting during KYB review — safe default is **off** until decided · **DEC-35** limit values · **DEC-23** approval thresholds and expiry · **DEC-01 / DEC-18** chart of accounts and whether Scanpay holds funds (MTN intended design: held in transit, not operational before V6 + V7) · **C2 / C3** operator resolution, statement lines as evidence · **DEC-27** direct MTN vs aggregator · MTN refund API support.
 
 ## Working in this repo
 
-- Before implementing a feature, find its requirement ID in 01, its journey in 02, its tables in 04 and its controls in 05, and check that its chunk is frozen (06 §2A).
+- Before implementing a feature, find its requirement ID in 01, its journey in 02, its tables in 04 and its controls in 05, and check its Open decisions (OPEN-CODE). Then write the failing test first.
 - When something needs a decision that isn't recorded, stop and ask, or mark it Open with a recommended option. Don't invent product, finance, compliance or regulatory answers.
 - Don't invent provider behaviour. MTN Zambia's contract is confirmed in writing, not assumed from generic MoMo documentation.
 - Keep docs and code in step: if a change alters a contract, state machine or table, the matching document needs the same change.
