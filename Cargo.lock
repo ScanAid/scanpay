@@ -1702,12 +1702,14 @@ version = "0.1.0"
 name = "scanpay-telemetry"
 version = "0.1.0"
 dependencies = [
+ "log",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "scanpay-config",
  "tokio",
  "tracing",
+ "tracing-log",
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",

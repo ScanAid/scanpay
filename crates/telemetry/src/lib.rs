@@ -173,7 +173,7 @@ impl Drop for Telemetry {
 pub fn init(env: &impl Env, service: Service) -> (Option<SdkTracerProvider>, ConfigError) {
     let (settings, mut problems) = log_settings(env);
 
-    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = vec![match settings.format {
+    let mut layers: Vec<Box<dyn Layer<Filtered> + Send + Sync>> = vec![match settings.format {
         LogFormat::Text => fmt::layer().boxed(),
         LogFormat::Json => fmt::layer()
             .json()
@@ -216,10 +216,23 @@ pub fn init(env: &impl Env, service: Service) -> (Option<SdkTracerProvider>, Con
     }
 
     // try_init fails only when a subscriber is already installed.
-    let _ = tracing_subscriber::registry()
-        .with(layers.with_filter(settings.filter))
-        .try_init();
+    let _ = subscriber(settings.filter, layers).try_init();
     (provider, problems)
+}
+
+/// The registry behind the `RUST_LOG` filter, then the output layers.
+type Filtered = tracing_subscriber::layer::Layered<EnvFilter, Registry>;
+
+/// The registry with the given layers behind the `RUST_LOG` filter. The
+/// filter applies to the whole subscriber, not to each layer: a per-layer
+/// filter keeps per-event state, and a direct `enabled` call from the log
+/// bridge (as sqlx makes for PostgreSQL notices) left it set, so the next
+/// event was silently dropped.
+fn subscriber(
+    filter: EnvFilter,
+    layers: Vec<Box<dyn Layer<Filtered> + Send + Sync>>,
+) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(filter).with(layers)
 }
 
 /// The startup sequence. One subscriber is installed, once; no bootstrap
@@ -379,11 +392,9 @@ mod tests {
 
         let capture = Capture::default();
         let writer = capture.clone();
-        let subscriber = tracing_subscriber::registry().with(
-            fmt::layer()
-                .with_writer(move || writer.clone())
-                .with_filter(EnvFilter::new(DEFAULT_FILTER)),
-        );
+        let layers: Vec<Box<dyn Layer<Filtered> + Send + Sync>> =
+            vec![fmt::layer().with_writer(move || writer.clone()).boxed()];
+        let subscriber = subscriber(EnvFilter::new(DEFAULT_FILTER), layers);
         tracing::subscriber::with_default(subscriber, || {
             info!(target: "tower_http::trace::on_response", "kept-request");
             info!(target: "scanpay_payments", "kept-domain");
@@ -403,6 +414,56 @@ mod tests {
                 "{dropped} should be filtered:\n{out}"
             );
         }
+    }
+
+    /// sqlx checks `log::log_enabled!` before logging a PostgreSQL notice; the
+    /// log bridge answers that by calling the subscriber directly. With the
+    /// `RUST_LOG` filter attached per layer, that left the filter marked "skip
+    /// the next event", and the next event (`migrations applied`) was lost.
+    #[test]
+    fn an_event_after_a_filtered_sqlx_notice_is_kept() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let layers: Vec<Box<dyn Layer<Filtered> + Send + Sync>> =
+            vec![fmt::layer().with_writer(move || writer.clone()).boxed()];
+        let subscriber = subscriber(EnvFilter::new(DEFAULT_FILTER), layers);
+        let _ = tracing_log::LogTracer::init();
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::info_span!("db.apply_migrations").entered();
+            // What sqlx does with a PostgreSQL notice: ask the log crate (through
+            // the bridge try_init installs) or tracing, then emit the event,
+            // which the filter drops.
+            if log::log_enabled!(target: "sqlx::postgres::notice", log::Level::Info)
+                || tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO)
+            {
+                info!(target: "sqlx::postgres::notice", "dropped-notice");
+            }
+            info!(target: "scanpay_db", "kept-after-enabled-check");
+        });
+
+        let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("kept-after-enabled-check"),
+            "event lost after a filtered sqlx notice:\n{out}"
+        );
+        assert!(
+            !out.contains("dropped-notice"),
+            "notice not filtered:\n{out}"
+        );
     }
 
     #[test]
