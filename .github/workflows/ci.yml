@@ -27,3 +27,29 @@ jobs:
       # tests. Real-PostgreSQL tests with the real roles join when ADR-017 is
       # accepted and the first domain migration lands.
       - run: cargo test --workspace
+
+  dependencies:
+    # Required check (docs/engineering/branch-protection.md). Licence checks
+    # join once an allow-list is agreed (Open; engineering lead).
+    name: "security: dependencies"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources
+
+  secrets:
+    # Required check. Scans the full history, so it needs every commit.
+    name: "security: secrets"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
