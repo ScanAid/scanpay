@@ -38,6 +38,7 @@ The image runs its init scripts only on an empty volume.
    docker compose exec postgres sh /docker-entrypoint-initdb.d/10-scanpay-roles.sh
    ```
    This also takes ownership of the existing `public._sqlx_migrations` table for `scanpay_owner`.
+   On Windows Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`; otherwise Git Bash rewrites the container path into a Windows path and the script isn't found.
 4. Continue from step 3 of the previous section.
 
 Running `migrate` as the compose superuser now fails on purpose: each schema migration refuses to run unless the session's current role is `scanpay_owner`. The guard checks `current_user`. It refuses any role, a superuser included, that runs the migrations as itself. It does **not** stop a superuser who first runs `SET ROLE scanpay_owner`, because a superuser can become any role; that case is controlled by who holds superuser credentials (this runbook, servers section), not by the migrations. Tested by `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`.

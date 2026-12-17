@@ -14,7 +14,7 @@ A box is ticked only with evidence: a review record, a decision reference or a p
 | 2 | Every external document has an accountable owner and an owner-committed target date | 06 §6 table complete | Open: the client repos and 03 row has no target date |
 | 3 | DEC-31 decided | Decision log entry; permission column of 05 §2 filled in | Met 17 Dec 2026 (owner decision; no security review yet) |
 | 4 | ADR-017 accepted | ADR status Accepted, with its review | Accepted 17 Dec 2026 by the owner; **review not done** |
-| 5 | Shared-domain specification reviewed | Review record for 04 §8.0 **and** 05 §4 "Transaction primitives", naming the reviewers, including security, with §2 below completed | Draft 0.1 written; not reviewed. While solo, an owner review by Mwapsam (recorded as not independent) meets it for building; the independent review is a G1 exit criterion (decided 17 Dec 2026) |
+| 5 | Shared-domain specification reviewed | Review record for 04 §8.0 **and** 05 §4 "Transaction primitives", naming the reviewers, including security, with §2 below completed | Met for building: owner review by Mwapsam completed 17 Dec 2026 (not independent). R-04 to R-11 stay open; the independent review is a G1 exit criterion |
 | 6 | 01–06 reviewed as one set, after 1–5 | Review record with the version of each document and §3 below completed | Open |
 | 7 | Specs accepted **and** Phase 1 authorised | Two separate decision log entries | Open |
 | 8 | Build discipline (TDD, OPEN-CODE, enforced migration review) | Branch protection and a code-owner rule for `migrations/`, configured before the first migration | Rule applies; enforcement not configured |
