@@ -36,7 +36,7 @@ pub enum DbError {
     Query(#[source] sqlx::Error),
     #[error(
         "refusing to run as a superuser or BYPASSRLS role: row-level security would not apply \
-         (set DATABASE_ALLOW_PRIVILEGED_ROLE=true only for local development)"
+         (DATABASE_ALLOW_PRIVILEGED_ROLE=true with SCANPAY_ENV=local allows it on a developer machine)"
     )]
     PrivilegedRole,
     #[error("the database schema is behind this build: migration {0} is not applied (run migrate)")]

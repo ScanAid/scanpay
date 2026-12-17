@@ -169,6 +169,40 @@ const LIBPQ_VARS: [&str; 13] = [
     "PGOPTIONS",
 ];
 
+/// Where the process runs, from `SCANPAY_ENV`. Optional; unset means
+/// "not declared local", so nothing that is allowed only on a developer's
+/// machine is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deployment {
+    /// A developer's machine with the compose database.
+    Local,
+    /// A shared development server.
+    Dev,
+    Staging,
+    Production,
+}
+
+impl Deployment {
+    pub const VAR: &str = "SCANPAY_ENV";
+
+    /// `None` when `SCANPAY_ENV` is unset.
+    pub fn from_env(env: &impl Env) -> Result<Option<Self>, ConfigError> {
+        let Some(raw) = env.var(Self::VAR)? else {
+            return Ok(None);
+        };
+        match raw.trim() {
+            "local" => Ok(Some(Self::Local)),
+            "dev" => Ok(Some(Self::Dev)),
+            "staging" => Ok(Some(Self::Staging)),
+            "production" => Ok(Some(Self::Production)),
+            _ => Err(ConfigError::new(format!(
+                "{} must be local, dev, staging or production",
+                Self::VAR
+            ))),
+        }
+    }
+}
+
 /// PostgreSQL connection settings.
 pub struct DbConfig {
     connect_options: PgConnectOptions,
@@ -179,8 +213,9 @@ pub struct DbConfig {
 impl DbConfig {
     /// Reads `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (optional, 1–100,
     /// default 5) and `DATABASE_ALLOW_PRIVILEGED_ROLE` (optional, `true` or
-    /// `false`, default `false`), and refuses any libpq `PG*` variable (see
-    /// [`LIBPQ_VARS`]).
+    /// `false`, default `false`; `true` only with `SCANPAY_ENV=local`, so a
+    /// copied `.env` cannot let a real server run without row-level
+    /// security), and refuses any libpq `PG*` variable (see [`LIBPQ_VARS`]).
     ///
     /// `DATABASE_URL` must be `postgres://user:password@host[:port]/database`
     /// with every one of user, password, host and database written in it, so
@@ -238,12 +273,24 @@ impl DbConfig {
                 }
             });
 
-        let allow_privileged_role = errors.absorb(optional(
-            env,
-            "DATABASE_ALLOW_PRIVILEGED_ROLE",
-            false,
-            "true or false",
-        ));
+        let deployment = errors.absorb(Deployment::from_env(env)).flatten();
+        let allow_privileged_role = errors
+            .absorb(optional(
+                env,
+                "DATABASE_ALLOW_PRIVILEGED_ROLE",
+                false,
+                "true or false",
+            ))
+            .and_then(|allow| {
+                if allow && deployment != Some(Deployment::Local) {
+                    errors.push(
+                        "DATABASE_ALLOW_PRIVILEGED_ROLE=true is allowed only with SCANPAY_ENV=local",
+                    );
+                    None
+                } else {
+                    Some(allow)
+                }
+            });
 
         // The guard matters: a refused PG* variable is a problem even when
         // every value parsed.
@@ -476,17 +523,53 @@ mod tests {
         let config = DbConfig::from_env(&env(&[
             ("DATABASE_URL", URL),
             ("DATABASE_ALLOW_PRIVILEGED_ROLE", "true"),
+            ("SCANPAY_ENV", "local"),
         ]))
         .unwrap();
         assert!(config.allow_privileged_role());
         let err = DbConfig::from_env(&env(&[
             ("DATABASE_URL", URL),
             ("DATABASE_ALLOW_PRIVILEGED_ROLE", "yes"),
+            ("SCANPAY_ENV", "local"),
         ]))
         .unwrap_err();
         assert_eq!(
             err.problems(),
             ["DATABASE_ALLOW_PRIVILEGED_ROLE must be true or false"]
+        );
+    }
+
+    /// The opt-in cannot travel to a real server in a copied `.env`: anything
+    /// but an explicit `SCANPAY_ENV=local` refuses it.
+    #[test]
+    fn privileged_role_opt_in_is_refused_outside_local() {
+        for deployment in [None, Some("dev"), Some("staging"), Some("production")] {
+            let mut pairs = vec![
+                ("DATABASE_URL", URL),
+                ("DATABASE_ALLOW_PRIVILEGED_ROLE", "true"),
+            ];
+            pairs.extend(deployment.map(|d| ("SCANPAY_ENV", d)));
+            let err = DbConfig::from_env(&env(&pairs)).unwrap_err();
+            assert_eq!(
+                err.problems(),
+                ["DATABASE_ALLOW_PRIVILEGED_ROLE=true is allowed only with SCANPAY_ENV=local"],
+                "{deployment:?}"
+            );
+        }
+        // Without the opt-in, every deployment loads.
+        for deployment in ["local", "dev", "staging", "production"] {
+            let pairs = [("DATABASE_URL", URL), ("SCANPAY_ENV", deployment)];
+            assert!(DbConfig::from_env(&env(&pairs)).is_ok(), "{deployment}");
+        }
+    }
+
+    #[test]
+    fn unknown_deployment_is_reported() {
+        let err = DbConfig::from_env(&env(&[("DATABASE_URL", URL), ("SCANPAY_ENV", "prod")]))
+            .unwrap_err();
+        assert_eq!(
+            err.problems(),
+            ["SCANPAY_ENV must be local, dev, staging or production"]
         );
     }
 

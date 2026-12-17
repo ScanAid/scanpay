@@ -1,0 +1,90 @@
+# ADR-017: Database role layout
+
+- **Status:** Proposed
+- **Owner:** Engineering lead, with security sign-off
+- **Decision deadline or gate:** Before shared 0.7 is frozen (freeze gate 1). Every domain's grants and its gate 2 tests depend on it.
+- **Date:** 22 Oct 2026
+
+## Context
+
+Two role layouts are on record, and they disagree:
+
+- **00 §5** (governs) lists five shared roles:
+  - `scanpay_owner` owns the schemas and runs migrations, and is never used by running services;
+  - `scanpay_ledger` owns the ledger tables and the `SECURITY DEFINER` posting functions, and cannot log in;
+  - `scanpay_app` and `scanpay_worker` are the service roles;
+  - `scanpay_ops_read` is read-only.
+- **ADR-012** (accepted) and **Baseline 2.0** give each of the ten domains its own schema and producer role.
+- **Organization 0.4** assumes `organization_producer` owns schema `organization` and its tables, and `organization_contract` owns the contract views and functions. Shared 0.7 §2 is cited as the source but is not frozen.
+
+The Organization 0.4 layout makes the runtime role the table owner. 00 §5 forbids that, and two PostgreSQL facts show why it matters:
+
+1. **An owner can disable its own row-level security** (`ALTER TABLE … NO FORCE ROW LEVEL SECURITY` or `DISABLE ROW LEVEL SECURITY`). FORCE RLS only constrains an owner that chooses to leave it on.
+2. **Revoking UPDATE and DELETE from an owner does not hold.** Organization 0.4 revokes them from `organization_producer` on append-only tables, but an owner can grant them back to itself.
+
+Until this is decided, local development connects as the compose superuser. Row-level security does not apply to a superuser, so R8 and I9 cannot be tested at all (CLAUDE.md, Open decisions).
+
+## Options
+
+### A. Organization 0.4 as written: the producer owns its schema
+
+- **Benefit:** fewest roles.
+- **Cost:** conflicts with 00 §5.
+- **Cost:** the running service can turn off RLS and re-grant itself revoked rights, so append-only and RLS guards depend on application code alone.
+
+### B. Owner, producer and contract roles per domain, with two login roles
+
+- **Owners:**
+  - `scanpay_owner` (NOLOGIN) owns every domain schema and its tables, triggers and policies;
+  - `scanpay_ledger` (NOLOGIN) owns the ledger tables and posting functions, as in 00 §5.
+- **`<domain>_producer` (NOLOGIN, not an owner):**
+  - can run SELECT, INSERT and UPDATE on its own schema, table by table;
+  - gets no UPDATE or DELETE on append-only tables, and that revocation holds because it isn't the owner;
+  - can SELECT the contract views it consumes;
+  - `finance_producer` can EXECUTE the posting functions but cannot write ledger tables directly (00 §5).
+- **`<domain>_contract` (NOLOGIN, not an owner, no BYPASSRLS):** owns that domain's contract views and functions, as already designed and spike-tested in Organization 0.4 §7.2 (spike Q2).
+- **Login roles:**
+  - `scanpay_app` and `scanpay_worker` are LOGIN, NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE and NOCREATEDB. Each producer role is granted to them `WITH INHERIT FALSE, SET TRUE` (PostgreSQL 16+), so a login role alone has no table privileges.
+  - Each command transaction begins with `SET LOCAL ROLE <domain>_producer`, then `SET LOCAL transaction_timeout` (Workflow 0.3; spike Q3), then `SET LOCAL app.organization_id` after authorization.
+  - A write to another domain's schema then fails in the database (`42501`), not only in review.
+- **`scanpay_migrator`:** LOGIN, a member of `scanpay_owner` and `scanpay_ledger`, used only by `apps/migrate`.
+- **`scanpay_ops_read`:** unchanged from 00 §5.
+- **Benefits:** matches 00 §5 and ADR-012, and enforces one writer per schema in the database.
+- **Cost:** about 20 NOLOGIN roles, and every command must set its role first. Code that forgets gets no privileges, so the mistake fails closed.
+
+### C. As B, but one owner role per domain
+
+- **Benefit:** a migration can only touch its own domain's schema.
+- **Cost:** ten more roles for a risk already covered by migration review (06 §2A gate 1), and the departure from 00 §5's single `scanpay_owner` is larger.
+
+### D. One login role per domain, with a pool per domain
+
+- **Benefit:** no `SET ROLE` is needed.
+- **Cost:** up to 20 pools and 20 credentials for one modular monolith.
+
+## Decision
+
+Not yet decided. **Proposed: option B.** It is the only option that keeps 00 §5 (runtime roles never own tables), ADR-012 (one producer per domain) and the Organization 0.4 §7.2 contract design. It also turns one writer per schema and append-only tables from conventions into database errors.
+
+Limit, stated plainly (05 §4, Workflow 0.3 §2.1): compromised backend code can run `SET ROLE` and change session settings. The role layout protects against application mistakes, not against compromised code.
+
+## Consequences
+
+- **Roles are created outside migrations.** `CREATE ROLE` is cluster-wide and needs CREATEROLE, which `scanpay_migrator` must not hold. Locally, the compose init script creates them. On servers, an operations runbook (`docs/runbooks/`) creates them. Migrations hold only grants and ownership within schemas.
+- **Each binary gets its own `DATABASE_URL`:** `migrate` as `scanpay_migrator`, `api` as `scanpay_app` and `worker` as `scanpay_worker`. Local development stops using the superuser, and `DATABASE_ALLOW_PRIVILEGED_ROLE` is removed.
+- **New startup check:** `scanpay-db` refuses a login role that owns any domain schema or table, in addition to its current superuser and BYPASSRLS check.
+- **Gate 2 tests**, run as the real roles against real PostgreSQL, must show that:
+  - each producer is refused a write to another schema (`42501`);
+  - append-only UPDATE and DELETE are refused;
+  - a login role with no `SET ROLE` can read nothing;
+  - `ALTER TABLE` is refused to every runtime role;
+  - contract views filter by organization, extending ORG-60 and ORG-61.
+- **Documents to update together if accepted:**
+  - 00 §5: add per-domain producer and contract roles, and `scanpay_migrator`;
+  - 04 §1;
+  - 05 §4 and the §7 ADR table;
+  - Organization 0.4: the conventions paragraph, §7.2 and the append-only paragraph, since `organization_producer` no longer owns the schema;
+  - Workflow 0.3 §2.1;
+  - shared 0.7 §2;
+  - CLAUDE.md, Open decisions;
+  - `migrations/README.md`.

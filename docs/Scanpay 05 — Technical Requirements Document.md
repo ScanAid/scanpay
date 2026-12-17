@@ -321,6 +321,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-014 | Approvals in a separate workflow domain with an execution contract | Proposed |
 | ADR-015 | Cross-domain reads through owner-privilege contract views, forced row-level security | Proposed; depends on shared 0.7 (CR-7) |
 | ADR-016 | Web framework for the business workspace and the operations console | Open |
+| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Proposed; owner engineering lead with security, before shared 0.7 freeze |
 
 Each proposed or open ADR gets an owner, alternatives, decision criteria, consequences and a decision deadline in Phase 0. Provider-integration and ledger ADRs are decided on verified capability, accounting and failure behaviour, not coding convenience.
 

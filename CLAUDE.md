@@ -46,7 +46,7 @@ If two documents conflict, do not pick one silently. Point out the conflict and 
 - `crates/domains/<domain>`: one crate per domain (`scanpay-<domain>`). `src/domain/` is pure logic with no I/O; `src/db/` touches only that domain's schema. Each README states the chunk, its status and blocking decisions; update it when the chunk's status changes.
 - `crates/infra/<service>`: clients for external services (`mtn-momo`, `provider-sim`, `sms`, `storage`, `push`) and `db` (pool, role check, migrations). No business rules, no domain tables.
 - `crates/types` (`scanpay-types`): validated value types — `Money`, `Currency`, `PhoneE164`, `IdempotencyKey`, `OrganizationId`, `new_id()`. Parse at the edge and pass these types inward; never raw strings or floats.
-- `crates/config` (`scanpay-config`): startup configuration. `Env` is where values come from (the process, or a `HashMap` in tests); `DbConfig` is the database settings. No output of its own. Every problem is reported together; secrets never appear in messages, and `DbConfig`'s `Debug` shows host, port, database and pool size only, never the user or password.
+- `crates/config` (`scanpay-config`): startup configuration. `Env` is where values come from (the process, or a `HashMap` in tests); `DbConfig` is the database settings; `Deployment` is `SCANPAY_ENV` (`local`, `dev`, `staging`, `production`). No output of its own. Every problem is reported together; secrets never appear in messages, and `DbConfig`'s `Debug` shows host, port, database and pool size only, never the user or password.
 - `crates/telemetry` (`scanpay-telemetry`): logging, span export and the startup sequence. It is the only place that decides where logs go; libraries emit events and never configure a subscriber.
 
 ## Startup sequence
@@ -64,7 +64,7 @@ scanpay_telemetry::run(telemetry, run(config))
 3. **Build config** (`Env` → `ApiConfig`, `DbConfig`).
 4. **Any problem from 1–3** (including invalid logging settings): log each one as an `error`, exit 1.
 5. **Async work**, inside `scanpay_telemetry::run`, which builds the runtime. Each binary wraps its work in `scanpay_db::with_pool`, which connects, runs it, and closes the pool on every path:
-   - `api`: connect (refuse a superuser or BYPASSRLS role unless `DATABASE_ALLOW_PRIVILEGED_ROLE=true`) → check the schema is current → bind → serve.
+   - `api`: connect (refuse a superuser or BYPASSRLS role unless `DATABASE_ALLOW_PRIVILEGED_ROLE=true`, which config refuses unless `SCANPAY_ENV=local`) → check the schema is current → bind → serve.
    - `worker`: connect → check the schema → (jobs and the outbox, once they exist).
    - `migrate`: connect → apply forward-only migrations → exit.
 6. **Shutdown:** Ctrl-C or SIGTERM stops new connections, in-flight requests finish, the pool closes, the runtime stops, and only then is telemetry dropped, flushing exported spans outside the runtime. Do not leave an outbox row half-dispatched on a normal shutdown. Every step is bounded, so the whole sequence fits inside the usual 30 s before SIGKILL: in-flight requests 15 s (then dropped), pool close 3 s, runtime stop 2 s, span flush 5 s. A dropped request's open transaction is rolled back by PostgreSQL; its outcome is unknown to the caller, who retries with the same idempotency key.
@@ -102,7 +102,7 @@ Migrations are applied only by `apps/migrate`. The API and worker refuse to star
 
 - Throwaway pre-freeze spikes, outside the workspace, on disposable databases.
 - Findings are recorded in `docs/findings/`, then carried into the chunk draft, 05 or an ADR; only then is the spike deleted (06 §2A).
-- Spike code is never reused. The 21 Oct PostgreSQL findings are recorded but not yet carried over.
+- Spike code is never reused. The 21 Oct PostgreSQL findings were carried into Organization 0.4 and Workflow 0.3 on 22 Oct and the spike deleted; no spike is active.
 
 ## `migrations/`
 
@@ -166,7 +166,7 @@ These are Open until a named owner signs them off (full register: Baseline 2.0 �
 
 - **N13** One vocabulary for payment states and for refund vs reversal. Until decided, use 00's state names (`uncertain`, `under_review`, `succeeded`…) in code and APIs; 02 has the mapping to UI labels. Event names in R5 are placeholders (see note above).
 - **N1** Who approves refunds in a business with a single Owner. Until decided, such requests cannot be created.
-- **Database role layout.** 00 §5 lists five roles (`scanpay_owner`, `scanpay_ledger`, `scanpay_app`, `scanpay_worker`, `scanpay_ops_read`); Baseline 2.0 and Organization 0.4 assume `<domain>_producer` / `<domain>_contract` roles from Shared 0.7 §2. Owner: engineering lead with security, when Shared 0.7 is frozen. Until then local development connects as the compose superuser with `DATABASE_ALLOW_PRIVILEGED_ROLE=true`, and **R8/I9 do not hold at runtime there**: row-level security does not apply to a superuser. Any other environment refuses such a role.
+- **Database role layout.** 00 §5 lists five roles (`scanpay_owner`, `scanpay_ledger`, `scanpay_app`, `scanpay_worker`, `scanpay_ops_read`); Baseline 2.0 and Organization 0.4 assume `<domain>_producer` / `<domain>_contract` roles from Shared 0.7 §2. Owner: engineering lead with security, before Shared 0.7 is frozen; proposal in `docs/adr/ADR-017-database-role-layout.md` (Proposed: option B, which also resolves a conflict between Organization 0.4, where the producer owns its tables, and 00 §5, where running services never own tables). Until then local development connects as the compose superuser with `SCANPAY_ENV=local` and `DATABASE_ALLOW_PRIVILEGED_ROLE=true`, and **R8/I9 do not hold at runtime there**: row-level security does not apply to a superuser. Config refuses the opt-in unless `SCANPAY_ENV=local` (tested for unset, dev, staging and production), and the binaries refuse such a role without it.
 - **Closed internal trial before G5:** whether it may move real money, whose, and under which BoZ condition (06 §6). Owner: product with compliance. Until decided, no trial moves real money.
 - **DEC-31** business and staff roles · **DEC-34** collecting during KYB review — safe default is **off** until decided · **DEC-35** limit values · **DEC-23** approval thresholds and expiry · **DEC-37** till and cash rules · **DEC-01 / DEC-18** chart of accounts and whether Scanpay holds funds · **C2 / C3** operator resolution, statement lines as evidence · **DEC-27** direct MTN vs aggregator · MTN refund API support.
 
