@@ -247,7 +247,7 @@ The test for each is listed in 00 §5.
 
 These domains reference payments and identities but never write financial tables; invoices learn about payments only through `payments` events.
 
-### Notifications (G1)
+### Notifications (deferred)
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
@@ -255,14 +255,14 @@ These domains reference payments and identities but never write financial tables
 | `notify.deliveries` | id, notification\_id, channel (`push`, `in_app`, `sms`), state (`queued`, `sent`, `delivered`, `failed`), attempts, last\_error | Retry with backoff |
 | `notify.preferences` | user\_id, kind, channel, enabled | Critical security and payment kinds cannot be disabled |
 
-### Contacts (G2)
+### Contacts (deferred)
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
 | `contacts.contacts` | owner\_user\_id, target\_type (`user`, `business`), target\_id, nickname, created\_at | `PRIMARY KEY(owner_user_id, target_type, target_id)` |
 | `contacts.discovery_settings` | user\_id, discoverable\_by\_phone, updated\_at | Default off for customers |
 
-### Invoicing (G3)
+### Invoicing (deferred)
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
@@ -272,7 +272,7 @@ These domains reference payments and identities but never write financial tables
 | `invoicing.payment_allocations` | invoice\_id, payment\_intent\_id, amount\_minor | `UNIQUE(payment_intent_id, invoice_id)`; created only from a `succeeded` event |
 | `invoicing.zra_submissions` | invoice\_id, revision, state, zra\_reference, response | **Reserved; unused** until the ZRA workstream is approved |
 
-### Messaging and calls (G1 text and cards, G4 media)
+### Messaging and calls (deferred; text and cards before media)
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
@@ -552,7 +552,7 @@ Nothing is silently dropped.
 | `status_views`, `status_reports` | `post_id`, viewer or reporter, reason, `created_at` | A report emits `status.reported` for moderation in support |
 | `blocks` | `blocker_ref`, `blocked_ref` | As 1.1 |
 
-Calls, conferences and voice notes keep the 1.1 tables (§4) and are designed fully before G4.
+Calls, conferences and voice notes keep the 1.1 tables (§4) and are designed fully before calls leave deferral (no gate assigned).
 
 **Events:** `message.sent`, `status.posted`, `status.reported`. **Consumes:** `invoice.*`, `payment.*`, `refund.*`, `membership.*`. **Open:** DEC-32, DEC-36. **Tests:** Baseline MSG-01; to be expanded.
 

@@ -6,7 +6,7 @@ Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 This document defines every Scanpay journey, step by step, including what happens when things go wrong; it is the behavioural contract between the PRD (01) and the schema (04) and APIs (05).
 
-**Governed by 00.** States, transitions, evidence rules and recovery come from the 00 Product and Financial Integrity Contract; this document shows them as journeys and may not redefine them. Flows are written provider-neutrally: MTN Mobile Money is the first adapter (G1); Airtel Money, Zamtel Kwacha and cards use the same flows once their adapters pass their gates. Phase 5 payment flows are subject to the conditions of legal confirmation and provider approval (V6, V7; 00 GD-2 is to be updated by its owner). These are the journeys the new system must implement from scratch; no legacy behaviour is assumed (00 GD-3).
+**Governed by 00.** States, transitions, evidence rules and recovery come from the 00 Product and Financial Integrity Contract; this document shows them as journeys and may not redefine them. Flows are written provider-neutrally: MTN Mobile Money is the first adapter (Phase 5, G4); Airtel Money, Zamtel Kwacha and cards use the same flows once their adapters pass their gates. Phase 5 payment flows are subject to the conditions of legal confirmation and provider approval (V6, V7; 00 GD-2 is to be updated by its owner). These are the journeys the new system must implement from scratch; no legacy behaviour is assumed (00 GD-3).
 
 *Business summary.* A customer must always know where their money is. Every journey below ends in a definite state, and every uncertain state has an owner and a recovery path.
 
@@ -70,8 +70,8 @@ A payment moves through eight states; only a verified MTN outcome can make it `s
 4. Customer enters or confirms the amount and sees any fee and total (PAY-03).
 5. Customer confirms; the app sends the request with a client-generated idempotency key. Payment is `created` (PAY-10).
 6. Backend validates limits, amount, authorization and sandbox eligibility (PAY-11, REG-02). Invalid → `rejected` with a reason; no money moves.
-7. Backend persists the provider reference, then calls the provider (MTN request-to-pay at G1); payment is `submitting`. On provider acknowledgement it becomes `pending_customer`.
-8. Customer approves in the provider's own prompt (MTN PIN prompt at G1; Airtel, Zamtel and card authentication defined per adapter). Credentials are entered with the provider, never in Scanpay.
+7. Backend persists the provider reference, then calls the provider (MTN request-to-pay, the first provider); payment is `submitting`. On provider acknowledgement it becomes `pending_customer`.
+8. Customer approves in the provider's own prompt (MTN PIN prompt for the first provider; Airtel, Zamtel and card authentication defined per adapter). Credentials are entered with the provider, never in Scanpay.
 9. The provider sends a callback. Backend stores it, then confirms the outcome by status query with the same reference and records the evidence (T3, 00 §3) (PAY-12). The callback alone never moves money (00 §2.3).
 10. From recorded evidence, in one database transaction (T4): payment → `succeeded`, balanced ledger entries posted, outbox event written (PAY-14).
 11. Customer sees success and a receipt; merchant receives a notification (PAY-06, NOT-01).
@@ -192,7 +192,7 @@ Customers can pay within minutes of sign-up; merchants can receive payments only
 6. KYB approval does not switch payments on. A compliance staff member then records the business as eligible to collect, and a second staff member approves it; only then is a QR code issued and collection enabled, within the business's limits (KYC-05, ELG-01). Collecting during review is off by default (DEC-34 Open).
 7. Material changes (owner, payout destination, legal name) require owner step-up verification, return the business to review, and need independent approval by an ops reviewer who did not raise the change; payouts to a new destination are held until approved (KYC-06).
 
-**Assumption:** the required document list and tiered limits come from Zambian requirements and MTN merchant terms; to be confirmed before G1.
+**Assumption:** the required document list and tiered limits come from Zambian requirements and MTN merchant terms; to be confirmed before collection is enabled (Phase 5, before G4). Whether merchants on the cash-only POS pilot need KYB first is not decided (V26).
 
 ### Staff invitation
 
@@ -232,19 +232,19 @@ A failed or uncertain payment never changes invoice status. ZRA Smart Invoice su
 
 ### Messaging and calling (MSG-01 to MSG-10): deferred
 
-**Text and record cards (G1)**
+**Text and record cards** (first, when messaging resumes)
 
 1. A conversation opens from a contact, a payment receipt or an invoice; only members can read it (MSG-06).
 2. Messages are sent with a client ID so retries don't duplicate; states: `sending` → `sent` → `delivered` → `read` (MSG-07).
 3. Payment requests and receipts can be shared into a conversation as structured cards; tapping one opens the real record.
 4. Users can block or report; blocked users cannot message or call (MSG-09).
 
-**Voice notes (G4)**
+**Voice notes** (after text; deferred with calls)
 
 1. User records; the app uploads the audio, then sends a message referencing it.
 2. Upload failure keeps the note locally with a retry option; nothing is sent half-uploaded.
 
-**Audio, video and conference calls (G4)**
+**Audio, video and conference calls** (after text; deferred, no gate assigned)
 
 1. Caller starts a call; permissions are requested at that moment (MSG-10).
 2. Callee devices ring via push; states: `inviting` → `ringing` → `accepted` / `declined` / `missed` → `ended` or `failed` (MSG-08).

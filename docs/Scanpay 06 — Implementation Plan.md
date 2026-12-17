@@ -112,13 +112,13 @@ Phase 1 implementation starts only when conditions 1–6 are met, in this order.
 
 | # | Condition | Owner | Evidence | Status |
 | --- | --- | --- | --- | --- |
-| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, R2), and 00 is updated | 00 owner | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Open: CR-00-01 sent |
-| 2 | Every external document listed in §6 has a named owner who has accepted the change it needs (Baseline 2.0, Shared 0.7, Organization 0.4, Workflow 0.3, client repos) | Product owner | Owner and target date beside each item in §6 | Open |
+| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, R2), and 00 is updated | 00 owner | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Open: CR-00-01 drafted, not yet sent to 00's owner |
+| 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date | Open: no owners named |
 | 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | Open |
 | 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | Proposed (option B) |
 | 5 | 01–06 reviewed as one set, after conditions 1–4, so the review sees the final 00 and the decided roles | Product, engineering, finance, security | Review record naming the reviewers and the version of each document | Open |
 | 6 | 01–06 explicitly accepted **and** Phase 1 explicitly authorised: two separate decisions, each recorded | Product owner | Two decision log entries | Open |
-| 7 | Build discipline for every change: TDD (failing test first), OPEN-CODE, second-engineer review of every migration | Engineering lead | CI history; review records | Applies from the first commit |
+| 7 | Build discipline for every change: TDD (failing test first) and OPEN-CODE. **Migration review is a required approval, not an activity:** a change under `migrations/` merges only with an approving review from an engineer other than its author, enforced by branch protection on `main` and a code-owner rule for `migrations/`; `apps/migrate` applies only migrations from a build of reviewed `main`, never from a branch or a local change. Enforcement must be configured before the first migration is written | Engineering lead | CI history; the branch-protection and code-owner settings; the approving review on each migration's pull request | Rule applies from the first commit. Enforcement: Open (not configured; the repo has no code-owner file yet) |
 
 **Decided separately:**
 - **Each condition is its own decision.** 00's owner resolving GD-2 doesn't accept 01–06, and accepting 01–06 doesn't authorise Phase 1.
@@ -441,19 +441,19 @@ No decision that affects financial correctness may still be open when the matchi
 | --- | --- | --- | --- |
 | Ledger accounting and settlement model | Finance + engineering | Before Phase 5 ledger tables | Open |
 | Canonical state and evidence rules | Product + engineering + finance | Before financial-path implementation | Drafted in 00 v1.1 |
-| MTN Zambia API, callbacks, queries, statements | Engineering + partnerships | Phase 0 / before G1 certification | Open |
-| Direct integration vs aggregator | Product + engineering + partnerships | Phase 0 | Open |
+| MTN Zambia API, callbacks, queries, statements | Engineering + partnerships | Phase 5, before G4 (MTN sandbox) | Open |
+| Direct integration vs aggregator (DEC-27) | Product + engineering + partnerships | Phase 5, before MTN integration starts | Open |
 | Database enforcement and tenant isolation | Engineering + security | Before G0 passes | Drafted in 00 §5 |
 | Authentication and recovery policy | Product + security | Before G0 passes | Drafted in 05 §4 |
-| KYC requirements and merchant eligibility | Compliance + operations | Before G1 onboarding | Open |
+| KYC requirements and merchant eligibility | Compliance + operations | Before G1 onboarding (written for the old payments G1; whether POS-only pilot merchants need KYC is not decided: see V26) | Open |
 | Infratel hosting arrangement, backup and DR targets | Engineering + operations | Before production architecture approval | Selected; confirmation open |
-| Refund policy, fees, manual exceptions | Product + finance + operations | Before G1 | Open |
+| Refund policy, fees, manual exceptions | Product + finance + operations | Cash refunds: before Phase 2 refunds (DEC-37). Provider refunds, fees and exceptions: Phase 5, before G4 | Open |
 | Legacy obligations settlement and record retention | Finance + counsel | Phase 0 | Open |
 | Legal and provider conditions, limits (Phase 5) | Compliance + product | Before G5 | Open |
 | Card partner and card-data scope | Partnerships + security | Before card sub-gate | Open |
-| G4 media build vs buy | Product + engineering | Before G4 | Open |
+| Media build vs buy (voice and calls; was the old G4) | Product + engineering | Deferred with calls; no gate assigned | Open |
 | No live activation before authorization; G1/G5 meanings (00 §8) | Product + compliance + operations | Before release criteria are approved | Drafted in 00 v1.2 |
-| Statement import, reconciliation completeness, exception resolution | Finance + engineering + operations | Before G1 passes | Open |
+| Provider statement import, reconciliation completeness, exception resolution | Finance + engineering + operations | Phase 5, before G4 passes | Open |
 | SLOs, alert thresholds, runbooks, on-call ownership | Engineering + operations | Targets in G0; proven before G1 and pilot | Open |
 | ZRA eligibility and certification path | Compliance + product | Before any compliance claim | Open |
 | Architecture decisions DEC-23–DEC-37, C1–C6, N1–N13 (full register: Baseline 2.0 §15) | Owners per Baseline §15.3; named individuals to be assigned by the product owner | Before building the code path each one governs (OPEN-CODE) | Open |
@@ -490,7 +490,16 @@ No decision that affects financial correctness may still be open when the matchi
 
 **Phase 5 only** (design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`; none blocks Phases 1–4): SM and DEC-18 (decided as intended design) · V6 legal confirmation · V7 MTN written approval · V8–V16 payout, float, refund, commission, Zamtel, safeguarding, rounding, fraud · V18 Airtel · MTN refund support · DEC-34, DEC-35.
 
-**Changes needed in documents outside this repo (for their owners):** 00 (GD-2 and the BoZ framing; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified`; recorded tenders never verified) · Baseline 2.0 (§15 register; §16 MVP and freeze gates) · Shared 0.7, Organization 0.4, Workflow 0.3 (every "before freeze"; branches; device registration and the sale-id trust policy) · client repos (cashier screens, "recorded" and "REPRINT" labels, offline queue, receipt printing, device and scanner support).
+**Changes needed outside this repo** (Phase 1 entry conditions 1 and 2, §2A). An owner is a named person, or a team plus one named accountable person; "Unassigned" until the product owner names them.
+
+| Document | Change needed | Accountable owner | Accepted (date; where recorded) | Target date |
+| --- | --- | --- | --- | --- |
+| 00 Product and Financial Integrity Contract | CR-00-01: GD-2 and the BoZ framing; regulatory position; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified` (recorded tenders never verified); meaning of G0–G5; correction terms; merchant pilot; R2 | Unassigned | Not yet | Not set |
+| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates | Unassigned | Not yet | Not set |
+| Shared draft 0.7 | Every "before freeze"; device registration and the sale-id trust policy | Unassigned | Not yet | Not set |
+| Organization draft 0.4 | Every "before freeze"; branches | Unassigned | Not yet | Not set |
+| Workflow draft 0.3 | Every "before freeze" | Unassigned | Not yet | Not set |
+| Client repos, and 03 Design Brief (in this repo, owned by the client teams) | Cashier screens, "recorded" and "REPRINT" labels, offline queue, receipt printing, device and scanner support. In 03: the old gate references ("before G1 build freeze", "design freeze", "copy freeze", "G1 build") and the BoZ sandbox wording under "Regulatory disclosures (GD-2)" | Unassigned | Not yet | Not set |
 
 ### Cross-references
 
