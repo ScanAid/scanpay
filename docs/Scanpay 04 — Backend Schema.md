@@ -22,7 +22,7 @@ This is the proposed PostgreSQL data model for the new, greenfield Rust modular 
 
 | 1.1 module or table | Baseline 2.0 domain and record | Change |
 | --- | --- | --- |
-| `identity.users`, credentials, devices, sessions, otp\_challenges | `shared` | 0.7 superseded 17 Dec 2026; specification to be written here (Open) |
+| `identity.users`, credentials, devices, sessions, otp\_challenges | `shared` | §8.0 (Draft 0.1, Proposed). Memberships and roles are not here: `organization` |
 | `identity.businesses` | `shared.organizations` | Column `business_id` everywhere becomes `organization_id` |
 | `identity.memberships` (roles owner, manager, finance, cashier) | `organization.memberships` | Four roles: Owner, Finance, Cashier, Viewer (DEC-31 Open); no "manager". Organization 0.4 §3 |
 | `identity.payout_destinations` | `organization.settlement_accounts` | Provisional on DEC-18; never edited in place (Organization 0.4 §4.6) |
@@ -35,7 +35,7 @@ This is the proposed PostgreSQL data model for the new, greenfield Rust modular 
 | `ops.approvals` | `workflow` | Workflow Draft 0.3 |
 | `ops.cases` | `support` (cases, disputes); `payments.escalations` (unresolved payments) | §8.1, §8.6 |
 | `ops.reconciliation_*` | `finance` (statements, matches, reconciliation cases) | §8.3 |
-| `platform.outbox_events`, `audit_log`, jobs | `shared` | Contract requirements CR-1, CR-8, CR-9; 0.7 superseded 17 Dec 2026; specification to be written here (Open) |
+| `platform.outbox_events`, `audit_log`, jobs | `shared` | Contract requirements CR-1, CR-8, CR-9; §8.0.6–§8.0.7 (Draft 0.1, Proposed) |
 | `platform.idempotency_keys` | Per-domain `command_keys` | Organization 0.4 §3.8 is the reference design |
 | `platform.limit_policies`, `pilot_eligibility` | `organization.limit_definitions`, `limit_requirements`, `eligibility_decisions`; `payments.limit_windows`, `limit_reservations` | Policy in organization, atomic enforcement in payments (§8.1) |
 | `platform.regulatory_reports` | Reporting read models | Not a domain; never writes business records |
@@ -336,7 +336,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 | Chunk | Domain | Specification | State |
 | --- | --- | --- | --- |
-| 1 | shared | To be written in this document. Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026; its text was never available | Not written (Open). Must meet CR-1 to CR-11 (Baseline 2.0 §10.5) |
+| 1 | shared | §8.0 (replaces Shared draft 0.7, superseded 17 Dec 2026) | Draft 0.1, Proposed (17 Dec 2026); not reviewed. CR-1 to CR-11 traced in §8.0.10; Phase 1 entry condition 5 (06 §2A) |
 | 2 | organization | [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) | Proposed; reviewed twice |
 | 3 | commerce | §8.2 | Design level, Draft 0.1 |
 | 4 | workflow | [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72) | Proposed; reviewed twice |
@@ -349,6 +349,203 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 "Design level" means records, key fields, constraints, states, events and open decisions. Each design-level domain still needs a full draft in the form of Organization 0.4 (field types, command contracts, contract views, error classes, acceptance tests) before its tables are built. The acceptance tests are written before the code (TDD), and Open decisions are built only as safe defaults (OPEN-CODE). Every domain follows the shared conventions set there: command keys with stored refusals (§3.8), one evaluation instant per command, forced row-level security, owner-privilege contract views, and start-dated series for time-based policy.
 
 ## 8. Remaining domains (design level, Draft 0.1)
+
+### 8.0 shared (chunk 1): Draft 0.1, Proposed (17 Dec 2026; not reviewed)
+
+**Status.** Draft 0.1, written 17 Dec 2026 to replace Shared draft 0.7, which was superseded and whose text was never available. Everything here is **Proposed** until reviewed by the engineering lead with security review (Phase 1 entry condition 5, 06 §2A). It must meet CR-1 to CR-11 (Baseline 2.0 §10.5); the matrix in §8.0.10 shows where each is met. It is a contract and architecture specification: it doesn't require every shared capability to be built before other work.
+
+**Takes from, never restates:** the role set and the permission for each command come from **DEC-31**; the PostgreSQL roles, ownership and grants come from **ADR-017** (Proposed, option B). Where either is still Open, this section names the dependency and its safe default (OPEN-CODE).
+
+**In scope:** organizations (the tenant entity), branches (logical contract; tables wait for U6), users and their identifiers and credentials, user sessions, POS devices and their credentials, cashier sessions on a device, step-up results, staff grants, audit records, the outbox, consumer deduplication, jobs, and the database-security and transaction rules every domain uses.
+
+**Out of scope, and who owns it:**
+- **Memberships and role assignment belong to `organization`** (Organization 0.4 §3 and §5; 04 §1 mapping). shared never stores a member's role. Authorization reads organization's membership contract view.
+- Business profile, settings, KYB and eligibility: `organization`.
+- Tills and till sessions (cash accountability): `retail` (§8.4). A cashier session (who is at the device) is not a till session (whose cash is in the drawer).
+- Approvals: `workflow`.
+
+> **Conflict to resolve:** `CLAUDE.md` says the `organizations` entity *and its membership* are written by shared. 04 §1 and Organization 0.4 put memberships in `organization`, and they govern. This draft follows 04 and Organization 0.4; `CLAUDE.md` needs the same correction once this draft is reviewed.
+
+#### 8.0.1 Identity model
+
+| Layer | Identifies | Established by | Carried on every POS command as |
+| --- | --- | --- | --- |
+| Organization | The tenant boundary | The authenticated session; never the request body | `organization_id` |
+| Registered POS device | The physical terminal, whoever is using it | Device credential (a key held on the device) | `device_id` |
+| Cashier session | The responsible human actor on that device | Cashier sign-in on an enrolled device | `cashier_session_id` and `user_id` |
+| Membership | What that human may do in this organization | organization's membership contract view, checked per command (DEC-31) | Checked, not carried |
+
+A POS command is accepted only when all four agree: the device is active and bound to the organization (and till), the cashier session is active on that same device, the user has an active membership in that organization, and the membership's role permits the command. A supervisor override records the supervisor's user and session **and** the original cashier's session; neither replaces the other.
+
+#### 8.0.2 Records
+
+All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), with RLS forced on every tenant table. Primary keys are UUIDv7 generated in Rust. Columns marked PII are listed in the data catalogue (05 §4).
+
+| Table | Key columns | Constraints and notes |
+| --- | --- | --- |
+| `organizations` | `id`, `legal_name`, `trading_name`, `status` (`active`, `suspended`, `closed`), `created_by_user_id`, `created_at`, `version` | `id` is immutable and never reused. Creating one emits `organization.created` naming the founding user (CR-3); organization then creates the founding Owner membership. Whether `verification_status` exists here is CR-2 (§8.0.10) |
+| `branches` | `id`, `organization_id`, `code`, `name`, `status` | **Built only once U6 decides branches.** `organization_id` is set at creation and never changes (CR-10: enforced by a trigger that rejects any update of it). UNIQUE (`organization_id`, `code`). Until U6, branch references elsewhere (`branch_ref`) stay nullable |
+| `users` | `id`, `display_name` (PII), `status` (`active`, `held`, `closed`), `created_at`, `version` | Global, not per organization: a user may belong to several organizations through organization's memberships. No role column |
+| `user_identifiers` | `user_id`, `kind` (`phone`), `value_e164` (PII), `verified_at` | UNIQUE (`kind`, `value_e164`) among verified rows. Exposed read-only as `user_identifiers_v1` (CR-4) |
+| `user_credentials` | `user_id`, `kind` (`device_key`, `passkey`, `pos_pin`), `public_key` or `secret_hash`, `created_at`, `revoked_at` | Public keys, or Argon2id hashes with per-credential salt. Never a plain secret. `pos_pin` exists only if ADR-018 accepts PINs (§8.0.3) |
+| `user_holds` | `id`, `user_id`, `reason_code`, `imposed_by_staff_grant_id`, `approval_ref`, `starts_at`, `lifted_at` | Staff-imposed sign-in hold with dual control (CR-6; R7). Start-dated rows; lifting is a new row, never an edit. Phase 2 or later |
+| `user_sessions` | `id`, `user_id`, `device_id`, `refresh_token_hash`, `family_id`, `expires_at`, `revoked_at` | 05 §4 credential model: rotating refresh tokens, family revoked on reuse |
+| `otp_challenges` | `id`, `identifier_hash`, `purpose`, `code_hash`, `attempts`, `expires_at` | Short expiry; attempt cap (05 §4) |
+| `devices` | `id`, `organization_id`, `kind` (`pos_terminal`), `till_ref`, `public_key`, `status` (`pending`, `active`, `revoked`), `enrolled_by_user_id`, `enrolled_at`, `revoked_at`, `version` | One organization for life. `till_ref` names retail's till; checked through retail's contract view at enrollment. Revocation is immediate and ends every session on the device |
+| `device_enrollment_codes` | `id`, `organization_id`, `till_ref`, `code_hash`, `issued_by_user_id`, `expires_at`, `used_at` | Single use, short expiry, issued only by an authorised administrator (DEC-31) |
+| `cashier_sessions` | `id`, `organization_id`, `device_id`, `user_id`, `state` (`active`, `ended`, `expired`, `revoked`), `started_at`, `last_seen_at`, `expires_at`, `ended_reason` | At most one `active` per device (partial UNIQUE). Signing in a different cashier on the device ends the previous session in the same transaction |
+| `step_up_results` | `id`, `user_id`, `organization_id`, `purpose`, `request_id`, `completed_at`, `consumed_at` | Bound to one user, organization, purpose and request id; consumed once (CR-5). Freshness window and method are DEC-29/DEC-30 |
+| `staff_grants` | `grant_id`, `user_id`, `scope`, `granted_at`, `granted_by`, `revoked_at`, `grant_version` | Platform staff only. Revoked grants stay visible. Exposed as `staff_grants_v1` (CR-11) |
+| `audit_records` | `id`, `organization_id`, `producer`, `actor_kind`, `actor_ref`, `session_ref`, `device_ref`, `action`, `target_type`, `target_id`, `reason`, `outcome`, `refusal_code`, `approval_ref`, `correlation_id`, `occurred_at` | Append-only (R9). Written in the command's transaction (CR-8). No personal data beyond references |
+| `outbox_events` | the 13-field envelope (§8.0.6) plus `published_at`, `attempts`, `dead_lettered_at` | Written in the producing transaction (CR-1) |
+| `processed_events` | `consumer`, `event_id`, `processed_at` | PRIMARY KEY (`consumer`, `event_id`); written in the consumer's own transaction |
+| `jobs` | `id`, `organization_id` (null only for platform jobs), `owner_domain`, `kind`, `idempotency_key`, `payload`, `run_at`, `attempts`, `max_attempts`, `lease_until`, `lease_version`, `last_error_code`, `dead_lettered_at` | UNIQUE (`owner_domain`, `idempotency_key`). Execution mechanics are shared; meaning belongs to `owner_domain` (§8.0.7) |
+| `command_keys` | as Organization 0.4 §3.8 | shared's own commands only; every domain keeps its own |
+
+#### 8.0.3 Devices and cashier sessions
+
+**Device enrollment** (Proposed; part of ADR-018, not yet written):
+1. An authorised administrator (DEC-31; safe default: Owner only) issues a single-use enrollment code for one till. It expires in minutes.
+2. The terminal generates a key pair in its keystore and submits the public key with the code.
+3. The server checks the code (unused, unexpired, same organization), checks the till through retail's contract view, and activates the device in one transaction, with an audit record.
+4. The device then authenticates by signing a server challenge (05 §4 credential model). Device credentials are revocable; revocation ends every cashier session on that device.
+
+**Cashier sign-in** (Proposed; **Open: ADR-018** decides the method):
+- Recommended: a cashier PIN, valid only on an active device enrolled to an organization where the cashier has an active membership. PINs are stored as Argon2id hashes with a per-credential salt, set and reset only by an authorised member, and never logged.
+- Attempts are rate-limited per user and per device; repeated failures lock the PIN until an authorised member resets it, with an audit record.
+- Cashier sessions expire after inactivity and at a maximum age (values: DEC-37 or ADR-018), and can be revoked by an authorised member.
+- Until ADR-018 is accepted, the safe default is: a cashier signs in with their own user credential (05 §4) on the device, and no PIN credential exists.
+
+**Offline:** no command is accepted from a device that is offline-queued until V17 is decided (Phase 3). Phase 1 is online only.
+
+#### 8.0.4 Commands
+
+Every command follows the command-key pattern (Organization 0.4 §3.8) and the transaction sequence in §8.0.8. Permissions are DEC-31's; until DEC-31 is decided, each command below is allowed only to the Owner role (safe default).
+
+| Command | Permission (DEC-31) | Refusal codes |
+| --- | --- | --- |
+| `create_organization` | Any signed-in user | `user_held` |
+| `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
+| `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
+| `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |
+| `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound` |
+| `revoke_device` | Administrator | `device_not_found`, `already_revoked` |
+| `start_cashier_session` | Member with a POS role | `device_not_bound`, `device_revoked`, `membership_inactive`, `credential_locked`, `rate_limited` |
+| `end_cashier_session` | The cashier, or an administrator | `session_not_active` |
+| `set_pos_pin`, `reset_pos_pin` (if ADR-018) | The cashier (set); administrator (reset) | `pin_too_weak`, `not_permitted` |
+| `impose_user_hold`, `lift_user_hold` | Staff with grant; second person approves (R7) | `approval_required`, `self_approval` |
+| `complete_step_up` | The user | `challenge_invalid`, `challenge_expired` |
+
+#### 8.0.5 Contract views (read-only, owned by `shared_contract`)
+
+| View | For | Rows visible |
+| --- | --- | --- |
+| `organization_v1` | All domains | The session's organization only |
+| `branch_v1` (after U6) | organization, retail | The session's organization only |
+| `user_identifiers_v1` | organization (invitations) | Verified identifiers only (CR-4) |
+| `device_binding_v1` | retail | Devices of the session's organization: status, `till_ref` |
+| `cashier_session_v1` | retail and every POS command | Active cashier sessions of the session's organization |
+| `step_up_results_v1` | workflow, organization | Unconsumed results for the session's organization (CR-5) |
+| `staff_grants_v1` | workflow only | All grants, including revoked (CR-11) |
+
+Each view filters by `app.organization_id` and is granted SELECT only to the consuming domains' producer roles (CR-7; ADR-017 option B, Organization 0.4 §7.2).
+
+#### 8.0.6 Outbox, consumers and dead letters
+
+- **Envelope (CR-1):** `event_id`, `event_type`, `event_version`, `producer`, `organization_id` (null only for platform events), `aggregate_type`, `aggregate_id`, `aggregate_version`, `occurred_at`, `correlation_id`, `causation_id`, `actor` (kind and reference), `payload` (ids and facts only; no secrets, tokens, PINs or full phone numbers). Thirteen fields, as Baseline 2.0 §10.2.
+- **Atomic publication:** a producer inserts its outbox row in the same transaction as its business change; a rollback publishes nothing.
+- **Dedup and ordering:** consumers write `processed_events` (consumer, event_id) in the same transaction as their effect, and apply events per aggregate by `aggregate_version` (Baseline 2.0 §10.3).
+- **Retry, dead letter and replay (CR-9):** the dispatcher retries with exponential backoff up to a per-event-type attempt limit (Proposed default: 10). After that the row is dead-lettered (`dead_lettered_at` set), an alert fires to the producing domain's owner, and it stays visible until replayed or closed by an operator with a reason (audited). Replay re-publishes the same `event_id`, so consumers deduplicate it. Nothing is deleted.
+- **Published by shared:** `organization.created` (CR-3), `organization.status_changed`, `branch.created` (after U6), `device.enrolled`, `device.revoked`, `cashier_session.started`, `cashier_session.ended`, `user_hold.imposed`, `user_hold.lifted`. Working names until N13.
+
+#### 8.0.7 Audit and jobs
+
+**Audit (CR-8).** Each domain writes its own audit records directly, in the same transaction as the command, through the INSERT-only grant below. It doesn't route audit through the outbox, so a committed command always has its audit record and a rolled-back one has none. Refused attempts on sensitive commands are audited too. Retention is N7 (compliance).
+
+**Write grants for audit and outbox (Proposed; ADR-019, not yet written):**
+
+| Operation by a producer role | Rule |
+| --- | --- |
+| INSERT a row for the session's organization, with its own `producer` value | Allowed: RLS `WITH CHECK` on `organization_id = current_setting('app.organization_id')` and `producer = <that domain>` |
+| SELECT | Denied, except where a named need is approved (for example the dispatcher) |
+| UPDATE, DELETE | Denied; the producer isn't the owner, so the revocation holds (ADR-017) |
+| INSERT for another organization | Denied by authorization and by RLS |
+
+If INSERT-only grants can't express a needed rule, ADR-019 may approve a `SECURITY DEFINER` function, only with a fixed `search_path`, a dedicated minimal owner, input validation, restricted EXECUTE grants, tenant-context validation and tests under the real roles. A definer function is never used to hide an unresolved tenant-authorization problem.
+
+**Jobs.** shared owns the mechanics: scheduling, leasing (`FOR UPDATE SKIP LOCKED` with a lease fencing token), bounded retries, dead letter and alerting. The domain named in `owner_domain` owns the job's meaning and its handler, which runs under that domain's producer role inside a command transaction. Every job carries its organization where it has one, is idempotent on (`owner_domain`, `idempotency_key`), and never disappears silently: an exhausted job is dead-lettered and alerted.
+
+#### 8.0.8 Database security and transaction primitives
+
+Roles, ownership and grants are ADR-017's (Proposed, option B). shared defines how domains use them, not a second role system.
+
+**`CommandTx` and `ReadTx` are the only way domain code reaches PostgreSQL** (Proposed; the implementation specification goes in 05 §4 and the code in `crates/infra/db`). Domain code never receives a general connection.
+
+Command sequence (the exact placement of locks, the command key and the savepoint is fixed by implementation tests against PostgreSQL):
+1. Authenticate the caller and the device.
+2. Authorize: active membership and the command's permission (DEC-31).
+3. Begin the transaction.
+4. `SET LOCAL ROLE <domain>_producer`.
+5. `SET LOCAL transaction_timeout` (Workflow 0.3 §6.0).
+6. `SET LOCAL app.organization_id` to the authorized organization.
+7. Insert the command key (scoped to domain and organization), then a savepoint; a replay returns the stored result or refusal.
+8. Take the locks the command needs, then capture one evaluation instant with `clock_timestamp()`.
+9. Run the domain command.
+10. Persist the result, or roll back to the savepoint and persist the refusal.
+11. Write audit and outbox records.
+12. Commit. Business change, audit and outbox commit or roll back together.
+
+`ReadTx`: a read-only transaction (`SET TRANSACTION READ ONLY`), the domain's role, and a mandatory organization context for tenant reads. It can't be turned into a write.
+
+**Residual risk, stated plainly:** RLS keyed to `app.organization_id` protects against application mistakes, not against compromised backend code, because the application role sets that context itself (ADR-017; 05 §4). The authorization boundary is the server-side check in step 2; RLS is defence in depth.
+
+#### 8.0.9 Acceptance tests (written first; real PostgreSQL with the real roles; no mocks)
+
+| Test | Expected |
+| --- | --- |
+| `shr_01_no_tenant_context_reads_nothing` | No tenant rows visible without `app.organization_id` |
+| `shr_02_cross_tenant_read_denied` / `shr_03_cross_tenant_write_denied` | Zero rows / RLS violation |
+| `shr_04_duplicate_concurrent_command_runs_once` | Exactly one execution |
+| `shr_05_replay_returns_original_result` / `shr_06_replay_returns_original_refusal` | Stored result / stored refusal |
+| `shr_07_failed_command_leaves_no_audit_or_outbox` | No partial business, audit or outbox rows |
+| `shr_08_producer_cannot_write_other_schema` | `42501` |
+| `shr_09_producer_cannot_update_or_delete_audit_or_outbox` | `42501` |
+| `shr_10_branch_cannot_move_organization` | Trigger rejects (CR-10) |
+| `shr_11_second_cashier_ends_first_session` | One active session per device |
+| `shr_12_revoked_device_commands_refused` | `device_revoked`; its sessions ended |
+| `shr_13_pin_attempts_rate_limited` (if ADR-018) | `rate_limited`, then `credential_locked` |
+| `shr_14_step_up_consumed_once` | Second use refused (CR-5) |
+| `shr_15_dead_lettered_event_stays_visible_and_replays` | Not deleted; replay deduplicated (CR-9) |
+| `shr_16_read_tx_cannot_write` | Refused |
+
+#### 8.0.10 CR-1 to CR-11 traceability
+
+| CR | Baseline 2.0 §10.5 need | Met by | Status |
+| --- | --- | --- | --- |
+| CR-1 | Outbox carries the 13-field envelope | §8.0.6 | Proposed |
+| CR-2 | Does `organizations.verification_status` exist, and who maintains it | **Not added.** `organization`'s KYB summary is the only one (Organization 0.4 fallback). KYB is Phase 5 | Proposed |
+| CR-3 | Event on organization creation naming the founding user | `organization.created` (§8.0.6) | Proposed |
+| CR-4 | Read-only view of a user's verified identifiers | `user_identifiers_v1` (§8.0.5) | Proposed |
+| CR-5 | Step-up result bindable to user, organization, purpose and request id | `step_up_results` (§8.0.2); method and window DEC-29/30 | Proposed; method Open |
+| CR-6 | User-level sign-in hold, staff-imposed with dual control | `user_holds` (§8.0.2), Phase 2 or later | Proposed |
+| CR-7 | Named cross-schema read-only views allowed under producer roles | §8.0.5; ADR-017 option B | Proposed; depends on ADR-017 |
+| CR-8 | How a domain writes audit records, transactionally | Direct INSERT in the command transaction (§8.0.7); ADR-019 | Proposed; ADR-019 not written |
+| CR-9 | Dead-letter, retry limit and replay | §8.0.6 | Proposed |
+| CR-10 | A branch never moves between organizations | Trigger on `branches` (§8.0.2); test `shr_10` | Proposed; tables wait for U6 |
+| CR-11 | Staff grants view with stable ids and full history | `staff_grants_v1` (§8.0.5) | Proposed |
+
+#### 8.0.11 Open decisions this draft depends on
+
+| ID | Decision | Blocks | Safe default until decided |
+| --- | --- | --- | --- |
+| DEC-31 | Application roles and permissions | Every permission check | Owner only |
+| ADR-017 | Database roles, ownership, grants (Proposed, option B) | The first migration | None: no shared table is built |
+| ADR-018 (Proposed, not written) | Device enrollment and cashier sign-in method (PIN or user credential), session lifetimes | `devices`, `cashier_sessions`, PINs | Cashier signs in with their own user credential; no PIN |
+| ADR-019 (Proposed, not written) | Audit and outbox write grants (INSERT-only, or a definer function) | `audit_records`, `outbox_events` grants | INSERT-only |
+| U6 | Branches | `branches` table | `branch_ref` nullable |
+| DEC-29/30 | Step-up method and freshness | `step_up_results` use | No step-up-gated command is built |
+| N7 | Audit retention period | Audit archiving | Keep everything |
+| V17 | Offline sync | Offline device commands | Online only |
 
 ### 8.1 payments (chunk 6): Phase 5, except recorded tenders
 

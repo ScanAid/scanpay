@@ -2,11 +2,11 @@
 
 **Status:** Phase 1 (foundation: users, credentials, devices, sessions, organizations, audit, outbox). No tables yet.
 
-**Specification:** not written yet. To be specified in 04; Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026.
+**Specification:** 04 §8.0, Draft 0.1 (17 Dec 2026), Proposed and not reviewed (Phase 1 entry condition 5, 06 §2A); Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026.
 
 **Owns:** Users, credentials, devices, sessions, organizations, documents, audit log, outbox and jobs.
 
-**Open decisions and what they block (OPEN-CODE):** the shared-domain specification in 04 (not written; must meet CR-1 to CR-11) blocks every shared table; ADR-017 (role layout) blocks the first migration; DEC-31 blocks permissions; device registration and credentials follow the sale-id trust policy (04 §8.4).
+**Open decisions and what they block (OPEN-CODE):** review of the shared-domain specification in 04 §8.0 (Draft 0.1; must meet CR-1 to CR-11) blocks every shared table; ADR-018 blocks devices and cashier sessions; ADR-019 blocks audit and outbox grants; ADR-017 (role layout) blocks the first migration; DEC-31 blocks permissions; device registration and credentials follow the sale-id trust policy (04 §8.4).
 
 ## Rules
 

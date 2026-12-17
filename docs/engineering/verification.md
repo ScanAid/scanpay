@@ -88,7 +88,7 @@ Database changes require evidence appropriate to their risk.
 
 Before any production migration or domain table creation:
 
-- Verify that no Open decision the table's shape depends on is still Open (OPEN-CODE), and that the migration cannot merge without an approving review from a second engineer (06 §2A, condition 7).
+- Verify that no Open decision the table's shape depends on is still Open (OPEN-CODE), and that the migration cannot merge without an approving review from a second engineer (06 §2A, condition 8).
 - Verify the approved schema design, ownership boundaries, and applicable decisions.
 - Confirm that the change follows the domain's table ownership and producer-role rules.
 - Check constraints, indexes, foreign-key policy, transaction boundaries, and rollback or recovery implications.
