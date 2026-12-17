@@ -364,7 +364,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 - Tills and till sessions (cash accountability): `retail` (§8.4). A cashier session (who is at the device) is not a till session (whose cash is in the drawer).
 - Approvals: `workflow`.
 
-> **Conflict to resolve:** `CLAUDE.md` says the `organizations` entity *and its membership* are written by shared. 04 §1 and Organization 0.4 put memberships in `organization`, and they govern. This draft follows 04 and Organization 0.4; `CLAUDE.md` needs the same correction once this draft is reviewed.
+> **Conflict resolved 17 Dec 2026:** `CLAUDE.md` used to say shared writes the `organizations` entity *and its membership*. 04 §1 and Organization 0.4 put memberships in `organization`, and they govern; `CLAUDE.md` now says the same.
 
 #### 8.0.1 Identity model
 

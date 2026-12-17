@@ -117,7 +117,8 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 4. Same key, same fingerprint, still in progress → `202 Accepted` with the operation ID and a status URL; the client polls that URL. No second operation is ever created.
 5. Same key, different fingerprint → `409 idempotency_mismatch`.
 6. A retry after an uncertain result resumes the existing operation; it never creates a new intent or provider request.
-7. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
+7. Inside the transaction, keys follow "Transaction primitives" TX-7 in §4 (scope, concurrent duplicates, refusal storage).
+8. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
 
 ### Phase 1 POS endpoints (illustrative; the contract governs)
 
@@ -306,12 +307,168 @@ The exact controls depend on the conditions in the legal confirmation (V6) and t
 - Services connect as `scanpay_app` or `scanpay_worker` and cannot write ledger tables directly; all money moves through owner-role transition and posting functions (00 §5, 04 §3).
 - Each domain has its own schema and producer role and writes only its own tables. Each request transaction sets `SET LOCAL app.organization_id` (and `app.user_id` where needed) after authorization, never from a request field. Row-level security, forced on every base table, reads these settings. Other domains read only through owner-privilege contract views and functions (Organization 0.4 §7.2). Limit stated plainly: the database cannot authenticate these settings, so row-level security protects against application mistakes, not compromised backend code (Workflow 0.3 §2.1).
 - Adversarial integration tests run as the real service roles in CI against real PostgreSQL.
+- How every transaction sets its role and tenant context, and the order of authorization, command key, locks, audit and outbox: "Transaction primitives" below (TX-1 to TX-12, Proposed).
 
 **Time and failure rules (from Baseline 2.0 drafts):**
 
 - Every command captures one evaluation instant with `clock_timestamp()` after taking its locks and uses it for every time check; `now()`, which is fixed at transaction start, is never used in a check (Workflow 0.3 §2.1).
 - Errors are classified: business refusals are stored after rolling back to a savepoint; serialization failures, deadlocks, timeouts and connection loss roll back the whole transaction (Organization 0.4 §3.8).
 - Where a transaction duration bound is used (Workflow 0.3 §6.0): PostgreSQL 17's `transaction_timeout` ends the whole session, can fire mid-statement, and when set with `SET LOCAL` mid-transaction counts from the `SET`, not from `BEGIN` (observed on 17.10, 21 Oct 2026). Clients treat the resulting connection loss as an unknown outcome and check the command key.
+
+### Transaction primitives: `CommandTx` and `ReadTx` (Draft 0.1, Proposed, 17 Dec 2026; not reviewed)
+
+This is the implementation specification for the guarantees in 04 §8.0.8. 04 §8.0 says what the shared domain guarantees; this subsection says how the application and the database enforce it. Review them together: the security review checks that these rules really deliver what 04 §8.0 claims. Nothing here decides anything that belongs to **ADR-017** (database roles), **ADR-019** (audit and outbox grants), **ADR-018** (device and cashier sign-in) or **DEC-31** (permissions). Where this draft depends on one of them, TX-12 says so and gives the safe default. Nothing here is implemented.
+
+#### TX-1 Purpose and boundaries
+
+- `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
+- Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
+- Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
+- **Where the types live is Open (TX-12, item 1).** Domain crates must not depend on `crates/infra/*`. So the types either live in a small non-infra crate that domains may depend on, or `scanpay-db` gets a named exception for these types only.
+- **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
+
+#### TX-2 `CommandTx` lifecycle
+
+1. **Authenticate**, outside the transaction. This resolves the caller to server-side records only: a user session, or a device credential plus an active cashier session (04 §8.0.3). The result is an `Authenticated` value holding `user_id`, `device_id` (POS), `cashier_session_id` (POS) and `organization_id`. **`organization_id` is taken from the server-side session or device record, never from the request.**
+2. **Begin** the transaction, at READ COMMITTED unless the command declares SERIALIZABLE (for example Baseline 2.0's Finance-membership rule).
+3. `SET LOCAL ROLE <domain>_producer` (TX-4).
+4. `SET LOCAL transaction_timeout` (TX-6).
+5. `SET LOCAL app.organization_id` and `app.user_id` from the `Authenticated` value (TX-5).
+6. **Authorize, inside the transaction**, before any domain operation (TX-5). Failure ends the transaction with a refusal. No `CommandTx` handle exists until it succeeds.
+7. **Insert the command key**, then `SAVEPOINT command` (TX-7). A duplicate returns the stored outcome and ends.
+8. **Lock**, in the domain's declared order, then capture `t_eval = clock_timestamp()` (TX-6).
+9. **Run** the domain command through the handle.
+10. **On success:** write the result to the command key row, the audit record and the outbox rows (TX-9), then commit.
+11. **On a business refusal:** `ROLLBACK TO SAVEPOINT command`, store the refusal on the command key row, write the refusal audit record where required, then commit (TX-8).
+12. **On an infrastructure error:** roll back the whole transaction (TX-8).
+
+The API is typed so the steps can't be skipped or reordered. `begin` returns a handle only after steps 2–6, and `commit` requires the outcome, the audit entry where the command is marked sensitive, and the events. A handle dropped without `commit` rolls back.
+
+> **Why authorization runs inside the transaction** (a refinement of the order in 04 §8.0.8, which lists it before "begin"): the membership check then reads the same snapshot the command runs in, so a membership suspended a moment earlier can't slip through between check and write. The organization context set in step 5 comes only from the server-side session record in step 1. No request field can set it, and no domain code runs before step 6 succeeds. 04 §8.0.8 should be aligned to this order when the two are reviewed together.
+
+#### TX-3 `ReadTx` lifecycle
+
+1. Authenticate as in TX-2 step 1.
+2. `BEGIN READ ONLY`, then `SET LOCAL ROLE`, `SET LOCAL transaction_timeout` and the organization context, from the `Authenticated` value only.
+3. Authorize the read (DEC-31) inside the transaction.
+4. Domain code runs queries through `&mut ReadTx<D>`, which has no commit-with-outcome method and no write helpers.
+5. End with commit, or roll back on any error.
+
+- **Tenant reads need context.** A tenant-scoped read without an organization context is a programming error, refused by the type. In the database it returns no rows (TX-5).
+- **A `ReadTx` can't become a write.** The transaction is READ ONLY from its first statement, and the type offers no way to change it.
+- Whether reads use the producer role or a separate read role is ADR-017's decision (TX-12, item 2).
+
+#### TX-4 Role establishment (subject to ADR-017)
+
+- The API logs in as `scanpay_app` and the worker as `scanpay_worker`. Neither has table privileges of its own (ADR-017 option B: producer roles granted `WITH INHERIT FALSE, SET TRUE`).
+- Each transaction runs `SET LOCAL ROLE <domain>_producer` for the one domain `D` its type names. A command never switches domain mid-transaction. Cross-domain effects go through the outbox or a contract view.
+- `SET LOCAL` ends with the transaction, so a pooled connection goes back to the pool as the login role, with no privileges and no tenant context.
+- A transaction that forgets its role has no privileges and fails closed (`42501`).
+- **Until ADR-017 is accepted**, local development runs as the compose superuser (`DATABASE_ALLOW_PRIVILEGED_ROLE`, local only). Role tests can't pass there, so no Phase 1 implementation acceptance is possible until ADR-017 lands.
+
+#### TX-5 Tenant context and authorization
+
+- `app.organization_id` and `app.user_id` are set only by the transaction crate, only with `SET LOCAL`, and only from an `Authenticated` value built from server-side records.
+- **Every RLS policy reads the setting with `current_setting('app.organization_id', true)`.** A missing setting is NULL, the comparison is never true, and no tenant row is visible or writable. A missing setting never raises an error that someone could catch and route around. Tested by `shr_01`.
+- **Membership authorizes the cashier session** (04 §8.0.1). A valid user credential alone never authorizes anyone to operate an organization's till:
+
+| Check (every POS command, inside the transaction) | Refusal |
+| --- | --- |
+| The device is `active` | `device_revoked` |
+| The device's organization, the cashier session's organization and the session's `organization_id` are the same | `organization_mismatch` (also audited as a security signal) |
+| The cashier session is `active` on this device and not expired | `session_not_active` |
+| The user has an **active** membership in that organization (organization's membership contract view) | `membership_inactive` |
+| The membership's role permits the command (DEC-31) | `not_permitted` |
+
+- **Suspended or revoked membership:** a later command on an existing cashier session is refused `membership_inactive`. organization publishes the membership change, and shared ends that user's cashier sessions in that organization when it consumes the event. The per-command check is the guarantee; ending sessions on the event is cleanup.
+- **Organization suspended or closed:** every command except the reads DEC-31 allows is refused `organization_inactive`.
+- **Starting a cashier session** applies the same checks, minus the session check, before the session row is created.
+- **Residual risk (stated plainly):** compromised application code holding `scanpay_app`'s credentials can change `app.organization_id` or `SET ROLE` to any producer role within its own transaction. RLS and the role layout protect against application mistakes, not compromised code (ADR-017). The trust boundary is the authorization step. The mitigations are code review, the CI rule in TX-1, least-privilege credentials, and audit records written by the same transaction.
+
+#### TX-6 Time, locking and concurrency
+
+- **One evaluation instant:** `t_eval = clock_timestamp()`, captured after the locks and used for every time check in the command. `now()` is never used in a check.
+- **Lock order:** each domain declares one fixed order for the rows its commands lock: aggregate type in a documented rank, then id ascending. A command takes locks only in that order, so two commands of the same domain can't deadlock on each other.
+- **Isolation:** READ COMMITTED by default with explicit row locks. SERIALIZABLE only where a command declares it.
+- **Transaction timeout:** `SET LOCAL transaction_timeout` (Proposed default: 5 s for API commands; per-kind for jobs). PostgreSQL ends the whole session when it fires, and counts from the `SET` (§4 "Time and failure rules"). The caller sees an unknown outcome and checks the command key.
+- **Retries:** serialization failures (`40001`) and deadlocks (`40P01`) roll back everything, key included. `CommandTx` retries the whole command automatically, bounded (Proposed: 3 attempts with jitter), before answering. Any other infrastructure error goes back to the caller as retryable with the same idempotency key.
+
+#### TX-7 Idempotency
+
+This applies the existing rule (§2 "Idempotency") inside the transaction:
+- **Scope:** each domain's `command_keys` table, UNIQUE (`organization_id`, `command_kind`, `key`). A key used by another organization never collides and never leaks a result. For POS sales the key is the device-generated sale id.
+- **Insert first:** `INSERT … ON CONFLICT DO NOTHING RETURNING`, before any other effect.
+- **Concurrent duplicates:** a second transaction with the same key waits on the unique index until the first ends.
+  - If the first committed, the second finds the stored row and returns its outcome: the result, or the refusal. It never executes.
+  - If the first rolled back, the second proceeds as the only execution.
+
+  This gives exactly one execution (`shr_04`).
+- **Same key, different request:** the fingerprint (a versioned hash of the canonical request) is compared, and a mismatch is refused with `409 idempotency_mismatch`.
+- **Replay** returns the stored outcome (`shr_05`, `shr_06`). Phase 5 provider operations may instead return `202` with a status URL while a provider call is pending (§2, rule 4).
+- **Retention:** N12.
+
+#### TX-8 Refusals and rollback
+
+| Outcome | What happens | Stored? |
+| --- | --- | --- |
+| Business refusal (a domain rule says no) | `ROLLBACK TO SAVEPOINT command`. The refusal code and response are written to the command key row. The refusal audit record is written for sensitive commands. Commit | Yes: a retry returns the same refusal |
+| Authorization refusal (TX-5) | The transaction ends, with no command key written. The audit record is written in a separate `CommandTx` on shared's audit path for sensitive commands and every `organization_mismatch` | No: a retry is checked again, because access may have changed |
+| Infrastructure error (serialization, deadlock, timeout, lost connection, constraint failure not mapped to a refusal) | Whole transaction rolled back, key included | No: a retry runs afresh |
+| Lost connection after commit was sent | Unknown to the caller | The caller retries with the same key and gets the stored outcome |
+
+A constraint failure that a domain maps to a refusal (for example a unique receipt number) is handled as a business refusal only if it happens after the savepoint. Otherwise it's an infrastructure error.
+
+#### TX-9 Audit and outbox
+
+- **Atomic:** the audit record and the outbox rows are inserted in the command's own transaction, after the business change and before commit. If either insert fails, the whole transaction rolls back, so no business change commits without them and no event survives a rollback (`shr_07`).
+- **Required by type:** a command marked sensitive can't call `commit` without an audit entry. Every command declares the events it may emit.
+- **Producer permissions:** INSERT only, for the session's organization and its own `producer` value (04 §8.0.7). This is the safe default until **ADR-019** decides. UPDATE and DELETE are denied (`shr_09`).
+- **Dispatch:** the outbox dispatcher runs in the worker under its own role (ADR-017, ADR-019). Retry, dead letter and replay follow 04 §8.0.6 (CR-9).
+
+#### TX-10 Security guarantees
+
+| Guarantee | Enforced by | Residual risk |
+| --- | --- | --- |
+| No unrestricted database access from domain code | Typed handles; CI rule (TX-1) | Code review must catch raw SQL that the CI rule's patterns miss |
+| Tenant context only after authentication, from server-side records | `Authenticated` built only by the auth layer; `SET LOCAL` only in the transaction crate | Compromised code can set it (TX-5) |
+| No tenant data without context | RLS with `current_setting(…, true)`; forced RLS; runtime roles never own tables (ADR-017) | None known; tested by `shr_01` |
+| One writer per schema | Producer roles; `42501` on another schema | Depends on ADR-017 being accepted |
+| Exactly one execution per key | Unique index; insert first | None known; `shr_04` |
+| Business change, audit and outbox are atomic | One transaction; typed `commit` | None known; `shr_07` |
+| Append-only audit and outbox | No UPDATE or DELETE grants; producers aren't owners | Depends on ADR-017 and ADR-019 |
+
+#### TX-11 Testing
+
+All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated:
+
+| Test | Covers |
+| --- | --- |
+| `shr_01`–`shr_03` | Missing context; cross-tenant read and write (TX-5) |
+| `shr_04`–`shr_06` | Concurrency, replay, refusal replay (TX-7) |
+| `shr_07`, `shr_09` | Atomic audit and outbox; no update or delete (TX-9) |
+| `shr_08` | Producer can't write another schema (TX-4) |
+| `shr_16` | `ReadTx` can't write (TX-3) |
+| `tx_01_no_handle_before_authorization` | The handle can't be built without a passing authorization (type-level, with a compile-fail test) |
+| `tx_02_login_role_alone_reads_nothing` | `scanpay_app` with no `SET ROLE` sees no table (ADR-017 test) |
+| `tx_03_suspended_membership_refused_mid_session` | `membership_inactive` on an existing cashier session |
+| `tx_04_organization_mismatch_refused_and_audited` | `organization_mismatch`; audit record written |
+| `tx_05_role_and_context_reset_after_commit` | A pooled connection returns with no role and no `app.*` settings |
+| `tx_06_deadlock_retried_once_then_succeeds` | Bounded automatic retry; one execution |
+| `tx_07_timeout_gives_unknown_then_replay_resolves` | `transaction_timeout` fires; retry with the same key returns the stored outcome or runs afresh |
+| `tx_08_audit_insert_failure_rolls_back_business_change` | No business row, no outbox row |
+| `tx_09_domain_crates_contain_no_role_or_context_sql` | The CI rule in TX-1 |
+
+#### TX-12 Open dependencies
+
+| # | Item | Owner | Safe default until decided |
+| --- | --- | --- | --- |
+| 1 | Where the transaction types live. **(a) A small dedicated crate** holding only the handle types and the `Authenticated` value, which domains may depend on; `scanpay-db` builds the handles. It keeps the rule that domains never depend on `crates/infra/*`, at the cost of one more crate. **(b) A named exception** letting domains depend on `scanpay-db` for these types only. No new crate, but the boundary rule gains an exception that the CI dependency check must encode precisely. Recommended: (a), unless the engineering lead finds (b) simpler to enforce | Engineering lead | Not built |
+| 2 | ADR-017: roles, ownership, grants; whether reads use a separate role; which role performs authentication lookups | Engineering lead + security | Not built; local superuser only |
+| 3 | ADR-019: audit and outbox write grants | Engineering lead + security | INSERT-only |
+| 4 | DEC-31: permissions per command and per read | Product + security | Owner only |
+| 5 | ADR-018: cashier sign-in method and session lifetimes | Engineering lead + security | Cashier's own user credential; no PIN |
+| 6 | Values: transaction timeout, retry count, lock rank per domain | Engineering lead | 5 s; 3 attempts; each domain documents its rank before its first command |
+| 7 | N12: command key retention | Product + compliance | Keep all |
 
 ### Mobile app security (React Native with Expo; requirements for the client repos)
 
