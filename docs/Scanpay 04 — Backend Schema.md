@@ -389,7 +389,7 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 | `user_identifiers` | `user_id`, `kind` (`phone`), `value_e164` (PII), `verified_at` | UNIQUE (`kind`, `value_e164`) among verified rows. Exposed read-only as `user_identifiers_v1` (CR-4) |
 | `user_credentials` | `user_id`, `kind` (`device_key`, `passkey`, `pos_pin`), `public_key` or `secret_hash`, `created_at`, `revoked_at` | Public keys, or Argon2id hashes with per-credential salt. Never a plain secret. `pos_pin` exists only if ADR-018 accepts PINs (§8.0.3) |
 | `user_holds` | `id`, `user_id`, `reason_code`, `imposed_by_staff_grant_id`, `approval_ref`, `starts_at`, `lifted_at` | Staff-imposed sign-in hold with dual control (CR-6; R7). Start-dated rows; lifting is a new row, never an edit. Phase 2 or later |
-| `user_sessions` | `id`, `user_id`, `device_id`, `refresh_token_hash`, `family_id`, `expires_at`, `revoked_at` | 05 §4 credential model: rotating refresh tokens, family revoked on reuse |
+| `user_sessions` | `id`, `user_id`, `device_id`, `organization_id` (nullable), `refresh_token_hash`, `family_id`, `expires_at`, `revoked_at` | 05 §4 credential model: rotating refresh tokens, family revoked on reuse. **Organization bound to the session (R-01, decided 17 Dec 2026):** `organization_id` is null after sign-in and is set only by `select_organization`, which issues a new session; it never changes on an existing session (trigger). A session without an organization can only create an organization, list the user's own memberships and select one |
 | `otp_challenges` | `id`, `identifier_hash`, `purpose`, `code_hash`, `attempts`, `expires_at` | Short expiry; attempt cap (05 §4) |
 | `devices` | `id`, `organization_id`, `kind` (`pos_terminal`), `till_ref`, `public_key`, `status` (`pending`, `active`, `revoked`), `enrolled_by_user_id`, `enrolled_at`, `revoked_at`, `version` | One organization for life. `till_ref` names retail's till; checked through retail's contract view at enrollment. Revocation is immediate and ends every session on the device |
 | `device_enrollment_codes` | `id`, `organization_id`, `till_ref`, `code_hash`, `issued_by_user_id`, `expires_at`, `used_at` | Single use, short expiry, issued only by an authorised administrator (DEC-31) |
@@ -425,6 +425,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | Command | Permission (DEC-31) | Refusal codes |
 | --- | --- | --- |
 | `create_organization` | Any signed-in user | `user_held` |
+| `select_organization` | A user with an active membership in it | `membership_inactive`, `organization_inactive`, `not_permitted` |
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
 | `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
 | `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |
@@ -657,10 +658,10 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 
 | Table | Key fields | Constraints and rules |
 | --- | --- | --- |
-| `tills` | `organization_id`, `branch_ref` (nullable until U6), `code`, name, status | UNIQUE (`organization_id`, `code`). The till code appears in receipt numbers |
+| `tills` | `organization_id`, `branch_ref` (nullable until U6), `code`, name, status, `next_receipt_seq` | UNIQUE (`organization_id`, `code`). The till code appears in receipt numbers. `next_receipt_seq` is the till's receipt counter (see Locks and receipt numbers) |
 | `devices` | Owned by **shared** (device registration and credentials); retail reads `device_binding_v1` | A device is bound to one organization and till; it can be revoked |
 | `till_sessions` | `till_id`, `device_ref`, `opened_by_membership_ref`, `float_minor`, `state` (`open`, `counting`, `closed`), `expected_cash_minor`, `counted_cash_minor`, `variance_minor`, `variance_approval_ref`, `closed_at` | One open session per till (partial UNIQUE). Expected cash = float + net retained cash − cash refunds paid out. A variance needs approval (DEC-37; safe default: every variance) |
-| `pos_sales` | `id` (device-generated UUID v7), `organization_id`, `till_session_id`, `receipt_number`, `provisional_ref` (Phase 3), `state` (`open`, `completed`, `voided`), `payable_minor`, `void_reason`, `correlation_id`, `version` | UNIQUE (`organization_id`, `id`). Completed only when the sum of allocations = `payable_minor`, as computed by the server (trigger). Never edited after `completed` (trigger). Void only from `open` with no allocation, and with a reason (V20) |
+| `pos_sales` | `id` (device-generated UUID v7), `organization_id`, `till_session_id`, `receipt_number`, `provisional_ref` (Phase 3), `state` (`open`, `completed`, `voided`), `payable_minor`, `void_reason`, `correlation_id`, `version` | UNIQUE (`organization_id`, `id`). Created `open` with its lines; `payable_minor` is computed by the server and snapshotted at creation. The trigger allows only `open → completed` (allocations sum exactly to `payable_minor`) and `open → voided` (no allocation, reason present) (CR-V20, approved 17 Dec 2026). Never edited after `completed` or `voided` (trigger). `receipt_number` is null until completed; a voided sale never gets one. A till session can't close while it has `open` sales |
 | `sale_lines` | `sale_id`, `line_no`, `product_ref`, `product_name`, quantity, `unit_price_minor`, `line_total_minor` | The price and name are snapshotted at sale time. Quantities are integers until V3. No tax columns until V23 |
 | `tenders` (`PaymentAllocation`) | `sale_id`, `origin` (`cash`, `recorded_external`, `simulated`, `provider_verified`), `amount_minor` (applied), `cash_received_minor`, `change_minor`, `cash_returned_minor`, `verification_state`, `payment_transaction_ref` (non-cash only) | Phase 1 has `cash` only. `recorded_external` waits for V25; `simulated` is refused outside test and staging; `provider_verified` waits for Phase 5. CHECK: change ≤ received − applied. `payment_transaction_ref` must be null for cash |
 | `receipts` (retail) | `organization_id`, `sale_id`, `number`, `issued_at` | UNIQUE (`organization_id`, `number`). The number is issued by the server, branch–till–sequence (V28) |
@@ -668,6 +669,14 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 | `returns` (Phase 2) | `sale_id`, lines and quantities, `authorized_by`, `state` | Can't exceed the quantity sold minus earlier returns (checked under lock) |
 | `cash_refunds` (Phase 2) | `return_id`, `amount_minor`, `idempotency_key`, `requested_by`, `authorization_ref`, `executed_by`, `executed_at`, `state` (`requested`, `authorized`, `executed`, `abandoned`) | Never exceeds the return's remaining refundable amount (under lock). The requester never authorizes (R7). Completed only when executed. Execution records a `cash_movements` row |
 | `cash_movements` | `till_session_id`, `kind` (`sale_in`, `change_out`, `returned_out`, `refund_out`, `float_in`, `drop_out`), `amount_minor`, `source_ref` | Append-only. The source for expected cash |
+
+**Locks and receipt numbers (Proposed; retail's TX-6 lock order; tested by P15, P17 and P19–P21):**
+
+- **Lock order:** till session, then sale, then till. Every retail command takes its locks in this order only, so retail commands can't deadlock on each other.
+- **Create a sale:** locks its till session `FOR SHARE` and is refused `session_closed` unless the session is `open`.
+- **Tender and void:** lock the till session `FOR SHARE`, then the sale `FOR UPDATE`, and only then check its state. The first to commit wins. The other then sees the sale `completed` or `voided`, is refused, and the refusal is stored on its command key.
+- **Close a till session:** locks the session `FOR UPDATE`. That waits for every create, tender and void holding the session, then refuses `open_sales_remain` if any sale is still `open`. A create that arrives after a successful close sees `closed` and is refused `session_closed`. Expected cash is computed under the same lock, so no tender's cash movement can land after it.
+- **Receipt numbers:** the tender that completes a sale locks its till `FOR UPDATE`, takes `next_receipt_seq` and increments it, in the same transaction. A completion that fails rolls the counter back with it, so it consumes no number. PostgreSQL sequences aren't used, because they leave gaps on rollback. UNIQUE (`organization_id`, `number`) on `receipts` is the backstop. Whether numbers must be gapless is part of V28 (Open); this design leaves no gaps either way.
 
 **Sale completion and cash semantics (V29; Proposed safe defaults):**
 

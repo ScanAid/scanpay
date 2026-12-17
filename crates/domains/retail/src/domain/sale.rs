@@ -1,5 +1,10 @@
 //! A Phase 1 cash sale: payable amount, cash tender and void rules
-//! (01 POS-02 to POS-06; 04 §8.4; V29 and V20 safe defaults).
+//! (01 POS-02 to POS-06; 04 §8.4; V29 safe defaults; V20 decided by CR-V20).
+//!
+//! A sale is created open from its lines ([`payable`], snapshotted by the
+//! caller), then either tendered ([`tender_cash`], which completes it) or
+//! voided ([`void`]). The caller locks the sale row before either, so the
+//! state passed in is current.
 //!
 //! The server computes every figure from its own prices; the client's figures
 //! are only compared, never trusted (POS-04). No rounding: exact ngwee
@@ -8,7 +13,8 @@
 use scanpay_types::{Money, ValidationError};
 
 /// Why a sale command is refused. The codes are part of the API contract
-/// (05 §2, `POST /v1/sales` and `POST /v1/sales/{id}/void`); never change one.
+/// (05 §2, `POST /v1/sales`, `POST /v1/sales/{id}/tenders` and
+/// `POST /v1/sales/{id}/void`); never change one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SaleRefusal {
     #[error("a sale needs at least one line")]
@@ -123,7 +129,7 @@ pub fn settle_cash(payable: Money, received: Money) -> Result<CashTender, SaleRe
     })
 }
 
-/// The figures the client computed and sent with the sale.
+/// The figures the client computed and sent with the tender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientFigures {
     pub payable: Money,
@@ -138,13 +144,17 @@ pub struct CompletedSale {
     pub tender: CashTender,
 }
 
-/// Prices a whole Phase 1 cash sale (one request, one cash allocation) and
-/// checks the client's figures against the server's.
-pub fn complete_cash_sale(
-    lines: &[SaleLine],
+/// Tenders an open sale in cash and completes it (Phase 1: one tender that
+/// covers the payable amount exactly). `payable` is the amount stored when
+/// the sale was created, never recomputed from current prices.
+pub fn tender_cash(
+    state: SaleState,
+    payable: Money,
     client: ClientFigures,
 ) -> Result<CompletedSale, SaleRefusal> {
-    let payable = payable(lines)?;
+    if state != SaleState::Open {
+        return Err(SaleRefusal::SaleNotOpen);
+    }
     if client.payable != payable {
         return Err(SaleRefusal::TotalMismatch);
     }
@@ -163,8 +173,8 @@ pub enum SaleState {
     Voided,
 }
 
-/// Voids an open sale with no tender (V20 safe default). The reason is free
-/// text until V20 sets reason codes; it must not be blank.
+/// Voids an open sale with no tender (V20, CR-V20). The reason is free text
+/// until a code list is needed; it must not be blank.
 pub fn void(state: SaleState, has_tender: bool, reason: &str) -> Result<SaleState, SaleRefusal> {
     match state {
         SaleState::Completed => Err(SaleRefusal::SaleHasTender),
@@ -262,8 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn pos_04_completes_when_client_figures_match() {
-        let sale = complete_cash_sale(&[line(1, 8_500)], client(8_500, 10_000, 1_500)).unwrap();
+    fn pos_04_tender_completes_when_client_figures_match() {
+        let sale = tender_cash(SaleState::Open, k(8_500), client(8_500, 10_000, 1_500)).unwrap();
         assert_eq!(sale.payable, k(8_500));
         assert_eq!(sale.tender.applied, k(8_500));
         assert_eq!(sale.tender.change, k(1_500));
@@ -272,7 +282,7 @@ mod tests {
     #[test]
     fn p03_client_total_mismatch_is_refused() {
         assert_eq!(
-            complete_cash_sale(&[line(1, 8_500)], client(8_000, 10_000, 2_000)),
+            tender_cash(SaleState::Open, k(8_500), client(8_000, 10_000, 2_000)),
             Err(SaleRefusal::TotalMismatch)
         );
     }
@@ -280,16 +290,42 @@ mod tests {
     #[test]
     fn p03_client_change_mismatch_is_refused() {
         assert_eq!(
-            complete_cash_sale(&[line(1, 8_500)], client(8_500, 10_000, 2_000)),
+            tender_cash(SaleState::Open, k(8_500), client(8_500, 10_000, 2_000)),
             Err(SaleRefusal::ChangeMismatch)
         );
     }
 
     #[test]
-    fn p04_underpaid_sale_is_refused() {
+    fn p04_underpaid_tender_is_refused() {
         assert_eq!(
-            complete_cash_sale(&[line(1, 8_500)], client(8_500, 8_000, 0)),
+            tender_cash(SaleState::Open, k(8_500), client(8_500, 8_000, 0)),
             Err(SaleRefusal::Underpaid)
+        );
+    }
+
+    #[test]
+    fn p16_tender_on_a_voided_sale_is_refused() {
+        assert_eq!(
+            tender_cash(SaleState::Voided, k(8_500), client(8_500, 8_500, 0)),
+            Err(SaleRefusal::SaleNotOpen)
+        );
+    }
+
+    #[test]
+    fn tender_on_a_completed_sale_is_refused() {
+        assert_eq!(
+            tender_cash(SaleState::Completed, k(8_500), client(8_500, 8_500, 0)),
+            Err(SaleRefusal::SaleNotOpen)
+        );
+    }
+
+    /// The state is checked before the figures: a voided sale with wrong
+    /// figures is still `sale_not_open`, so a racing loser gets one answer.
+    #[test]
+    fn state_is_checked_before_figures() {
+        assert_eq!(
+            tender_cash(SaleState::Voided, k(8_500), client(1, 0, 0)),
+            Err(SaleRefusal::SaleNotOpen)
         );
     }
 

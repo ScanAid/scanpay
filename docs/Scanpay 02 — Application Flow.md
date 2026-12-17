@@ -345,26 +345,33 @@ Nothing is reported as just "paid".
 
 1. Register the device once, as an admin: `POST /v1/devices`. Refusal: `device_already_bound`.
 2. Open a session as a cashier, on a bound device, with a float: `POST /v1/tills/{id}/sessions`. Refusals: `session_already_open`, `device_not_bound`, `permission_denied`.
+3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically.
 
 ### 6.2 Cash sale (Phase 1)
 
+Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026).
+
 1. The device generates the sale id (UUID v7) and builds the lines from the product catalogue it has cached.
-2. It submits the whole sale in one request, with the lines and one cash allocation (cash received, applied and change): `POST /v1/sales`.
-3. The server recomputes the payable amount, applied amount and change from current prices.
-   - **Refusals:** `underpaid` (nothing recorded), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range` (malformed lines), `product_inactive`, `session_closed`.
+2. **Create:** `POST /v1/sales` with the sale id and the lines.
+   - The server recomputes and snapshots each line's name and unit price and the payable amount, and stores the sale as **open**. It returns the sale with the server's payable amount. No receipt number yet.
+   - **Refusals:** `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range` (malformed lines), `product_inactive`, `session_closed`.
+3. **Tender:** `POST /v1/sales/{id}/tenders` with an idempotency key, the payable amount the client shows, and cash received, applied and change.
+   - The server locks the sale, requires it to be open, and checks the figures against the payable amount stored at creation (not current prices). In Phase 1 the one cash tender must cover the payable amount exactly.
+   - **Refusals:** `underpaid` (nothing recorded; the sale stays open), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `sale_not_open` (already completed or voided).
    - **Success:** the sale is **completed**, a receipt number is issued (branch–till–sequence), and the till's expected cash rises by the net retained amount.
-4. **Lost connection:** the device resends with the same sale id and gets the stored sale and receipt. The same sale id with a different body gets `idempotency_conflict`.
+4. **Lost connection:** the device resends with the same sale id (create) or the same key (tender) and gets the stored result. The same id or key with a different body gets `idempotency_conflict`. Nothing is duplicated.
 5. **Example:** goods K85, cash K100: applied K85, change K15, net retained K85.
 
 ### 6.3 Void (Phase 1)
 
-1. Void a sale that is still open, with a reason: `POST /v1/sales/{id}/void`.
-2. **Refusals:**
+1. Void a sale that is still open (created, not yet tendered), with a reason: `POST /v1/sales/{id}/void` (CR-V20, approved 17 Dec 2026).
+2. The server locks the sale first, so a void racing a tender has exactly one winner; the other gets `sale_has_tender` or `sale_not_open`.
+3. **Refusals:**
    - `sale_has_tender`: a completed sale can't be voided. In Phase 1 there is no correction path; returns arrive in Phase 2.
    - `reason_required`
    - `sale_not_open`: the sale is already voided
-   - `permission_denied` (V20)
-3. The voided sale keeps its record and audit trail.
+   - `permission_denied` (DEC-31: Owner and Manager; a Cashier only their own sales)
+4. The voided sale keeps its record and audit trail, and never gets a receipt number.
 
 ### 6.4 Reprint (Phase 1)
 

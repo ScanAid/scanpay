@@ -96,7 +96,7 @@ The system is designed domain by domain (Baseline 2.0 §16). **There is no freez
   - tills, devices and sessions
   - the minimum product catalogue (04 §8.4)
   - sales: completed only when fully paid, as checked by the server (V29)
-  - voids before tender, with a reason
+  - sales created open, then tendered; voids of open sales, with a reason (CR-V20)
   - **cash only**: amounts received, applied and given as change are recorded separately
   - receipts and reprints
   - no customers, no split tenders, no non-cash tenders
@@ -116,7 +116,7 @@ Phase 1 implementation starts only when conditions 1–7 are met, in this order.
 | 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date the owner has committed to (never a date filled in for them). Owners and target dates are recorded before Phase 1 is authorised; the client repos' API alignment itself is due before the first client integration against Phase 1 endpoints, not before Phase 1 starts | Owners named and accepted 17 Dec 2026 (Mwapsam owns every row). Open: the client repos and 03 row has no target date |
 | 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | **Met 17 Dec 2026**: option B (Owner, Manager, Finance, Cashier, Viewer) decided by Mwapsam; 05 §2 permissions filled in. No security review yet |
 | 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | **Accepted 17 Dec 2026** (option B, A1–A7 as recommended), decided directly by Mwapsam. The engineering-lead and security review is **not done**: the evidence is incomplete until it is |
-| 5 | Shared-domain specification completed and reviewed. 04 holds a complete, internally consistent specification of the shared domain (scope in 04 §8.0: organizations, branches, users, role assignment, devices, sessions, audit, outbox, jobs, database security), meeting CR-1 to CR-11 (Baseline 2.0 §10.5). It uses DEC-31's roles and ADR-017's database roles rather than restating or contradicting them. This agrees the contract and architecture; it doesn't require every shared capability to be built before other work | Engineering lead, with security review | 04 §8.0 written; a review record naming the reviewers, including security, with the CR-1 to CR-11 check | Open: Draft 0.1 written 17 Dec 2026 (04 §8.0), not reviewed. Preliminary findings R-01 to R-11 (three blocking) recorded for the reviewers in `docs/engineering/phase1-readiness-review-checklist.md` §4 |
+| 5 | Shared-domain specification completed and reviewed. 04 holds a complete, internally consistent specification of the shared domain (scope in 04 §8.0: organizations, branches, users, role assignment, devices, sessions, audit, outbox, jobs, database security), meeting CR-1 to CR-11 (Baseline 2.0 §10.5). It uses DEC-31's roles and ADR-017's database roles rather than restating or contradicting them. This agrees the contract and architecture; it doesn't require every shared capability to be built before other work | Engineering lead, with security review | 04 §8.0 written; a review record naming the reviewers, including security, with the CR-1 to CR-11 check | Open: Draft 0.1 written 17 Dec 2026 (04 §8.0), not reviewed. **Handling while solo (Mwapsam, 17 Dec 2026):** an owner review by Mwapsam, recorded as an owner review and not independent assurance, meets this condition for building; the independent review of 04 §8.0 and 05 §4 is a G1 exit criterion. The owner review has not happened yet. Preliminary findings R-01 to R-11 (three blocking) recorded for the reviewers in `docs/engineering/phase1-readiness-review-checklist.md` §4 |
 | 6 | 01–06 reviewed as one set, after conditions 1–5, so the review sees the final 00, the decided roles and the shared specification | Product, engineering, finance, security | Review record naming the reviewers and the version of each document | Open |
 | 7 | 01–06 explicitly accepted **and** Phase 1 explicitly authorised: two separate decisions, each recorded | Product owner | Two decision log entries | **Met by owner override, 17 Dec 2026** (Mwapsam), before conditions 3–6 were met. See the decision log. Conditions 3–6 and 8 stay Open and still gate the code that depends on them |
 | 8 | Build discipline for every change: TDD (failing test first) and OPEN-CODE. **Migration review is a required approval, not an activity:** a change under `migrations/` merges only with an approving review from an engineer other than its author, enforced by branch protection on `main` and a code-owner rule for `migrations/`; `apps/migrate` applies only migrations from a build of reviewed `main`, never from a branch or a local change. **Temporary solo-development rule (Mwapsam, 17 Dec 2026), in force while Scanpay has one engineer and expiring at G1 at the latest:** while no second engineer exists, a migration may merge when all of these hold:
@@ -249,6 +249,7 @@ Every criterion names the evidence a reviewer inspects and the person who accept
 | Reports served from read models; data export works | Test report | Product owner |
 | Split tenders and recorded external tenders enabled only if V25 decided; customers only if V24 decided | Configuration record + tests | Product owner |
 | Restore drill of a merchant's data passed | Drill record | Operations lead |
+| Independent engineering and security review of the shared-domain specification (04 §8.0) and the transaction primitives (05 §4), with the CR-1 to CR-11 check; every finding resolved and verified. Until then condition 5 rests on an owner review only | Review record naming the reviewers | Product owner, on the reviewer's record |
 | Independent PostgreSQL and security review of every migration in the solo-migration register and of ADR-017; every finding resolved and verified. Ends the solo-development rule for migrations (condition 8) | Review report; register with each finding closed | Product owner, on the reviewer's report |
 
 **G2 POS reliability (Phase 3)** and **G3 industry products (Phase 4)**
@@ -363,7 +364,7 @@ Each row runs against real PostgreSQL with the real roles.
 | P02 | Same sale id, different body | Refused (`idempotency_conflict`); the original is unchanged |
 | P03 | Client total or change doesn't match the server's computation | Refused; nothing recorded |
 | P04 | Cash underpayment in Phase 1 | Refused; nothing recorded |
-| P05 | Void after a tender | Refused; the sale is unchanged and audited |
+| P05 | Void after a tender | Refused (`sale_has_tender`); the sale is unchanged and audited |
 | P06 | Two refunds race on one return | Executed refunds never exceed the refundable amount |
 | P07 | Refund approved by its own requester | Refused (R7) |
 | P08 | Cash-up variance above threshold without approval | Session can't close |
@@ -373,6 +374,13 @@ Each row runs against real PostgreSQL with the real roles.
 | P12 | Offline sale with a changed price, deactivated product or excessive age | Per V17: accepted and flagged, or held for review; never silently dropped |
 | P13 | Rate limit exceeded | Refused with retry guidance; no partial effect |
 | P14 | Connection lost mid-command | Outcome checked by command key; never assumed rolled back |
+| P15 | Tender and void race on one open sale (CR-V20) | Exactly one succeeds; the other is refused and stored on its command key |
+| P16 | Tender on a voided sale | Refused (`sale_not_open`); no tender, no cash movement |
+| P17 | Retry of create, tender or void with the same key | Stored result; no duplicate sale, tender or cash movement |
+| P18 | Tender after a price change | Checked against the payable amount stored at creation |
+| P19 | Till session close with open sales | Refused (`open_sales_remain`); nothing voided automatically |
+| P20 | Till session close races a new sale on that session | One order wins: the sale is created and the close refused (`open_sales_remain`), or the close succeeds and the create is refused (`session_closed`); never a sale on a closed session |
+| P21 | Concurrent completions on one till, and a completion that fails | Distinct receipt numbers; a failed completion consumes no number (04 §8.4, Locks and receipt numbers) |
 
 ### Minimum failure-test matrix for payments (Phase 5; required before financial-path approval)
 
@@ -461,6 +469,11 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-17 | **No second engineer and no reviewer currently** (stated by the product owner). Until one is named: no migration can merge under condition 8, the ten schema migrations stay unmerged, and the engineering-lead and security review of ADR-017 has no one to do it. Recorded as a fact, not a decision; how to proceed is an open owner decision | Mwapsam | §2A conditions 4 and 8 |
 | 2026-12-17 | **V1 amended** (partly supersedes the 2026-12-15 V1 entry): one platform, four products (Retail, Restaurant, Fuel, Transit); one product per organization, set at onboarding, branches inherit it; each product's lifecycle is an independently bounded module inside `retail` (ten-domain rule unchanged); Phase 4 order Restaurant, Fuel, Transit; Fuel is attendant-driven with payment at the vehicle or the kiosk, forecourt integration deferred. V30 and V31 added as Open. The amended 01, 02, 04, 05 and 06 text is Proposed until the 01–06 review. This authorises no Phase 4 implementation, no migration and no change to Phase 1: `retail`'s `sale.rs` stays the Retail lifecycle only | Mwapsam (product owner) | 01 §1, §2, §3.16, §6, §9; 02 §6.9; 04 §8.4; 05 §1, §2 |
 | 2026-12-17 | **Condition 8 revised: temporary solo-development rule for migrations**, expiring at G1 at the latest. While there is one engineer, a migration merges with Mwapsam's explicit approval, a self-review checklist, green CI including real-role PostgreSQL 17 tests, tests for ownership, RLS, grants and isolation where applicable, no departure from ADR-017, and an entry in the solo-migration register. An independent PostgreSQL and security review of the register and ADR-017, with all findings resolved and verified, is a G1 exit criterion, before any real merchant. Engineering approval is not independent assurance. **Supersedes the narrow timing waiver** recorded earlier the same day; the ten schema migrations follow the solo rule | Mwapsam | §2A condition 8; §3 G1 |
+| 2026-12-17 | **Condition 5 while solo:** Mwapsam reviews 04 §8.0 and 05 §4 as an owner review, recorded as such and not as independent assurance; the shared tables may be built after it. Condition 8's solo rule does not waive condition 5. An independent engineering and security review of 04 §8.0 and 05 §4 is a G1 exit criterion | Mwapsam | §2A condition 5; §3 G1 |
+| 2026-12-17 | **R-01 decided: the organization is bound to the session.** `select_organization` checks an active membership and issues a user session bound to that organization; switching organization means a new check and a new session. Commands carry no organization id, and every command still rechecks membership (TX-5). Device commands take the organization from the device record | Mwapsam | 04 §8.0.3–8.0.4; 05 §2, TX-2 |
+| 2026-12-17 | **TX-12 item 1 decided: a small dedicated crate** holds `CommandTx`, `ReadTx` and `Authenticated`. Domain crates depend on it; it never depends on `crates/infra/*`; `scanpay-db` builds the handles | Mwapsam (as engineering lead) | 05 §4 TX-1, TX-12 |
+| 2026-12-17 | **V20 direction decided: an open-sale lifecycle in Phase 1.** A sale is created open, then completed by a cash tender or voided while open with a reason. The spec changes are drafted as Proposed in `docs/change-requests/2026-12-17-CR-V20-open-sale-lifecycle.md`; V20 stays Open until Mwapsam approves them, and no void or open-sale code is written before then | Mwapsam | CR-V20; register V20 |
+| 2026-12-17 | **CR-V20 approved; V20 decided:** the open-sale lifecycle (create open, tender to complete, void while open with a reason; one winner under lock; prices fixed at creation; no line editing; receipt numbers only at completion; till close refused with open sales). Edits applied to 01, 02, 04 §8.4, 05 §2, 06 and `CLAUDE.md` | Mwapsam | CR-V20 |
 
 ### Open-decision register
 
@@ -492,7 +505,7 @@ No decision that affects financial correctness may still be open when the matchi
 
 ### POS-first register (copied word for word into 01 §9 and summarised in CLAUDE.md)
 
-**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026).
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026) · V20 open-sale lifecycle (17 Dec 2026, CR-V20).
 
 **Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
 
@@ -500,7 +513,7 @@ No decision that affects financial correctness may still be open when the matchi
 | --- | --- | --- | --- | --- |
 | V4a | Product catalogue and prices: commerce or retail. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | Product tables only | — (tables wait) |
 | V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
-| V20 | Void policy: who may void, reason codes | Product | Void code | Void only before tender; reason required |
+| V20 | Void policy. **Decided 17 Dec 2026 by Mwapsam (CR-V20):** an open-sale lifecycle. A sale is created open, completed by its tender, or voided while open with a reason; void permission per DEC-31 (Owner and Manager; a Cashier only their own sales). Reason codes: free-text reason required until a code list is needed | Product | — | — |
 | V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |
 | V23 | Sales tax: inclusive or exclusive; rates; exempt items | Product + finance | Tax lines | Prices as entered; no tax breakdown |
 | V24 | Customer records: owner and data-protection basis | Product + security | Customers (Phase 2+) | Walk-in sales only |

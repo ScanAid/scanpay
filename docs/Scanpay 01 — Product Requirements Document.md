@@ -316,11 +316,11 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 
 **Phase 1: POS core**
 - **POS-01** A cashier with permission (DEC-31) opens a session on a registered till and device, and records sales against it. Tills and devices have an identity of their own, separate from cashier accounts.
-- **POS-02** A sale is submitted in one request: its lines and its allocations, in one transaction. Each line captures the product id, name and unit price at the moment of sale.
+- **POS-02** A sale is created **open** with its lines in one request, and completed by its tender in a second; each is one transaction (CR-V20, approved 17 Dec 2026). Each line captures the product id, name and unit price when the sale is created, and the tender is checked against that payable amount. Lines can't be changed on an open sale: void it and create another.
 - **POS-03** **Phase 1 is cash only** (until V25). Amount payable, cash received, cash applied and change given are recorded separately. Change never exceeds received minus payable. Overpayment is change, never applied to the sale.
 - **POS-04** A sale is **completed** only when the server finds that its allocations equal the payable amount the server computed itself. An underpaid submission is refused and nothing is recorded. A client's claim that the sale was paid is never accepted (V29).
 - **POS-05** A completed sale is never edited. Every correction is a new, audited record (R3, R9).
-- **POS-06** A void cancels a sale before any tender. It needs a reason, keeps the original record and is audited. A sale with a tender can't be voided (V20).
+- **POS-06** A void cancels an **open** sale, before any tender. It needs a reason, keeps the original record and is audited. A sale with a tender can't be voided, and a voided sale can't take a tender (V20, decided). If a tender and a void race, exactly one succeeds. A voided sale never gets a receipt number, and a till session can't close while it has open sales.
 - **POS-07** The device generates the sale id: a UUID v7, which is also the idempotency key. Same id with the same body returns the original result; same id with a different body is refused. The id identifies the sale and grants nothing. On every submission the server checks the device, till, open session and permission, and takes the organization from the authenticated session, never from the body.
 - **POS-08** Receipt numbers are human-readable, issued by the server and unique within the organization (proposed format: branch–till–sequence). They are separate from the sale id. A client never creates a final receipt number (V28).
 - **POS-09** A reprint is a recorded event: who, when and which till, referencing the original receipt. It never creates a sale or a new identity. The receipt data marks it as a reprint.
@@ -504,7 +504,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 
 ### POS-first register (copied word for word from 06 §6)
 
-**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026).
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026) · V20 open-sale lifecycle (17 Dec 2026, CR-V20).
 
 **Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
 
@@ -512,7 +512,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | --- | --- | --- | --- | --- |
 | V4a | Product catalogue and prices: commerce or retail. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | Product tables only | — (tables wait) |
 | V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
-| V20 | Void policy: who may void, reason codes | Product | Void code | Void only before tender; reason required |
+| V20 | Void policy. **Decided 17 Dec 2026 by Mwapsam (CR-V20):** an open-sale lifecycle. A sale is created open, completed by its tender, or voided while open with a reason; void permission per DEC-31 (Owner and Manager; a Cashier only their own sales). Reason codes: free-text reason required until a code list is needed | Product | — | — |
 | V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |
 | V23 | Sales tax: inclusive or exclusive; rates; exempt items | Product + finance | Tax lines | Prices as entered; no tax breakdown |
 | V24 | Customer records: owner and data-protection basis | Product + security | Customers (Phase 2+) | Walk-in sales only |

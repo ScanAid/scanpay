@@ -402,6 +402,41 @@ async fn adr017_the_migrator_is_refused_as_a_runtime_role() {
     }
 }
 
+/// The ownership check follows indirect memberships too, including ones
+/// granted `INHERIT FALSE, SET FALSE`: a role two steps from `scanpay_owner`
+/// is still refused. The two roles are test-only, and dropped afterwards.
+#[tokio::test]
+async fn adr017_an_indirect_owner_member_is_refused_as_a_runtime_role() {
+    let mut admin = superuser().await;
+    admin
+        .execute(sqlx::raw_sql(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'scanpay_test_middle') THEN \
+                 CREATE ROLE scanpay_test_middle NOLOGIN; END IF; \
+               IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'scanpay_test_indirect') THEN \
+                 CREATE ROLE scanpay_test_indirect NOLOGIN; END IF; \
+             END $$; \
+             GRANT scanpay_owner TO scanpay_test_middle WITH INHERIT FALSE, SET FALSE; \
+             GRANT scanpay_test_middle TO scanpay_test_indirect WITH INHERIT FALSE, SET FALSE",
+        ))
+        .await
+        .unwrap();
+
+    let pool = pool_as("SET SESSION AUTHORIZATION scanpay_test_indirect").await;
+    let result = scanpay_db::check_runtime_role(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(
+            "DROP ROLE scanpay_test_indirect; DROP ROLE scanpay_test_middle",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(scanpay_db::DbError::OwnerRole)),
+        "{result:?}"
+    );
+}
+
 /// What the migration guard does and does not guarantee. It checks
 /// `current_user`, so it refuses a superuser (or any role) that runs the
 /// migrations as itself. It cannot stop a superuser who first runs

@@ -98,7 +98,7 @@ Contract tests are written first (TDD), and the server must pass them in CI.
   - Cursor pagination with bounded page sizes.
   - Reports from read models, never from scans of live tables per request. Reporting contracts are product-aware: shared read-model infrastructure, metrics defined by each product, with no retail assumptions imposed on Fuel or Transit.
   - Indexed lookups by organization and branch.
-  - A sale (lines and allocations) is one request and one transaction.
+  - A sale is two requests, each one transaction: create it open with its lines, then tender it (CR-V20, approved 17 Dec 2026).
 
 ### Conventions
 
@@ -134,12 +134,14 @@ Every endpoint here is tested, before its handler exists, for:
 | Method and path | Purpose | Permission · idempotency · refusal codes (examples) |
 | --- | --- | --- |
 | `POST /v1/auth/otp` · `POST /v1/auth/otp/verify` · `POST /v1/sessions/refresh` | Sign-in and sessions | Rate-limited per phone and IP |
+| `POST /v1/sessions/organization` | Select the organization for the business workspace: checks an active membership and returns a new session bound to it (R-01, decided 17 Dec 2026). Switching organization is another call | Any member of that organization · key · `membership_inactive`, `organization_inactive` |
 | `POST /v1/devices` · `DELETE /v1/devices/{id}` | Register or revoke a till device (shared) | Owner, Manager · key · `device_already_bound` |
 | `POST /v1/tills` · `GET /v1/tills` | Tills per branch | Owner, Manager (writes); all roles read · key · `till_code_taken` |
-| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Open and close a till session | Owner, Manager, Cashier · key · `session_already_open`, `variance_needs_approval` (Phase 2) |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Open and close a till session | Owner, Manager, Cashier · key · `session_already_open`, `open_sales_remain`, `variance_needs_approval` (Phase 2) |
 | `GET /v1/products?cursor=…` · `POST /v1/products` | Minimum product catalogue (V4a decides the owning domain) | Owner, Manager (writes); all roles read · key · `price_invalid` |
-| `POST /v1/sales` | Submit a whole sale: lines and cash allocation, keyed by the device's sale id | Owner, Manager, Cashier · sale id · `underpaid`, `total_mismatch`, `change_mismatch`, `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range`, `product_inactive`, `session_closed`, `device_not_bound`, `idempotency_conflict` |
-| `POST /v1/sales/{id}/void` | Void before any tender, with a reason | Owner, Manager; a Cashier only their own sales · key · `sale_has_tender`, `reason_required`, `sale_not_open` |
+| `POST /v1/sales` | Create an open sale with its lines, keyed by the device's sale id; returns the server's payable amount, no receipt number (CR-V20) | Owner, Manager, Cashier · sale id · `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range`, `product_inactive`, `session_closed`, `device_not_bound`, `idempotency_conflict` |
+| `POST /v1/sales/{id}/tenders` | Tender an open sale in cash; in Phase 1 the tender must cover the payable amount stored at creation exactly, and completes the sale and issues its receipt number. Locks the sale first (CR-V20) | Owner, Manager, Cashier · key · `underpaid`, `total_mismatch`, `change_mismatch`, `sale_not_open`, `idempotency_conflict` |
+| `POST /v1/sales/{id}/void` | Void an open sale (before any tender), with a reason. Locks the sale first, so a racing tender and void have one winner (CR-V20) | Owner, Manager; a Cashier only their own sales · key · `sale_has_tender`, `reason_required`, `sale_not_open`, `idempotency_conflict` |
 | `GET /v1/sales/{id}` · `GET /v1/sales?cursor=…` | Sale, allocations and receipt | Owner, Manager, Finance, Viewer; a Cashier only their own till session's sales; organization from session |
 | `GET /v1/receipts/{number}` · `POST /v1/receipts/{number}/reprints` | Receipt data; record a reprint | Owner, Manager, Cashier · key · — |
 | Phase 2: `POST /v1/returns`, `POST /v1/cash-refunds`, `POST /v1/cash-refunds/{id}/authorize`, `POST /v1/cash-refunds/{id}/execute`, `GET /v1/reports/*`, `GET /v1/exports/*` | Returns, three-step cash refunds, reports, export | Approvals: Owner, Manager, never one's own (R7); DEC-37 sets thresholds · key · `exceeds_refundable`, `self_approval` |
@@ -326,12 +328,12 @@ This is the implementation specification for the guarantees in 04 §8.0.8. 04 §
 - `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
 - Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
 - Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
-- **Where the types live is Open (TX-12, item 1).** Domain crates must not depend on `crates/infra/*`. So the types either live in a small non-infra crate that domains may depend on, or `scanpay-db` gets a named exception for these types only.
+- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it; `scanpay-db` builds the handles. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
 - **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
 
 #### TX-2 `CommandTx` lifecycle
 
-1. **Authenticate**, outside the transaction. This resolves the caller to server-side records only: a user session, or a device credential plus an active cashier session (04 §8.0.3). The result is an `Authenticated` value holding `user_id`, `device_id` (POS), `cashier_session_id` (POS) and `organization_id`. **`organization_id` is taken from the server-side session or device record, never from the request.**
+1. **Authenticate**, outside the transaction. This resolves the caller to server-side records only: a user session, or a device credential plus an active cashier session (04 §8.0.3). The result is an `Authenticated` value holding `user_id`, `device_id` (POS), `cashier_session_id` (POS) and `organization_id`. **`organization_id` is taken from the server-side session or device record, never from the request.** A business-workspace session gets its organization only from `select_organization` (R-01, decided 17 Dec 2026: the organization is bound to the session); a session without one reaches no tenant data. A POS request takes it from the device record, and the cashier session must belong to the same organization.
 2. **Begin** the transaction, at READ COMMITTED unless the command declares SERIALIZABLE (for example Baseline 2.0's Finance-membership rule).
 3. `SET LOCAL ROLE <domain>_producer` (TX-4).
 4. `SET LOCAL transaction_timeout` (TX-6).
@@ -465,7 +467,7 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 
 | # | Item | Owner | Safe default until decided |
 | --- | --- | --- | --- |
-| 1 | Where the transaction types live. **(a) A small dedicated crate** holding only the handle types and the `Authenticated` value, which domains may depend on; `scanpay-db` builds the handles. It keeps the rule that domains never depend on `crates/infra/*`, at the cost of one more crate. **(b) A named exception** letting domains depend on `scanpay-db` for these types only. No new crate, but the boundary rule gains an exception that the CI dependency check must encode precisely. Recommended: (a), unless the engineering lead finds (b) simpler to enforce | Engineering lead | Not built |
+| 1 | **Decided 17 Dec 2026: (a).** Where the transaction types live. **(a) A small dedicated crate** holding only the handle types and the `Authenticated` value, which domains may depend on; `scanpay-db` builds the handles. It keeps the rule that domains never depend on `crates/infra/*`, at the cost of one more crate. **(b) A named exception** letting domains depend on `scanpay-db` for these types only. No new crate, but the boundary rule gains an exception that the CI dependency check must encode precisely. Recommended: (a), unless the engineering lead finds (b) simpler to enforce | Engineering lead | Not built |
 | 2 | ADR-017: **accepted 17 Dec 2026** (option B, A1–A7). Reads under the producer role; authentication lookups through `shared_auth` | Mwapsam (engineering-lead and security review still owed) | Not built yet; local superuser only until it is |
 | 3 | ADR-019: audit and outbox write grants | Engineering lead + security | INSERT-only |
 | 4 | DEC-31: **decided 17 Dec 2026**; permissions in 05 §2 | Mwapsam | — |
