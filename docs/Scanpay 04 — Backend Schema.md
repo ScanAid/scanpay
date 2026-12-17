@@ -392,8 +392,8 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 | `user_sessions` | `id`, `user_id`, `device_id`, `organization_id` (nullable), `refresh_token_hash`, `family_id`, `expires_at`, `revoked_at` | 05 §4 credential model: rotating refresh tokens, family revoked on reuse. **Organization bound to the session (R-01, decided 17 Dec 2026):** `organization_id` is null after sign-in and is set only by `select_organization`, which issues a new session; it never changes on an existing session (trigger). A session without an organization can only create an organization, list the user's own memberships and select one |
 | `otp_challenges` | `id`, `identifier_hash`, `purpose`, `code_hash`, `attempts`, `expires_at` | Short expiry; attempt cap (05 §4) |
 | `devices` | `id`, `organization_id`, `kind` (`pos_terminal`), `till_ref`, `public_key`, `status` (`pending`, `active`, `revoked`), `enrolled_by_user_id`, `enrolled_at`, `revoked_at`, `version` | One organization for life. `till_ref` names retail's till; checked through retail's contract view at enrollment. Revocation is immediate and ends every session on the device |
-| `device_enrollment_codes` | `id`, `organization_id`, `till_ref`, `code_hash`, `issued_by_user_id`, `expires_at`, `used_at` | Single use, short expiry, issued only by an authorised administrator (DEC-31) |
-| `cashier_sessions` | `id`, `organization_id`, `device_id`, `user_id`, `state` (`active`, `ended`, `expired`, `revoked`), `started_at`, `last_seen_at`, `expires_at`, `ended_reason` | At most one `active` per device (partial UNIQUE). Signing in a different cashier on the device ends the previous session in the same transaction |
+| `device_enrollment_codes` | `id`, `organization_id`, `till_ref`, `code_hash`, `issued_by_user_id`, `expires_at`, `used_at` | Single use, 10-minute expiry, issued only by an authorised administrator (DEC-31). The code is 10 characters from an unambiguous 32-character alphabet (about 50 bits), typed or scanned; `code_hash` is HMAC-SHA-256 with a server-held key. Guessing is limited to 10 failures per source address per 10 minutes (`rate_limited`), and a global failure rate above a threshold raises an alert; both are audited as security signals (R-06, decided 17 Dec 2026; ADR-018 may refine) |
+| `cashier_sessions` | `id`, `organization_id`, `device_id`, `user_id`, `state` (`active`, `ended`, `expired`, `revoked`), `started_at`, `last_seen_at`, `expires_at`, `ended_reason` | At most one `active` per device (partial UNIQUE). Signing in a different cashier on the device ends the previous session in the same transaction, but is refused `till_session_open` while the device's till has an open till session: one cashier per till session (R-10, decided 17 Dec 2026) |
 | `step_up_results` | `id`, `user_id`, `organization_id`, `purpose`, `request_id`, `completed_at`, `consumed_at` | Bound to one user, organization, purpose and request id; consumed once (CR-5). Freshness window and method are DEC-29/DEC-30 |
 | `staff_grants` | `grant_id`, `user_id`, `scope`, `granted_at`, `granted_by`, `revoked_at`, `grant_version` | Platform staff only. Revoked grants stay visible. Exposed as `staff_grants_v1` (CR-11) |
 | `audit_records` | `id`, `organization_id`, `producer`, `actor_kind`, `actor_ref`, `session_ref`, `device_ref`, `action`, `target_type`, `target_id`, `reason`, `outcome`, `refusal_code`, `approval_ref`, `correlation_id`, `occurred_at` | Append-only (R9). Written in the command's transaction (CR-8). No personal data beyond references |
@@ -429,9 +429,9 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
 | `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
 | `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |
-| `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound` |
+| `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound`, `rate_limited` |
 | `revoke_device` | Administrator | `device_not_found`, `already_revoked` |
-| `start_cashier_session` | Member with a POS role | `device_not_bound`, `device_revoked`, `membership_inactive`, `credential_locked`, `rate_limited` |
+| `start_cashier_session` | Member with a POS role | `device_not_bound`, `device_revoked`, `membership_inactive`, `credential_locked`, `rate_limited`, `till_session_open` |
 | `end_cashier_session` | The cashier, or an administrator | `session_not_active` |
 | `set_pos_pin`, `reset_pos_pin` (if ADR-018) | The cashier (set); administrator (reset) | `pin_too_weak`, `not_permitted` |
 | `impose_user_hold`, `lift_user_hold` | Staff with grant; second person approves (R7) | `approval_required`, `self_approval` |
@@ -482,13 +482,13 @@ Roles, ownership and grants are ADR-017's (accepted 17 Dec 2026, option B; authe
 
 **`CommandTx` and `ReadTx` are the only way domain code reaches PostgreSQL** (Proposed; the implementation specification goes in 05 §4 and the code in `crates/infra/db`). Domain code never receives a general connection.
 
-Command sequence (the exact placement of locks, the command key and the savepoint is fixed by implementation tests against PostgreSQL):
-1. Authenticate the caller and the device.
-2. Authorize: active membership and the command's permission (DEC-31).
-3. Begin the transaction.
-4. `SET LOCAL ROLE <domain>_producer`.
-5. `SET LOCAL transaction_timeout` (Workflow 0.3 §6.0).
-6. `SET LOCAL app.organization_id` to the authorized organization.
+Command sequence (the exact placement of locks, the command key and the savepoint is fixed by implementation tests against PostgreSQL). Authorization runs inside the transaction, as in 05 TX-2 (R-11, decided 17 Dec 2026):
+1. Authenticate the caller and the device, from server-side records.
+2. Begin the transaction.
+3. `SET LOCAL ROLE <domain>_producer`.
+4. `SET LOCAL transaction_timeout` (Workflow 0.3 §6.0).
+5. `SET LOCAL app.organization_id` to the authenticated organization.
+6. Authorize: active membership and the command's permission (DEC-31). A refusal is audited in this transaction where required, with no command key (05 TX-8).
 7. Insert the command key (scoped to domain and organization), then a savepoint; a replay returns the stored result or refusal.
 8. Take the locks the command needs, then capture one evaluation instant with `clock_timestamp()`.
 9. Run the domain command.
@@ -498,7 +498,7 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 
 `ReadTx`: a read-only transaction (`SET TRANSACTION READ ONLY`), the domain's role, and a mandatory organization context for tenant reads. It can't be turned into a write.
 
-**Residual risk, stated plainly:** RLS keyed to `app.organization_id` protects against application mistakes, not against compromised backend code, because the application role sets that context itself (ADR-017; 05 §4). The authorization boundary is the server-side check in step 2; RLS is defence in depth.
+**Residual risk, stated plainly:** RLS keyed to `app.organization_id` protects against application mistakes, not against compromised backend code, because the application role sets that context itself (ADR-017; 05 §4). The authorization boundary is the server-side check in step 6; RLS is defence in depth. A revocation committed after a command's check doesn't stop that command (05 TX-2, R-04).
 
 #### 8.0.9 Acceptance tests (written first; real PostgreSQL with the real roles; no mocks)
 
@@ -518,22 +518,32 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 | `shr_14_step_up_consumed_once` | Second use refused (CR-5) |
 | `shr_15_dead_lettered_event_stays_visible_and_replays` | Not deleted; replay deduplicated (CR-9) |
 | `shr_16_read_tx_cannot_write` | Refused |
+| `shr_17_enrollment_code_guessing_rate_limited` | `rate_limited` after 10 failures from one address in 10 minutes; audited (R-06) |
+| `shr_18_enrollment_code_expires_and_is_single_use` | `code_expired` after 10 minutes; `code_used` on reuse |
+| `shr_19_outbox_event_carries_full_envelope` | All 13 envelope fields present (CR-1) |
+| `shr_20_organizations_has_no_verification_status` | The column doesn't exist (CR-2) |
+| `shr_21_organization_created_event_names_founder` | `organization.created` carries the founding user (CR-3) |
+| `shr_22_user_identifiers_view_shows_verified_only` | Unverified identifiers aren't visible (CR-4) |
+| `shr_23_user_hold_needs_two_staff` | Written with `user_holds`, Phase 2 or later (CR-6) |
+| `shr_24_contract_view_read_only_for_other_domains` | Another producer can SELECT the view, not the table, and can't write (CR-7) |
+| `shr_25_staff_grants_view_keeps_revoked_grants` | Revoked grants stay visible with stable ids (CR-11) |
+| `shr_26_cashier_switch_refused_while_till_session_open` | `till_session_open` (R-10) |
 
 #### 8.0.10 CR-1 to CR-11 traceability
 
 | CR | Baseline 2.0 §10.5 need | Met by | Status |
 | --- | --- | --- | --- |
-| CR-1 | Outbox carries the 13-field envelope | §8.0.6 | Proposed |
-| CR-2 | Does `organizations.verification_status` exist, and who maintains it | **Not added.** `organization`'s KYB summary is the only one (Organization 0.4 fallback). KYB is Phase 5 | Proposed |
-| CR-3 | Event on organization creation naming the founding user | `organization.created` (§8.0.6) | Proposed |
-| CR-4 | Read-only view of a user's verified identifiers | `user_identifiers_v1` (§8.0.5) | Proposed |
+| CR-1 | Outbox carries the 13-field envelope | §8.0.6; `shr_19` | Proposed |
+| CR-2 | Does `organizations.verification_status` exist, and who maintains it | **Not added.** `organization`'s KYB summary is the only one (Organization 0.4 fallback). KYB is Phase 5; `shr_20` | Proposed |
+| CR-3 | Event on organization creation naming the founding user | `organization.created` (§8.0.6); `shr_21` | Proposed |
+| CR-4 | Read-only view of a user's verified identifiers | `user_identifiers_v1` (§8.0.5); `shr_22` | Proposed |
 | CR-5 | Step-up result bindable to user, organization, purpose and request id | `step_up_results` (§8.0.2); method and window DEC-29/30 | Proposed; method Open |
-| CR-6 | User-level sign-in hold, staff-imposed with dual control | `user_holds` (§8.0.2), Phase 2 or later | Proposed |
-| CR-7 | Named cross-schema read-only views allowed under producer roles | §8.0.5; ADR-017 option B | Proposed; depends on ADR-017 |
-| CR-8 | How a domain writes audit records, transactionally | Direct INSERT in the command transaction (§8.0.7); ADR-019 | Proposed; ADR-019 not written |
+| CR-6 | User-level sign-in hold, staff-imposed with dual control | `user_holds` (§8.0.2), Phase 2 or later; `shr_23` | Proposed |
+| CR-7 | Named cross-schema read-only views allowed under producer roles | §8.0.5; ADR-017 option B; `shr_24` | Proposed |
+| CR-8 | How a domain writes audit records, transactionally | Direct INSERT in the command transaction (§8.0.7); ADR-019; `shr_07`, `tx_08` | Proposed; ADR-019 not written |
 | CR-9 | Dead-letter, retry limit and replay | §8.0.6 | Proposed |
 | CR-10 | A branch never moves between organizations | Trigger on `branches` (§8.0.2); test `shr_10` | Proposed; tables wait for U6 |
-| CR-11 | Staff grants view with stable ids and full history | `staff_grants_v1` (§8.0.5) | Proposed |
+| CR-11 | Staff grants view with stable ids and full history | `staff_grants_v1` (§8.0.5); `shr_25` | Proposed |
 
 #### 8.0.11 Open decisions this draft depends on
 

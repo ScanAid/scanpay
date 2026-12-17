@@ -116,7 +116,7 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 2. Each domain stores the key, a versioned request fingerprint and the outcome in its own `command_keys` table, written first in the same transaction as the effect (Organization 0.4 §3.8 is the reference). A business refusal is stored, so a retry returns the same refusal; an infrastructure failure rolls back everything, key included, so a retry runs afresh.
 3. Same key, same fingerprint, finished → the original response with the operation's **current** state.
 4. Same key, same fingerprint, still in progress → `202 Accepted` with the operation ID and a status URL; the client polls that URL. No second operation is ever created.
-5. Same key, different fingerprint → `409 idempotency_mismatch`.
+5. Same key, different fingerprint → `409 idempotency_conflict` (R-07, decided 17 Dec 2026).
 6. A retry after an uncertain result resumes the existing operation; it never creates a new intent or provider request.
 7. Inside the transaction, keys follow "Transaction primitives" TX-7 in §4 (scope, concurrent duplicates, refusal storage).
 8. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
@@ -348,7 +348,9 @@ This is the implementation specification for the guarantees in 04 §8.0.8. 04 §
 
 The API is typed so the steps can't be skipped or reordered. `begin` returns a handle only after steps 2–6, and `commit` requires the outcome, the audit entry where the command is marked sensitive, and the events. A handle dropped without `commit` rolls back.
 
-> **Why authorization runs inside the transaction** (a refinement of the order in 04 §8.0.8, which lists it before "begin"): the membership check then reads the same snapshot the command runs in, so a membership suspended a moment earlier can't slip through between check and write. The organization context set in step 5 comes only from the server-side session record in step 1. No request field can set it, and no domain code runs before step 6 succeeds. 04 §8.0.8 should be aligned to this order when the two are reviewed together.
+> **Why authorization runs inside the transaction** (R-11, decided 17 Dec 2026; 04 §8.0.8 follows this order): the check and the command use the same connection, role and organization context, and a refusal can be audited in the same transaction (TX-8). The organization context set in step 5 comes only from the server-side session record in step 1. No request field can set it, and no domain code runs before step 6 succeeds.
+>
+> **What revocation guarantees** (R-04, decided 17 Dec 2026): a suspension or revocation committed **before** a command's authorization check refuses that command. A command already past its check may still complete; at READ COMMITTED nothing stops it. The window is bounded by the transaction timeout (TX-6, Proposed 5 s), and shared ends the user's cashier sessions when it consumes the membership event. No Phase 1 command moves money out of a business or grants access. Locking the membership row (it needs UPDATE on organization's table, which breaks one-writer) or SERIALIZABLE on both sides is revisited for Phase 2 refunds if DEC-37 asks for it. Tested by `tx_10`.
 
 #### TX-3 `ReadTx` lifecycle
 
@@ -397,6 +399,7 @@ The API is typed so the steps can't be skipped or reordered. `begin` returns a h
 - **Isolation:** READ COMMITTED by default with explicit row locks. SERIALIZABLE only where a command declares it.
 - **Transaction timeout:** `SET LOCAL transaction_timeout` (Proposed default: 5 s for API commands; per-kind for jobs). PostgreSQL ends the whole session when it fires, and counts from the `SET` (§4 "Time and failure rules"). The caller sees an unknown outcome and checks the command key.
 - **Retries:** serialization failures (`40001`) and deadlocks (`40P01`) roll back everything, key included. `CommandTx` retries the whole command automatically, bounded (Proposed: 3 attempts with jitter), before answering. Any other infrastructure error goes back to the caller as retryable with the same idempotency key.
+- **Handlers can be re-run** (R-09, decided 17 Dec 2026): a command handler has no effect outside its transaction (no HTTP calls, messages, files or shared in-memory state). External effects go through the outbox or a job. The handler receives only the `CommandTx` handle, so it has nothing else to call, and it must be safe to run again from the start. Tested by `tx_11`.
 
 #### TX-7 Idempotency
 
@@ -408,7 +411,7 @@ This applies the existing rule (§2 "Idempotency") inside the transaction:
   - If the first rolled back, the second proceeds as the only execution.
 
   This gives exactly one execution (`shr_04`).
-- **Same key, different request:** the fingerprint (a versioned hash of the canonical request) is compared, and a mismatch is refused with `409 idempotency_mismatch`.
+- **Same key, different request:** the fingerprint (a versioned hash of the canonical request) is compared, and a mismatch is refused with `409 idempotency_conflict`.
 - **Replay** returns the stored outcome (`shr_05`, `shr_06`). Phase 5 provider operations may instead return `202` with a status URL while a provider call is pending (§2, rule 4).
 - **Retention:** N12.
 
@@ -417,7 +420,7 @@ This applies the existing rule (§2 "Idempotency") inside the transaction:
 | Outcome | What happens | Stored? |
 | --- | --- | --- |
 | Business refusal (a domain rule says no) | `ROLLBACK TO SAVEPOINT command`. The refusal code and response are written to the command key row. The refusal audit record is written for sensitive commands. Commit | Yes: a retry returns the same refusal |
-| Authorization refusal (TX-5) | The transaction ends, with no command key written. The audit record is written in a separate `CommandTx` on shared's audit path for sensitive commands and every `organization_mismatch` | No: a retry is checked again, because access may have changed |
+| Authorization refusal (TX-5) | No domain work has run. For sensitive commands and every `organization_mismatch`, the transaction crate (not domain code) inserts the audit record in the same transaction, under the domain's producer role, writes no command key, and commits only that row (R-05, decided 17 Dec 2026). Its organization is the device's for POS requests and the session's otherwise; for `organization_mismatch` the other organization's id is the record's target (`target_type = 'organization'`). Otherwise the transaction rolls back | No: a retry is checked again, because access may have changed |
 | Infrastructure error (serialization, deadlock, timeout, lost connection, constraint failure not mapped to a refusal) | Whole transaction rolled back, key included | No: a retry runs afresh |
 | Lost connection after commit was sent | Unknown to the caller | The caller retries with the same key and gets the stored outcome |
 
@@ -426,7 +429,7 @@ A constraint failure that a domain maps to a refusal (for example a unique recei
 #### TX-9 Audit and outbox
 
 - **Atomic:** the audit record and the outbox rows are inserted in the command's own transaction, after the business change and before commit. If either insert fails, the whole transaction rolls back, so no business change commits without them and no event survives a rollback (`shr_07`).
-- **Required by type:** a command marked sensitive can't call `commit` without an audit entry. Every command declares the events it may emit.
+- **Required by type:** a command marked sensitive can't call `commit` without an audit entry. The one audit-only commit is the transaction crate's own, after an authorization refusal (TX-8). Every command declares the events it may emit.
 - **Producer permissions:** INSERT only, for the session's organization and its own `producer` value (04 §8.0.7). This is the safe default until **ADR-019** decides. UPDATE and DELETE are denied (`shr_09`).
 - **Dispatch:** the outbox dispatcher runs in the worker under its own role (ADR-017, ADR-019). Retry, dead letter and replay follow 04 §8.0.6 (CR-9).
 
@@ -462,6 +465,8 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 | `tx_07_timeout_gives_unknown_then_replay_resolves` | `transaction_timeout` fires; retry with the same key returns the stored outcome or runs afresh |
 | `tx_08_audit_insert_failure_rolls_back_business_change` | No business row, no outbox row |
 | `tx_09_domain_crates_contain_no_role_or_context_sql` | The CI rule in TX-1 |
+| `tx_10_suspension_committed_before_check_refuses` | A suspension committed before the check gives `membership_inactive` (R-04) |
+| `tx_11_retried_command_has_one_effect` | `40001` forced on the first attempt; one business row, one audit row, one outbox row (R-09) |
 
 #### TX-12 Open dependencies
 

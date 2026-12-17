@@ -345,6 +345,7 @@ Nothing is reported as just "paid".
 
 1. Register the device once, as an admin: `POST /v1/devices`. Refusal: `device_already_bound`.
 2. Open a session as a cashier, on a bound device, with a float: `POST /v1/tills/{id}/sessions`. Refusals: `session_already_open`, `device_not_bound`, `permission_denied`.
+   One cashier per till session (R-10, decided 17 Dec 2026): signing a different cashier in on the device is refused `till_session_open` until the session is counted and closed.
 3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically.
 
 ### 6.2 Cash sale (Phase 1)
