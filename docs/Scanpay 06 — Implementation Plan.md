@@ -103,13 +103,36 @@ The system is designed domain by domain (Baseline 2.0 §16). **There is no freez
 - **Chunks:**
   - shared, organization and retail
   - commerce only if V4a places the catalogue there
-- **Blockers to starting:**
-  - the rewritten specs are approved
-  - ADR-017 is decided before the first migration
-  - CR-1 to CR-11 are decided for the shared tables Phase 1 uses
-  - V4a is decided before the product tables (other Phase 1 work doesn't wait)
-  - DEC-31 is decided for permissions
+- **Entry conditions:** see "Phase 1 entry conditions" below.
 - **Money rule:** no Scanpay-initiated or Scanpay-held money before G5. Merchants may pilot the POS with cash after G1 (V26), and Scanpay never touches that money.
+
+### Phase 1 entry conditions
+
+Phase 1 implementation starts only when conditions 1–6 are met, in this order. Conditions 3 and 4 run side by side; condition 7 holds for all build work. Meeting one condition never implies another.
+
+| # | Condition | Owner | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, R2), and 00 is updated | 00 owner | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Open: CR-00-01 sent |
+| 2 | Every external document listed in §6 has a named owner who has accepted the change it needs (Baseline 2.0, Shared 0.7, Organization 0.4, Workflow 0.3, client repos) | Product owner | Owner and target date beside each item in §6 | Open |
+| 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | Open |
+| 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | Proposed (option B) |
+| 5 | 01–06 reviewed as one set, after conditions 1–4, so the review sees the final 00 and the decided roles | Product, engineering, finance, security | Review record naming the reviewers and the version of each document | Open |
+| 6 | 01–06 explicitly accepted **and** Phase 1 explicitly authorised: two separate decisions, each recorded | Product owner | Two decision log entries | Open |
+| 7 | Build discipline for every change: TDD (failing test first), OPEN-CODE, second-engineer review of every migration | Engineering lead | CI history; review records | Applies from the first commit |
+
+**Decided separately:**
+- **Each condition is its own decision.** 00's owner resolving GD-2 doesn't accept 01–06, and accepting 01–06 doesn't authorise Phase 1.
+- **DEC-31 and ADR-017 are independent.** DEC-31 sets who may do what in the product, and the server checks it on every command. ADR-017 sets which PostgreSQL roles the services use and who owns the tables. Neither waits for the other.
+
+**Not entry conditions:** these decisions block only part of Phase 1. Once conditions 1–6 are met, the work that doesn't need them starts.
+
+| Decision | What waits for it | What doesn't wait |
+| --- | --- | --- |
+| V4a (who owns the catalogue) | Only the product tables and the product endpoints | Tills, devices, sessions, users, receipts and cash-up |
+| CR-1 to CR-11 | Only the shared tables each one governs | Everything else |
+| U6 (branches) | Branch tables; until then `branch_ref` stays nullable | Everything else |
+
+Every other Open decision follows OPEN-CODE: its behaviour is either not built yet, or built with its safe default behind configuration and a test proving that default (§6).
 
 ### G0 checklist: POS core foundation
 
@@ -129,7 +152,7 @@ Each phase delivers a complete, usable slice; dependencies point only backwards.
 
 | Phase | Delivers | Exit gate | Depends on |
 | --- | --- | --- | --- |
-| 1 POS core | Phase 1 scope (§2A) | **G0**: end to end on staging, all tests passing, evidence reviewed | Specs approved; ADR-017; V4a for products; DEC-31 |
+| 1 POS core | Phase 1 scope (§2A) | **G0**: end to end on staging, all tests passing, evidence reviewed | Phase 1 entry conditions 1–6 (§2A); V4a for the product tables only |
 | 2 Retail operations | Inventory (V4b), barcode lookup, returns, controlled cash refunds (three audited steps), cash-up and variances, reports, data export. Split tenders and recorded external tenders only after V25; customers only after V24 | **G1** | G0 |
 | 3 POS reliability | Offline cash sales through the sync API (V17), duplicate protection with device-generated sale ids, provisional receipt references (V28), device management, audit trails (R9) | **G2** | G1; V17 and V28 decided before work starts |
 | 4 Industry expansion | Restaurant (V5), fuel (V3), transport (V2) modules on the same sales engine | **G3**, one sub-gate per industry | G1 (G2 for offline-dependent industries) |
@@ -408,6 +431,7 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-15 | Freeze process removed; OPEN-CODE proposed in its place | Product owner | §2A |
 | 2026-12-15 | SM and DEC-18 decided as intended Phase 5 design (MTN `scanpay_held`, not operational before V6 + V7) | Product owner | Design notes |
 | 2026-12-17 | This repo is the backend only; TDD mandatory; SOLID and KISS always applied | Product owner | CLAUDE.md, 05 §1 |
+| 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Product owner | §2A |
 
 ### Open-decision register
 
