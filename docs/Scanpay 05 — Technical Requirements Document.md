@@ -49,7 +49,7 @@ Clients reach the API through the edge; workers make the slow and retryable call
 | Outbound HTTP | reqwest with rustls | Timeouts, TLS without OpenSSL | hyper directly |
 | Password/passcode hashing | argon2 (Argon2id) | Current recommended KDF | bcrypt |
 | Observability | tracing + OpenTelemetry | Structured logs, traces, metrics | log + custom |
-| Background jobs | Postgres-backed queue (shared 0.7 jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
+| Background jobs | Postgres-backed queue (shared-domain jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
 | Config and secrets | Environment + managed secret store; no secrets in repo | Rotation, audit | — |
 | Mobile client | React Native with Expo, Android and iOS, built new (decided), **in a separate client repo** | One codebase for both platforms; typed client generated from the API contract; Expo build and update tooling | — |
 | Ops console | Separate web app with its own sign-in; framework open. The business web workspace is a second web app; its framework is also open | Internal users only | — |

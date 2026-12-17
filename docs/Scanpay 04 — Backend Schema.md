@@ -22,8 +22,8 @@ This is the proposed PostgreSQL data model for the new, greenfield Rust modular 
 
 | 1.1 module or table | Baseline 2.0 domain and record | Change |
 | --- | --- | --- |
-| `identity.users`, credentials, devices, sessions, otp\_challenges | `shared` (0.7) | Owned by shared 0.7; not redefined here |
-| `identity.businesses` | `shared.organizations` (0.7) | Column `business_id` everywhere becomes `organization_id` |
+| `identity.users`, credentials, devices, sessions, otp\_challenges | `shared` | 0.7 superseded 17 Dec 2026; specification to be written here (Open) |
+| `identity.businesses` | `shared.organizations` | Column `business_id` everywhere becomes `organization_id` |
 | `identity.memberships` (roles owner, manager, finance, cashier) | `organization.memberships` | Four roles: Owner, Finance, Cashier, Viewer (DEC-31 Open); no "manager". Organization 0.4 §3 |
 | `identity.payout_destinations` | `organization.settlement_accounts` | Provisional on DEC-18; never edited in place (Organization 0.4 §4.6) |
 | `identity.merchant_qr_codes` | `payments.qr_codes` | Moved to payments (§8.1) |
@@ -35,7 +35,7 @@ This is the proposed PostgreSQL data model for the new, greenfield Rust modular 
 | `ops.approvals` | `workflow` | Workflow Draft 0.3 |
 | `ops.cases` | `support` (cases, disputes); `payments.escalations` (unresolved payments) | §8.1, §8.6 |
 | `ops.reconciliation_*` | `finance` (statements, matches, reconciliation cases) | §8.3 |
-| `platform.outbox_events`, `audit_log`, jobs | `shared` (0.7) | Contract requirements CR-1, CR-8, CR-9 |
+| `platform.outbox_events`, `audit_log`, jobs | `shared` | Contract requirements CR-1, CR-8, CR-9; 0.7 superseded 17 Dec 2026; specification to be written here (Open) |
 | `platform.idempotency_keys` | Per-domain `command_keys` | Organization 0.4 §3.8 is the reference design |
 | `platform.limit_policies`, `pilot_eligibility` | `organization.limit_definitions`, `limit_requirements`, `eligibility_decisions`; `payments.limit_windows`, `limit_reservations` | Policy in organization, atomic enforcement in payments (§8.1) |
 | `platform.regulatory_reports` | Reporting read models | Not a domain; never writes business records |
@@ -336,7 +336,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 | Chunk | Domain | Specification | State |
 | --- | --- | --- | --- |
-| 1 | shared | Shared draft 0.7 (owned separately; its text was not available to the architecture review) | Draft; CR-1 to CR-11 pending |
+| 1 | shared | To be written in this document. Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026; its text was never available | Not written (Open). Must meet CR-1 to CR-11 (Baseline 2.0 §10.5) |
 | 2 | organization | [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) | Proposed; reviewed twice |
 | 3 | commerce | §8.2 | Design level, Draft 0.1 |
 | 4 | workflow | [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72) | Proposed; reviewed twice |

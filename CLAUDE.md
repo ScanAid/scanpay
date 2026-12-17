@@ -33,7 +33,7 @@ Related documents, held outside this repo (Claude Docs):
 - **00 Product and Financial Integrity Contract** governs 01–06: payment states, commit boundary (T1–T4), provider failure matrix (F1–F15), evidence rules, invariants. Where a document disagrees with 00, 00 wins until changed. **00 v1.3 (17 Dec 2026)** follows the POS-first direction: GD-1 amended (POS first, multi-provider payments in Phase 5), GD-2 superseded, the regulatory position, POS tender origins (§2.10), cash refunds, and the new gate meanings and merchant pilot (§8), through CR-00-01 (`docs/change-requests/`). 00 numbers its own rules R1–R8 (its invariants are I1–I11); the R1–R10 below are Baseline 2.0's.
 - **Architecture Baseline 2.0**: the ten domains, ownership, events, permissions, full decision register (§15) and freeze gates (§16, now removed in this repo; listed for its owner).
 - **Organization Draft 0.4** (chunk 2) and **Workflow Draft 0.3** (chunk 4): the reference level of detail for every domain draft.
-- **Shared draft 0.7** (chunk 1): identity, organizations, documents, audit, outbox. Contract requests CR-1 to CR-11 are pending; the shared tables they govern wait for them.
+- **Shared draft 0.7** (chunk 1): superseded by the repo specs on 17 Dec 2026; its text was never available. The shared domain (identity, devices, sessions, organizations, branches, documents, audit, outbox, jobs) is to be specified in 04 and must meet CR-1 to CR-11 (Baseline 2.0 §10.5). Until it is written, the shared tables are not built.
 
 If two documents conflict, do not pick one silently. Point out the conflict and which document governs.
 
@@ -137,7 +137,7 @@ A crate depends on another domain only through its published commands, events or
 
 ### `shared` vs `organization` boundary
 
-`shared` draft 0.7 covers identity, organizations, documents, audit and outbox. The `organization` domain covers business profile and settings. The `organizations` entity and its membership are written by `shared`; the `organization` domain reads them through a `shared` contract view. Do not create a second organization entity, and do not write `shared` tables from `organization` or vice versa. The precise split for staff roles is settled in the chunk drafts; until then, keep new columns in the domain that already owns the table.
+The `shared` domain covers identity, organizations, documents, audit and outbox (specification to be written in 04; draft 0.7 is superseded). The `organization` domain covers business profile and settings. The `organizations` entity and its membership are written by `shared`; the `organization` domain reads them through a `shared` contract view. Do not create a second organization entity, and do not write `shared` tables from `organization` or vice versa. The precise split for staff roles is settled in the chunk drafts; until then, keep new columns in the domain that already owns the table.
 
 ## Financial invariants (non-negotiable)
 

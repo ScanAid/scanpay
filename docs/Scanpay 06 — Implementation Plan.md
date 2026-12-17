@@ -64,7 +64,7 @@ The system is designed domain by domain (Baseline 2.0 §16). **There is no freez
 
 | Chunk | Domain | Phase | Open decisions (blocks) |
 | --- | --- | --- | --- |
-| 1 | shared | 1 (users, devices, sessions, organizations, audit, outbox) | CR-1 to CR-11 (the shared tables they govern); ADR-017 (first migration); DEC-31 |
+| 1 | shared | 1 (users, devices, sessions, organizations, audit, outbox) | The shared-domain specification in 04 (not written; 0.7 superseded), which must meet CR-1 to CR-11; ADR-017 (first migration); DEC-31 |
 | 2 | organization | 1 (profile, settings, branches); KYB and eligibility in 5 | U6, DEC-31; Phase 5: DEC-34, 35, 23, 28–30, N-series |
 | 3 | commerce | 1 if V4a puts the catalogue here; customers later | V4a, V4b, V24 |
 | 4 | workflow | 2 (minimum approvals for refunds and variances) | DEC-31, DEC-37, DEC-23; N1, N3 |
@@ -113,7 +113,7 @@ Phase 1 implementation starts only when conditions 1–6 are met, in this order.
 | # | Condition | Owner | Evidence | Status |
 | --- | --- | --- | --- | --- |
 | 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, GD-1), and 00 is updated | Mwapsam (product owner, owns 00) | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Met 17 Dec 2026: 00 v1.3 |
-| 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date | Open: no owners named |
+| 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date | Owners named and accepted 17 Dec 2026 (Mwapsam owns every row). Open until each row has a target date |
 | 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | Open |
 | 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | Proposed (option B) |
 | 5 | 01–06 reviewed as one set, after conditions 1–4, so the review sees the final 00 and the decided roles | Product, engineering, finance, security | Review record naming the reviewers and the version of each document | Open |
@@ -129,7 +129,7 @@ Phase 1 implementation starts only when conditions 1–6 are met, in this order.
 | Decision | What waits for it | What doesn't wait |
 | --- | --- | --- |
 | V4a (who owns the catalogue) | Only the product tables and the product endpoints | Tills, devices, sessions, users, receipts and cash-up |
-| CR-1 to CR-11 | Only the shared tables each one governs | Everything else |
+| Shared-domain specification in 04 (not written; must meet CR-1 to CR-11) | The shared tables: users, devices, sessions, organizations, audit, outbox | Little in practice: tills, sales and receipts all reference users, sessions and organizations, so most Phase 1 code waits for it |
 | U6 (branches) | Branch tables; until then `branch_ref` stays nullable | Everything else |
 
 Every other Open decision follows OPEN-CODE: its behaviour is either not built yet, or built with its safe default behind configuration and a test proving that default (§6).
@@ -434,6 +434,9 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Mwapsam (product owner) | §2A |
 | 2026-12-17 | CR-00-01 decided: C1–C6 accepted; GD-1 amended to POS first with multi-provider payments in Phase 5 (C8). Changes laid in 00 as suggestions for v1.3 | Mwapsam (product owner) | CR-00-01; 00 |
 | 2026-12-17 | Baseline R2 means one provider-backed tender per sale; recorded tenders are not limited by R2 (CR-00-01 C7) | Mwapsam (product owner) | CR-00-01 |
+| 2026-12-17 | Mwapsam owns every external document in §6 (Baseline 2.0, Shared 0.7, Organization 0.4, Workflow 0.3, the client repos and 03) and accepts the change each needs | Mwapsam (product owner) | §6 |
+| 2026-12-17 | Baseline 2.0, Organization 0.4 and Workflow 0.3 updated: freeze process replaced by OPEN-CODE; Baseline marked POS-first, with its payment slice and electronic-tender retail behaviour as Phase 5 input; Baseline R2 reads one provider-backed tender per sale | Mwapsam (product owner) | §6 |
+| 2026-12-17 | Shared draft 0.7 superseded by the repo specs; no copy of its text exists. The shared domain is to be specified in 04 and must meet CR-1 to CR-11 (Baseline 2.0 §10.5); until then the shared tables are not built | Mwapsam (product owner) | §6; 04 |
 | 2026-12-17 | 00 v1.3 accepted: CR-00-01 applied to 00 (GD-1 amended, GD-2 superseded, regulatory position, §2.10 POS tenders, cash refunds and correction terms, gate meanings, merchant pilot). Phase 1 entry condition 1 met | Mwapsam (product owner) | 00 v1.3 |
 
 ### Open-decision register
@@ -498,11 +501,11 @@ No decision that affects financial correctness may still be open when the matchi
 | Document | Change needed | Accountable owner | Accepted (date; where recorded) | Target date |
 | --- | --- | --- | --- | --- |
 | 00 Product and Financial Integrity Contract | CR-00-01: GD-1, GD-2 and the BoZ framing; regulatory position; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified` (recorded tenders never verified); meaning of G0–G5; correction terms; merchant pilot | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied: 00 v1.3 | Done |
-| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates; R2 reads one provider-backed tender per sale (CR-00-01 C7) | Unassigned | Not yet | Not set |
-| Shared draft 0.7 | Every "before freeze"; device registration and the sale-id trust policy | Unassigned | Not yet | Not set |
-| Organization draft 0.4 | Every "before freeze"; branches | Unassigned | Not yet | Not set |
-| Workflow draft 0.3 | Every "before freeze" | Unassigned | Not yet | Not set |
-| Client repos, and 03 Design Brief (in this repo, owned by the client teams) | Cashier screens, "recorded" and "REPRINT" labels, offline queue, receipt printing, device and scanner support. In 03: the old gate references ("before G1 build freeze", "design freeze", "copy freeze", "G1 build") and the BoZ sandbox wording under "Regulatory disclosures (GD-2)" | Unassigned | Not yet | Not set |
+| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates; R2 reads one provider-backed tender per sale (CR-00-01 C7) | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied 17 Dec 2026: a top note on OPEN-CODE and POS-first, §15, §16, §19, R2 | Done |
+| Shared draft 0.7 | None: superseded by the repo specs on 17 Dec 2026. Its scope (identity, devices, sessions, organizations, branches, documents, audit, outbox, jobs; device registration and the sale-id trust policy) is to be specified in 04, meeting CR-1 to CR-11 | Mwapsam (product owner) | 2026-12-17; 06 decision log | Done (superseded) |
+| Organization draft 0.4 | Every "before freeze" (branches belong to the shared domain) | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied 17 Dec 2026 | Done |
+| Workflow draft 0.3 | Every "before freeze" | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied 17 Dec 2026 | Done |
+| Client repos, and 03 Design Brief (in this repo, owned by the client teams) | Cashier screens, "recorded" and "REPRINT" labels, offline queue, receipt printing, device and scanner support. In 03: the old gate references ("before G1 build freeze", "design freeze", "copy freeze", "G1 build") and the BoZ sandbox wording under "Regulatory disclosures (GD-2)" | Mwapsam (product owner) | 2026-12-17; 06 decision log | Not set |
 
 ### Cross-references
 

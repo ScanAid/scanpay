@@ -85,6 +85,6 @@ Limit, stated plainly (05 §4, Workflow 0.3 §2.1): compromised backend code can
   - 05 §4 and the §7 ADR table;
   - Organization 0.4: the conventions paragraph, §7.2 and the append-only paragraph, since `organization_producer` no longer owns the schema;
   - Workflow 0.3 §2.1;
-  - shared 0.7 §2;
+  - the shared-domain specification in 04 (shared 0.7 §2 is superseded);
   - CLAUDE.md, Open decisions;
   - `migrations/README.md`.
