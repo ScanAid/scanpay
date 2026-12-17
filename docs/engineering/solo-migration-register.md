@@ -19,6 +19,10 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261217000008` | Creates the empty `notifications` schema, owned by `scanpay_owner`; USAGE for notifications's own roles only | [Approved](migration-self-review.md#20261217000000020261217000009-one-empty-schema-per-domain) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
 | `20261217000009` | Creates the empty `support` schema, owned by `scanpay_owner`; USAGE for support's own roles only | [Approved](migration-self-review.md#20261217000000020261217000009-one-empty-schema-per-domain) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
 
+| `20261217000010` | shared: `organizations` (forward-only status trigger), append-only `audit_records` and `outbox_events` (INSERT only per producer and organization; dispatcher updates delivery columns), `organization_v1` owned by `shared_contract`; every producer gets USAGE on `shared`. Comes with a role-script change (contract roles granted to `scanpay_owner`, SET only) | [Approved](migration-self-review.md#20261217000010-shared-organizations-audit-records-outbox-and-organization_v1) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
+
+| `20261217000011` | shared: `users`, `user_identifiers`, `user_credentials` (no PIN), `user_sessions` (opaque access token and rotating refresh token, hashes only), `otp_challenges`; RLS keyed to the user; five `shared_auth` definer lookup functions, EXECUTE for `shared_producer` only. Comes with a role-script change (`shared_auth` granted to `scanpay_owner`, SET only) | [Approved](migration-self-review.md#20261217000011-shared-users-identifiers-credentials-sessions-and-otp-challenges) (item 10 on the PR) | 17 Dec 2026 | No | Pending (due before G1) |
+
 ## Also in scope for the independent review
 
 - **ADR-017** and `ops/postgres/bootstrap.sql`: the roles, memberships and database grants.

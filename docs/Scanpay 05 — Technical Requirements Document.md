@@ -328,7 +328,7 @@ This is the implementation specification for the guarantees in 04 §8.0.8. 04 §
 - `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
 - Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
 - Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
-- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it; `scanpay-db` builds the handles. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
+- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` connects and checks the role (refinement, 17 Dec 2026, Proposed: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing). Built as `crates/tx` (`scanpay-tx`), starting with `ReadTx`. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
 - **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
 
 #### TX-2 `CommandTx` lifecycle
@@ -447,7 +447,7 @@ A constraint failure that a domain maps to a refusal (for example a unique recei
 
 #### TX-11 Testing
 
-All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated:
+All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated. **Built 17 Dec 2026** in `crates/tx`: `shr_16`, `tx_02`, `tx_05` (for `ReadTx`) and `tx_09`; the rest come with `CommandTx` and the shared tables:
 
 | Test | Covers |
 | --- | --- |
@@ -464,7 +464,7 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 | `tx_06_deadlock_retried_once_then_succeeds` | Bounded automatic retry; one execution |
 | `tx_07_timeout_gives_unknown_then_replay_resolves` | `transaction_timeout` fires; retry with the same key returns the stored outcome or runs afresh |
 | `tx_08_audit_insert_failure_rolls_back_business_change` | No business row, no outbox row |
-| `tx_09_domain_crates_contain_no_role_or_context_sql` | The CI rule in TX-1 |
+| `tx_09_domain_crates_contain_no_role_or_context_sql` | The CI rule in TX-1, plus no infra dependency from a domain crate or the transaction crate |
 | `tx_10_suspension_committed_before_check_refuses` | A suspension committed before the check gives `membership_inactive` (R-04) |
 | `tx_11_retried_command_has_one_effect` | `40001` forced on the first attempt; one business row, one audit row, one outbox row (R-09) |
 

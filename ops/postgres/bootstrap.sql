@@ -60,6 +60,17 @@ BEGIN
     GRANT scanpay_owner, scanpay_ledger TO scanpay_migrator WITH INHERIT TRUE, SET TRUE;
     ALTER ROLE scanpay_migrator SET role = 'scanpay_owner';
 
+    -- Each domain's contract views are owned by its contract role (ADR-017
+    -- option B). The owner may only SET ROLE to it, which is what
+    -- ALTER VIEW ... OWNER TO needs; it inherits nothing from it, and no
+    -- runtime role reaches it (owner, 17 Dec 2026).
+    FOREACH domain IN ARRAY domains LOOP
+        EXECUTE format('GRANT %I TO scanpay_owner WITH INHERIT FALSE, SET TRUE', domain || '_contract');
+    END LOOP;
+    -- The same for shared_auth, which owns the authentication lookup
+    -- functions (A2).
+    GRANT shared_auth TO scanpay_owner WITH INHERIT FALSE, SET TRUE;
+
     -- This database: only the login roles connect; only the owner creates
     -- schemas.
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());

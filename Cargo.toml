@@ -4,6 +4,7 @@ members = [
     "crates/config",
     "crates/telemetry",
     "crates/types",
+    "crates/tx",
     "crates/domains/*",
     "crates/infra/*",
 ]
@@ -38,6 +39,7 @@ uuid = { version = "1.28.0", features = ["v7", "serde"] }
 scanpay-config = { path = "crates/config" }
 scanpay-db = { path = "crates/infra/db" }
 scanpay-telemetry = { path = "crates/telemetry" }
+scanpay-tx = { path = "crates/tx" }
 scanpay-types = { path = "crates/types" }
 
 [workspace.lints.rust]

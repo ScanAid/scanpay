@@ -41,6 +41,8 @@ The image runs its init scripts only on an empty volume.
    On Windows Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`; otherwise Git Bash rewrites the container path into a Windows path and the script isn't found.
 4. Continue from step 3 of the previous section.
 
+**After `bootstrap.sql` changes**, run step 3 again before migrating. On servers, rerun it as in the servers section. For example, migration `20261217000010` needs the contract roles granted to `scanpay_owner` (added 17 Dec 2026), and fails without them.
+
 Running `migrate` as the compose superuser now fails on purpose: each schema migration refuses to run unless the session's current role is `scanpay_owner`. The guard checks `current_user`. It refuses any role, a superuser included, that runs the migrations as itself. It does **not** stop a superuser who first runs `SET ROLE scanpay_owner`, because a superuser can become any role; that case is controlled by who holds superuser credentials (this runbook, servers section), not by the migrations. Tested by `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`.
 
 ## Servers (staging, production)

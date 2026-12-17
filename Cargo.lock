@@ -1716,6 +1716,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scanpay-tx"
+version = "0.1.0"
+dependencies = [
+ "scanpay-tx",
+ "scanpay-types",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "scanpay-types"
 version = "0.1.0"
 dependencies = [

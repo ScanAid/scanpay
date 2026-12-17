@@ -19,8 +19,9 @@ use sqlx::{
 };
 use tokio::sync::OnceCell;
 
+mod common;
+
 const TEST_DATABASE: &str = "scanpay_roles_test";
-const BOOTSTRAP: &str = include_str!("../../../../ops/postgres/bootstrap.sql");
 
 const DOMAINS: [&str; 10] = [
     "shared",
@@ -39,45 +40,11 @@ const PLATFORM_ROLES: [&str; 3] = ["shared_auth", "shared_dispatcher", "shared_j
 
 static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
 
-fn admin_options() -> PgConnectOptions {
-    let url = std::env::var("SCANPAY_TEST_ADMIN_URL").expect(
-        "SCANPAY_TEST_ADMIN_URL must be a superuser URL for a disposable PostgreSQL 17 \
-         (for example the local compose database); these role tests need real PostgreSQL",
-    );
-    url.parse()
-        .expect("SCANPAY_TEST_ADMIN_URL is not a valid PostgreSQL URL")
-}
-
 /// Bootstraps the roles, recreates the test database and migrates it, once
 /// per test run. Returns the superuser options for the test database.
 async fn prepared() -> PgConnectOptions {
     PREPARED
-        .get_or_init(|| async {
-            let admin = admin_options();
-            let mut conn = PgConnection::connect_with(&admin).await.unwrap();
-            conn.execute(sqlx::raw_sql(
-                "DROP DATABASE IF EXISTS scanpay_roles_test WITH (FORCE)",
-            ))
-            .await
-            .unwrap();
-            conn.execute(sqlx::raw_sql("CREATE DATABASE scanpay_roles_test"))
-                .await
-                .unwrap();
-            conn.close().await.unwrap();
-
-            let test_db = admin.database(TEST_DATABASE);
-            let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-            conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
-            // As scanpay_migrator logs in: its role default is scanpay_owner.
-            conn.execute(sqlx::raw_sql(
-                "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
-            ))
-            .await
-            .unwrap();
-            scanpay_db::MIGRATOR.run(&mut conn).await.unwrap();
-            conn.close().await.unwrap();
-            test_db
-        })
+        .get_or_init(|| common::migrated_database(TEST_DATABASE))
         .await
         .clone()
 }
@@ -229,6 +196,35 @@ async fn adr017_worker_reaches_producers_and_its_platform_roles_only_by_set_role
     }
 }
 
+/// A migration runs as `scanpay_owner` and hands each contract view to its
+/// domain's contract role (ADR-017 option B; owner, 17 Dec 2026). The owner
+/// can only SET ROLE to it; no runtime role reaches it.
+#[tokio::test]
+async fn adr017_owner_reaches_contract_roles_and_shared_auth_only_by_set_role() {
+    let mut conn = superuser().await;
+    for domain in DOMAINS {
+        let contract = format!("{domain}_contract");
+        assert_eq!(
+            membership(&mut conn, &contract, "scanpay_owner").await,
+            Some((false, true)),
+            "scanpay_owner → {contract} must be INHERIT FALSE, SET TRUE"
+        );
+        for role in ["scanpay_app", "scanpay_worker"] {
+            assert_eq!(
+                membership(&mut conn, &contract, role).await,
+                None,
+                "{role} → {contract}"
+            );
+        }
+    }
+    // The same for shared_auth, which owns the authentication lookups (A2).
+    assert_eq!(
+        membership(&mut conn, "shared_auth", "scanpay_owner").await,
+        Some((false, true)),
+        "scanpay_owner → shared_auth must be INHERIT FALSE, SET TRUE"
+    );
+}
+
 #[tokio::test]
 async fn adr017_migrator_acts_as_owner_and_ledger() {
     let mut conn = superuser().await;
@@ -281,14 +277,17 @@ async fn adr017_login_roles_alone_reach_no_domain_schema() {
 }
 
 #[tokio::test]
-async fn adr017_each_producer_uses_only_its_own_schema_and_creates_nothing() {
+/// Every producer also uses `shared`, where it inserts its audit records and
+/// outbox events and reads shared's contract views (04 §8.0.5–8.0.7; owner,
+/// 17 Dec 2026). Table grants, not schema usage, limit what it can do there.
+async fn adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing() {
     let mut conn = superuser().await;
     for producer_domain in DOMAINS {
         let producer = format!("{producer_domain}_producer");
         for domain in DOMAINS {
             assert_eq!(
                 schema_privilege(&mut conn, &producer, domain, "USAGE").await,
-                domain == producer_domain,
+                domain == producer_domain || domain == "shared",
                 "{producer} USAGE on {domain}"
             );
             assert!(

@@ -1,0 +1,24 @@
+[package]
+name = "scanpay-tx"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+# The transaction primitives (05 §4, TX-1). Depends on sqlx and scanpay-types
+# only, never on crates/infra/* (TX-12 item 1).
+[dependencies]
+scanpay-types.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[features]
+# Exposes `Authenticated::for_tests`. Only tests enable it: production code
+# gets an `Authenticated` only from authentication (TX-2 step 1).
+test-support = []
+
+[dev-dependencies]
+scanpay-tx = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

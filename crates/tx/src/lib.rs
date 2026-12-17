@@ -1,0 +1,173 @@
+//! Transaction primitives (05 §4, TX-1 to TX-12; Draft 0.1, Proposed).
+//!
+//! `ReadTx` (and, next, `CommandTx`) are the only way domain code reaches
+//! PostgreSQL. A handle sets the domain's producer role, the transaction
+//! timeout and the organization context itself; domain code never runs
+//! `SET`, `SET ROLE` or `set_config` (checked by `tests/boundaries.rs`).
+//!
+//! **Not built yet:** authentication and authorization (TX-2 steps 1 and 6,
+//! TX-5) need the shared and organization tables. Until they exist, no
+//! production code can build an [`Authenticated`], so no handle can be opened
+//! outside tests. `CommandTx` follows with the command-key, audit and outbox
+//! tables.
+
+use std::marker::PhantomData;
+
+use scanpay_types::OrganizationId;
+use sqlx::{
+    FromRow, PgPool, Postgres, Transaction,
+    postgres::{PgArguments, PgRow},
+    query::QueryScalar,
+};
+use uuid::Uuid;
+
+/// The ten domains (ADR-012). Sealed: only this crate defines them, so only
+/// this crate holds the `SET ROLE` statements.
+pub mod domain {
+    use super::{Domain, sealed::Sealed};
+
+    pub struct Shared;
+    pub struct Organization;
+    pub struct Workflow;
+    pub struct Messaging;
+    pub struct Commerce;
+    pub struct Payments;
+    pub struct Retail;
+    pub struct Finance;
+    pub struct Notifications;
+    pub struct Support;
+
+    impl Sealed for Shared {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE shared_producer";
+    }
+    impl Sealed for Organization {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE organization_producer";
+    }
+    impl Sealed for Workflow {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE workflow_producer";
+    }
+    impl Sealed for Messaging {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE messaging_producer";
+    }
+    impl Sealed for Commerce {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE commerce_producer";
+    }
+    impl Sealed for Payments {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE payments_producer";
+    }
+    impl Sealed for Retail {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE retail_producer";
+    }
+    impl Sealed for Finance {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE finance_producer";
+    }
+    impl Sealed for Notifications {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE notifications_producer";
+    }
+    impl Sealed for Support {
+        const SET_ROLE: &'static str = "SET LOCAL ROLE support_producer";
+    }
+
+    impl Domain for Shared {}
+    impl Domain for Organization {}
+    impl Domain for Workflow {}
+    impl Domain for Messaging {}
+    impl Domain for Commerce {}
+    impl Domain for Payments {}
+    impl Domain for Retail {}
+    impl Domain for Finance {}
+    impl Domain for Notifications {}
+    impl Domain for Support {}
+}
+
+mod sealed {
+    /// Not nameable outside this crate, so neither is `SET_ROLE`.
+    pub trait Sealed {
+        const SET_ROLE: &'static str;
+    }
+}
+
+/// A domain whose producer role a transaction runs as (TX-4).
+pub trait Domain: sealed::Sealed {}
+
+/// Who is calling, resolved from server-side records only (TX-2 step 1).
+/// The organization never comes from a request.
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    organization_id: OrganizationId,
+    user_id: Uuid,
+}
+
+impl Authenticated {
+    pub fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    /// For tests only, until authentication exists.
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(organization_id: OrganizationId, user_id: Uuid) -> Self {
+        Self {
+            organization_id,
+            user_id,
+        }
+    }
+}
+
+/// A read-only transaction as domain `D`'s producer role, scoped to one
+/// organization (TX-3). It has no way to write and can't become a write.
+pub struct ReadTx<D: Domain> {
+    tx: Transaction<'static, Postgres>,
+    _domain: PhantomData<D>,
+}
+
+impl<D: Domain> ReadTx<D> {
+    /// Opens the transaction: READ ONLY from its first statement, then the
+    /// producer role, the timeout and the organization context (TX-3 step 2).
+    /// Everything is `SET LOCAL`, so it ends with the transaction and a pooled
+    /// connection goes back with no role and no context (TX-4).
+    pub async fn begin(pool: &PgPool, auth: &Authenticated) -> Result<Self, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "SELECT set_config('app.organization_id', $1, true), \
+             set_config('app.user_id', $2, true)",
+        )
+        .bind(auth.organization_id.to_string())
+        .bind(auth.user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Ok(Self {
+            tx,
+            _domain: PhantomData,
+        })
+    }
+
+    /// Runs a query that returns one value.
+    pub async fn fetch_scalar<'q, O>(
+        &mut self,
+        query: QueryScalar<'q, Postgres, O, PgArguments>,
+    ) -> Result<O, sqlx::Error>
+    where
+        O: Send + Unpin,
+        (O,): Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_one(&mut *self.tx).await
+    }
+
+    /// Ends the transaction. Dropping the handle instead rolls it back.
+    pub async fn finish(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}
+
+/// TX-6, Proposed default for API transactions (TX-12 item 6). PostgreSQL 17
+/// counts it from this `SET`, and ends the whole session when it fires.
+const TRANSACTION_TIMEOUT: &str = "SET LOCAL transaction_timeout = '5s'";
