@@ -22,7 +22,7 @@ Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 > Scanpay is POS software. During Phases 1–4, Scanpay does not initiate payment transactions, receive or hold customer funds. Before any Phase 5 payment integration is enabled beyond sandbox, written legal confirmation and the relevant provider approvals are required.
 
-**Governed by 00 for its invariants.** R1–R10 and I1–I11 still govern. 00 still describes the payments-first product (GD-2 and the BoZ sandbox). That conflict is listed in §6 for 00's owner, and it is not settled here.
+**Governed by 00 for its rules and invariants.** 00's R1–R8 and I1–I11 govern, and so do Baseline 2.0's R1–R10 as summarised in `CLAUDE.md` (the two documents number their rules differently). 00 v1.3 (17 Dec 2026, through CR-00-01) follows the POS-first direction.
 
 This is a greenfield build: a Rust backend in this repo, and clients in separate repos. There is no data migration; the old system is retired under §4.
 
@@ -112,7 +112,7 @@ Phase 1 implementation starts only when conditions 1–6 are met, in this order.
 
 | # | Condition | Owner | Evidence | Status |
 | --- | --- | --- | --- | --- |
-| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, R2), and 00 is updated | 00 owner | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Open: CR-00-01 drafted, not yet sent to 00's owner |
+| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, GD-1), and 00 is updated | Mwapsam (product owner, owns 00) | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Met 17 Dec 2026: 00 v1.3 |
 | 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date | Open: no owners named |
 | 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | Open |
 | 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | Proposed (option B) |
@@ -431,7 +431,10 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-15 | Freeze process removed; OPEN-CODE proposed in its place | Product owner | §2A |
 | 2026-12-15 | SM and DEC-18 decided as intended Phase 5 design (MTN `scanpay_held`, not operational before V6 + V7) | Product owner | Design notes |
 | 2026-12-17 | This repo is the backend only; TDD mandatory; SOLID and KISS always applied | Product owner | CLAUDE.md, 05 §1 |
-| 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Product owner | §2A |
+| 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Mwapsam (product owner) | §2A |
+| 2026-12-17 | CR-00-01 decided: C1–C6 accepted; GD-1 amended to POS first with multi-provider payments in Phase 5 (C8). Changes laid in 00 as suggestions for v1.3 | Mwapsam (product owner) | CR-00-01; 00 |
+| 2026-12-17 | Baseline R2 means one provider-backed tender per sale; recorded tenders are not limited by R2 (CR-00-01 C7) | Mwapsam (product owner) | CR-00-01 |
+| 2026-12-17 | 00 v1.3 accepted: CR-00-01 applied to 00 (GD-1 amended, GD-2 superseded, regulatory position, §2.10 POS tenders, cash refunds and correction terms, gate meanings, merchant pilot). Phase 1 entry condition 1 met | Mwapsam (product owner) | 00 v1.3 |
 
 ### Open-decision register
 
@@ -452,7 +455,7 @@ No decision that affects financial correctness may still be open when the matchi
 | Legal and provider conditions, limits (Phase 5) | Compliance + product | Before G5 | Open |
 | Card partner and card-data scope | Partnerships + security | Before card sub-gate | Open |
 | Media build vs buy (voice and calls; was the old G4) | Product + engineering | Deferred with calls; no gate assigned | Open |
-| No live activation before authorization; G1/G5 meanings (00 §8) | Product + compliance + operations | Before release criteria are approved | Drafted in 00 v1.2 |
+| No live activation before authorization; gate meanings (00 §8) | Product + compliance + operations | Before release criteria are approved | Drafted in 00 v1.3 (gate meanings updated 17 Dec 2026) |
 | Provider statement import, reconciliation completeness, exception resolution | Finance + engineering + operations | Phase 5, before G4 passes | Open |
 | SLOs, alert thresholds, runbooks, on-call ownership | Engineering + operations | Targets in G0; proven before G1 and pilot | Open |
 | ZRA eligibility and certification path | Compliance + product | Before any compliance claim | Open |
@@ -494,8 +497,8 @@ No decision that affects financial correctness may still be open when the matchi
 
 | Document | Change needed | Accountable owner | Accepted (date; where recorded) | Target date |
 | --- | --- | --- | --- | --- |
-| 00 Product and Financial Integrity Contract | CR-00-01: GD-2 and the BoZ framing; regulatory position; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified` (recorded tenders never verified); meaning of G0–G5; correction terms; merchant pilot; R2 | Unassigned | Not yet | Not set |
-| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates | Unassigned | Not yet | Not set |
+| 00 Product and Financial Integrity Contract | CR-00-01: GD-1, GD-2 and the BoZ framing; regulatory position; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified` (recorded tenders never verified); meaning of G0–G5; correction terms; merchant pilot | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied: 00 v1.3 | Done |
+| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates; R2 reads one provider-backed tender per sale (CR-00-01 C7) | Unassigned | Not yet | Not set |
 | Shared draft 0.7 | Every "before freeze"; device registration and the sale-id trust policy | Unassigned | Not yet | Not set |
 | Organization draft 0.4 | Every "before freeze"; branches | Unassigned | Not yet | Not set |
 | Workflow draft 0.3 | Every "before freeze" | Unassigned | Not yet | Not set |

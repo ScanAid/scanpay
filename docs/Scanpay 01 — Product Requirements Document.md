@@ -17,7 +17,7 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 | First release gate | POS core (G0) |
 | Status | Proposed for review |
 
-**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. **Conflict to resolve (17 Dec 2026):** 00 still states GD-2, under which the pilot runs within the Bank of Zambia Regulatory Sandbox. On 15 Dec 2026 the product owner removed the BoZ licence and the BoZ sandbox as product requirements. This PRD follows that decision, and 00's owner is asked to change GD-2 (06 §6). Until 00 changes, its invariants still govern. Scanpay is a multi-provider platform (GD-1). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
+**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
 
 **What changed in 1.3 (17 Dec 2026).**
 - **POS-first and provider-agnostic.** Scanpay is one POS platform with industry modules: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
@@ -175,7 +175,7 @@ Requirement IDs (POS-01, PAY-01, LED-01…) are referenced by 02–06. **Phase l
 - **PAY-20** A business member requests a payment from a customer conversation; the request appears in the chat as a card that updates with the payment's state.
 - **PAY-21** A payment request may be linked to an invoice, a point-of-sale sale, or stand alone. A standalone request records the customer, purpose, amount, currency, the member who made it and a unique idempotent reference (N10 Open; proposed yes).
 - **PAY-22** A business cannot create a payment request unless it is currently eligible to collect, no restriction blocks it, and the amount is within its limits; when any of these cannot be established, the request is refused (Baseline R10).
-- **PAY-23** One open payment request per invoice, and one electronic tender per sale (Baseline R2).
+- **PAY-23** One open payment request per invoice, and one provider-backed tender per sale (Baseline R2, decided 17 Dec 2026).
 
 ### 3.2 Ledger and wallets (Phase 5; V27 decides any earlier scope)
 

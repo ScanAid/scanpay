@@ -30,7 +30,7 @@ The six pre-development documents are in `docs/` (check that folder for exact fi
 
 Related documents, held outside this repo (Claude Docs):
 
-- **00 Product and Financial Integrity Contract** governs 01–06: payment states, commit boundary (T1–T4), provider failure matrix (F1–F15), evidence rules, invariants. Where a document disagrees with 00, 00 wins until changed. **Known conflict (17 Dec 2026):** 00 still describes the payments-first product (GD-2 and the BoZ framing) and has no POS tender origins; 01–06 now follow the POS-first decision. The changes 00 needs are listed in 06 §6 for its owner; until 00 changes, its invariants (R1–R10, I1–I11) still govern.
+- **00 Product and Financial Integrity Contract** governs 01–06: payment states, commit boundary (T1–T4), provider failure matrix (F1–F15), evidence rules, invariants. Where a document disagrees with 00, 00 wins until changed. **00 v1.3 (17 Dec 2026)** follows the POS-first direction: GD-1 amended (POS first, multi-provider payments in Phase 5), GD-2 superseded, the regulatory position, POS tender origins (§2.10), cash refunds, and the new gate meanings and merchant pilot (§8), through CR-00-01 (`docs/change-requests/`). 00 numbers its own rules R1–R8 (its invariants are I1–I11); the R1–R10 below are Baseline 2.0's.
 - **Architecture Baseline 2.0**: the ten domains, ownership, events, permissions, full decision register (§15) and freeze gates (§16, now removed in this repo; listed for its owner).
 - **Organization Draft 0.4** (chunk 2) and **Workflow Draft 0.3** (chunk 4): the reference level of detail for every domain draft.
 - **Shared draft 0.7** (chunk 1): identity, organizations, documents, audit, outbox. Contract requests CR-1 to CR-11 are pending; the shared tables they govern wait for them.
@@ -141,8 +141,10 @@ A crate depends on another domain only through its published commands, events or
 
 ## Financial invariants (non-negotiable)
 
+Numbered as in Architecture Baseline 2.0. 00 has its own eight rules, R1–R8, with different numbers: say which document you cite.
+
 - **R1 Silence never settles.** A timeout, missing callback or unknown answer is never paid or failed. A callback is a hint; only a provider query (or an approved operator resolution) decides.
-- **R2 One payment per thing.** One open payment request per invoice; one electronic tender per sale; idempotency key stored before every provider call; a retry inquires, never resubmits.
+- **R2 One payment per thing.** One open payment request per invoice; one provider-backed tender per sale (recorded tenders are not limited by R2; decided 17 Dec 2026); idempotency key stored before every provider call; a retry inquires, never resubmits.
 - **R3 Nothing is edited.** Corrections are new records: reversing journals, adjustments, refunds. Issued invoices are never edited.
 - **R4 Approval is not settlement.**
 - **R5 Finance posts only verified amounts**, from `payment.verified`, `refund.verified` and `payment.reversed`, once per source event.
