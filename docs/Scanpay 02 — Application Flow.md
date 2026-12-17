@@ -196,7 +196,7 @@ Customers can pay within minutes of sign-up; merchants can receive payments only
 
 ### Staff invitation
 
-1. Owner invites a member by phone number and assigns one of four roles: Owner, Finance, Cashier or Viewer (DEC-31 Open). Inviting someone as Owner or Finance needs another Owner's approval and step-up (§5).
+1. Owner invites a member by phone number and assigns one of five roles: Owner, Manager, Finance, Cashier or Viewer (DEC-31, decided 17 Dec 2026). A Manager may invite Cashiers and Viewers only. Inviting someone as Owner or Finance needs another Owner's approval and step-up (§5); while the organization has no other member, the first Owner acts alone.
 2. The invitee receives an SMS link, signs in or registers, and accepts. Acceptance works only if their verified phone number is the invited one; a forwarded link fails. Invitations expire (proposed 7 days, N6 Open); resending cancels the old link.
 3. Staff see only the business data and actions their role allows (USR-03, USR-05). Removing staff revokes access immediately.
 
@@ -288,7 +288,7 @@ Every uncertain or disputed payment becomes an owned case with an audit trail; n
 
 ### Administrative access
 
-The operations console has its own sign-in. Staff roles are payment operations, compliance, risk, support and platform admin (DEC-31 Open); each final payment state, eligibility decision, restriction and limit change needs a second staff member. Every view of KYC documents and every financial action is audit-logged with actor, reason and time (PAY-17).
+The operations console has its own sign-in. Phase 1 has one staff role, platform admin (DEC-31, decided 17 Dec 2026); payment operations, compliance, risk and support are decided with Phase 5; each final payment state, eligibility decision, restriction and limit change needs a second staff member. Every view of KYC documents and every financial action is audit-logged with actor, reason and time (PAY-17).
 
 ## 5. Team, approvals and business controls (TEAM: Phase 1; APR: Phase 2 minimum; ELG: Phase 5)
 
@@ -351,7 +351,7 @@ Nothing is reported as just "paid".
 1. The device generates the sale id (UUID v7) and builds the lines from the product catalogue it has cached.
 2. It submits the whole sale in one request, with the lines and one cash allocation (cash received, applied and change): `POST /v1/sales`.
 3. The server recomputes the payable amount, applied amount and change from current prices.
-   - **Refusals:** `underpaid` (nothing recorded), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `product_inactive`, `session_closed`.
+   - **Refusals:** `underpaid` (nothing recorded), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range` (malformed lines), `product_inactive`, `session_closed`.
    - **Success:** the sale is **completed**, a receipt number is issued (branch–till–sequence), and the till's expected cash rises by the net retained amount.
 4. **Lost connection:** the device resends with the same sale id and gets the stored sale and receipt. The same sale id with a different body gets `idempotency_conflict`.
 5. **Example:** goods K85, cash K100: applied K85, change K15, net retained K85.
@@ -362,6 +362,7 @@ Nothing is reported as just "paid".
 2. **Refusals:**
    - `sale_has_tender`: a completed sale can't be voided. In Phase 1 there is no correction path; returns arrive in Phase 2.
    - `reason_required`
+   - `sale_not_open`: the sale is already voided
    - `permission_denied` (V20)
 3. The voided sale keeps its record and audit trail.
 
@@ -407,12 +408,44 @@ Nothing is reported as just "paid".
    - Nothing is silently dropped.
 3. The offline receipt's provisional reference (device code + sequence) is linked to the final number assigned at sync.
 
-### 6.9 Industry modules (Phase 4; outline)
+### 6.9 Industry products (Phase 4; outline, Proposed)
 
-All three use the same sales engine:
-- **Restaurant (V5):** open orders, tables and kitchen tickets, ending in an ordinary sale.
-- **Fuel (V3):** volume-based lines (fractional quantities), shifts, and pump-to-till reconciliation.
-- **Transport (V2):** route, trip, seat and ticket sale, with passenger records.
+V1 as amended on 17 Dec 2026: each organization runs one product, and each product has its own transaction lifecycle, built as a module inside `retail` (04 §8.4). Restaurant comes first, then Fuel, then Transit. The journeys below are outlines. Nothing is built until each product's decisions are made and its tests are written.
+
+**Every product:**
+- Each command is refused with `product_not_enabled` if the organization runs a different product. Branches inherit the organization's product, and changing the product waits for V30.
+- Tills and till sessions, cash movements, tenders and receipts are shared infrastructure. Each product decides when a tender may attach to its own transaction.
+- Non-cash tenders are refused with `tender_kind_disabled` until V25 is decided, as in §6.7.
+
+**Restaurant (V5):** open a table or order, add items with modifiers, send kitchen tickets, produce a bill, split it if needed, take tenders against the bill or its parts, then close. A bill is the Restaurant lifecycle's own record, not a retail sale.
+
+**Fuel (V3, V31): attendant-driven.** No forecourt automation is assumed. The attendant works on a handheld or phone, in a till session (the attendant's shift) with its own float and cash.
+
+*Path 1: payment at the vehicle.*
+1. The attendant opens a fuel transaction for a fuel product and a pump reference, with a device-generated id, which is also its idempotency key.
+2. After dispensing, the attendant records the litres actually dispensed, not the amount the customer asked for.
+3. The server prices it from the fuel price in force at the command's evaluation instant, snapshots that price on the transaction, and returns the amount due.
+4. The attendant collects payment and records the tender. The transaction is **completed**, and the cash joins the attendant's till session.
+
+*Path 2: payment at the kiosk.*
+1. Steps 1–3 of Path 1. The transaction is left **awaiting payment** under the attendant's session.
+2. The customer pays at the kiosk.
+3. The kiosk cashier finds that fuel transaction by its reference and records the tender against it, in the kiosk's own till session. The cash joins the kiosk till, and the transaction is **completed**.
+
+*Failure and recovery:*
+
+| Case | What happens |
+| --- | --- |
+| Fuel price changes during a shift | Recorded transactions keep their snapshot price; new ones use the new price. If the client's expected amount or price differs from the server's, the command is refused with `price_changed` and the current price is returned. A price is never silently replaced |
+| Attendant records the wrong quantity | Before any tender: void with a reason (V20). After a tender: nothing is edited (R3), and the correction waits for V31 (safe default: not supported) |
+| Shift closes with a transaction still outstanding | Closing is refused with `outstanding_transactions` until each one is completed or voided |
+| Customer pays but the external terminal or network gives no confirmation | Silence never settles (R1). The attendant records only what was actually received. External-terminal tenders wait for V25. A `recorded_external` tender, once enabled, is the cashier's record and never means Scanpay verified the payment or that settlement occurred |
+| Kiosk payment recorded against the wrong transaction or attendant | Nothing is edited (R3). The correction waits for V31 |
+| Attendant loses connectivity after recording | The device resends with the same id and gets the stored result. Recording while offline follows V17, which is why Fuel's gate needs G2 |
+
+Shop and foodservice sales at the station belong to Scanpay Fuel. Forecourt controller and tank gauge integration are deferred.
+
+**Transit (V2):** routes, trips and fares; a ticket is issued, validated, and then expires or is cancelled. This is the ticket's own lifecycle, not a retail sale. Contactless and account-based ticketing are Phase 5 or later.
 
 ### 6.10 Provider tender (Phase 5)
 

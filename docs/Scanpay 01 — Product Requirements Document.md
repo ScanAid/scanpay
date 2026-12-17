@@ -11,7 +11,7 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 | Document | 01 of 6 — Product Requirements Document |
 | Version | 1.3 draft (17 Dec 2026: POS-first, provider-agnostic, backend-only repo) |
 | Audience | Business executives and the engineering team |
-| Scope | One POS platform with industry modules (§2), built on ten technical domains (Baseline 2.0 §5); other capability areas deferred but kept |
+| Scope | One POS platform with four products, Retail, Restaurant, Fuel and Transit, one per organization (§2; V1 as amended 17 Dec 2026), built on ten technical domains (Baseline 2.0 §5); other capability areas deferred but kept |
 | Initial priority | Retail POS (Phase 1), cash only; payment integrations in Phase 5 (MTN, then Airtel, then Zamtel) |
 | Backend direction | Rust-first, PostgreSQL |
 | First release gate | POS core (G0) |
@@ -20,7 +20,8 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 **Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
 
 **What changed in 1.3 (17 Dec 2026).**
-- **POS-first and provider-agnostic.** Scanpay is one POS platform with industry modules: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
+- **POS-first and provider-agnostic.** Scanpay is one POS platform: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
+- **Four products, not one sales engine (V1 amended 17 Dec 2026).** Scanpay Retail, Restaurant, Fuel and Transit share one platform but each has its own operating model and transaction lifecycle. Each organization runs exactly one product. The industry modules live inside the `retail` domain, so the ten-domain rule is unchanged. The amended text is **Proposed** until 01–06 are reviewed as a set; it authorises no Phase 4 implementation, no migration and no change to Phase 1.
 - **Regulatory position** (§3.10) replaces the BoZ sandbox constraints.
 - **New POS requirements.** POS-01 to POS-25 replace the old POS-01 to POS-05; the old MTN tender behaviour is now POS-25.
 - **Phases and gates** are restated (§6), with the register in §9.
@@ -56,7 +57,7 @@ Companion documents: [Architecture Baseline 2.0](https://claude.ai/artifact/3Taq
 
 ## 1. Executive summary and vision
 
-*Business summary.* Scanpay is a Zambia-first **POS platform**: one sales engine that retail shops, restaurants, fuel stations and bus operators run their daily trading on. We start with a retail POS that works with cash, pilot it with real merchants, and add industries. Payment integrations come last, behind legal and provider approval.
+*Business summary.* Scanpay is a Zambia-first **POS platform** with four products on one foundation: **Scanpay Retail** for shops, **Scanpay Restaurant**, **Scanpay Fuel** for fuel stations (including their shop and foodservice), and **Scanpay Transit** for bus operators. Each product has its own workflow, built for how that industry actually trades. A business runs one product. We start with a retail POS that works with cash, pilot it with real merchants, and add the other products in Phase 4. Payment integrations come last, behind legal and provider approval.
 
 > **The test for every Phase 1–4 requirement:** Scanpay must be a useful, complete POS product even if no payment provider ever integrates with it.
 
@@ -114,7 +115,7 @@ Give every business, whatever its industry, one dependable system for selling an
 | Reporting and export | Sales, products, cashiers, branches; data export | P0 (Phase 2) | read models |
 | Approvals | Supervisor approval for refunds and cash-up variances | P0 (Phase 2 minimum) | `workflow` |
 | POS reliability | Offline cash sales, sync, device management | P1 (Phase 3) | `retail`, `shared` |
-| Industry modules | Restaurant, fuel, transport | P1 (Phase 4) | `retail` (V2 for transport) |
+| Industry products | Restaurant, then Fuel, then Transit: each its own module and lifecycle; one product per organization (V30) | P1 (Phase 4) | `retail` modules (V2 for transit) |
 | Customers | Customer records and purchase history | P1 (Phase 2+, V24) | `commerce` |
 | Payments | Provider-backed tenders, verification, receipts, recovery | P2 (Phase 5) | `payments` |
 | Ledger and reconciliation | Accounts, postings, statement matching | P2 (Phase 5; V27) | `finance` |
@@ -279,7 +280,7 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 
 ### 3.12 Business workspace, team and roles (Phase 1)
 
-- **TEAM-01** Roles: the POS needs cashier, supervisor and admin permissions. Today's proposal is Owner, Finance, Cashier and Viewer, which has no supervisor role (DEC-31 Open). Custom roles are deferred.
+- **TEAM-01** Roles (DEC-31, decided 17 Dec 2026): Owner, Manager, Finance, Cashier and Viewer, a fixed list. Manager is the POS supervisor. Permissions per command are in 05 §2. Custom roles are deferred. Where a rule needs a second Owner, the first Owner acts alone until the organization has another member.
 - **TEAM-07** Branches belong to a business, and tills belong to branches (U6 Open: `branch_ref` stays nullable until it's decided).
 - **TEAM-02** Every action is authorized on the server against the member's current role. Hiding a button is not enforcement.
 - **TEAM-03** Invitations are sent by SMS, expire (proposed 7 days, N6 Open), and can be accepted only by the person who owns the invited phone number.
@@ -343,7 +344,11 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 - **POS-23** An offline receipt carries a provisional reference, unique per device. The final number is assigned at sync, and the two stay linked (V28).
 - **POS-24** Device registration, revocation and audit trails for every sensitive POS action (R9).
 
-**Phase 4: industry modules.** Restaurant (open orders, tables, kitchen tickets; V5), fuel (volume-based sales, shifts, pump-to-till reconciliation; V3), and transport (routes, trips, seats, tickets; V2). All of them use the same sales engine, and none creates a separate transaction system.
+**Phase 4: industry products** (V1 amended 17 Dec 2026; Proposed). In this order: Restaurant, then Fuel, then Transit. Each is an independently bounded module within the `retail` domain with its own transaction lifecycle; it shares tills, cash movements, tenders and receipts through documented contracts, and never extends another product's lifecycle (04 §8.4). Nothing here is built until its decisions are made and its tests written.
+- **POS-26** Each organization runs exactly one product. The server checks it on every command and refuses another product's commands (`product_not_enabled`). Branches inherit it. Changing it waits for V30.
+- **Restaurant** (V5): tables, open orders, modifiers, kitchen tickets, bills and split bills.
+- **Fuel** (V3): attendant-driven; no forecourt automation is assumed. The attendant records the fuel product and the litres actually dispensed; the server prices it from the fuel price in force and keeps that price on the transaction. Payment is taken either at the vehicle or at the kiosk, and both are supported (02 §6.9). Attendant shifts carry their own cash. The station's shop and foodservice sales are part of Scanpay Fuel. Card or mobile money on an external terminal waits for V25; corrections after tender wait for V31. Forecourt controller and tank gauge integration are deferred.
+- **Transit** (V2): routes, trips, fares and tickets, with a ticket lifecycle of its own (issued, validated, expired, cancelled), not a retail sale. Contactless and account-based ticketing are Phase 5 or later.
 
 **Phase 5.**
 - **POS-25** An electronic tender through a provider (formerly POS-01–POS-03's MTN behaviour). At most one electronic tender per sale (R2). A sale waiting on a provider tender is held. No cash may be taken while its provider tender is unresolved (DEC-37).
@@ -422,7 +427,7 @@ The scope is full; delivery is gated by risk and dependency. Finishing a feature
 1. **G0 POS core (Phase 1).** Business accounts, branches, users, roles, tills, devices, sessions, the minimum catalogue, cash-only sales, voids, receipts and reprints. Proven end to end on staging, with tests written first and evidence reviewed.
 2. **G1 Retail operations (Phase 2).** Inventory, returns, controlled cash refunds, cash-up, reports and export. Split and recorded tenders only after V25; customers only after V24.
 3. **G2 POS reliability (Phase 3).** Offline cash sales and sync, duplicate protection, device management (V17, V28 decided first).
-4. **G3 Industry modules (Phase 4).** Restaurant, fuel and transport, one sub-gate each, on the same sales engine.
+4. **G3 Industry products (Phase 4).** Restaurant (G3a), Fuel (G3b, also needs G2) and Transit (G3c), in that order; each its own module and lifecycle on the shared tills, cash, tenders and receipts.
 5. **G4 Payment integrations (Phase 5).** Per provider (MTN, then Airtel, then Zamtel): simulated F1–F15, then sandbox, then a declared settlement model.
 6. **G5 Production money (Phase 5).** Legal confirmation (V6), provider approval (V7 or equivalent), controls, restore drill, pen test, and the two-approver initiation switch (00 §8).
 
@@ -488,7 +493,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | Regulatory pathway | BoZ licence and BoZ sandbox removed as product requirements (15 Dec 2026); V6 legal confirmation and provider approvals before Phase 5 goes beyond sandbox | Decided (product owner); 00 GD-2 to be updated by its owner |
 | Pilot scope | Cash-only merchant pilot after G1 (V26) | Proposed — product + compliance |
 | Database operation | PostgreSQL run by Scanpay itself, not a provider-managed service | Decided 21 Oct 2026 |
-| Business roles (DEC-31) | Owner, Finance, Cashier, Viewer; the POS also needs a supervisor permission; custom roles deferred | Open — product + security |
+| Business roles (DEC-31) | Owner, Manager, Finance, Cashier, Viewer; custom roles deferred | Decided 17 Dec 2026 (Mwapsam) |
 | Collecting during KYB review (DEC-34) | Off by default | Open — product + compliance |
 | Limit structure and values (DEC-35) | Per transaction, daily, monthly, cumulative; values as configuration; refuse when undefined | Open — product + compliance |
 | Approval policy and sole-Owner businesses (DEC-23, N1) | Versioned policies; sole-Owner fallback only if explicitly approved | Open — product + security; N1 blocks refunds for most pilot merchants |
@@ -499,7 +504,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 
 ### POS-first register (copied word for word from 06 §6)
 
-**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026).
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026).
 
 **Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
 
@@ -515,14 +520,16 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | V28 | Receipt numbering scope, format, offline provisional references, reprints | Product + engineering | Before Phase 3 | Server-issued, organization-unique, online only |
 | V17 | Offline sync contract and conflict resolution | Product + engineering | Phase 3 | Online only |
 | U6 | Branches | Product | Branch tables | `branch_ref` nullable |
-| DEC-31 | Roles: cashier, supervisor, admin | Product + security | Permissions | — (Phase 1 waits) |
+| DEC-31 | Roles: Owner, Manager, Finance, Cashier, Viewer (decided 17 Dec 2026) | Mwapsam | Permissions | Decided |
 | DEC-37 | Till and cash rules: rounding, variance and refund thresholds | Product | Cash-up and refunds | No rounding; supervisor approval for every refund and variance |
 | V26 | Merchant pilot: entry conditions, success measures, ZRA | Product + compliance | The pilot | No pilot |
 | V27 | Ledger scope before Phase 5 | Product + finance | Finance posting | No posting; reports from read models |
 | V21 | Migration stream until G5: resettable or forward-only | Engineering lead + security | Migration policy | Strictly forward-only |
-| V5 | Restaurant open orders | Product + engineering | Phase 4 restaurant | — |
-| V3 | Fractional quantities (fuel volume) | Product + engineering | Phase 4 fuel | Integer quantities |
-| V2 | Where transport ticketing lives (ten-domain rule) | Engineering lead + product | Phase 4 transport | — |
+| V5 | Restaurant open orders, bills and split bills (Restaurant module) | Product + engineering | Phase 4 Restaurant | — |
+| V3 | Fractional quantities (litres dispensed, Fuel module) | Product + engineering | Phase 4 Fuel | Integer quantities |
+| V2 | Where transit ticketing lives (ten-domain rule); recommended: a module inside `retail` | Engineering lead + product | Phase 4 Transit | — |
+| V30 | Changing an organization's product after onboarding: migration and historical-data strategy | Product + engineering | Product switching | Not supported; the product is fixed at onboarding |
+| V31 | Corrections to a fuel transaction after tender (wrong quantity, wrong transaction or attendant) | Product + finance | Fuel corrections | Not supported; void only before tender (V20) |
 
 **Phase 5 only** (design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`; none blocks Phases 1–4): SM and DEC-18 (decided as intended design) · V6 legal confirmation · V7 MTN written approval · V8–V16 payout, float, refund, commission, Zamtel, safeguarding, rounding, fraud · V18 Airtel · MTN refund support · DEC-34, DEC-35.
 

@@ -207,15 +207,13 @@ impl Deployment {
 pub struct DbConfig {
     connect_options: PgConnectOptions,
     max_connections: u32,
-    allow_privileged_role: bool,
 }
 
 impl DbConfig {
-    /// Reads `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (optional, 1–100,
-    /// default 5) and `DATABASE_ALLOW_PRIVILEGED_ROLE` (optional, `true` or
-    /// `false`, default `false`; `true` only with `SCANPAY_ENV=local`, so a
-    /// copied `.env` cannot let a real server run without row-level
-    /// security), and refuses any libpq `PG*` variable (see [`LIBPQ_VARS`]).
+    /// Reads `DATABASE_URL` and `DATABASE_MAX_CONNECTIONS` (optional, 1–100,
+    /// default 5), and refuses any libpq `PG*` variable (see [`LIBPQ_VARS`])
+    /// and the removed `DATABASE_ALLOW_PRIVILEGED_ROLE` (ADR-017 A6: no role
+    /// that bypasses row-level security is ever allowed, local included).
     ///
     /// `DATABASE_URL` must be `postgres://user:password@host[:port]/database`
     /// with every one of user, password, host and database written in it, so
@@ -273,46 +271,23 @@ impl DbConfig {
                 }
             });
 
-        let deployment = errors.absorb(Deployment::from_env(env)).flatten();
-        let allow_privileged_role = errors
-            .absorb(optional(
-                env,
-                "DATABASE_ALLOW_PRIVILEGED_ROLE",
-                false,
-                "true or false",
-            ))
-            .and_then(|allow| {
-                if allow && deployment != Some(Deployment::Local) {
-                    errors.push(
-                        "DATABASE_ALLOW_PRIVILEGED_ROLE=true is allowed only with SCANPAY_ENV=local",
-                    );
-                    None
-                } else {
-                    Some(allow)
-                }
-            });
+        errors.absorb(Deployment::from_env(env));
+        if env.is_set("DATABASE_ALLOW_PRIVILEGED_ROLE") {
+            errors.push(
+                "DATABASE_ALLOW_PRIVILEGED_ROLE is no longer supported; remove it and \
+                 connect as scanpay_app or scanpay_worker (ADR-017)",
+            );
+        }
 
-        // The guard matters: a refused PG* variable is a problem even when
-        // every value parsed.
-        match (connect_options, max_connections, allow_privileged_role) {
-            (Some(connect_options), Some(max_connections), Some(allow_privileged_role))
-                if errors.is_empty() =>
-            {
-                Ok(Self {
-                    connect_options,
-                    max_connections,
-                    allow_privileged_role,
-                })
-            }
+        // The guard matters: a refused variable is a problem even when every
+        // value parsed.
+        match (connect_options, max_connections) {
+            (Some(connect_options), Some(max_connections)) if errors.is_empty() => Ok(Self {
+                connect_options,
+                max_connections,
+            }),
             _ => Err(errors),
         }
-    }
-
-    /// Whether connecting as a superuser or BYPASSRLS role is allowed. Such a
-    /// role is not subject to row-level security, so the default is no; only
-    /// local development against the compose superuser opts in.
-    pub fn allow_privileged_role(&self) -> bool {
-        self.allow_privileged_role
     }
 
     /// Pool settings and connection options, ready for
@@ -375,7 +350,6 @@ impl fmt::Debug for DbConfig {
             .field("port", &self.connect_options.get_port())
             .field("database", &self.connect_options.get_database())
             .field("max_connections", &self.max_connections)
-            .field("allow_privileged_role", &self.allow_privileged_role)
             .finish_non_exhaustive()
     }
 }
@@ -516,47 +490,30 @@ mod tests {
         assert_eq!(err.problems().len(), 2);
     }
 
+    /// The opt-in is gone (ADR-017 A6): a leftover setting in a `.env` is
+    /// refused, not silently ignored, so nobody believes it still applies.
     #[test]
-    fn privileged_role_is_refused_unless_opted_in() {
-        let config = DbConfig::from_env(&env(&[("DATABASE_URL", URL)])).unwrap();
-        assert!(!config.allow_privileged_role());
-        let config = DbConfig::from_env(&env(&[
-            ("DATABASE_URL", URL),
-            ("DATABASE_ALLOW_PRIVILEGED_ROLE", "true"),
-            ("SCANPAY_ENV", "local"),
-        ]))
-        .unwrap();
-        assert!(config.allow_privileged_role());
-        let err = DbConfig::from_env(&env(&[
-            ("DATABASE_URL", URL),
-            ("DATABASE_ALLOW_PRIVILEGED_ROLE", "yes"),
-            ("SCANPAY_ENV", "local"),
-        ]))
-        .unwrap_err();
-        assert_eq!(
-            err.problems(),
-            ["DATABASE_ALLOW_PRIVILEGED_ROLE must be true or false"]
-        );
-    }
-
-    /// The opt-in cannot travel to a real server in a copied `.env`: anything
-    /// but an explicit `SCANPAY_ENV=local` refuses it.
-    #[test]
-    fn privileged_role_opt_in_is_refused_outside_local() {
-        for deployment in [None, Some("dev"), Some("staging"), Some("production")] {
-            let mut pairs = vec![
+    fn privileged_role_setting_is_refused() {
+        for value in ["true", "false"] {
+            let err = DbConfig::from_env(&env(&[
                 ("DATABASE_URL", URL),
-                ("DATABASE_ALLOW_PRIVILEGED_ROLE", "true"),
-            ];
-            pairs.extend(deployment.map(|d| ("SCANPAY_ENV", d)));
-            let err = DbConfig::from_env(&env(&pairs)).unwrap_err();
+                ("DATABASE_ALLOW_PRIVILEGED_ROLE", value),
+                ("SCANPAY_ENV", "local"),
+            ]))
+            .unwrap_err();
             assert_eq!(
                 err.problems(),
-                ["DATABASE_ALLOW_PRIVILEGED_ROLE=true is allowed only with SCANPAY_ENV=local"],
-                "{deployment:?}"
+                [
+                    "DATABASE_ALLOW_PRIVILEGED_ROLE is no longer supported; remove it and \
+                     connect as scanpay_app or scanpay_worker (ADR-017)"
+                ],
+                "{value}"
             );
         }
-        // Without the opt-in, every deployment loads.
+    }
+
+    #[test]
+    fn every_deployment_loads() {
         for deployment in ["local", "dev", "staging", "production"] {
             let pairs = [("DATABASE_URL", URL), ("SCANPAY_ENV", deployment)];
             assert!(DbConfig::from_env(&env(&pairs)).is_ok(), "{deployment}");

@@ -6,7 +6,7 @@
 
 **Owns:** Users, credentials, devices, sessions, organizations, documents, audit log, outbox and jobs.
 
-**Open decisions and what they block (OPEN-CODE):** review of the shared-domain specification in 04 §8.0 (Draft 0.1; must meet CR-1 to CR-11) blocks every shared table; ADR-018 blocks devices and cashier sessions; ADR-019 blocks audit and outbox grants; ADR-017 (role layout) blocks the first migration; DEC-31 blocks permissions; device registration and credentials follow the sale-id trust policy (04 §8.4).
+**Open decisions and what they block (OPEN-CODE):** review of the shared-domain specification in 04 §8.0 (Draft 0.1; must meet CR-1 to CR-11) blocks every shared table; ADR-018 blocks devices and cashier sessions; ADR-019 blocks audit and outbox grants; ADR-017 and DEC-31 are decided (17 Dec 2026): authentication lookups go through `shared_auth` functions, the worker runs as `shared_dispatcher` and `shared_job_runner`, and permissions are in 05 §2; device registration and credentials follow the sale-id trust policy (04 §8.4).
 
 ## Rules
 

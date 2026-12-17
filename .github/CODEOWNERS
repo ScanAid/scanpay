@@ -19,11 +19,15 @@
 /apps/migrate/                      @Mwapsam
 /crates/infra/db/                   @Mwapsam
 /compose.yaml                       @Mwapsam
+/ops/postgres/                      @Mwapsam
+/docs/runbooks/database-roles.md    @Mwapsam
 /docs/adr/ADR-017-database-role-layout.md  @Mwapsam
 # /migrations/                      @Mwapsam @SECOND-ENGINEER
 # /apps/migrate/                    @Mwapsam @SECOND-ENGINEER
 # /crates/infra/db/                 @Mwapsam @SECOND-ENGINEER
 # /compose.yaml                     @Mwapsam @SECOND-ENGINEER
+# /ops/postgres/                    @Mwapsam @SECOND-ENGINEER
+# /docs/runbooks/database-roles.md  @Mwapsam @SECOND-ENGINEER
 # /docs/adr/ADR-017-database-role-layout.md  @Mwapsam @SECOND-ENGINEER
 
 # CI, branch rules and this file: changing them changes the controls themselves

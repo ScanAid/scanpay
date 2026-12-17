@@ -2,11 +2,15 @@
 
 **Status:** Phase 1 core (tills, sessions, sales, cash allocations, voids, receipts, reprints); returns, cash refunds and cash-up in Phase 2. No tables yet.
 
+**Built (17 Dec 2026, Phase 1 by owner override):** `src/domain/sale.rs`, pure logic with no I/O: payable amount from server-priced lines, the cash tender (applied, change, net retained), the check of the client's figures, and the void rule. It implements the V29 and V20 safe defaults only, and the refusal codes listed in 05 §2. Tests: 18 unit tests in the same file (POS-03, POS-04, POS-06; P03 to P05 at domain level; the API-level tests come with the endpoint).
+
 **Specification:** 04 §8.4
 
 **Owns:** Tills, till sessions, sales, tenders, returns.
 
-**Open decisions and what they block (OPEN-CODE; safe default in brackets):** V4a product tables [read the catalogue through a contract view]; V20 void code [void only before tender, reason required]; V29 sale completion [04 §8.4 defaults]; V23 tax lines [no tax breakdown]; V25 recorded non-cash tenders [cash only]; V28 receipt numbering, before Phase 3 [server-issued, organization-unique]; V17 offline sync, Phase 3 [online only]; DEC-37 cash-up and refunds [no rounding, supervisor approval]; U6 branch reference [nullable]; V3, V5 Phase 4.
+**Industry modules (Phase 4; V1 amended 17 Dec 2026; Proposed, nothing built):** each organization runs one product: Retail, Restaurant, Fuel or Transit. Each industry is an independently bounded module within this domain. It owns its transaction tables, lifecycle, commands, refusal codes and operational metrics. A new industry is a new module and never extends another's lifecycle. Tills, cash movements, tenders and receipts are shared infrastructure reached through documented contracts. `src/domain/sale.rs` is the Retail lifecycle only; Restaurant, Fuel and Transit don't inherit it. Order: Restaurant, then Fuel, then Transit. Details: 04 §8.4.
+
+**Open decisions and what they block (OPEN-CODE; safe default in brackets):** V4a product tables [read the catalogue through a contract view]; V20 void code [void only before tender, reason required]; V29 sale completion [04 §8.4 defaults]; V23 tax lines [no tax breakdown]; V25 recorded non-cash tenders [cash only]; V28 receipt numbering, before Phase 3 [server-issued, organization-unique]; V17 offline sync, Phase 3 [online only]; DEC-37 cash-up and refunds [no rounding, supervisor approval]; U6 branch reference [nullable]; V5 Restaurant module [not built]; V3 fuel litres [integer quantities]; V31 fuel corrections after tender [not supported]; V2 Transit placement [not built]; V30 changing an organization's product [not supported]; the product check (`product_not_enabled`) waits for `organization_product_v1` (Organization 0.4).
 
 **Never depends on** `scanpay-payments` or `crates/infra/*` (04 §8.4 dependency boundary).
 

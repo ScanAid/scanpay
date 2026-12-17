@@ -21,7 +21,7 @@ Scanpay is rebuilt as a single Rust modular monolith on PostgreSQL, deployed as 
   - **CI.** CI fails on any failing test, clippy warning or formatting error. No test is skipped or ignored to get a green build.
 - **SOLID, applied to Rust.**
   - **Single responsibility:** handlers parse, authorise and call the domain; a `src/db/` module touches only its own schema.
-  - **Open/closed:** new industries and providers are new modules or adapters, not edits to the sales engine.
+  - **Open/closed:** each industry product (Retail, Restaurant, Fuel, Transit) is an independently bounded module within the retail domain, owning its tables, lifecycle, commands, refusal codes and metrics. A new industry is a new module and never extends or modifies another industry's lifecycle; shared infrastructure is reached through documented contracts (04 §8.4; V1 amended 17 Dec 2026). New providers are new adapters.
   - **Liskov:** every implementation of a trait passes the same contract test suite.
   - **Interface segregation:** small, role-specific traits.
   - **Dependency inversion:** domains define the traits they need, and infrastructure implements them. Domain crates never depend on `crates/infra/*`.
@@ -83,6 +83,7 @@ Contract tests are written first (TDD), and the server must pass them in CI.
 
 - **Secure:**
   - Authentication, then a server-side permission check on every command (DEC-31).
+  - From Phase 4, a server-side product check on every command: an organization running another product gets `product_not_enabled` (POS-26; 04 §8.4). The product comes from `organization_product_v1`, never from the request.
   - The organization comes from the authenticated session, never from the request body. `SET LOCAL app.organization_id` is set, and RLS is forced (R8).
   - A cross-organization test runs on every endpoint.
   - Inputs are parsed at the edge into `crates/types` values.
@@ -95,7 +96,7 @@ Contract tests are written first (TDD), and the server must pass them in CI.
   - The server recomputes totals, tax and change and never trusts client figures.
 - **Efficient:**
   - Cursor pagination with bounded page sizes.
-  - Reports from read models, never from scans of live tables per request.
+  - Reports from read models, never from scans of live tables per request. Reporting contracts are product-aware: shared read-model infrastructure, metrics defined by each product, with no retail assumptions imposed on Fuel or Transit.
   - Indexed lookups by organization and branch.
   - A sale (lines and allocations) is one request and one transaction.
 
@@ -133,16 +134,17 @@ Every endpoint here is tested, before its handler exists, for:
 | Method and path | Purpose | Permission · idempotency · refusal codes (examples) |
 | --- | --- | --- |
 | `POST /v1/auth/otp` · `POST /v1/auth/otp/verify` · `POST /v1/sessions/refresh` | Sign-in and sessions | Rate-limited per phone and IP |
-| `POST /v1/devices` · `DELETE /v1/devices/{id}` | Register or revoke a till device (shared) | Admin · key · `device_already_bound` |
-| `POST /v1/tills` · `GET /v1/tills` | Tills per branch | Admin · key · `till_code_taken` |
-| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Open and close a till session | Cashier · key · `session_already_open`, `variance_needs_approval` (Phase 2) |
-| `GET /v1/products?cursor=…` · `POST /v1/products` | Minimum product catalogue (V4a decides the owning domain) | Admin for writes · key · `price_invalid` |
-| `POST /v1/sales` | Submit a whole sale: lines and cash allocation, keyed by the device's sale id | Cashier · sale id · `underpaid`, `total_mismatch`, `change_mismatch`, `product_inactive`, `session_closed`, `device_not_bound`, `idempotency_conflict` |
-| `POST /v1/sales/{id}/void` | Void before any tender, with a reason | Per V20 · key · `sale_has_tender`, `reason_required` |
-| `GET /v1/sales/{id}` · `GET /v1/sales?cursor=…` | Sale, allocations and receipt | Cashier or above; organization from session |
-| `GET /v1/receipts/{number}` · `POST /v1/receipts/{number}/reprints` | Receipt data; record a reprint | Cashier · key · — |
-| Phase 2: `POST /v1/returns`, `POST /v1/cash-refunds`, `POST /v1/cash-refunds/{id}/authorize`, `POST /v1/cash-refunds/{id}/execute`, `GET /v1/reports/*`, `GET /v1/exports/*` | Returns, three-step cash refunds, reports, export | Per DEC-31/DEC-37 · key · `exceeds_refundable`, `self_approval` |
+| `POST /v1/devices` · `DELETE /v1/devices/{id}` | Register or revoke a till device (shared) | Owner, Manager · key · `device_already_bound` |
+| `POST /v1/tills` · `GET /v1/tills` | Tills per branch | Owner, Manager (writes); all roles read · key · `till_code_taken` |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Open and close a till session | Owner, Manager, Cashier · key · `session_already_open`, `variance_needs_approval` (Phase 2) |
+| `GET /v1/products?cursor=…` · `POST /v1/products` | Minimum product catalogue (V4a decides the owning domain) | Owner, Manager (writes); all roles read · key · `price_invalid` |
+| `POST /v1/sales` | Submit a whole sale: lines and cash allocation, keyed by the device's sale id | Owner, Manager, Cashier · sale id · `underpaid`, `total_mismatch`, `change_mismatch`, `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range`, `product_inactive`, `session_closed`, `device_not_bound`, `idempotency_conflict` |
+| `POST /v1/sales/{id}/void` | Void before any tender, with a reason | Owner, Manager; a Cashier only their own sales · key · `sale_has_tender`, `reason_required`, `sale_not_open` |
+| `GET /v1/sales/{id}` · `GET /v1/sales?cursor=…` | Sale, allocations and receipt | Owner, Manager, Finance, Viewer; a Cashier only their own till session's sales; organization from session |
+| `GET /v1/receipts/{number}` · `POST /v1/receipts/{number}/reprints` | Receipt data; record a reprint | Owner, Manager, Cashier · key · — |
+| Phase 2: `POST /v1/returns`, `POST /v1/cash-refunds`, `POST /v1/cash-refunds/{id}/authorize`, `POST /v1/cash-refunds/{id}/execute`, `GET /v1/reports/*`, `GET /v1/exports/*` | Returns, three-step cash refunds, reports, export | Approvals: Owner, Manager, never one's own (R7); DEC-37 sets thresholds · key · `exceeds_refundable`, `self_approval` |
 | Phase 3: `POST /v1/sync/sales` | Offline cash sales (V17) | Cashier · sale id per item · `too_old` (review queue), `device_revoked`, per-item results |
+| Phase 4 (Proposed; not designed): `/v1/restaurant/…`, then `/v1/fuel/…`, then `/v1/transit/…` | One namespace per product, so no endpoint serves two lifecycles. Retail keeps the endpoints above, unchanged | Each: `product_not_enabled` plus its own refusal codes. Fuel examples: `price_changed`, `outstanding_transactions`, `tender_kind_disabled` (V25) |
 
 **Device and sale-id trust.**
 - A device-generated UUID v7 is an identifier only.
@@ -356,15 +358,16 @@ The API is typed so the steps can't be skipped or reordered. `begin` returns a h
 
 - **Tenant reads need context.** A tenant-scoped read without an organization context is a programming error, refused by the type. In the database it returns no rows (TX-5).
 - **A `ReadTx` can't become a write.** The transaction is READ ONLY from its first statement, and the type offers no way to change it.
-- Whether reads use the producer role or a separate read role is ADR-017's decision (TX-12, item 2).
+- Reads use the domain's producer role inside the READ ONLY transaction; there are no separate reader roles (ADR-017 A4, accepted).
 
-#### TX-4 Role establishment (subject to ADR-017)
+#### TX-4 Role establishment (ADR-017, accepted 17 Dec 2026)
 
 - The API logs in as `scanpay_app` and the worker as `scanpay_worker`. Neither has table privileges of its own (ADR-017 option B: producer roles granted `WITH INHERIT FALSE, SET TRUE`).
 - Each transaction runs `SET LOCAL ROLE <domain>_producer` for the one domain `D` its type names. A command never switches domain mid-transaction. Cross-domain effects go through the outbox or a contract view.
 - `SET LOCAL` ends with the transaction, so a pooled connection goes back to the pool as the login role, with no privileges and no tenant context.
 - A transaction that forgets its role has no privileges and fails closed (`42501`).
-- **Until ADR-017 is accepted**, local development runs as the compose superuser (`DATABASE_ALLOW_PRIVILEGED_ROLE`, local only). Role tests can't pass there, so no Phase 1 implementation acceptance is possible until ADR-017 lands.
+- **Authentication lookups** (before any organization context) go only through `SECURITY DEFINER` functions owned by `shared_auth` (ADR-017 A2). **Platform workers** run as `shared_dispatcher` and `shared_job_runner`, which read across organizations and update progress columns only (A3).
+- **The role bootstrap is built** (17 Dec 2026): `ops/postgres/bootstrap.sql`, run by the compose init script locally and by `docs/runbooks/database-roles.md` on servers. ADR-017's gate tests are in `crates/infra/db/tests/roles.rs` and run in CI against PostgreSQL 17. Local development connects as `scanpay_app`. The API and worker refuse a superuser or BYPASSRLS role in every deployment, and refuse a login role that owns, or is a member of a role that owns, a schema or table; `DATABASE_ALLOW_PRIVILEGED_ROLE` is removed (17 Dec 2026). Tests that need domain tables (another schema refused with `42501`, append-only refused, contract views filtered) join with the first tables.
 
 #### TX-5 Tenant context and authorization
 
@@ -432,10 +435,10 @@ A constraint failure that a domain maps to a refusal (for example a unique recei
 | No unrestricted database access from domain code | Typed handles; CI rule (TX-1) | Code review must catch raw SQL that the CI rule's patterns miss |
 | Tenant context only after authentication, from server-side records | `Authenticated` built only by the auth layer; `SET LOCAL` only in the transaction crate | Compromised code can set it (TX-5) |
 | No tenant data without context | RLS with `current_setting(…, true)`; forced RLS; runtime roles never own tables (ADR-017) | None known; tested by `shr_01` |
-| One writer per schema | Producer roles; `42501` on another schema | Depends on ADR-017 being accepted |
+| One writer per schema | Producer roles; `42501` on another schema | ADR-017 accepted; holds once the grants are built and tested |
 | Exactly one execution per key | Unique index; insert first | None known; `shr_04` |
 | Business change, audit and outbox are atomic | One transaction; typed `commit` | None known; `shr_07` |
-| Append-only audit and outbox | No UPDATE or DELETE grants; producers aren't owners | Depends on ADR-017 and ADR-019 |
+| Append-only audit and outbox | No UPDATE or DELETE grants; producers aren't owners; workers update progress columns only (ADR-017 A3) | Depends on ADR-019 |
 
 #### TX-11 Testing
 
@@ -463,9 +466,9 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 | # | Item | Owner | Safe default until decided |
 | --- | --- | --- | --- |
 | 1 | Where the transaction types live. **(a) A small dedicated crate** holding only the handle types and the `Authenticated` value, which domains may depend on; `scanpay-db` builds the handles. It keeps the rule that domains never depend on `crates/infra/*`, at the cost of one more crate. **(b) A named exception** letting domains depend on `scanpay-db` for these types only. No new crate, but the boundary rule gains an exception that the CI dependency check must encode precisely. Recommended: (a), unless the engineering lead finds (b) simpler to enforce | Engineering lead | Not built |
-| 2 | ADR-017: roles, ownership, grants; whether reads use a separate role; which role performs authentication lookups | Engineering lead + security | Not built; local superuser only |
+| 2 | ADR-017: **accepted 17 Dec 2026** (option B, A1–A7). Reads under the producer role; authentication lookups through `shared_auth` | Mwapsam (engineering-lead and security review still owed) | Not built yet; local superuser only until it is |
 | 3 | ADR-019: audit and outbox write grants | Engineering lead + security | INSERT-only |
-| 4 | DEC-31: permissions per command and per read | Product + security | Owner only |
+| 4 | DEC-31: **decided 17 Dec 2026**; permissions in 05 §2 | Mwapsam | — |
 | 5 | ADR-018: cashier sign-in method and session lifetimes | Engineering lead + security | Cashier's own user credential; no PIN |
 | 6 | Values: transaction timeout, retry count, lock rank per domain | Engineering lead | 5 s; 3 attempts; each domain documents its rank before its first command |
 | 7 | N12: command key retention | Product + compliance | Keep all |
@@ -573,7 +576,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-014 | Approvals in a separate workflow domain with an execution contract | Proposed |
 | ADR-015 | Cross-domain reads through owner-privilege contract views, forced row-level security | Proposed; depends on shared 0.7 (CR-7) |
 | ADR-016 | Web framework for the business workspace and the operations console | Open |
-| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Proposed; owner engineering lead with security, before the first domain migration |
+| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Accepted 17 Dec 2026 (Mwapsam); engineering-lead and security review still owed |
 
 Each proposed or open ADR gets an owner, alternatives, decision criteria, consequences and a decision deadline in Phase 0. Provider-integration and ledger ADRs are decided on verified capability, accounting and failure behaviour, not coding convenience.
 

@@ -19,14 +19,24 @@ In GitHub: **Settings → Rules → Rulesets → New branch ruleset**. Name it `
 | Require a pull request before merging | On | No direct pushes |
 | Required approvals | **0 while there is one maintainer; 1 once a second engineer joins** | GitHub never counts the author's own approval. With one maintainer, 1 would block every change. The code-owner rule below still forces a second person on database paths |
 | Dismiss stale approvals when new commits are pushed | On | The approval covers the code that merges |
-| Require review from Code Owners | On | Makes `.github/CODEOWNERS` binding: migrations and database-security files need their owner's approval |
+| Require review from Code Owners | **Off during the solo-development rule; On once a second engineer joins** | Makes `.github/CODEOWNERS` binding. With one code owner who is also the author, On would block every migration (see below) |
 | Require approval of the most recent reviewable push | On once required approvals is 1 | Someone other than the last pusher approves |
 | Require conversation resolution before merging | On | |
 | Require status checks to pass | On, with the checks in §2 | Tests, linters and security checks must pass |
 | Require branches to be up to date before merging | On | Checks run against what will actually merge |
 | Require linear history | Optional | Not a control; team preference |
 
-**A second engineer is required for database changes.** `.github/CODEOWNERS` lists owners only for migrations and database-security paths. GitHub never lets authors approve their own pull requests, so with one code owner who is also the author, a change to those paths can't merge. That's intended (06 §2A, condition 8). Other changes merge once every required check passes. Before the first migration, add a second engineer as a collaborator with write access and as a code owner of the database paths (see the OPEN note in `.github/CODEOWNERS`).
+**While there is one engineer (the solo-development rule, 06 §2A condition 8, expiring at G1 at the latest), set "Require review from Code Owners" to Off.** GitHub never lets authors approve their own pull requests, so with one code owner who is also the author, that setting would block every migration for good. During the solo period:
+- A migration's gate is its self-review checklist (`docs/engineering/migration-self-review.md`) and Mwapsam's explicit approval, recorded in the pull request. That gate is procedural; GitHub can't enforce it.
+- CI does enforce two things: the real-role PostgreSQL tests, and the check that every migration file is in `docs/engineering/solo-migration-register.md`.
+
+**When a second engineer joins:**
+1. Add them as a collaborator with write access.
+2. Uncomment their CODEOWNERS lines (see the OPEN note in `.github/CODEOWNERS`).
+3. Set required approvals to 1, and turn "Require review from Code Owners" back On.
+4. Remove the register check from CI. New migrations no longer go in the register.
+
+The G1 independent review covers everything merged during the solo period.
 
 ## 2. Required status checks
 

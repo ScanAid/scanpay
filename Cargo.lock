@@ -1677,6 +1677,10 @@ version = "0.1.0"
 [[package]]
 name = "scanpay-retail"
 version = "0.1.0"
+dependencies = [
+ "scanpay-types",
+ "thiserror",
+]
 
 [[package]]
 name = "scanpay-shared"

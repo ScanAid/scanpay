@@ -1,0 +1,71 @@
+# Runbook: database roles (ADR-017)
+
+Creates and maintains the PostgreSQL roles from ADR-017 option B (accepted 17 Dec 2026). The script is `ops/postgres/bootstrap.sql`:
+
+- It needs **PostgreSQL 17** (A1).
+- It is idempotent, so running it again is safe.
+- It sets no passwords.
+
+Roles are never created by migrations (A5).
+
+| Role | Logs in | Used by |
+| --- | --- | --- |
+| `scanpay_migrator` | Yes | `apps/migrate` only. Its sessions act as `scanpay_owner`, so every object a migration creates is owned by `scanpay_owner` |
+| `scanpay_app` | Yes | `apps/api`. No privileges of its own; each transaction runs `SET LOCAL ROLE <domain>_producer` |
+| `scanpay_worker` | Yes | `apps/worker`. As the API, plus `shared_dispatcher` and `shared_job_runner` |
+| `scanpay_owner`, `scanpay_ledger` | No | Own the schemas, tables and posting functions |
+| `<domain>_producer`, `<domain>_contract` | No | Each domain's writer, and the owner of its contract views |
+| `shared_auth`, `shared_dispatcher`, `shared_job_runner` | No | Authentication lookups (A2); the outbox and job workers (A3) |
+
+## Local: a new compose volume
+
+1. Copy the three `SCANPAY_DB_*_PASSWORD` lines from `.env.example` into `.env`, with your own values. Compose refuses to start until all three are set. This is deliberate: if the init script failed on an empty value, the volume would already be initialised, and the image never runs init scripts again.
+2. Run `docker compose up -d`. On an empty volume, the image runs `ops/postgres/initdb/10-scanpay-roles.sh`, which creates the roles and sets the passwords.
+3. Migrate as the migrator:
+   ```sh
+   DATABASE_URL=postgres://scanpay_migrator:<password>@127.0.0.1:5432/scanpay cargo run -p migrate
+   ```
+4. In `.env`, set the API to connect as `scanpay_app` (`DATABASE_URL=postgres://scanpay_app:…`), and delete any `DATABASE_ALLOW_PRIVILEGED_ROLE` line: the setting was removed, and the binaries refuse to start while it is set.
+
+## Local: a volume that already exists
+
+The image runs its init scripts only on an empty volume.
+
+1. Add the three passwords to `.env`, as in step 1 above.
+2. Recreate the container so it picks up the new environment and mounts: `docker compose up -d --force-recreate postgres`. The data in the volume is kept.
+3. Run the script by hand:
+   ```sh
+   docker compose exec postgres sh /docker-entrypoint-initdb.d/10-scanpay-roles.sh
+   ```
+   This also takes ownership of the existing `public._sqlx_migrations` table for `scanpay_owner`.
+4. Continue from step 3 of the previous section.
+
+Running `migrate` as the compose superuser now fails on purpose: each schema migration refuses to run unless the session's current role is `scanpay_owner`. The guard checks `current_user`. It refuses any role, a superuser included, that runs the migrations as itself. It does **not** stop a superuser who first runs `SET ROLE scanpay_owner`, because a superuser can become any role; that case is controlled by who holds superuser credentials (this runbook, servers section), not by the migrations. Tested by `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`.
+
+## Servers (staging, production)
+
+1. Connect as a superuser to each Scanpay database and run the script:
+   ```sh
+   psql -v ON_ERROR_STOP=1 -d <database> -f ops/postgres/bootstrap.sql
+   ```
+2. Set each login password from the secret store, without echoing it: run `\password scanpay_app` in psql, and the same for `scanpay_worker` and `scanpay_migrator`. Store each password only in the secret store, and give each binary only its own URL (A6).
+3. Run `migrate` with the migrator's URL, then start the API and the worker with their own URLs.
+4. **Never** give `scanpay_migrator`, `scanpay_app` or `scanpay_worker` SUPERUSER, BYPASSRLS, CREATEROLE or CREATEDB. The startup check refuses a superuser or BYPASSRLS role outside local development.
+
+## Rotating a password
+
+1. Set the new password with `\password <role>` as a superuser.
+2. Update the secret store.
+3. Restart the binary that uses it.
+
+Connections that are already open stay open until they close. To rotate with no downtime, add a second login role first; that isn't needed before G1.
+
+## Checking a database
+
+The gate tests in `crates/infra/db/tests/roles.rs` describe the expected state. They run in CI on every push. To run them locally against the compose cluster:
+
+```sh
+SCANPAY_TEST_ADMIN_URL=postgres://<superuser>:<password>@127.0.0.1:5432/<db> cargo test -p scanpay-db --test roles
+```
+
+They create the roles cluster-wide and recreate the `scanpay_roles_test` database. Run them only against a disposable or development cluster, never staging or production.

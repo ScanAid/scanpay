@@ -24,7 +24,7 @@ This is the proposed PostgreSQL data model for the new, greenfield Rust modular 
 | --- | --- | --- |
 | `identity.users`, credentials, devices, sessions, otp\_challenges | `shared` | §8.0 (Draft 0.1, Proposed). Memberships and roles are not here: `organization` |
 | `identity.businesses` | `shared.organizations` | Column `business_id` everywhere becomes `organization_id` |
-| `identity.memberships` (roles owner, manager, finance, cashier) | `organization.memberships` | Four roles: Owner, Finance, Cashier, Viewer (DEC-31 Open); no "manager". Organization 0.4 §3 |
+| `identity.memberships` (roles owner, manager, finance, cashier) | `organization.memberships` | Five roles: Owner, Manager, Finance, Cashier, Viewer (DEC-31, decided 17 Dec 2026; Manager is the POS supervisor). Organization 0.4 §3 needs the same change |
 | `identity.payout_destinations` | `organization.settlement_accounts` | Provisional on DEC-18; never edited in place (Organization 0.4 §4.6) |
 | `identity.merchant_qr_codes` | `payments.qr_codes` | Moved to payments (§8.1) |
 | `kyc.*` | `organization.kyb_*` | States: draft, submitted, in\_review, more\_info\_needed, approved, rejected, withdrawn; KYB approval never enables collection (Organization 0.4 §4.2) |
@@ -340,7 +340,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 | 2 | organization | [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) | Proposed; reviewed twice |
 | 3 | commerce | §8.2 | Design level, Draft 0.1 |
 | 4 | workflow | [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72) | Proposed; reviewed twice |
-| 5 | retail | §8.4 | Design level, Draft 0.2 (17 Dec 2026, POS-first) |
+| 5 | retail | §8.4 | Design level, Draft 0.2 (17 Dec 2026, POS-first; Phase 4 industry modules added the same day after V1 was amended) |
 | 6 | payments | §3 (intent, evidence, refund, payout tables) and §8.1 | Design level, Draft 0.1 |
 | 7 | finance | §3 (ledger) and §8.3 | Design level, Draft 0.1 |
 | 8 | messaging | §8.5 | Design level, Draft 0.1 |
@@ -354,7 +354,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 **Status.** Draft 0.1, written 17 Dec 2026 to replace Shared draft 0.7, which was superseded and whose text was never available. Everything here is **Proposed** until reviewed by the engineering lead with security review (Phase 1 entry condition 5, 06 §2A). It must meet CR-1 to CR-11 (Baseline 2.0 §10.5); the matrix in §8.0.10 shows where each is met. It is a contract and architecture specification: it doesn't require every shared capability to be built before other work.
 
-**Takes from, never restates:** the role set and the permission for each command come from **DEC-31**; the PostgreSQL roles, ownership and grants come from **ADR-017** (Proposed, option B). Where either is still Open, this section names the dependency and its safe default (OPEN-CODE).
+**Takes from, never restates:** the role set and the permission for each command come from **DEC-31**; the PostgreSQL roles, ownership and grants come from **ADR-017** (accepted 17 Dec 2026, option B). Where either is still Open, this section names the dependency and its safe default (OPEN-CODE).
 
 **In scope:** organizations (the tenant entity), branches (logical contract; tables wait for U6), users and their identifiers and credentials, user sessions, POS devices and their credentials, cashier sessions on a device, step-up results, staff grants, audit records, the outbox, consumer deduplication, jobs, and the database-security and transaction rules every domain uses.
 
@@ -420,7 +420,7 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 
 #### 8.0.4 Commands
 
-Every command follows the command-key pattern (Organization 0.4 §3.8) and the transaction sequence in §8.0.8. Permissions are DEC-31's; until DEC-31 is decided, each command below is allowed only to the Owner role (safe default).
+Every command follows the command-key pattern (Organization 0.4 §3.8) and the transaction sequence in §8.0.8. Permissions are DEC-31's (decided 17 Dec 2026). "Administrator" below means Owner or Manager; "staff with grant" means platform admin, the only Phase 1 staff role.
 
 | Command | Permission (DEC-31) | Refusal codes |
 | --- | --- | --- |
@@ -477,7 +477,7 @@ If INSERT-only grants can't express a needed rule, ADR-019 may approve a `SECURI
 
 #### 8.0.8 Database security and transaction primitives
 
-Roles, ownership and grants are ADR-017's (Proposed, option B). shared defines how domains use them, not a second role system.
+Roles, ownership and grants are ADR-017's (accepted 17 Dec 2026, option B; authentication lookups through `shared_auth`, platform workers as `shared_dispatcher` and `shared_job_runner`). shared defines how domains use them, not a second role system.
 
 **`CommandTx` and `ReadTx` are the only way domain code reaches PostgreSQL** (Proposed; the implementation specification goes in 05 §4 and the code in `crates/infra/db`). Domain code never receives a general connection.
 
@@ -538,8 +538,8 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 
 | ID | Decision | Blocks | Safe default until decided |
 | --- | --- | --- | --- |
-| DEC-31 | Application roles and permissions | Every permission check | Owner only |
-| ADR-017 | Database roles, ownership, grants (Proposed, option B) | The first migration | None: no shared table is built |
+| DEC-31 | Application roles and permissions: **decided 17 Dec 2026** (05 §2) | — | — |
+| ADR-017 | Database roles, ownership, grants: **accepted 17 Dec 2026** (option B; R-02 and R-03 resolved by A2 and A3) | — | — |
 | ADR-018 (Proposed, not written) | Device enrollment and cashier sign-in method (PIN or user credential), session lifetimes | `devices`, `cashier_sessions`, PINs | Cashier signs in with their own user credential; no PIN |
 | ADR-019 (Proposed, not written) | Audit and outbox write grants (INSERT-only, or a definer function) | `audit_records`, `outbox_events` grants | INSERT-only |
 | U6 | Branches | `branches` table | `branch_ref` nullable |
@@ -614,7 +614,7 @@ Owns the ledger (§3 tables, renamed to schema `finance`), statement imports, ma
 ### 8.4 retail (chunk 5): Phases 1–4, the core of the product
 
 **Version 1.3 (17 Dec 2026).**
-- Retail is the POS sales engine (01 §3.16, POS-01 to POS-25). It owns the sale and its allocations, and it never depends on a payment provider (V22).
+- Retail is the POS domain (01 §3.16, POS-01 to POS-26). It owns the Retail product's sale and its allocations, the shared POS infrastructure (tills, cash, tenders, receipts) and, from Phase 4, one module per industry product, each with its own lifecycle (V1 amended 17 Dec 2026; see Phase 4 below). It never depends on a payment provider (V22).
 - Everything here is **Proposed**, at design level. Field types, command contracts and acceptance tests come in the full draft, tests first (TDD).
 - An Open decision named below is built only as its safe default (OPEN-CODE).
 
@@ -708,7 +708,37 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 
 Nothing is silently dropped.
 
-**Phase 4.** Restaurant open orders (V5), fuel volumes (V3), and transport ticketing (V2) extend these tables or add modules on the same engine. There is no second transaction system.
+**Phase 4: industry products (V1 amended 17 Dec 2026; Proposed).** Scanpay runs four products: Retail, Restaurant, Fuel and Transit. Each organization runs exactly one. Phase 4 builds them in order: Restaurant, then Fuel, then Transit. This section authorises no implementation and no migration, and changes nothing in Phase 1: `pos_sales` and `crates/domains/retail/src/domain/sale.rs` are the Retail product's lifecycle, not a base the other products inherit.
+
+**Industry module (governs):**
+
+> Each industry is an independently bounded module within the retail domain. It owns its transaction tables, lifecycle, commands, refusal codes and operational metrics. Introducing another industry requires a new module; it must not extend or modify an existing industry's transaction lifecycle. Shared infrastructure is accessed through documented contracts.
+
+- **Owned by each module:** its tables, its state-machine enum and the database triggers that enforce its transitions, its command handlers, validation and refusal codes, and its reporting contract (product-specific metrics; shared read-model infrastructure).
+- **No reaching across:** a module never writes another module's tables, and it reads them only through a documented in-domain contract. The one-writer rule applies between modules as it does between domains.
+- **Shared retail infrastructure:** tills and till sessions, `cash_movements`, tenders and receipts. Modules reach it only through its documented contract. The triggers that guard these tables stay with the infrastructure, not with any one product.
+- **Outside retail:** devices, identity, cashier sessions and audit stay in `shared` (§8.0). A device's identity is separate from the person using it, and both are recorded on every command. Peripherals (printers, scanners, kitchen displays, validators) are client concerns; the API guarantees only device identity and authorization.
+
+**Product boundary:**
+- `product` (`retail`, `restaurant`, `fuel`, `transit`) is an organization business setting, written by `organization` and published through a narrow contract view, `organization_product_v1` (organization id and product only). Organization 0.4 needs this added (06 §6).
+- Every command is checked on the server, after authentication and permission: a module's command from an organization running another product is refused with `product_not_enabled`. Branches inherit the organization's product.
+- The product setting never reinterprets existing transactions. Changing it waits for **V30**: safe default, not supported.
+
+**Shared tender semantics.** The shared tender record standardises the amount, origin (00 §2.10), references and reconciliation. Each module decides when and how a tender may attach to its own transaction: Retail to a sale; Restaurant to a bill, possibly split (V5); Fuel to an attendant-recorded fuel transaction; Transit to a ticket or fare obligation (V2). `recorded_external` is a cashier's record only: it never means Scanpay verified the payment or that settlement occurred. **V25 blocks** the external-terminal tender contract for every product (cash only until decided, the pilot included).
+
+**Fuel module (outline; V3, V31).**
+- **Attendant-driven.** No forecourt automation is assumed. An attendant's shift is a till session on the attendant's device.
+- **Fuel transaction.** Each transaction records the fuel product, the pump reference, the litres actually dispensed, the unit price snapshot, the amount, the attendant's membership and the session. Its id is device-generated (UUID v7) and is also its idempotency key.
+- **States** (Proposed): `recorded` (litres captured, awaiting payment), `completed`, `voided`. A void is allowed only before any tender, with a reason (V20).
+- **Fuel prices.** Prices are a start-dated series of immutable rows per organization and fuel product. The price in force is read at the command's evaluation instant (`clock_timestamp()` after locks) and snapshotted on the transaction. A later price change never alters a recorded transaction. If the client's price or amount differs, the command is refused with `price_changed`.
+- **Payment paths.** Payment is taken at the vehicle (a tender recorded in the attendant's session) or at the kiosk (a tender recorded by the kiosk cashier against the fuel transaction's reference, in the kiosk session). Both paths are supported (02 §6.9).
+- **Session close.** A session can't close while it has `recorded` transactions (`outstanding_transactions`).
+- **Corrections after tender** (wrong quantity, wrong transaction or attendant) are never edits (R3); they wait for **V31**.
+- **Quantities.** Litres are fractional, which waits for **V3**.
+- **Shop and foodservice** sales at the station belong to the Fuel product.
+- **Forecourt and tank gauge integration** is deferred; it would arrive as an adapter in `crates/infra`.
+
+**Restaurant (V5)** and **Transit (V2)** are designed in their own module drafts before their tables. A transit ticket has its own lifecycle (issued, validated, expired, cancelled) and is not a retail sale. V2 decides where transit ticketing lives (recommended: a module inside `retail`).
 
 **Phase 5.** A provider tender is held while pending. No cash may be added while it is unresolved (DEC-37), and it is confirmed only by the provider's verified answer (POS-25).
 
@@ -717,7 +747,7 @@ Nothing is silently dropped.
 - **Consumed:** `payment_transaction.*` (verification outcome, recorded on the allocation), `approval.decided`.
 - **Contract views:** `sale_summary_v1` (for reports and payments).
 
-**Open:** V4a, V20, V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2.
+**Open:** V4a, V20, V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2, V30, V31.
 
 **Tests:** Baseline RET-01–RET-03, plus 06 P01–P14, written first.
 

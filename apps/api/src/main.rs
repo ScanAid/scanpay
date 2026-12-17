@@ -116,7 +116,11 @@ fn main() -> ExitCode {
 async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
     scanpay_db::with_pool(config.db, async |pool| {
-        if let Err(err) = scanpay_db::check_schema(pool).await {
+        let checked = match scanpay_db::check_runtime_role(pool).await {
+            Ok(()) => scanpay_db::check_schema(pool).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = checked {
             error!(error = %err, "database startup failed");
             return ExitCode::FAILURE;
         }

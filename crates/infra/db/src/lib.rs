@@ -36,9 +36,14 @@ pub enum DbError {
     Query(#[source] sqlx::Error),
     #[error(
         "refusing to run as a superuser or BYPASSRLS role: row-level security would not apply \
-         (DATABASE_ALLOW_PRIVILEGED_ROLE=true with SCANPAY_ENV=local allows it on a developer machine)"
+         (connect as scanpay_app, scanpay_worker or scanpay_migrator; ADR-017)"
     )]
     PrivilegedRole,
+    #[error(
+        "refusing to run as a role that owns, or can act as an owner of, a schema or table: \
+         the API and worker must connect as scanpay_app or scanpay_worker (ADR-017)"
+    )]
+    OwnerRole,
     #[error("the database schema is behind this build: migration {0} is not applied (run migrate)")]
     MigrationMissing(i64),
     #[error("migration {0} failed part-way; repair it before starting")]
@@ -53,7 +58,6 @@ pub enum DbError {
 /// it connected as. Runs in a `db.connect` span recording host, port and
 /// database only; never the user or password.
 pub async fn connect(config: DbConfig) -> Result<PgPool, DbError> {
-    let allow_privileged_role = config.allow_privileged_role();
     let (pool_options, connect_options) = config.into_pool_parts();
     let span = info_span!(
         "db.connect",
@@ -67,14 +71,8 @@ pub async fn connect(config: DbConfig) -> Result<PgPool, DbError> {
             .await
             .map_err(|err| DbError::Connect(describe_connect_error(&err)))?;
         if is_privileged_role(&pool).await.map_err(DbError::Query)? {
-            if !allow_privileged_role {
-                pool.close().await;
-                return Err(DbError::PrivilegedRole);
-            }
-            warn!(
-                "connected as a superuser or BYPASSRLS role (allowed by \
-                 DATABASE_ALLOW_PRIVILEGED_ROLE): row-level security does not apply"
-            );
+            pool.close().await;
+            return Err(DbError::PrivilegedRole);
         }
         info!("connected to PostgreSQL");
         Ok(pool)
@@ -136,6 +134,35 @@ async fn is_privileged_role(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
         .fetch_one(pool)
         .await
+}
+
+/// Refuses a runtime role that owns, or is a member of a role that owns, a
+/// schema or table (ADR-017). Called by the API and worker, never `migrate`.
+///
+/// Checked for `session_user`, the login role: every role the session can act
+/// as (`current_user`, a role default, a later `SET ROLE`) is one it is a
+/// member of, so `MEMBER` here covers them all.
+#[tracing::instrument(name = "db.check_runtime_role", skip_all)]
+pub async fn check_runtime_role(pool: &PgPool) -> Result<(), DbError> {
+    let owns: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT FROM pg_namespace n \
+             WHERE n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
+               AND pg_has_role(session_user, n.nspowner, 'MEMBER') \
+             UNION ALL \
+             SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p') \
+               AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
+               AND pg_has_role(session_user, c.relowner, 'MEMBER'))",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(DbError::Query)?;
+    if owns {
+        return Err(DbError::OwnerRole);
+    }
+    info!("runtime role owns no schema or table");
+    Ok(())
 }
 
 /// Refuses unless every migration this build embeds is applied, succeeded and

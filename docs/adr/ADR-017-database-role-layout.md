@@ -1,6 +1,6 @@
 # ADR-017: Database role layout
 
-- **Status:** Proposed
+- **Status:** Accepted, 17 Dec 2026, by Mwapsam (product owner), deciding directly. The engineering-lead and security review this ADR names is still to happen and may reopen an item
 - **Owner:** Engineering lead, with security sign-off
 - **Decision deadline or gate:** Before the first domain migration (the freeze gate was removed on 15 Dec 2026; 06 §2A). Every domain's grants and its implementation-acceptance tests depend on it, and so does the merchant pilot (V26: tenant-isolation tests with the real roles).
 - **Date:** 22 Oct 2026
@@ -64,9 +64,26 @@ Until this is decided, local development connects as the compose superuser. Row-
 
 ## Decision
 
-Not yet decided. **Proposed: option B.** It is the only option that keeps 00 §5 (runtime roles never own tables), ADR-012 (one producer per domain) and the Organization 0.4 §7.2 contract design. It also turns one writer per schema and append-only tables from conventions into database errors.
+**Accepted: option B** (17 Dec 2026). Before that it was proposed as follows. The questions B leaves open (PostgreSQL version, the authentication lookup for finding R-02, platform workers for R-03, the read role, role creation, credentials) are set out with recommendations in `docs/decisions/2026-12-17-ADR-017-DEC-31-options.md` §1.2. It is the only option that keeps 00 §5 (runtime roles never own tables), ADR-012 (one producer per domain) and the Organization 0.4 §7.2 contract design. It also turns one writer per schema and append-only tables from conventions into database errors.
 
 Limit, stated plainly (05 §4, Workflow 0.3 §2.1): compromised backend code can run `SET ROLE` and change session settings. The role layout protects against application mistakes, not against compromised code.
+
+**Settled with it (decision pack §1.2, all as recommended):**
+- **A1:** PostgreSQL 17 minimum (`transaction_timeout`; `INHERIT FALSE, SET TRUE`).
+- **A2 (finding R-02):** a NOLOGIN `shared_auth` role, with RLS policies `TO shared_auth` on the device, cashier-session and user-session tables. Authentication reaches them only through `SECURITY DEFINER` functions owned by `shared_auth`, with a fixed `search_path`, that look up by credential hash and return device or session id, organization id and status, nothing else. `scanpay_app` gets EXECUTE on those functions only.
+- **A3 (finding R-03):** NOLOGIN `shared_dispatcher` and `shared_job_runner` roles, granted to `scanpay_worker` `WITH INHERIT FALSE, SET TRUE`, with RLS policies `TO` each role for SELECT across organizations and UPDATE granted on progress columns only (outbox: `published_at`, `attempts`, `last_error`; jobs: `state`, `attempts`, `lease_until`, `last_error`). Payload and envelope columns stay immutable.
+- **A4:** reads use the domain's producer role inside a `READ ONLY` transaction; no reader roles in Phase 1.
+- **A5:** roles are created outside migrations (below).
+- **A6:** one login role and `DATABASE_URL` per binary.
+- **A7:** `scanpay_ops_read` is created when the operations console needs it.
+
+## Implementation status (17 Dec 2026)
+
+- **Built:** `ops/postgres/bootstrap.sql` (roles, memberships, database grants), the compose init script, `docs/runbooks/database-roles.md`, and one migration per domain creating its schema owned by `scanpay_owner`.
+- **Startup checks (built 17 Dec 2026):** the API and worker refuse a login role that owns, or is a member of a role that owns, any schema or table (`scanpay_db::check_runtime_role`). `DATABASE_ALLOW_PRIVILEGED_ROLE` is removed: a superuser or BYPASSRLS role is refused in every deployment, and a leftover setting is a configuration error.
+- **Tested:** `crates/infra/db/tests/roles.rs`, 14 tests against PostgreSQL 17, in CI. They cover the role attributes, the memberships (`INHERIT FALSE, SET TRUE`), the migrator acting as owner, schema ownership and usage, the login roles reaching nothing alone, refused `SET ROLE` to owner and platform roles, the schema check passing as `scanpay_app` and `scanpay_worker`, the migration guard refusing a role that runs migrations as itself, the runtime roles passing the ownership check, the migrator refused as a runtime role (with and without its default role), and a superuser refused at connect.
+- **Limit of the migration guard:** it checks `current_user`, so a superuser who runs `SET ROLE scanpay_owner` first passes it. Nothing in the migrations can stop a superuser; the control is who holds superuser credentials. The security review should confirm this is acceptable.
+- **Not yet:** the tests that need tables (another schema refused, append-only refused, `ALTER TABLE` refused, contract views filtered), and the `shared_auth` functions and worker policies (with the shared tables).
 
 ## Consequences
 
