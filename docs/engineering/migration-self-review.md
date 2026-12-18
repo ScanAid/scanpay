@@ -279,3 +279,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0.3–8.0.4, 05 §2 and TX-5, 02 §6.1, the shared and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
 | 10 | Pending: complete on the pull request |
+
+### `20261218000008`: retail's product catalogue
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 4, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** sales price their lines from the catalogue (POS-10; 04 §8.4; V4a: the catalogue is retail's). Products are created, listed and updated, never deleted; a price is 1 to 100,000,000 ngwee; a SKU and a barcode are each unique within the organization, inactive products included; every price change is kept.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000008_retail_products.sql` creates `retail.products`, `retail.product_price_changes`, a trigger function and two indexes, in schema `retail` only. One foreign key, within retail: a price change to its product, with the organization |
+| 2 | Opens with the guard. Tables and trigger function belong to `scanpay_owner`. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` (its exact table list now includes both tables; it failed until they were added) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on both tables; UPDATE of `products`' name, active flag, price, SKU, barcode, `updated_at` and `version` only, so the id, organization, currency and creator never change; no UPDATE on price changes and no DELETE anywhere. Tests: `an_update_moves_the_version_on_by_one_and_keeps_identity_and_currency` (currency, organization, creator and DELETE refused, `42501`), `a_price_change_is_append_only_and_names_a_real_change_to_a_product_here` |
+| 4 | Both tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`. No contract view: no other domain reads products yet (04 §8.4: `product_catalog_v1` when one does). Tests: `pos10_a_product_is_written_by_the_producer_for_its_organization_only` (`42501` into another organization, invisible to it), the price-change test |
+| 5 | CHECKs: price 1–100,000,000; name 1–120 characters, trimmed; currency three upper-case letters; SKU `^[A-Z0-9._-]{1,64}$`; barcode `^[A-Za-z0-9]{1,64}$`; a price change changes the price. UNIQUE (organization, SKU) and (organization, barcode), NULLs never colliding. The trigger makes every update move the version by exactly one. Tests: `a_price_is_one_ngwee_to_one_million_kwacha`, `a_name_currency_sku_and_barcode_are_checked`, `a_sku_and_a_barcode_are_unique_within_an_organization_only`, the update test |
+| 6 | `catalogue_tables.rs` was written first and failed (6 of 6, the relations didn't exist); all 6 pass against PostgreSQL 17 under the real roles, with `retail_tables.rs` (8). Commands: `crates/domains/retail/tests/products.rs` (10) and the API's `products` module (9) |
+| 7 | V4a is decided (retail). The category model isn't designed, so there is no category column (04's contract has `category_ref` null in Phase 1; it comes with the model). V23 (tax) untouched: prices as entered. The name, SKU and barcode formats, the page size and the codes are Proposed |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 05 §2, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |

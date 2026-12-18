@@ -355,6 +355,7 @@ Nothing is reported as just "paid".
 Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026).
 
 1. The device generates the sale id (UUID v7) and builds the lines from the product catalogue it has cached.
+   **Built 18 Dec 2026:** the terminal loads the catalogue with `GET /v1/products?active=true` and its cashier token, a page at a time (`next_cursor`). An Owner or Manager adds products with `POST /v1/products` and changes them with `PATCH /v1/products/{id}`, sending the version last read (`409 version_conflict` if someone changed it since); products are deactivated, never deleted.
 2. **Create:** `POST /v1/sales` with the sale id and the lines.
    - The server recomputes and snapshots each line's name and unit price and the payable amount, and stores the sale as **open**. It returns the sale with the server's payable amount. No receipt number yet.
    - **Refusals:** `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range` (malformed lines), `product_inactive`, `session_closed`.

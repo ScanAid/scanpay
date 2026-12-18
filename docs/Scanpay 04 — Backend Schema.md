@@ -801,6 +801,8 @@ Nothing is silently dropped.
 - **Later:** variants and price lists.
 - **Access:** retail owns the tables and reads them directly. Another domain that needs products (invoicing, later) reads a retail contract view (`product_catalog_v1`), published when it is needed.
 
+**Catalogue built (18 Dec 2026, migration `20261218000008`; self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request):** `products` (`id`, `organization_id`, `name` 1–120 characters, `active`, `unit_price_minor` 1–100,000,000, `currency` fixed at creation, `sku` and `barcode` optional, `created_by_user_id`, `created_at`, `updated_at`, `version`; UNIQUE (organization, SKU) and (organization, barcode), inactive products included; every update moves the version by one) and `product_price_changes` (append-only: old and new price, who, when). No `category_ref` column yet: it comes with the category model. Commands `create_product` and `update_product` (`catalogue.manage`; refusals `sku_taken`, `barcode_taken`, `product_not_found`, `version_conflict`, all stored), and the paged list (`catalogue.read`; a member or a till terminal). Decided by Mwapsam 18 Dec 2026: products are updated, never deleted (deactivated instead); a price is K0.01 to K1,000,000; SKU and barcode unique per organization, inactive products included; every price change is kept; the terminal reads the catalogue with its cashier token. Proposed: the name, SKU (upper-cased) and barcode formats, 100 a page by default and at most 500.
+
 ### 8.5 messaging (chunk 8)
 
 | Table | Key fields | Constraints and rules |

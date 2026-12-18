@@ -28,6 +28,8 @@ tags:
   - name: sessions
   - name: organizations
   - name: tills
+  - name: catalogue
+    description: Products and prices. Reading also takes a till terminal's cashier token.
   - name: devices
   - name: pos
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
@@ -370,6 +372,164 @@ paths:
         "409":
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/products:
+    get:
+      tags: [catalogue]
+      summary: List the session organization's products, by id, a page at a time
+      description: |
+        Permission `catalogue.read` (every role). Send a member's token bound
+        to the organization, or a till terminal's cashier token: the terminal
+        caches the catalogue to build sales. Pages run in creation order; pass
+        `next_cursor` back as `cursor` until it is `null`.
+      operationId: listProducts
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Products per page, 1 to 500 (default 100; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: active
+          in: query
+          required: false
+          description: "`true` returns only active products: what a till can sell."
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [products, next_cursor]
+                properties:
+                  products:
+                    type: array
+                    items: { $ref: "#/components/schemas/Product" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `cursor`, `limit` or `active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound` or `device_revoked`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [catalogue]
+      summary: Create a product in the session organization
+      description: |
+        Permission `catalogue.manage` (Owner, Manager). The product starts
+        active at version 1. The SKU is trimmed and upper-cased, so `soda-1`
+        and `SODA-1` are one SKU; the barcode is kept as scanned. A SKU or a
+        barcode belongs to at most one product of the organization, inactive
+        ones included. Prices are in ngwee; only ZMW is accepted.
+      operationId: createProduct
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each product. The same key and body returns the same product; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, unit_price_minor, currency]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 120, example: Soda 500ml }
+                unit_price_minor: { type: integer, format: int64, minimum: 1, maximum: 100000000, example: 1500, description: "Ngwee: 1500 is K15.00." }
+                currency: { type: string, enum: [ZMW] }
+                sku: { type: string, pattern: "^[A-Za-z0-9._-]{1,64}$", example: SODA-500 }
+                barcode: { type: string, pattern: "^[A-Za-z0-9]{1,64}$", example: "6001234567890" }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same product.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `product_name_required`, `product_name_too_long`, `name_has_control_character`, `price_invalid`, `unsupported_currency`, `sku_invalid` or `barcode_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sku_taken` or `barcode_taken` (stored: a retry gets the same answer), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/products/{id}:
+    patch:
+      tags: [catalogue]
+      summary: Change a product's name, price, SKU, barcode or active flag
+      description: |
+        Permission `catalogue.manage` (Owner, Manager). Send the `version` you
+        last read and only the fields to change; a field left out keeps its
+        value, and `sku` or `barcode` sent as `null` is cleared. Deactivate a
+        product instead of deleting it. Sales keep the name and price they
+        were created with, so a change never alters a recorded sale. Every
+        price change is kept, with who made it. A change that changes nothing
+        succeeds and keeps the version.
+      operationId: updateProduct
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1, description: The product's version when you read it. }
+                name: { type: string, minLength: 1, maxLength: 120 }
+                unit_price_minor: { type: integer, format: int64, minimum: 1, maximum: 100000000 }
+                sku: { type: string, nullable: true, pattern: "^[A-Za-z0-9._-]{1,64}$" }
+                barcode: { type: string, nullable: true, pattern: "^[A-Za-z0-9]{1,64}$" }
+                active: { type: boolean }
+      responses:
+        "200":
+          description: The product as it now is. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` (also a malformed id), `nothing_to_change`, `version_invalid`, or a field's code as for creating."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/device-enrollment-codes:
     post:
       tags: [devices]
@@ -560,7 +720,7 @@ paths:
           schema: { type: string, format: uuid }
       responses:
         "201":
-          description: Issued. `Cache-Control: no-store`.
+          description: "Issued. `Cache-Control: no-store`."
           content:
             application/json:
               schema:
@@ -606,7 +766,7 @@ paths:
                 signature: { type: string, description: Standard base64 of the DER signature. }
       responses:
         "201":
-          description: Started. `Cache-Control: no-store`. Send `cashier_token` as the bearer token on POS requests.
+          description: "Started. `Cache-Control: no-store`. Send `cashier_token` as the bearer token on POS requests."
           content:
             application/json:
               schema:
@@ -856,6 +1016,18 @@ components:
         expected_cash_minor: { type: integer, format: int64 }
         counted_cash_minor: { type: integer, format: int64 }
         variance_minor: { type: integer, format: int64, description: Counted minus expected. }
+    Product:
+      type: object
+      required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version]
+      properties:
+        product_id: { type: string, format: uuid }
+        name: { type: string, example: Soda 500ml }
+        unit_price_minor: { type: integer, format: int64, example: 1500, description: Ngwee. }
+        currency: { type: string, example: ZMW }
+        sku: { type: string, nullable: true, example: SODA-500 }
+        barcode: { type: string, nullable: true, example: "6001234567890" }
+        active: { type: boolean }
+        version: { type: integer, description: Send it back to change the product. }
     Till:
       type: object
       required: [till_id, code, name, status]

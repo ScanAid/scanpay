@@ -24,6 +24,8 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `DELETE /v1/cashier-sessions/current` | Signs the cashier out | The cashier token, plus `Idempotency-Key` |
 | `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Opens a till session with a float; counts and closes it | The cashier token, plus `Idempotency-Key` |
 | `GET /v1/till-sessions/current` | The live session of the terminal's till | The cashier token |
+| `POST /v1/products` · `PATCH /v1/products/{id}` | Creates a product; changes its name, price, SKU, barcode or active flag (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `GET /v1/products` | Lists the catalogue, 100 a page (`?cursor=`, `?limit=` up to 500, `?active=true`) | Yes, bound to an organization, or the cashier token |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -177,7 +179,7 @@ curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
 
-**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 9 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
+**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 10 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
 
 ```sh
 newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
@@ -207,7 +209,22 @@ curl -s -X DELETE $API/v1/cashier-sessions/current -H "authorization: Bearer $CA
 
 Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` with `expected_cash_minor` 50000. The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
 
-**9. Refresh.**
+**9. Add products and read the catalogue.** Needs the migration `20261218000008` and a fresh `ORG_TOKEN`. Prices are in ngwee (1500 is K15.00):
+
+```sh
+P=$(curl -s -X POST $API/v1/products -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"name":"Soda 500ml","unit_price_minor":1500,"currency":"ZMW","sku":"soda-500","barcode":"6001234567890"}'); echo "$P"
+PRODUCT=$(field product_id "$P")
+curl -s -X PATCH $API/v1/products/$PRODUCT -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"version":1,"unit_price_minor":1200}'; echo
+curl -s "$API/v1/products?limit=100" -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `product_id`, the SKU upper-cased and `version` 1; then `200` with the new price and `version` 2; then `{"products":[…],"next_cursor":null}`. Another product with the same SKU or barcode gets `409 sku_taken` or `409 barcode_taken`. Sending `"version":1` again gets `409 version_conflict`: read the product again and send its current version. `"sku":null` clears a SKU, and `"active":false` takes a product off sale (products are never deleted). A terminal reads what it can sell with its cashier token (sign in again as in step 8): `curl -s "$API/v1/products?active=true" -H "authorization: Bearer $CASHIER"`. A Cashier's own token can read but not write (`403 not_permitted`).
+
+**10. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \
@@ -230,7 +247,7 @@ Add `-i` to any `curl` command to see the status line and headers, including `x-
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
 | `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
 | `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
-| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 6), or sign in again |
+| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 10), or sign in again |
 | `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |
 | API or worker exits with "schema not current" | A migration isn't applied | Run the migrate command again |
 | `permission denied for schema public` from migrate | It ran as `scanpay_app` | Use the migrate command above, which runs as `scanpay_migrator` |

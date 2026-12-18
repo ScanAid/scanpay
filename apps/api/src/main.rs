@@ -5,6 +5,7 @@ mod docs;
 mod error;
 mod organizations;
 mod pos;
+mod products;
 mod sessions;
 mod sign_in;
 mod sms;
@@ -190,6 +191,7 @@ async fn run(config: ApiConfig) -> ExitCode {
             .merge(organizations::routes(pool.clone()))
             .merge(sessions::routes(pool.clone()))
             .merge(tills::routes(pool.clone()))
+            .merge(products::routes(pool.clone()))
             .merge(devices::routes(DevicesState {
                 pool: pool.clone(),
                 key: auth_key.clone(),
@@ -480,6 +482,21 @@ mod tests {
         assert!(!is_loggable_request_id("a".repeat(129).as_bytes()));
         assert!(!is_loggable_request_id(b"a\nb"));
         assert!(!is_loggable_request_id("é".as_bytes()));
+    }
+
+    /// Swagger UI at `/docs` shows nothing but a parser error when the
+    /// document isn't valid YAML, and the route check below reads it as
+    /// text, so it would not notice.
+    #[test]
+    fn the_openapi_document_is_valid_yaml() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = std::fs::read_to_string(root.join("../../docs/api/openapi.yaml"))
+            .expect("docs/api/openapi.yaml exists");
+        let docs = yaml_rust2::YamlLoader::load_from_str(&spec)
+            .unwrap_or_else(|error| panic!("docs/api/openapi.yaml: {error}"));
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0]["openapi"].as_str().is_some());
+        assert!(docs[0]["paths"].as_hash().is_some_and(|p| !p.is_empty()));
     }
 
     /// The API contract (05 §2) is kept in step with the code: every route

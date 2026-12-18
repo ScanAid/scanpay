@@ -90,6 +90,8 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
         [
             "cash_movements",
             "command_keys",
+            "product_price_changes",
+            "products",
             "till_session_counts",
             "till_sessions",
             "tills"

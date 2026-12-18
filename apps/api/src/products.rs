@@ -1,0 +1,956 @@
+//! `POST /v1/products`, `GET /v1/products` and `PATCH /v1/products/{id}`:
+//! the session organization's product catalogue (04 §8.4; POS-10; 05 §2).
+//!
+//! Creating and updating need `catalogue.manage` (DEC-31: Owner and
+//! Manager); reading needs `catalogue.read` (every role), with a member's
+//! token bound to the organization or a till terminal's cashier token (02
+//! §6.2). Every check runs inside the transaction; the organization comes
+//! from the session, never the body (R-01). The handlers authenticate, then
+//! parse, then call retail, so an unauthenticated caller learns nothing
+//! about their key or body. Names, codes and bodies are never logged.
+
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, patch},
+};
+use scanpay_retail::{
+    db::{self, ProductReader},
+    domain::product::{NewProduct, ProductChange, ProductError},
+};
+use scanpay_tx::{
+    Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::json;
+use sqlx::PgPool;
+use tracing::info;
+use uuid::Uuid;
+
+use crate::{
+    bearer::{bearer, idempotency_key},
+    error::{self, invalid_request, refuse, request_id, unauthenticated},
+};
+
+/// A product's fields; anything larger is refused before parsing.
+const BODY_LIMIT: usize = 4 * 1024;
+/// Page size when none is asked for, and the most a page holds (Proposed,
+/// 05 §2).
+const PAGE_DEFAULT: u16 = 100;
+const PAGE_MAX: u16 = 500;
+
+pub fn routes(pool: PgPool) -> Router {
+    Router::new()
+        .route("/v1/products", get(list).post(create))
+        .route("/v1/products/{id}", patch(update))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(pool)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    name: String,
+    unit_price_minor: i64,
+    currency: String,
+    sku: Option<String>,
+    barcode: Option<String>,
+}
+
+/// A field left out is `None`; for `sku` and `barcode`, `null` is
+/// `Some(None)`: clear it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    version: i64,
+    name: Option<String>,
+    unit_price_minor: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    sku: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    barcode: Option<Option<String>>,
+    active: Option<bool>,
+}
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+    active: Option<bool>,
+}
+
+/// Boxed: a `Response` is large, and this is only the refusal path.
+async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
+    let Some(token) = bearer(headers) else {
+        return Err(Box::new(unauthenticated(headers)));
+    };
+    match authenticate(pool, &token).await {
+        Ok(Some(signed_in)) => Ok(signed_in),
+        Ok(None) => Err(Box::new(unauthenticated(headers))),
+        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
+    }
+}
+
+/// A member's token, or else a till terminal's cashier token.
+enum Reader {
+    Member(SignedIn),
+    Terminal(Cashier),
+}
+
+async fn reader(pool: &PgPool, headers: &HeaderMap) -> Result<Reader, Box<Response>> {
+    let Some(token) = bearer(headers) else {
+        return Err(Box::new(unauthenticated(headers)));
+    };
+    match authenticate(pool, &token).await {
+        Ok(Some(signed_in)) => return Ok(Reader::Member(signed_in)),
+        Ok(None) => {}
+        Err(err) => return Err(Box::new(error::internal(headers, &err, "authentication"))),
+    }
+    match authenticate_cashier(pool, &token).await {
+        Ok(Some(cashier)) => Ok(Reader::Terminal(cashier)),
+        Ok(None) => Err(Box::new(unauthenticated(headers))),
+        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
+    }
+}
+
+/// Every refusal of these endpoints, with its status and message.
+fn refusal(headers: &HeaderMap, code: &str) -> Response {
+    let (status, message) = match code {
+        "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
+        "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
+        "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
+        "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "session_not_active" => (
+            StatusCode::UNAUTHORIZED,
+            "this cashier session has ended; sign in at the till again",
+        ),
+        "device_not_bound" => (
+            StatusCode::FORBIDDEN,
+            "this device isn't enrolled in this organization",
+        ),
+        "device_revoked" => (StatusCode::FORBIDDEN, "this device has been revoked"),
+        "product_not_found" => (StatusCode::NOT_FOUND, "no such product here"),
+        "sku_taken" => (
+            StatusCode::CONFLICT,
+            "another product here already uses this SKU",
+        ),
+        "barcode_taken" => (
+            StatusCode::CONFLICT,
+            "another product here already uses this barcode",
+        ),
+        "version_conflict" => (
+            StatusCode::CONFLICT,
+            "the product changed since you read it; read it again",
+        ),
+        "idempotency_conflict" => (
+            StatusCode::CONFLICT,
+            "this Idempotency-Key was used for a different request",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "something went wrong; try again",
+        ),
+    };
+    refuse(headers, status, code, message)
+}
+
+fn invalid(headers: &HeaderMap, err: ProductError) -> Response {
+    refuse(
+        headers,
+        StatusCode::BAD_REQUEST,
+        err.code(),
+        &err.to_string(),
+    )
+}
+
+fn missing_key(headers: &HeaderMap) -> Response {
+    refuse(
+        headers,
+        StatusCode::BAD_REQUEST,
+        "invalid_idempotency_key",
+        "send an Idempotency-Key header: a lower-case UUID",
+    )
+}
+
+/// A command's result as a response, logged by command, product and
+/// organization ids and outcome only.
+fn command_response(
+    headers: &HeaderMap,
+    command_key: &'static str,
+    organization_id: &str,
+    result: Result<Completed, CommandError>,
+    status: StatusCode,
+) -> Response {
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(
+                command_key,
+                aggregate_id = result["product_id"].as_str().unwrap_or_default(),
+                organization_id,
+                outcome = "succeeded",
+                replayed,
+            );
+            (status, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            info!(command_key, organization_id, refusal = code.as_str());
+            refusal(headers, &code)
+        }
+        Err(CommandError::Refused(code)) => {
+            info!(command_key, organization_id, refusal = code);
+            refusal(headers, code)
+        }
+        Err(CommandError::IdempotencyConflict) => {
+            info!(
+                command_key,
+                organization_id,
+                refusal = "idempotency_conflict"
+            );
+            refusal(headers, "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(headers),
+        Err(CommandError::Database(err)) => error::internal(headers, &err, command_key),
+    }
+}
+
+fn organization_of(signed_in: &SignedIn) -> String {
+    signed_in
+        .organization()
+        .map(|o| o.organization_id().to_string())
+        .unwrap_or_default()
+}
+
+async fn create(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    body: Result<Json<CreateBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let request = match NewProduct::parse(
+        &body.name,
+        body.unit_price_minor,
+        &body.currency,
+        body.sku.as_deref(),
+        body.barcode.as_deref(),
+    ) {
+        Ok(request) => request,
+        Err(err) => return invalid(&headers, err),
+    };
+    let result = db::create_product(&pool, &signed_in, key, request_id(&headers), &request).await;
+    let organization_id = organization_of(&signed_in);
+    command_response(
+        &headers,
+        "create_product",
+        &organization_id,
+        result,
+        StatusCode::CREATED,
+    )
+}
+
+async fn update(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<UpdateBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let (Ok(Path(product_id)), Ok(Json(body))) = (id, body) else {
+        return invalid_request(&headers);
+    };
+    let change = match ProductChange::parse(
+        body.version,
+        body.name.as_deref(),
+        body.unit_price_minor,
+        body.sku.as_ref().map(Option::as_deref),
+        body.barcode.as_ref().map(Option::as_deref),
+        body.active,
+    ) {
+        Ok(change) => change,
+        Err(err) => return invalid(&headers, err),
+    };
+    let result = db::update_product(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        product_id,
+        &change,
+    )
+    .await;
+    let organization_id = organization_of(&signed_in);
+    command_response(
+        &headers,
+        "update_product",
+        &organization_id,
+        result,
+        StatusCode::OK,
+    )
+}
+
+async fn list(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let reader = match reader(&pool, &headers).await {
+        Ok(reader) => reader,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    let reader = match &reader {
+        Reader::Member(signed_in) => ProductReader::Member(signed_in),
+        Reader::Terminal(cashier) => ProductReader::Terminal(cashier),
+    };
+    let active_only = query.active.unwrap_or(false);
+    match db::list_products(&pool, reader, query.cursor, limit, active_only).await {
+        Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_products"),
+        // A read stores no key and checks no session state beyond the token.
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, Response, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use scanpay_tx::testing::{self, SeededUser};
+    use scanpay_types::OrganizationId;
+    use serde_json::{Value, json};
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+    use tokio::sync::OnceCell;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+    async fn options() -> PgConnectOptions {
+        PREPARED
+            .get_or_init(|| testing::database("scanpay_api_products_test"))
+            .await
+            .clone()
+    }
+
+    async fn superuser() -> PgConnection {
+        PgConnection::connect_with(&options().await).await.unwrap()
+    }
+
+    async fn router() -> Router {
+        crate::app(routes(testing::app_pool(&options().await, 2).await))
+    }
+
+    async fn user(n: u32) -> SeededUser {
+        testing::seed_user(&options().await, n).await
+    }
+
+    async fn organization(owner: &SeededUser) -> OrganizationId {
+        testing::seed_organization(&options().await, owner.user_id, "active").await
+    }
+
+    /// The `Authorization` value of a session bound to `org`.
+    async fn bound(user: &SeededUser, org: OrganizationId) -> String {
+        testing::seed_bound_bearer(&options().await, user, org).await
+    }
+
+    /// The `Authorization` value of `who`'s cashier session on a new
+    /// terminal of a new till of `org`.
+    async fn terminal(who: &SeededUser, org: OrganizationId, seed: u8) -> String {
+        let options = options().await;
+        let till = testing::seed_till(&options, org).await;
+        let device = testing::seed_device(&options, org, till, &[seed; 8]).await;
+        testing::seed_cashier_session(&options, who, org, device)
+            .await
+            .bearer
+    }
+
+    fn key(n: u32) -> String {
+        format!("0193b3a0-0000-7000-8000-{n:012}")
+    }
+
+    async fn send(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        key: Option<&str>,
+        body: Option<&str>,
+    ) -> Response<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-request-id", "req-products")
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_owned()));
+        router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn create(router: &Router, bearer: &str, n: u32, body: Value) -> Response<Body> {
+        let body = body.to_string();
+        send(
+            router,
+            "POST",
+            "/v1/products",
+            Some(bearer),
+            Some(&key(n)),
+            Some(&body),
+        )
+        .await
+    }
+
+    async fn update(
+        router: &Router,
+        bearer: &str,
+        n: u32,
+        id: &str,
+        body: Value,
+    ) -> Response<Body> {
+        let (uri, body) = (format!("/v1/products/{id}"), body.to_string());
+        send(
+            router,
+            "PATCH",
+            &uri,
+            Some(bearer),
+            Some(&key(n)),
+            Some(&body),
+        )
+        .await
+    }
+
+    async fn list(router: &Router, bearer: Option<&str>, query: &str) -> Response<Body> {
+        send(
+            router,
+            "GET",
+            &format!("/v1/products{query}"),
+            bearer,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn json_body(response: Response<Body>) -> Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Asserts the stable error shape (05 §2) and returns the code.
+    async fn refusal(response: Response<Body>, status: StatusCode) -> String {
+        assert_eq!(response.status(), status);
+        let body = json_body(response).await;
+        assert_eq!(body["request_id"], "req-products", "{body}");
+        assert!(body["message"].is_string(), "{body}");
+        body["code"].as_str().unwrap().to_owned()
+    }
+
+    async fn created(router: &Router, bearer: &str, n: u32, body: Value) -> Value {
+        let response = create(router, bearer, n, body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        json_body(response).await
+    }
+
+    async fn products_in(org: OrganizationId) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM retail.products WHERE organization_id = $1")
+            .bind(org.as_uuid())
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap()
+    }
+
+    fn soda() -> Value {
+        json!({
+            "name": "Soda 500ml",
+            "unit_price_minor": 1500,
+            "currency": "ZMW",
+            "sku": "soda-500",
+            "barcode": "6001234567890"
+        })
+    }
+
+    #[tokio::test]
+    async fn pos10_an_owner_creates_lists_and_updates_a_product() {
+        let router = router().await;
+        let owner = user(1).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+
+        let product = created(&router, &bearer, 1, soda()).await;
+        assert_eq!(product["name"], "Soda 500ml");
+        assert_eq!(product["unit_price_minor"], 1500);
+        assert_eq!(product["currency"], "ZMW");
+        assert_eq!(product["sku"], "SODA-500");
+        assert_eq!(product["barcode"], "6001234567890");
+        assert_eq!(
+            (product["active"].as_bool(), product["version"].as_i64()),
+            (Some(true), Some(1))
+        );
+        let id = product["product_id"].as_str().unwrap().to_owned();
+
+        let response = list(&router, Some(&bearer), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "products": [product], "next_cursor": null })
+        );
+
+        let response = update(
+            &router,
+            &bearer,
+            2,
+            &id,
+            json!({ "version": 1, "unit_price_minor": 1200, "sku": null, "active": false }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated = json_body(response).await;
+        assert_eq!(updated["unit_price_minor"], 1200);
+        assert_eq!(updated["sku"], Value::Null);
+        assert_eq!(updated["barcode"], "6001234567890", "left out, so kept");
+        assert_eq!(
+            (updated["active"].as_bool(), updated["version"].as_i64()),
+            (Some(false), Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_returns_the_same_result_and_another_body_is_409() {
+        let router = router().await;
+        let owner = user(2).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+
+        let first = created(&router, &bearer, 3, soda()).await;
+        let again = create(&router, &bearer, 3, soda()).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await, first);
+        let other = json!({ "name": "Gum", "unit_price_minor": 500, "currency": "ZMW" });
+        let response = create(&router, &bearer, 3, other).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        assert_eq!(products_in(org).await, 1);
+
+        let id = first["product_id"].as_str().unwrap();
+        let change = json!({ "version": 1, "name": "Soda can" });
+        let done = json_body(update(&router, &bearer, 4, id, change.clone()).await).await;
+        let again = update(&router, &bearer, 4, id, change).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(json_body(again).await, done);
+        let response = update(
+            &router,
+            &bearer,
+            4,
+            id,
+            json!({ "version": 1, "name": "Tin" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn taken_codes_a_stale_version_and_another_organizations_product_are_refused() {
+        let router = router().await;
+        let (a, b) = (user(3).await, user(4).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let (bearer_a, bearer_b) = (bound(&a, org_a).await, bound(&b, org_b).await);
+        let product = created(&router, &bearer_a, 5, soda()).await;
+        let id = product["product_id"].as_str().unwrap();
+
+        let same_sku =
+            json!({ "name": "x", "unit_price_minor": 1, "currency": "ZMW", "sku": "SODA-500" });
+        let response = create(&router, &bearer_a, 6, same_sku).await;
+        assert_eq!(refusal(response, StatusCode::CONFLICT).await, "sku_taken");
+        let same_barcode = json!({ "name": "x", "unit_price_minor": 1, "currency": "ZMW", "barcode": "6001234567890" });
+        let response = create(&router, &bearer_a, 7, same_barcode).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "barcode_taken"
+        );
+
+        update(
+            &router,
+            &bearer_a,
+            8,
+            id,
+            json!({ "version": 1, "name": "Soda can" }),
+        )
+        .await;
+        let response = update(
+            &router,
+            &bearer_a,
+            9,
+            id,
+            json!({ "version": 1, "name": "Tin" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "version_conflict"
+        );
+
+        let response = update(
+            &router,
+            &bearer_b,
+            10,
+            id,
+            json!({ "version": 2, "name": "Mine" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "product_not_found"
+        );
+        let response = list(&router, Some(&bearer_b), "").await;
+        assert_eq!(
+            json_body(response).await,
+            json!({ "products": [], "next_cursor": null }),
+            "R8: never another organization's products"
+        );
+        created(&router, &bearer_b, 11, soda()).await;
+    }
+
+    #[tokio::test]
+    async fn dec31_a_cashier_is_403_not_permitted_to_write_but_may_read() {
+        let router = router().await;
+        let (owner, cashier) = (user(5).await, user(6).await);
+        let org = organization(&owner).await;
+        testing::seed_member(&options().await, org, cashier.user_id, "cashier", "active").await;
+        let owner_bearer = bound(&owner, org).await;
+        let product = created(&router, &owner_bearer, 12, soda()).await;
+        let bearer = bound(&cashier, org).await;
+
+        let response = create(&router, &bearer, 13, soda()).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let id = product["product_id"].as_str().unwrap();
+        let response = update(
+            &router,
+            &bearer,
+            14,
+            id,
+            json!({ "version": 1, "name": "x" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let response = list(&router, Some(&bearer), "").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "05 §2: all roles read products"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_till_terminal_reads_the_sellable_catalogue_with_its_cashier_token() {
+        let router = router().await;
+        let owner = user(7).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let kept = created(&router, &bearer, 15, soda()).await;
+        let gone = created(
+            &router,
+            &bearer,
+            16,
+            json!({ "name": "Gum", "unit_price_minor": 500, "currency": "ZMW" }),
+        )
+        .await;
+        let gone_id = gone["product_id"].as_str().unwrap();
+        update(
+            &router,
+            &bearer,
+            17,
+            gone_id,
+            json!({ "version": 1, "active": false }),
+        )
+        .await;
+        let till = terminal(&owner, org, 1).await;
+
+        let response = list(&router, Some(&till), "?active=true").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "products": [kept], "next_cursor": null })
+        );
+        let response = create(&router, &till, 18, soda()).await;
+        assert_eq!(
+            refusal(response, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated",
+            "a cashier token only reads the catalogue"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_list_is_paged_by_cursor_and_bad_paging_is_400() {
+        let router = router().await;
+        let owner = user(8).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let mut ids = Vec::new();
+        for (n, name) in (19..).zip(["A", "B"]) {
+            let body = json!({ "name": name, "unit_price_minor": 100, "currency": "ZMW" });
+            ids.push(created(&router, &bearer, n, body).await["product_id"].clone());
+        }
+
+        let first = json_body(list(&router, Some(&bearer), "?limit=1").await).await;
+        assert_eq!(first["products"][0]["product_id"], ids[0]);
+        assert_eq!(first["next_cursor"], ids[0]);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let second =
+            json_body(list(&router, Some(&bearer), &format!("?limit=1&cursor={cursor}")).await)
+                .await;
+        assert_eq!(second["products"][0]["product_id"], ids[1]);
+        assert_eq!(second["next_cursor"], Value::Null);
+
+        for bad in [
+            "?limit=0",
+            "?limit=501",
+            "?limit=x",
+            "?cursor=nope",
+            "?active=maybe",
+        ] {
+            let response = list(&router, Some(&bearer), bad).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_organization_is_403_organization_not_selected() {
+        let router = router().await;
+        let someone = user(9).await;
+        let response = create(&router, &someone.bearer, 21, soda()).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "organization_not_selected"
+        );
+        let response = list(&router, Some(&someone.bearer), "").await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "organization_not_selected"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_valid_token_it_is_401_before_the_key_and_body() {
+        let router = router().await;
+        let id = Uuid::now_v7().to_string();
+        for (method, uri) in [
+            ("POST", "/v1/products".to_owned()),
+            ("PATCH", format!("/v1/products/{id}")),
+            ("GET", "/v1/products?limit=0".to_owned()),
+        ] {
+            let response = send(&router, method, &uri, None, None, Some("not json")).await;
+            assert_eq!(
+                refusal(response, StatusCode::UNAUTHORIZED).await,
+                "unauthenticated"
+            );
+            let response = send(
+                &router,
+                method,
+                &uri,
+                Some("Bearer nope"),
+                None,
+                Some("not json"),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::UNAUTHORIZED).await,
+                "unauthenticated"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_key_body_or_product_is_400_with_its_code() {
+        let router = router().await;
+        let owner = user(10).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let body = soda().to_string();
+
+        for bad_key in [None, Some("not-a-uuid")] {
+            let response = send(
+                &router,
+                "POST",
+                "/v1/products",
+                Some(&bearer),
+                bad_key,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_idempotency_key"
+            );
+        }
+        for bad_body in [
+            "not json",
+            "{}",
+            r#"{"name":"x","unit_price_minor":1.5,"currency":"ZMW"}"#,
+            r#"{"name":"x","unit_price_minor":1,"currency":"ZMW","active":false}"#,
+        ] {
+            let response = send(
+                &router,
+                "POST",
+                "/v1/products",
+                Some(&bearer),
+                Some(&key(22)),
+                Some(bad_body),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{bad_body}"
+            );
+        }
+        let base = |patch: Value| {
+            let mut body = json!({ "name": "x", "unit_price_minor": 1, "currency": "ZMW" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            body
+        };
+        let cases = [
+            (base(json!({ "name": " " })), "product_name_required"),
+            (
+                base(json!({ "name": "x".repeat(121) })),
+                "product_name_too_long",
+            ),
+            (
+                base(json!({ "name": "a\nb" })),
+                "name_has_control_character",
+            ),
+            (base(json!({ "unit_price_minor": 0 })), "price_invalid"),
+            (
+                base(json!({ "unit_price_minor": 100_000_001 })),
+                "price_invalid",
+            ),
+            (base(json!({ "currency": "USD" })), "unsupported_currency"),
+            (base(json!({ "sku": "A B" })), "sku_invalid"),
+            (base(json!({ "barcode": "" })), "barcode_invalid"),
+        ];
+        for (n, (body, code)) in (23..).zip(cases) {
+            let response = create(&router, &bearer, n, body).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
+        }
+        assert_eq!(products_in(org).await, 0);
+
+        let product = created(&router, &bearer, 40, soda()).await;
+        let id = product["product_id"].as_str().unwrap();
+        let cases = [
+            (json!({ "version": 1 }), "nothing_to_change"),
+            (json!({ "version": 0, "name": "x" }), "version_invalid"),
+            (
+                json!({ "version": 1, "unit_price_minor": -5 }),
+                "price_invalid",
+            ),
+            (
+                json!({ "version": 1, "barcode": "60 01" }),
+                "barcode_invalid",
+            ),
+        ];
+        for (n, (body, code)) in (41..).zip(cases) {
+            let response = update(&router, &bearer, n, id, body).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
+        }
+        for (n, bad_body) in (50..).zip([r#"{"name":"x"}"#, r#"{"version":1,"currency":"ZMW"}"#]) {
+            let uri = format!("/v1/products/{id}");
+            let response = send(
+                &router,
+                "PATCH",
+                &uri,
+                Some(&bearer),
+                Some(&key(n)),
+                Some(bad_body),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{bad_body}"
+            );
+        }
+        let body = json!({ "version": 1, "name": "x" }).to_string();
+        let response = send(
+            &router,
+            "PATCH",
+            "/v1/products/not-a-uuid",
+            Some(&bearer),
+            Some(&key(52)),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+    }
+}
