@@ -223,3 +223,66 @@ async fn a_retail_command_key_commits_only_with_its_final_outcome() {
             .unwrap();
     assert_eq!(other, 0, "keys are visible only in their organization");
 }
+
+/// Acts as `role` with `org` as the tenant context.
+async fn acting_as(role: &str, org: &str) -> PgConnection {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_app"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('role', $1, false), set_config('app.organization_id', $2, false)",
+    )
+    .bind(role)
+    .bind(org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn till_v1_shows_shared_the_session_organizations_tills_only() {
+    let (a, b) = (org(9), org(10));
+    insert_till(&mut producer(&a).await, &id(30), &a, "T01")
+        .await
+        .unwrap();
+    insert_till(&mut producer(&b).await, &id(31), &b, "T01")
+        .await
+        .unwrap();
+
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT id::text, organization_id::text, code, status FROM retail.till_v1")
+            .fetch_all(&mut acting_as("shared_producer", &a).await)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(id(30), a.clone(), "T01".into(), "active".into())]);
+
+    let base = sqlx::query("SELECT 1 FROM retail.tills")
+        .execute(&mut acting_as("shared_producer", &a).await)
+        .await;
+    assert_eq!(code(base).as_deref(), Some("42501"), "only the view");
+    for other in ["organization_producer", "payments_producer"] {
+        let view = sqlx::query("SELECT 1 FROM retail.till_v1")
+            .execute(&mut acting_as(other, &a).await)
+            .await;
+        assert_eq!(code(view).as_deref(), Some("42501"), "{other}");
+    }
+}
+
+#[tokio::test]
+async fn till_v1_is_owned_by_the_contract_role_behind_a_barrier() {
+    let (owner, options): (String, Option<Vec<String>>) = sqlx::query_as(
+        "SELECT pg_get_userbyid(relowner)::text, reloptions::text[] FROM pg_class \
+         WHERE oid = 'retail.till_v1'::regclass",
+    )
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(owner, "retail_contract");
+    assert!(
+        options
+            .unwrap_or_default()
+            .contains(&"security_barrier=true".to_owned())
+    );
+}

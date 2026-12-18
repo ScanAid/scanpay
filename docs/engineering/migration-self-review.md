@@ -207,3 +207,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.4, 05 §2 (the tills row), the retail and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
 | 10 | Pending: complete on the pull request |
+
+### `20261218000004`: retail's `till_v1` contract view
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Not applied anywhere but the disposable test databases. Item 10 is completed on the pull request.
+- **Why (Phase 1 slice 2, device enrollment, asked for by Mwapsam 18 Dec 2026):** shared checks the till before it issues an enrollment code (04 §8.0.3), and reads other domains only through contract views.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000004_retail_till_view.sql` creates `retail.till_v1` and one policy on `retail.tills`, in schema `retail` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The view is owned by `retail_contract`, as `organization.member_permissions_v1` is by its contract role. Test: `till_v1_is_owned_by_the_contract_role_behind_a_barrier` |
+| 3 | No role created. `retail_contract` gets CREATE on its schema and SELECT on `tills` under a read policy keyed to the context; `shared_producer` gets USAGE on schema `retail` and SELECT on the view only. Tests: `till_v1_shows_shared_the_session_organizations_tills_only` (shared reading `retail.tills` directly is refused `42501`; organization and payments producers can't read the view); `adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing` (updated first: shared alone gets USAGE on retail) |
+| 4 | No new table. The view has `security_barrier` and filters by `nullif(current_setting('app.organization_id', true), '')`; another organization's till is invisible (same test) |
+| 5 | Not applicable |
+| 6 | The view tests and the role test change were written first and failed (`relation "retail.till_v1" does not exist`; shared had no USAGE on retail); all pass against PostgreSQL 17 under the real roles |
+| 7 | No Open decision |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.2 and §8.4, the retail README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000005`: shared's device enrollment
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Not applied anywhere but the disposable test databases. Item 10 is completed on the pull request.
+- **Why (Phase 1 slice 2, asked for by Mwapsam 18 Dec 2026, who made the choices below the same day):** a till terminal must be enrolled before any cashier session or sale (04 §8.0.3; POS-24). Failures counted in the database per HMAC of the client address; many devices per till, one device per public key; the key proven by signing the code; codes keyed by `AUTH_HASH_KEY`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000005_shared_devices.sql` creates `shared.devices`, `shared.device_enrollment_codes`, `shared.device_enrollment_failures`, a trigger function and `shared.enroll_device`, in schema `shared` only, plus one policy on `shared.audit_records`. No foreign keys; `till_ref` names retail's till by id only |
+| 2 | Opens with the guard. The tables and trigger function belong to `scanpay_owner`; `shared.enroll_device` is created after `SET ROLE shared_auth`, as `20261217000014` does, so it belongs to `shared_auth` (ADR-017 A2). Tests: `the_device_tables_are_owned_by_scanpay_owner_and_force_row_level_security`, `only_the_enrollment_function_reaches_failures_and_only_shared_may_call_it` (owner `shared_auth`, SECURITY DEFINER) |
+| 3 | No role created. `shared_producer`: SELECT and INSERT on codes; SELECT on devices and UPDATE of `status`, `revoked_at`, `revoked_by_user_id`, `version` only; EXECUTE on `shared.enroll_device` (not `retail_producer`, `scanpay_app` or PUBLIC). `shared_auth`, for its function only: SELECT and UPDATE (`used_at`, `device_id`) on codes, SELECT and INSERT on devices, SELECT, INSERT and DELETE on failures, INSERT on audit records limited by policy to `producer = 'shared' AND action = 'enroll_device'`. Tests: `the_producer_changes_only_a_devices_status_columns_and_never_deletes`, the function test above |
+| 4 | Codes and devices have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, and producer policies keyed to `nullif(current_setting('app.organization_id', true), '')`. Failures hold no organization (a wrong code names none) and no address (an HMAC); RLS is forced and only `shared_auth` has a policy. `shared_auth`'s policies are `USING (true)` because a terminal holds only a code: reachable only through the definer function, as for sign-in. Tests: `shr_19_codes_and_devices_stay_in_their_organization`; the domain tests' `r08_another_organizations_till_is_not_found` and `devices_are_listed_and_revoked_once_in_their_organization` |
+| 5 | Devices: revoked is final and every change moves the version by one (trigger; test `a_revoked_device_stays_revoked`). Codes: the producer can't update or delete them; only the function marks one used. Failures older than 10 minutes are deleted by the function, per address |
+| 6 | `device_tables.rs` was written first and failed (6 of 6: the relations didn't exist); all 6 pass against PostgreSQL 17 under the real roles. `crates/domains/shared/tests/devices.rs` (8: `shr_17`, `shr_18`, `shr_20`, replay, one key per device, DEC-31, R8, revoke) and the API's `devices` module (7) exercise the function and commands |
+| 7 | ADR-018 is Open: no PIN credential, no cashier sessions here. The 10-minute expiry, the 10-failure limit and the `active`/`revoked` statuses are Proposed (R-06 values; 05 §2). The till is checked at issue only; nothing can retire a till yet |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.2–8.0.4, 05 §2 (the devices row), the shared README, `docs/api/`, `.env.example` (`API_TRUSTED_PROXY`), 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |

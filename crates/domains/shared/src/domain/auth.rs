@@ -50,7 +50,9 @@ impl AuthKey {
         self.mac(&[b"otp:", challenge_id.as_bytes(), b":", code.0.as_bytes()])
     }
 
-    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+    /// HMAC-SHA-256 of the parts in order. Each caller starts with its own
+    /// prefix, so hashes for different purposes never coincide.
+    pub(crate) fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC takes a key of any length");
         for part in parts {
@@ -158,13 +160,18 @@ impl DeviceKey {
     /// Checks a DER signature of [`enrollment_message`]. Platform keystores
     /// don't normalize S, so either form is accepted.
     pub fn verify_enrollment(&self, challenge_id: Uuid, der: &[u8]) -> Result<(), DeviceKeyError> {
+        self.verify(&enrollment_message(challenge_id), der)
+    }
+
+    /// Checks a DER signature of `message`, either form of S.
+    pub(crate) fn verify(&self, message: &[u8], der: &[u8]) -> Result<(), DeviceKeyError> {
         let signature = DerSignature::try_from(der)
             .ok()
             .and_then(|der| Signature::try_from(der).ok())
             .ok_or(DeviceKeyError::BadSignature)?;
         let signature = signature.normalize_s();
         self.key
-            .verify(&enrollment_message(challenge_id), &signature)
+            .verify(message, &signature)
             .map_err(|_| DeviceKeyError::BadSignature)
     }
 }

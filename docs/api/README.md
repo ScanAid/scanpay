@@ -16,6 +16,9 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
 | `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
+| `POST /v1/device-enrollment-codes` | Issues a 10-minute, single-use code for one till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `POST /v1/devices` | A terminal enrolls with the code and its key | No (the code is the credential) |
+| `GET /v1/devices` · `DELETE /v1/devices/{id}` | Lists or revokes devices (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -149,7 +152,27 @@ curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `till_id`, then `200` with `{"tills":[…]}`. The same code again gets `409 till_code_taken`. With `TOKEN` (no organization chosen) both answer `403 organization_not_selected`.
 
-**7. Refresh.**
+**7. Enroll a terminal.** Needs migrations `20261218000004` and `20261218000005`. Issue a code for the till from step 6, then play the terminal with a second key pair (keep `terminal.pem`):
+
+```sh
+TILL=$(curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN" | sed 's/.*"till_id":"\([^"]*\)".*/\1/')
+CODE_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+R=$(curl -s -X POST $API/v1/device-enrollment-codes -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $CODE_KEY" \
+  -d "{\"till_id\":\"$TILL\"}"); echo "$R"
+CODE=$(field code "$R")
+
+openssl ecparam -name prime256v1 -genkey -noout -out terminal.pem
+TPUB=$(openssl ec -in terminal.pem -pubout -outform DER 2>/dev/null | base64 -w0)
+TPROOF=$(printf 'scanpay-device-enroll-v1:%s' "$CODE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+curl -s -X POST $API/v1/devices -H 'content-type: application/json' \
+  -d "{\"code\":\"$CODE\",\"public_key\":\"$TPUB\",\"proof\":\"$TPROOF\"}"; echo
+curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
+
+**8. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \

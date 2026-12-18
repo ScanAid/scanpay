@@ -2,6 +2,8 @@
 
 **Status:** Phase 1 (foundation: users, credentials, devices, sessions, organizations, audit, outbox). Tables and the first command built (17 Dec 2026). The outbox dispatcher (`db::outbox::dispatch_one`, with the retry policy in `domain::outbox`) built 18 Dec 2026: the worker delivers each due event to its consumers, then publishes, retries with backoff (Proposed: 1 s doubling, 10 attempts) or dead-letters it (04 §8.0.6). Tests: `tests/outbox_dispatch.rs`.
 
+**Device enrollment built (18 Dec 2026, Phase 1 slice 2, test first):** migration `20261218000005` (self-review awaiting Mwapsam's approval), `domain::device` (the enrollment code, its hash, the address hash, the terminal's proof) and `db::device` (`issue_device_enrollment_code`, `enroll_device`, `revoke_device`, `list_devices`). Tests: `crates/infra/db/tests/device_tables.rs`, `tests/devices.rs`, the API's `devices` module. The device's challenge sign-in and cashier sessions come next (ADR-018 Open: own credential, no PIN).
+
 **Specification:** 04 §8.0, Draft 0.1 (17 Dec 2026), Proposed and not reviewed (Phase 1 entry condition 5, 06 §2A); Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026.
 
 **Owns:** Users, credentials, devices, sessions, organizations, documents, audit log, outbox and jobs.

@@ -410,6 +410,8 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 
 #### 8.0.3 Devices and cashier sessions
 
+**Built (18 Dec 2026, migrations `20261218000004` (retail's `till_v1`) and `20261218000005`; self-reviews awaiting Mwapsam's approval):** `devices` (`active` or `revoked`, revoked is final; a public key binds once; a till may have many devices), `device_enrollment_codes` (single use, 10 minutes, `code_hash` = HMAC-SHA-256 under `AUTH_HASH_KEY` with its own prefix; the code is derived from the key and the code's id, so it is never stored and a retried issue shows it again), `device_enrollment_failures` (wrong, used or expired codes per HMAC of the client address; not tenant data), and `shared.enroll_device`, the `shared_auth` function a terminal reaches with only a code. The terminal proves its key by signing `scanpay-device-enroll-v1:<CODE>` (ECDSA P-256). Commands: `issue_device_enrollment_code` (checks the till through `retail.till_v1`), `enroll_device`, `revoke_device` (all decided by Mwapsam 18 Dec 2026; values Proposed). Not built yet: the device's challenge sign-in and cashier sessions (next slice), and ending cashier sessions on revocation (none exist yet). The till is checked when the code is issued; once tills can be retired, enrollment must check it again.
+
 **Device enrollment** (Proposed; part of ADR-018, not yet written):
 1. An authorised administrator (DEC-31; safe default: Owner only) issues a single-use enrollment code for one till. It expires in minutes.
 2. The terminal generates a key pair in its keystore and submits the public key with the code.
@@ -436,7 +438,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
 | `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
 | `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |
-| `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound`, `rate_limited` |
+| `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound`, `rate_limited` (built 18 Dec 2026; `device_key_invalid` at the edge) |
 | `revoke_device` | Administrator | `device_not_found`, `already_revoked` |
 | `start_cashier_session` | Member with a POS role | `device_not_bound`, `device_revoked`, `membership_inactive`, `credential_locked`, `rate_limited`, `till_session_open` |
 | `end_cashier_session` | The cashier, or an administrator | `session_not_active` |

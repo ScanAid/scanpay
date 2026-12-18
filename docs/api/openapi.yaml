@@ -28,6 +28,7 @@ tags:
   - name: sessions
   - name: organizations
   - name: tills
+  - name: devices
 paths:
   /health:
     get:
@@ -367,6 +368,177 @@ paths:
         "409":
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/device-enrollment-codes:
+    post:
+      tags: [devices]
+      summary: Issue a single-use code that enrolls one terminal for a till
+      description: |
+        Permission `device.manage` (Owner, Manager). The code lasts 10 minutes
+        and works once. It is never stored: a retry with the same key and body
+        shows the same code. Show it to the person setting up the terminal;
+        never log it.
+      operationId: issueDeviceEnrollmentCode
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each code.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [till_id]
+              properties:
+                till_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: "The code. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_code_id, till_id, code, expires_at]
+                properties:
+                  enrollment_code_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  code: { type: string, example: 7K3QXM9D2A, description: "10 characters, Crockford base32." }
+                  expires_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found`: no active till with this id in the session's organization (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices:
+    post:
+      tags: [devices]
+      summary: Enroll a terminal with an enrollment code
+      description: |
+        No token: the code is the credential. The terminal makes an ECDSA P-256
+        key pair in its keystore and sends the public key (base64 SPKI DER) and
+        a signature (base64 DER, SHA-256) of `scanpay-device-enroll-v1:<CODE>`,
+        the code as issued (upper case, no spaces or hyphens). Typed codes may
+        use any case, spaces and hyphens. Sending the same code and key again
+        returns the same device. 10 wrong, used or expired codes from one
+        client address within 10 minutes lock that address out for the rest of
+        the 10 minutes.
+      operationId: enrollDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, public_key, proof]
+              properties:
+                code: { type: string }
+                public_key: { type: string, format: byte }
+                proof: { type: string, format: byte }
+      responses:
+        "201":
+          description: Enrolled (or already enrolled with this code and key).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, organization_id, till_id]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  organization_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+        "400":
+          description: "`invalid_request`, or `device_key_invalid` (not a P-256 key, or the proof doesn't verify for this code)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`code_invalid`, `code_used` (by another key) or `code_expired`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`device_already_bound`: this key is already another device's."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`rate_limited`, with `Retry-After: 600`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    get:
+      tags: [devices]
+      summary: List the session organization's devices, newest first
+      description: Permission `device.manage` (Owner, Manager). At most 500, unpaged.
+      operationId: listDevices
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/Device" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices/{id}:
+    delete:
+      tags: [devices]
+      summary: Revoke a device, at once and for good
+      description: Permission `device.manage` (Owner, Manager).
+      operationId: revokeDevice
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, status]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`device_not_found`, also for another organization's device (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`already_revoked` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 components:
   securitySchemes:
     bearer:
@@ -381,6 +553,15 @@ components:
         code: { type: string, description: Stable; branch on this. }
         message: { type: string, description: For people; may change. }
         request_id: { type: string }
+    Device:
+      type: object
+      required: [device_id, till_id, status, enrolled_at]
+      properties:
+        device_id: { type: string, format: uuid }
+        till_id: { type: string, format: uuid }
+        status: { type: string, enum: [active, revoked] }
+        enrolled_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, nullable: true }
     Till:
       type: object
       required: [till_id, code, name, status]

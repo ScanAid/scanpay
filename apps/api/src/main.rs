@@ -1,5 +1,6 @@
 mod bearer;
 mod config;
+mod devices;
 mod docs;
 mod error;
 mod organizations;
@@ -33,6 +34,7 @@ use tracing::{Level, error, info, info_span, warn};
 
 use crate::{
     config::ApiConfig,
+    devices::DevicesState,
     sign_in::{OtpDelivery, SignInState},
     sms::SmsCodeSender,
 };
@@ -134,6 +136,7 @@ async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
     let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
     let serve_docs = config.serve_docs;
+    let trusted_proxy = config.trusted_proxy;
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -184,7 +187,12 @@ async fn run(config: ApiConfig) -> ExitCode {
         let mut routes = sign_in
             .merge(organizations::routes(pool.clone()))
             .merge(sessions::routes(pool.clone()))
-            .merge(tills::routes(pool.clone()));
+            .merge(tills::routes(pool.clone()))
+            .merge(devices::routes(DevicesState {
+                pool: pool.clone(),
+                key: auth_key.clone(),
+                trusted_proxy,
+            }));
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");
             routes = routes.merge(docs::routes());
@@ -214,12 +222,16 @@ async fn serve(
     grace: Duration,
 ) -> std::io::Result<()> {
     let (signalled, on_signal) = oneshot::channel::<()>();
-    let server = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = signalled.send(());
-        })
-        .into_future();
+    // The peer address counts enrollment failures (R-06).
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = signalled.send(());
+    })
+    .into_future();
     let deadline = async move {
         // An error means the server already finished, so the select below
         // has taken that branch; never fire in that case.

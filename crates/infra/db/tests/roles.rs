@@ -300,7 +300,9 @@ async fn adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing
                 schema_privilege(&mut conn, &producer, domain, "USAGE").await,
                 domain == producer_domain
                     || domain == "shared"
-                    || (domain == "organization" && MEMBERSHIP_READERS.contains(&producer_domain)),
+                    || (domain == "organization" && MEMBERSHIP_READERS.contains(&producer_domain))
+                    // shared checks a till through retail.till_v1 (04 §8.0.3).
+                    || (domain == "retail" && producer_domain == "shared"),
                 "{producer} USAGE on {domain}"
             );
             assert!(
