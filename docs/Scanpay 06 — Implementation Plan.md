@@ -66,9 +66,9 @@ The system is designed domain by domain (Baseline 2.0 §16). **There is no freez
 | --- | --- | --- | --- |
 | 1 | shared | 1 (users, devices, sessions, organizations, audit, outbox) | The shared-domain specification in 04 §8.0 (Phase 1 entry condition 5; Draft 0.1, not reviewed), which must meet CR-1 to CR-11; ADR-017 (first migration); DEC-31 |
 | 2 | organization | 1 (profile, settings, branches); KYB and eligibility in 5 | U6, DEC-31; Phase 5: DEC-34, 35, 23, 28–30, N-series |
-| 3 | commerce | 1 if V4a puts the catalogue here; customers later | V4a, V4b, V24 |
+| 3 | commerce | Customers later (V24); the catalogue is retail's (V4a, decided 18 Dec 2026) | V4b, V24 |
 | 4 | workflow | 2 (minimum approvals for refunds and variances) | DEC-31, DEC-37, DEC-23; N1, N3 |
-| 5 | retail | 1–4 | V4a, V20, V29, V23, V25, V28, V17, DEC-37, U6; V3, V5 (Phase 4) |
+| 5 | retail | 1–4 (owns the catalogue: V4a, decided 18 Dec 2026) | V20, V29, V23, V25, V28, V17, DEC-37, U6; V3, V5 (Phase 4) |
 | 6 | payments | 2 (`recorded_external`, after V25); 5 (providers) | V25; Phase 5: SM, V6–V19, C1, C2, C5, C6, N13 |
 | 7 | finance | 5 (reports from read models before then) | V27; Phase 5: DEC-01, 18, 17; C3 |
 | 8 | messaging | Deferred | DEC-32, 36 |
@@ -102,7 +102,7 @@ The system is designed domain by domain (Baseline 2.0 §16). **There is no freez
   - no customers, no split tenders, no non-cash tenders
 - **Chunks:**
   - shared, organization and retail
-  - commerce only if V4a places the catalogue there
+  - the catalogue is retail's (V4a, decided 18 Dec 2026)
 - **Entry conditions:** see "Phase 1 entry conditions" below.
 - **Money rule:** no Scanpay-initiated or Scanpay-held money before G5. Merchants may pilot the POS with cash after G1 (V26), and Scanpay never touches that money.
 
@@ -137,7 +137,7 @@ Engineering approval is not independent assurance. **Before G1** an independent 
 
 | Decision | What waits for it | What doesn't wait |
 | --- | --- | --- |
-| V4a (who owns the catalogue) | Only the product tables and the product endpoints | Tills, devices, sessions, users, receipts and cash-up |
+| V4a (who owns the catalogue): **decided 18 Dec 2026, retail** | Nothing now | — |
 | U6 (branches) | Branch tables; until then `branch_ref` stays nullable | Everything else |
 
 Every other Open decision follows OPEN-CODE: its behaviour is either not built yet, or built with its safe default behind configuration and a test proving that default (§6).
@@ -481,6 +481,7 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-18 | **`select_organization` built** with `POST /v1/sessions/organization`, asked for by Mwapsam, test first. Decided by Mwapsam: no idempotency key (a stored key can't replay tokens without storing them); the new session joins the caller's family with its expiry and the calling session stays live, so a retry only issues another session; a non-member and an unknown organization both get `not_permitted`. `AuthTx::enter_organization` lets the sign-in transaction read `organization.member_permissions_v1` for the chosen organization. No migration. 05 §2 corrected (it listed a key) | Mwapsam | 04 §8.0.4, 05 §2 |
 | 2026-12-18 | **Worker outbox dispatcher built**, asked for by Mwapsam, test first: the worker delivers due outbox events to in-process consumers and the first consumer, organization's `organization.created` → founding Owner, is registered, so a new organization gets its Owner. Decided the same day by Mwapsam: in-process dispatcher, one event at a time, published once every consumer has it; deduplication by the consumer's command key (`processed_events` deferred until a consumer has no command); `next_attempt_at` with Proposed backoff (1 s doubling, 10 attempts, then dead-lettered; malformed events at once). Migration `20261218000001` (self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request) | Mwapsam | 04 §8.0.6 |
 | 2026-12-18 | **Sign-in codes by SMS through Africa's Talking**, chosen by Mwapsam (owner supplied a sandbox key, and asked for an easy switch to live on deployment). Built test first: `crates/infra/sms` and the API's `SmsCodeSender`; `AFRICAS_TALKING_USERNAME` picks sandbox (`sandbox`) or a live app, so going live is configuration only; the sandbox is refused in production and Africa's Talking together with `AUTH_LOCAL_OTP_CODE`. A send succeeds only on the recipient's `statusCode` 100–102 (the sandbox returns HTTP 201 for an invalid number). Still Open: the data-protection position on sending phone numbers to Africa's Talking before real users, and whether WhatsApp is ever added (02). | Mwapsam (owner) | 05 §4, `docs/api/README.md` |
+| 2026-12-18 | **V4a decided: the product catalogue is retail's**, by Mwapsam (Engineering lead + product, acting solo). Products live in the `retail` schema next to sales, so pricing a sale line reads them in the same transaction; Restaurant menus and Fuel products are retail modules too, so all four products share one catalogue. If invoicing (commerce, deferred) needs products, retail publishes a contract view then. commerce keeps customers (V24) and invoices. Also chosen the same day, as safe defaults and not decisions: **U6** stays Open (no branch table; tills belong to the organization; `branch_ref` nullable) and **ADR-018** stays Open (a cashier signs in with their own credential; no PIN). Phase 1 continues one slice per turn, each migration approved before it is applied. First slice: **tills** (`20261218000003`, self-review approved by Mwapsam 18 Dec 2026), `create_till` and `POST`/`GET /v1/tills`, built test first; `ReadTx::begin_member` added for reads authorized like member commands. Proposed: till code 1–8 upper-case letters or digits, name 1–80 characters, the list bounded at 500 unpaged |
 | 2026-12-17 | **Authentication and `CommandTx` started**, scoped by Mwapsam: the first slice is `create_organization` only (organization-scoped commands wait for organization's membership view), and `shared.command_keys` is one table with two scopes (migration `20261217000012`; its self-review was approved by Mwapsam the same day, and it merges once CI passes on the pull request). Built test first: `authenticate` (opaque access token to live session through `shared_auth`), the runner for commands before an organization exists, and `create_organization` with `organization.created` naming the founder. No HTTP endpoint until sign-in can issue tokens | Mwapsam | 05 TX-1 to TX-11 |
 | 2026-12-17 | **TX-1 refinement and the create-organization key decided** by Mwapsam after an external review: `scanpay-db` alone creates the pool and connects; the transaction crate never connects, and alone begins transactions and sets role, tenant context and timeout (the review's dependency from the transaction crate on `scanpay-db` was rejected because it breaks TX-12 item 1). `create_organization` is keyed to the signed-in user, UNIQUE (`user_id`, `command_kind`, `key`) with a request fingerprint, in one transaction with the organization, audit and outbox (05 §4). The review also confirmed that `shared_producer` cannot enumerate organizations through the `shared_auth` functions; a rate-limit test for `user_by_phone` comes with the sign-in endpoint | Mwapsam | 05 TX-1, TX-12 |
 | 2026-12-17 | **Users and sessions migration scoped** (`20261217000011`): access tokens are opaque, stored as hashes and checked in the database on every request; sign-in looks up through `shared_auth` functions, then writes as `shared_producer` with `app.user_id` set; OTP challenges only through two functions; auth tables only (`user_identifiers_v1` waits for invitations, as an exact lookup). Its self-review was approved by Mwapsam the same day, including EXECUTE on the lookup functions for `shared_producer` rather than `scanpay_app` (ADR-017 A2 refinement); it merges once CI passes on the pull request | Mwapsam | §2A condition 8 |
@@ -527,7 +528,7 @@ No decision that affects financial correctness may still be open when the matchi
 
 | ID | Decision | Owner | Blocks | Safe default until decided |
 | --- | --- | --- | --- | --- |
-| V4a | Product catalogue and prices: commerce or retail. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | Product tables only | — (tables wait) |
+| V4a | Product catalogue and prices: **retail (decided by Mwapsam 18 Dec 2026)**. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | — | Decided |
 | V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
 | V20 | Void policy. **Decided 17 Dec 2026 by Mwapsam (CR-V20):** an open-sale lifecycle. A sale is created open, completed by its tender, or voided while open with a reason; void permission per DEC-31 (Owner and Manager; a Cashier only their own sales). Reason codes: free-text reason required until a code list is needed | Product | — | — |
 | V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |

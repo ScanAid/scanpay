@@ -14,6 +14,8 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sessions/refresh` | Swaps a refresh token for new tokens | No (takes the refresh token) |
 | `POST /v1/organizations` | Creates an organization; the caller becomes its Owner | Yes, plus `Idempotency-Key` |
 | `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
+| `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -133,9 +135,21 @@ R=$(curl -s -X POST $API/v1/sessions/organization -H 'content-type: application/
 ORG_TOKEN=$(field access_token "$R"); ORG_REFRESH=$(field refresh_token "$R")
 ```
 
-Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization once they exist. `403 not_permitted` straight after step 4 means the worker hasn't run yet: check it's running and try again.
+Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization. `403 not_permitted` straight after step 4 means the worker hasn't run yet: check it's running and try again.
 
-**6. Refresh.**
+**6. Create and list tills.** Needs the migration `20261218000003` applied.
+
+```sh
+TILL_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+curl -s -X POST $API/v1/tills -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $TILL_KEY" \
+  -d '{"code":"T01","name":"Front counter"}'; echo
+curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `till_id`, then `200` with `{"tills":[…]}`. The same code again gets `409 till_code_taken`. With `TOKEN` (no organization chosen) both answer `403 organization_not_selected`.
+
+**7. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \

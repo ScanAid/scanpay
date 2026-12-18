@@ -10,6 +10,7 @@
 //! exists (`create_organization`), `CommandTx::run_member` for commands by a
 //! member of the session's organization, authorized inside the transaction
 //! against organization's `member_permissions_v1` (TX-5), and
+//! `ReadTx::begin_member`, a read authorized the same way, and
 //! `CommandTx::run_system` for commands an event triggers, with no user
 //! (organization's founding membership), and `DispatchTx`, which claims
 //! outbox events as `shared_dispatcher` for the worker.
@@ -42,7 +43,7 @@ use scanpay_types::OrganizationId;
 use sqlx::{
     FromRow, PgPool, Postgres, Transaction,
     postgres::{PgArguments, PgRow},
-    query::QueryScalar,
+    query::{QueryAs, QueryScalar},
 };
 use uuid::Uuid;
 
@@ -187,6 +188,27 @@ impl<D: Domain> ReadTx<D> {
         })
     }
 
+    /// Opens a read for a member of the session's organization: the same
+    /// transaction as `begin`, then authorized exactly as a member command is
+    /// (TX-5): `organization_not_selected`, `membership_inactive`,
+    /// `organization_inactive`, `not_permitted` or `step_up_required`. With
+    /// no permission, any active member may read (a read open to every role,
+    /// 05 §2). A refusal keeps nothing.
+    pub async fn begin_member(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        permission: Option<&'static str>,
+    ) -> Result<Self, CommandError> {
+        let Some(auth) = signed_in.organization() else {
+            return Err(CommandError::Refused("organization_not_selected"));
+        };
+        let mut read = Self::begin(pool, &auth).await?;
+        if let Some(code) = command::member_refusal(&mut read.tx, auth.user_id, permission).await? {
+            return Err(CommandError::Refused(code));
+        }
+        Ok(read)
+    }
+
     /// Runs a query that returns one value.
     pub async fn fetch_scalar<'q, O>(
         &mut self,
@@ -197,6 +219,17 @@ impl<D: Domain> ReadTx<D> {
         (O,): Send + Unpin + for<'r> FromRow<'r, PgRow>,
     {
         query.fetch_one(&mut *self.tx).await
+    }
+
+    /// Runs a query that returns rows.
+    pub async fn fetch_all<'q, O>(
+        &mut self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+    ) -> Result<Vec<O>, sqlx::Error>
+    where
+        O: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_all(&mut *self.tx).await
     }
 
     /// Ends the transaction. Dropping the handle instead rolls it back.

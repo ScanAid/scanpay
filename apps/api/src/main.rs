@@ -6,6 +6,7 @@ mod organizations;
 mod sessions;
 mod sign_in;
 mod sms;
+mod tills;
 
 use std::{
     future::{Future, IntoFuture},
@@ -182,7 +183,8 @@ async fn run(config: ApiConfig) -> ExitCode {
         });
         let mut routes = sign_in
             .merge(organizations::routes(pool.clone()))
-            .merge(sessions::routes(pool.clone()));
+            .merge(sessions::routes(pool.clone()))
+            .merge(tills::routes(pool.clone()));
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");
             routes = routes.merge(docs::routes());

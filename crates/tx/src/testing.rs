@@ -304,9 +304,26 @@ pub async fn seed_bound_session(
     user: &SeededUser,
     organization_id: OrganizationId,
 ) -> AccessToken {
-    let token: AccessToken = format!("test-token-{}", Uuid::now_v7().simple())
-        .parse()
-        .unwrap();
+    bound_session(options, user, organization_id).await.0
+}
+
+/// As `seed_bound_session`, for HTTP tests: the `Authorization` header
+/// value, `Bearer <token>`.
+pub async fn seed_bound_bearer(
+    options: &PgConnectOptions,
+    user: &SeededUser,
+    organization_id: OrganizationId,
+) -> String {
+    bound_session(options, user, organization_id).await.1
+}
+
+async fn bound_session(
+    options: &PgConnectOptions,
+    user: &SeededUser,
+    organization_id: OrganizationId,
+) -> (AccessToken, String) {
+    let text = format!("test-token-{}", Uuid::now_v7().simple());
+    let token: AccessToken = text.parse().unwrap();
     let mut conn = PgConnection::connect_with(options).await.unwrap();
     sqlx::query(
         "INSERT INTO shared.user_sessions \
@@ -324,7 +341,7 @@ pub async fn seed_bound_session(
     .await
     .unwrap();
     conn.close().await.unwrap();
-    token
+    (token, format!("Bearer {text}"))
 }
 
 /// Changes a seeded member's status, with its history row, as superuser.

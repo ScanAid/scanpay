@@ -13,3 +13,8 @@ pub fn bearer(headers: &HeaderMap) -> Option<AccessToken> {
         .then(|| token.parse().ok())
         .flatten()
 }
+
+/// `Idempotency-Key: <lower-case UUID>` (05 §2); anything else is `None`.
+pub fn idempotency_key(headers: &HeaderMap) -> Option<scanpay_types::IdempotencyKey> {
+    headers.get("idempotency-key")?.to_str().ok()?.parse().ok()
+}

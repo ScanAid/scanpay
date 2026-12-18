@@ -189,3 +189,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no merged migration is edited |
 | 9 | 05 §4 (TX-5), 04 §8.0.4, the tx and organization READMEs, 06 decision log, `CLAUDE.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20261218000003`: retail's command keys and tills
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 1, asked for by Mwapsam 18 Dec 2026):** tills come first in Phase 1 because device enrollment checks the till (04 §8.0.3) and every sale belongs to a till session. retail's first command needs retail's own command keys (05 TX-7).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000003_retail_tills.sql` creates `retail.command_keys`, `retail.tills` and two trigger functions in schema `retail` only. No foreign keys at all; `branch_ref` references nothing (U6) |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard; every object belongs to `scanpay_owner`. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` |
+| 3 | No role created. `retail_producer` gets SELECT and INSERT on both tables, and UPDATE on the command key's outcome columns only, as organization's. Nothing to any other role. Test: `a_till_is_never_updated_or_deleted_by_the_producer_yet` (UPDATE of code or organization, and DELETE, refused `42501`) |
+| 4 | Both tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, and a policy keyed to `nullif(current_setting('app.organization_id', true), '')`. Tests: `the_producer_reaches_only_its_session_organization` (insert into another organization refused `42501`; rows invisible across organizations), `a_retail_command_key_commits_only_with_its_final_outcome` (keys invisible across organizations) |
+| 5 | Command keys: the outcome is final once written (trigger), and a key commits only with an outcome (deferred trigger), as organization's. Tills get no UPDATE or DELETE yet |
+| 6 | `crates/infra/db/tests/retail_tables.rs` was written first and failed (6 of 6: `relation "retail.tills" does not exist`); all 6 pass against PostgreSQL 17 under the real roles. The command and endpoint tests (`crates/domains/retail/tests/tills.rs`, 6; the API's `tills` module, 8; the retail test in `crates/tx/tests/member_command.rs`) use the tables |
+| 7 | V4a is decided (retail; no product table here). U6 is Open: `branch_ref` is nullable and no branch table exists (safe default). The till code and name limits and the `retired` status value are Proposed (05 §2); nothing writes `retired` yet |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 05 §2 (the tills row), the retail and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |

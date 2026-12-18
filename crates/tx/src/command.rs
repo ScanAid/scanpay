@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Domain, SignedIn, TRANSACTION_TIMEOUT,
-    domain::{Organization, Shared},
+    domain::{Organization, Retail, Shared},
     sealed::Sealed,
 };
 
@@ -596,6 +596,21 @@ impl KeyTable for Organization {
          SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
 }
 
+impl KeyTable for Retail {
+    const INSERT_KEY: &'static str = "INSERT INTO retail.command_keys \
+         (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
+          fingerprint, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
+         ON CONFLICT (organization_id, command_kind, key) DO NOTHING";
+    const STORED: &'static str = "SELECT fingerprint_version, fingerprint, outcome, refusal_code, \
+         result FROM retail.command_keys \
+         WHERE organization_id = $1 AND command_kind = $2 AND key = $3";
+    const SUCCEEDED: &'static str = "UPDATE retail.command_keys \
+         SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
+    const REFUSED: &'static str = "UPDATE retail.command_keys \
+         SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
+}
+
 /// A command's key in its organization's scope (TX-7).
 struct OrganizationKey {
     organization_id: OrganizationId,
@@ -603,6 +618,34 @@ struct OrganizationKey {
     kind: &'static str,
     key: Uuid,
     fingerprint: Fingerprint,
+}
+
+/// Authorizes `user_id` for `permission` in the transaction's organization
+/// (TX-5), as the transaction's producer role with the context already set.
+/// With no permission, any active member passes (every role holds at least
+/// `catalogue.read`, so every live membership has rows in the view). Returns
+/// `None` when permitted.
+pub(crate) async fn member_refusal(
+    tx: &mut Transaction<'static, Postgres>,
+    user_id: Uuid,
+    permission: Option<&'static str>,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let membership: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT membership_status, \
+                coalesce(bool_or($2::text IS NULL OR permission_code = $2), false), \
+                coalesce(bool_or(permission_code = $2 AND requires_step_up), false) \
+         FROM organization.member_permissions_v1 WHERE user_id = $1 \
+         GROUP BY membership_status",
+    )
+    .bind(user_id)
+    .bind(permission)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let organization_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM shared.organization_v1")
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(authorization_refusal(membership, organization_status))
 }
 
 /// What authorization found, in TX-5's order.
@@ -711,22 +754,7 @@ impl<D: KeyTable> CommandTx<D> {
         .await?;
 
         // Step 6: authorize, before any domain work.
-        let membership: Option<(String, bool, bool)> = sqlx::query_as(
-            "SELECT membership_status, \
-                    coalesce(bool_or(permission_code = $2), false), \
-                    coalesce(bool_or(permission_code = $2 AND requires_step_up), false) \
-             FROM organization.member_permissions_v1 WHERE user_id = $1 \
-             GROUP BY membership_status",
-        )
-        .bind(user_id)
-        .bind(permission)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let organization_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM shared.organization_v1")
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some(code) = authorization_refusal(membership, organization_status) {
+        if let Some(code) = member_refusal(&mut tx, user_id, Some(permission)).await? {
             if command.sensitive {
                 // R-05: the refusal is audited and nothing else is kept.
                 sqlx::query(

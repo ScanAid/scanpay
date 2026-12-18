@@ -15,13 +15,12 @@ use axum::{
 };
 use scanpay_shared::{db, domain::NewOrganization};
 use scanpay_tx::{CommandError, Completed, Outcome, authenticate};
-use scanpay_types::IdempotencyKey;
 use serde::Deserialize;
 use sqlx::PgPool;
 use tracing::{error, info};
 
 use crate::{
-    bearer::bearer,
+    bearer::{bearer, idempotency_key},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -137,10 +136,6 @@ async fn create(
         }
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "create_organization"),
     }
-}
-
-fn idempotency_key(headers: &HeaderMap) -> Option<IdempotencyKey> {
-    headers.get("idempotency-key")?.to_str().ok()?.parse().ok()
 }
 
 #[cfg(test)]

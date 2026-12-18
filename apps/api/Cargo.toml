@@ -9,6 +9,7 @@ axum.workspace = true
 base64 = "0.22.1"
 scanpay-config.workspace = true
 scanpay-db.workspace = true
+scanpay-retail = { path = "../../crates/domains/retail" }
 scanpay-shared = { path = "../../crates/domains/shared" }
 scanpay-sms.workspace = true
 scanpay-telemetry.workspace = true

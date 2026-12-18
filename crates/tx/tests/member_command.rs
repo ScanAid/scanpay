@@ -17,7 +17,7 @@ use std::sync::{
 use scanpay_tx::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Domain, Event, Fingerprint,
     HandlerFuture, Outcome, SignedIn, authenticate,
-    domain::{Organization, Shared},
+    domain::{Organization, Retail, Shared},
     testing::{self, SeededUser},
 };
 use scanpay_types::{IdempotencyKey, OrganizationId};
@@ -445,4 +445,33 @@ async fn shared_commands_by_members_keep_their_key_in_the_organization_scope() {
     .await
     .unwrap();
     assert_eq!((scope_org, user_id), (Some(org.as_uuid()), owner.user_id));
+}
+
+#[tokio::test]
+async fn retail_commands_by_members_keep_their_key_in_retail() {
+    let pool = pool().await;
+    let owner = user(20).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+
+    let done = CommandTx::<Retail>::run_member(
+        &pool,
+        &caller,
+        "till.manage",
+        command(20, "a"),
+        commit(runs.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(done.outcome, Outcome::Succeeded(_)));
+    let actor: Uuid = sqlx::query_scalar(
+        "SELECT actor_user_id FROM retail.command_keys WHERE command_kind = 'rename_test' \
+         AND organization_id = $1",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(actor, owner.user_id);
 }

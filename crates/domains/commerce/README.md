@@ -1,12 +1,12 @@
 # commerce (chunk 3)
 
-**Status:** Phase 1 for the product catalogue if V4a places it here; customers later (V24); invoices deferred. No tables yet.
+**Status:** customers later (V24); invoices deferred. The product catalogue is retail's (V4a, decided by Mwapsam 18 Dec 2026). No tables yet.
 
 **Specification:** 04 §8.2
 
 **Owns:** Customers and contacts, products and prices, invoices, adjustments and allocations.
 
-**Open decisions and what they block (OPEN-CODE):** V4a blocks the product tables (minimum product contract in 04 §8.4); V4b blocks stock (Phase 2); V24 blocks customer records (walk-in sales only until then). Deferred invoicing: DEC-25, 26, 17; C4; N9.
+**Open decisions and what they block (OPEN-CODE):** V4b blocks stock (Phase 2); V24 blocks customer records (walk-in sales only until then). Deferred invoicing: DEC-25, 26, 17; C4; N9.
 
 ## Rules
 

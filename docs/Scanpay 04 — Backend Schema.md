@@ -774,11 +774,13 @@ Nothing is silently dropped.
 - **Consumed:** `payment_transaction.*` (verification outcome, recorded on the allocation), `approval.decided`.
 - **Contract views:** `sale_summary_v1` (for reports and payments).
 
-**Open:** V4a, V20, V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2, V30, V31.
+**Open:** V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2, V30, V31 (V4a decided 18 Dec 2026: the catalogue is retail's; V20 decided 17 Dec 2026, CR-V20).
+
+**Built (18 Dec 2026, migration `20261218000003`; self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request):** `retail.command_keys` (as organization's) and `retail.tills`: `id`, `organization_id`, `branch_ref` (nullable, U6), `code` (1–8 upper-case letters or digits, UNIQUE per organization), `name` (1–80 characters), `status` (`active`, `retired`; only `active` is written), `next_receipt_seq` (starts at 1), `created_by_user_id`, `created_at`, `version`. No UPDATE or DELETE is granted yet. Commands: `create_till` (`till.manage`; refusal `till_code_taken`, stored), and the list, open to every role.
 
 **Tests:** Baseline RET-01–RET-03, plus 06 P01–P14, written first.
 
-**Minimum Phase 1 product contract (V4a decides the owner; Proposed):**
+**Minimum Phase 1 product contract (owner: retail, V4a decided 18 Dec 2026; fields Proposed):**
 
 | Field | Rule |
 | --- | --- |
@@ -791,7 +793,7 @@ Nothing is silently dropped.
 | `category_ref` | **Optional**; null in Phase 1. The category model follows V4a |
 
 - **Later:** variants and price lists.
-- **Access:** whichever domain owns it, retail reads it through a contract view (`product_catalog_v1`).
+- **Access:** retail owns the tables and reads them directly. Another domain that needs products (invoicing, later) reads a retail contract view (`product_catalog_v1`), published when it is needed.
 
 ### 8.5 messaging (chunk 8)
 

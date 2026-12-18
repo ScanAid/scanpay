@@ -27,6 +27,7 @@ tags:
   - name: sign-in
   - name: sessions
   - name: organizations
+  - name: tills
 paths:
   /health:
     get:
@@ -298,6 +299,74 @@ paths:
         "409":
           description: "`idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/tills:
+    get:
+      tags: [tills]
+      summary: List the session organization's tills, by code
+      description: |
+        Any active member, every role (05 §2). At most 500 tills, unpaged.
+      operationId: listTills
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The tills.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tills]
+                properties:
+                  tills:
+                    type: array
+                    items: { $ref: "#/components/schemas/Till" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [tills]
+      summary: Create a till in the session organization
+      description: |
+        Permission `till.manage` (Owner, Manager). The till starts `active`.
+        The code is trimmed and upper-cased, so `t01` and `T01` are one code;
+        it appears in receipt numbers. The organization comes from the session.
+      operationId: createTill
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each till. The same key and body returns the same till; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: T01 }
+                name: { type: string, minLength: 1, maxLength: 80, example: Front counter }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same till.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Till" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `till_code_invalid`, `till_name_required`, `till_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected` (call `POST /v1/sessions/organization` first), `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 components:
   securitySchemes:
     bearer:
@@ -312,6 +381,14 @@ components:
         code: { type: string, description: Stable; branch on this. }
         message: { type: string, description: For people; may change. }
         request_id: { type: string }
+    Till:
+      type: object
+      required: [till_id, code, name, status]
+      properties:
+        till_id: { type: string, format: uuid }
+        code: { type: string, example: T01 }
+        name: { type: string }
+        status: { type: string, enum: [active, retired] }
     Tokens:
       type: object
       required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]
