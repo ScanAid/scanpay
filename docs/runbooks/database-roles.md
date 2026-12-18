@@ -52,7 +52,7 @@ The image runs its init scripts only on an empty volume.
    On Windows Git Bash, prefix the command with `MSYS_NO_PATHCONV=1`; otherwise Git Bash rewrites the container path into a Windows path and the script isn't found.
 4. Continue from step 3 of the previous section.
 
-**After `bootstrap.sql` changes**, run step 3 again before migrating. On servers, rerun it as in the servers section. For example, migration `20261217000010` needs the contract roles granted to `scanpay_owner` (added 17 Dec 2026), and fails without them.
+**After `bootstrap.sql` changes**, run step 3 again before migrating. On servers, rerun it as in the staging or servers section. For example, migration `20261217000010` needs the contract roles granted to `scanpay_owner` (added 17 Dec 2026), and fails without them.
 
 Running `migrate` as the compose superuser now fails on purpose: each schema migration refuses to run unless the session's current role is `scanpay_owner`. The guard checks `current_user`. It refuses any role, a superuser included, that runs the migrations as itself. It does **not** stop a superuser who first runs `SET ROLE scanpay_owner`, because a superuser can become any role; that case is controlled by who holds superuser credentials (this runbook, servers section), not by the migrations. Tested by `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`.
 
@@ -60,7 +60,18 @@ Running `migrate` as the compose superuser now fails on purpose: each schema mig
 
 The database tests take `SCANPAY_TEST_ADMIN_URL` from the environment if it is set (CI sets it in the workflow), and otherwise read it from the workspace `.env` without loading the file into the environment (`scanpay_tx::testing::admin_url_from`). So locally, with the value in `.env`, plain `cargo test` works from any shell. Use a disposable or development cluster only: the tests drop and recreate their own databases.
 
-## Servers (staging, production)
+## Staging with compose
+
+On a host that runs the compose stack (`compose.yaml`, profile `staging`), the roles are created the same way as locally: by the init script, from the passwords in the host's `.env`.
+
+1. In the host's `.env`, set `SCANPAY_ENV=staging`, `LOG_FORMAT=json`, `POSTGRES_*`, `AUTH_HASH_KEY` and the three `SCANPAY_DB_*_PASSWORD` values (`.env.example` lists them). Generate each role password with `openssl rand -hex 32`: compose puts the passwords into the database URLs unencoded, so a password containing characters such as `@`, `/` or `:` breaks the URL. Make the file readable by the deploying user only (`chmod 600 .env`). It holds the superuser's password, and anyone with that password can get around the `scanpay_owner` migration guard described above.
+2. Run `docker compose --profile staging up -d --build`. On an empty volume, the image runs `ops/postgres/initdb/10-scanpay-roles.sh`, which creates the roles and sets the passwords. Then `migrate` applies the migrations as `scanpay_migrator`. The API and worker start only after it succeeds, each with its own URL (A6). There is no separate migrate step.
+3. **A volume that already exists** gets no init script. Run it by hand, as for a local volume (`docker compose exec postgres sh /docker-entrypoint-initdb.d/10-scanpay-roles.sh`), then `docker compose --profile staging up -d`.
+4. **After `bootstrap.sql` changes**, run the script by hand as in step 3, then migrate again: `docker compose --profile staging run --rm migrate`. When you deploy a new image, `up -d` reruns `migrate` before the API and worker are replaced.
+
+**After the volume exists, the role passwords live in PostgreSQL, not in `.env`.** Editing a `SCANPAY_DB_*_PASSWORD` value in `.env` does not change the role's password: the binary that uses it then fails to connect (28P01). To change one, follow [Rotating a password](#rotating-a-password).
+
+## Servers without compose
 
 1. Connect as a superuser to each Scanpay database and run the script:
    ```sh
@@ -68,13 +79,13 @@ The database tests take `SCANPAY_TEST_ADMIN_URL` from the environment if it is s
    ```
 2. Set each login password from the secret store, without echoing it: run `\password scanpay_app` in psql, and the same for `scanpay_worker` and `scanpay_migrator`. Store each password only in the secret store, and give each binary only its own URL (A6).
 3. Run `migrate` with the migrator's URL, then start the API and the worker with their own URLs.
-4. **Never** give `scanpay_migrator`, `scanpay_app` or `scanpay_worker` SUPERUSER, BYPASSRLS, CREATEROLE or CREATEDB. The startup check refuses a superuser or BYPASSRLS role outside local development.
+4. **Never** give `scanpay_migrator`, `scanpay_app` or `scanpay_worker` SUPERUSER, BYPASSRLS, CREATEROLE or CREATEDB. The binaries refuse a superuser or BYPASSRLS role in every deployment, local included.
 
 ## Rotating a password
 
-1. Set the new password with `\password <role>` as a superuser.
-2. Update the secret store.
-3. Restart the binary that uses it.
+1. Set the new password with `\password <role>` as a superuser. On a compose host: `docker compose exec postgres psql -U "<POSTGRES_USER>" -d "<POSTGRES_DB>"`, then `\password <role>`.
+2. Update the secret store. On a compose host, that is the matching `SCANPAY_DB_*_PASSWORD` in `.env`.
+3. Restart the binary that uses it. On a compose host, recreate its container so it reads the new value: `docker compose --profile staging up -d --force-recreate <api|worker>`. `migrate` reads the value on its next run.
 
 Connections that are already open stay open until they close. To rotate with no downtime, add a second login role first; that isn't needed before G1.
 

@@ -6,7 +6,7 @@
 
 `consumers::organization_created` (18 Dec 2026) is the consumer the worker registers for `organization.created` v1: it runs the founding command and deduplicates through its key; a malformed event is reported for dead-lettering.
 
-**Not built yet:** invitations (wait for the CR-4 phone lookup); member commands (suspend, reactivate, revoke, change role, depart), which will run on `CommandTx::run_member` (authorization built 18 Dec 2026; `organization_producer` reads `member_permissions_v1` from migration `20261218000002`, awaiting approval). For Organization 0.4's owner: ORG-04 says a suspended member's command is "refused as not found"; this repo uses `membership_inactive` (05 TX-5; decided 18 Dec 2026); delegable permission grants (0.4 §3.6, only `status.post`, deferred); `branch_scope` (U6).
+**Not built yet:** invitations (wait for the CR-4 phone lookup); member commands (suspend, reactivate, revoke, change role, depart), which will run on `CommandTx::run_member` (authorization built 18 Dec 2026; `organization_producer` reads `member_permissions_v1` from migration `20261218000002`, self-review approved by Mwapsam 18 Dec 2026). For Organization 0.4's owner: ORG-04 says a suspended member's command is "refused as not found"; this repo uses `membership_inactive` (05 TX-5; decided 18 Dec 2026); delegable permission grants (0.4 §3.6, only `status.post`, deferred); `branch_scope` (U6).
 
 **Specification:** Organization Draft 0.4 (Claude Docs)
 

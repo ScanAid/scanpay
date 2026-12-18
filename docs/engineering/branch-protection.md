@@ -45,6 +45,7 @@ These are the job names in `.github/workflows/ci.yml`. A required check must hav
 | Check (job name) | What must pass |
 | --- | --- |
 | `fmt, clippy, test` | `cargo fmt --check`; `cargo clippy` with warnings denied; `cargo test --workspace` |
+| `container` | The image builds from its pinned inputs (`Dockerfile`); the compose staging stack starts on a fresh database, `migrate` succeeds, the API answers `/health`, and the API and worker exit 0 when stopped (05 §6) |
 | `security: dependencies` | `cargo deny check advisories bans sources`: no known-vulnerable crate (RustSec), no banned crate, only crates.io sources |
 | `security: secrets` | gitleaks finds no secret in the change or its history |
 | `migrations` (added with the first migration) | `apps/migrate` applies every migration to a fresh PostgreSQL; the role, RLS and tenant-isolation tests pass as the real roles (ADR-017; 04 §8.0.9; 05 TX-11) |

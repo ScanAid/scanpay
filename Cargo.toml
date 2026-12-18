@@ -38,6 +38,7 @@ uuid = { version = "1.28.0", features = ["v7", "serde"] }
 
 scanpay-config = { path = "crates/config" }
 scanpay-db = { path = "crates/infra/db" }
+scanpay-sms = { path = "crates/infra/sms" }
 scanpay-telemetry = { path = "crates/telemetry" }
 scanpay-tx = { path = "crates/tx" }
 scanpay-types = { path = "crates/types" }

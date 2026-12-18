@@ -10,6 +10,7 @@ base64 = "0.22.1"
 scanpay-config.workspace = true
 scanpay-db.workspace = true
 scanpay-shared = { path = "../../crates/domains/shared" }
+scanpay-sms.workspace = true
 scanpay-telemetry.workspace = true
 scanpay-tx.workspace = true
 scanpay-types.workspace = true

@@ -21,6 +21,8 @@ servers:
   - url: http://127.0.0.1:3000
     description: Local (API_BIND_ADDR)
 tags:
+  - name: docs
+    description: Only when `SCANPAY_ENV` is `local` or `dev`; 404 elsewhere.
   - name: health
   - name: sign-in
   - name: sessions
@@ -39,14 +41,45 @@ paths:
               schema:
                 type: string
                 const: ok
+  /docs:
+    get:
+      tags: [docs]
+      summary: This contract as a Swagger UI page (local and dev only)
+      description: |
+        Loads Swagger UI from the jsDelivr CDN and reads the spec from
+        `/docs/openapi.yaml`, so "Try it out" calls this API.
+      operationId: docsPage
+      responses:
+        "200":
+          description: An HTML page.
+          content:
+            text/html:
+              schema:
+                type: string
+  /docs/openapi.yaml:
+    get:
+      tags: [docs]
+      summary: This file, as compiled into the running API (local and dev only)
+      operationId: docsSpec
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema:
+                type: string
   /v1/auth/otp:
     post:
       tags: [sign-in]
       summary: Send a one-time sign-in code to a phone
       description: |
-        No SMS provider is connected yet. With `SCANPAY_ENV=local` and
-        `AUTH_LOCAL_OTP_CODE` set, every code is that value and nothing is
-        sent. Anywhere else this answers `503 otp_unavailable`.
+        With `AFRICAS_TALKING_API_KEY` and `AFRICAS_TALKING_USERNAME` set, a
+        random code goes by SMS through Africa's Talking: to its simulator
+        for username `sandbox` (refused in production), or to the phone for
+        a live app.
+        With `SCANPAY_ENV=local` and `AUTH_LOCAL_OTP_CODE` set instead,
+        every code is that value and nothing is sent. With neither, this
+        answers `503 otp_unavailable`.
         One code per phone per 60 seconds, at most 5 per phone per hour.
       operationId: requestOtp
       requestBody:

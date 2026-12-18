@@ -17,6 +17,10 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
+## Browse the docs
+
+With `SCANPAY_ENV=local` (or `dev`), the running API serves this contract as a Swagger UI page at **http://127.0.0.1:3000/docs**, with "Try it out" against the same API (the spec itself is at `/docs/openapi.yaml`). Click **Authorize** and paste an `access_token` for the endpoints that need one. The page loads Swagger UI from the jsDelivr CDN, so it needs internet access. Staging and production answer 404.
+
 ## Use an API client instead
 
 Postman, Insomnia and Bruno can import `docs/api/openapi.yaml` and build a request for every endpoint. Set the base URL to `http://127.0.0.1:3000`. For the endpoints that need a token, paste the `access_token` as a Bearer token. The verify step still needs a device key and proof: make them with steps 1 and 3 below.
@@ -27,13 +31,21 @@ Add these to your `.env` (never commit it):
 
 ```sh
 SCANPAY_ENV=local
-# Every sign-in code is this one, and nothing is sent. Refused outside local.
+# Choose ONE way to get sign-in codes (config refuses both together):
+# a) every code is this one, and nothing is sent. Refused outside local.
 AUTH_LOCAL_OTP_CODE=123456
+# b) or, instead of (a), random codes by SMS through Africa's Talking's sandbox:
+# AFRICAS_TALKING_API_KEY=<your sandbox API key>
+# AFRICAS_TALKING_USERNAME=sandbox
 # The worker's login, for running the worker (it makes founders Owner).
 WORKER_DATABASE_URL=postgres://scanpay_worker:<SCANPAY_DB_WORKER_PASSWORD>@127.0.0.1:5432/scanpay
 ```
 
-`AUTH_HASH_KEY` must already be set (`openssl rand -base64 32`). Nothing reads `WORKER_DATABASE_URL` itself; the commands below pass it in as `DATABASE_URL`, as for `MIGRATOR_DATABASE_URL`.
+`AUTH_HASH_KEY` must already be set (`openssl rand -base64 32`).
+
+**Going live** needs no code change: set `AFRICAS_TALKING_USERNAME` to your live app's username, `AFRICAS_TALKING_API_KEY` to that app's key, and optionally `AFRICAS_TALKING_SENDER_ID` to a registered sender ID. The API logs which one it uses at startup. Live messages are real and billed. Config refuses `sandbox` when `SCANPAY_ENV=production`.
+
+With option (b), the code arrives as an SMS in Africa's Talking's sandbox simulator (in your Africa's Talking account, sandbox app), not on a real phone: open the simulator with the phone number you send to `POST /v1/auth/otp`, read the code there, and use it in step 4 instead of `123456`. The text reads "123456 is your Scanpay sign-in code. It expires in 5 minutes. Never share it." If sending fails, the API answers `503 otp_not_sent` and its log says why: an HTTP status (401 is a wrong key or a key from another app), a recipient `statusCode` (403 is an invalid number, 405 is insufficient balance on a live account), or `unreachable`. Nothing reads `WORKER_DATABASE_URL` itself; the commands below pass it in as `DATABASE_URL`, as for `MIGRATOR_DATABASE_URL`.
 
 ## Start everything
 
@@ -140,7 +152,10 @@ Add `-i` to any `curl` command to see the status line and headers, including `x-
 
 | You see | Why | Fix |
 | --- | --- | --- |
-| `503 otp_unavailable` | No code sender, and `AUTH_LOCAL_OTP_CODE` isn't set | Set it in `.env` with `SCANPAY_ENV=local`, then restart the API |
+| `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API |
+| `503 otp_not_sent` | Africa's Talking refused or didn't answer | Check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
+| API exits: "AFRICAS_TALKING_USERNAME is required…" | The key is set without a username | Add `AFRICAS_TALKING_USERNAME=sandbox` (or your live username) |
+| API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
 | `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
 | `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
 | `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 6), or sign in again |

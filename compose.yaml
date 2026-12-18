@@ -72,12 +72,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
+    # No container healthcheck: the image has no shell or HTTP client. Probe
+    # GET /health from outside (the edge, or CI's smoke test).
     # The shutdown sequence fits in 30 s (CLAUDE.md); Docker's default is 10 s.
     stop_grace_period: 30s
     restart: unless-stopped

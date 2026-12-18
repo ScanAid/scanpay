@@ -1,13 +1,16 @@
 mod bearer;
 mod config;
+mod docs;
 mod error;
 mod organizations;
 mod sessions;
 mod sign_in;
+mod sms;
 
 use std::{
     future::{Future, IntoFuture},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
@@ -17,6 +20,7 @@ use axum::{
     http::{HeaderName, Request},
     routing::get,
 };
+use scanpay_sms::AfricasTalking;
 use scanpay_telemetry::Service;
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::{ServiceBuilder, util::MapRequestLayer};
@@ -29,6 +33,7 @@ use tracing::{Level, error, info, info_span, warn};
 use crate::{
     config::ApiConfig,
     sign_in::{OtpDelivery, SignInState},
+    sms::SmsCodeSender,
 };
 
 const SERVICE: Service = Service {
@@ -126,7 +131,8 @@ fn main() -> ExitCode {
 /// traffic once it can serve it; then bind and serve until shutdown.
 async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
-    let (auth_key, local_otp_code) = (config.auth_key, config.local_otp_code);
+    let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
+    let serve_docs = config.serve_docs;
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -145,12 +151,26 @@ async fn run(config: ApiConfig) -> ExitCode {
         };
         info!(%bind_addr, "listening");
 
-        let delivery = match local_otp_code {
-            Some(code) => {
+        let delivery = match (local_otp_code, sms) {
+            (Some(code), _) => {
                 warn!("sign-in codes are fixed (AUTH_LOCAL_OTP_CODE, local only)");
                 OtpDelivery::LocalFixed(code)
             }
-            None => {
+            (None, Some(account)) => match AfricasTalking::new(account) {
+                Ok(client) if client.is_sandbox() => {
+                    warn!("sign-in codes go by SMS to Africa's Talking's sandbox simulator only");
+                    OtpDelivery::Sender(Arc::new(SmsCodeSender(client)))
+                }
+                Ok(client) => {
+                    info!("sign-in codes go by SMS through Africa's Talking (live)");
+                    OtpDelivery::Sender(Arc::new(SmsCodeSender(client)))
+                }
+                Err(err) => {
+                    error!(error = %err, "SMS client could not be built");
+                    return ExitCode::FAILURE;
+                }
+            },
+            (None, None) => {
                 warn!("no sign-in code sender: POST /v1/auth/otp answers otp_unavailable");
                 OtpDelivery::Unavailable
             }
@@ -160,9 +180,13 @@ async fn run(config: ApiConfig) -> ExitCode {
             key: auth_key.clone(),
             delivery,
         });
-        let routes = sign_in
+        let mut routes = sign_in
             .merge(organizations::routes(pool.clone()))
             .merge(sessions::routes(pool.clone()));
+        if serve_docs {
+            info!("API docs at http://{bind_addr}/docs (local and dev only)");
+            routes = routes.merge(docs::routes());
+        }
         match serve(listener, app(routes), shutdown_signal(), SHUTDOWN_GRACE).await {
             Ok(()) => {
                 info!("stopped");
@@ -449,17 +473,17 @@ mod tests {
         let mut mounted = Vec::new();
         for entry in std::fs::read_dir(root.join("src")).unwrap() {
             let source = std::fs::read_to_string(entry.unwrap().path()).unwrap();
-            for part in source.split(".route(\"").skip(1) {
+            // Routes in test modules (fake servers, the shutdown test) are
+            // not the API's.
+            let served = source.split("#[cfg(test)]").next().unwrap();
+            for part in served.split(".route(\"").skip(1) {
                 let (path, rest) = part.split_once('"').unwrap();
                 let method = rest
                     .split_once('(')
                     .map(|(m, _)| m.trim_start_matches([',', ' ', '\n', '\r']))
                     .unwrap_or_default()
                     .to_owned();
-                // A test-only route in this module's shutdown test.
-                if path != "/held" {
-                    mounted.push((path.to_owned(), method));
-                }
+                mounted.push((path.to_owned(), method));
             }
         }
         assert!(!mounted.is_empty());

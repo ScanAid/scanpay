@@ -34,6 +34,7 @@ dependencies = [
  "scanpay-config",
  "scanpay-db",
  "scanpay-shared",
+ "scanpay-sms",
  "scanpay-telemetry",
  "scanpay-tx",
  "scanpay-types",
@@ -1652,6 +1653,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -1898,6 +1901,14 @@ dependencies = [
 [[package]]
 name = "scanpay-sms"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "scanpay-types",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "scanpay-storage"

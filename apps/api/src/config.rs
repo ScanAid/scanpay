@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scanpay_config::{ConfigError, DbConfig, Deployment, Env, optional};
 use scanpay_shared::domain::auth::{AuthKey, OtpCode};
+use scanpay_sms::{Account, ApiKey};
 
 const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000);
 
@@ -15,12 +16,23 @@ pub struct ApiConfig {
     /// `AUTH_LOCAL_OTP_CODE`: a fixed sign-in code for a developer's machine
     /// while no SMS vendor exists (decided 17 Dec 2026). Never sent.
     pub local_otp_code: Option<OtpCode>,
+    /// `AFRICAS_TALKING_API_KEY`, `AFRICAS_TALKING_USERNAME` and the
+    /// optional `AFRICAS_TALKING_SENDER_ID`: sign-in codes go by SMS through
+    /// Africa's Talking (owner, 18 Dec 2026). Username `sandbox` is the
+    /// sandbox; any other is that live app. The key never appears in
+    /// `Debug` or in a problem.
+    pub sms: Option<Account>,
+    /// Serve the API contract at `/docs`: only when `SCANPAY_ENV` is
+    /// `local` or `dev`.
+    pub serve_docs: bool,
 }
 
 impl ApiConfig {
     /// Reads the database settings, `API_BIND_ADDR` (optional, a socket
     /// address such as `127.0.0.1:3000`), `AUTH_HASH_KEY` (required) and
-    /// `AUTH_LOCAL_OTP_CODE` (only with `SCANPAY_ENV=local`). Reports every
+    /// `AUTH_LOCAL_OTP_CODE` (only with `SCANPAY_ENV=local`) and the
+    /// `AFRICAS_TALKING_*` settings (not together with `AUTH_LOCAL_OTP_CODE`;
+    /// no sandbox in production). Reports every
     /// problem together; secret values never appear in a problem.
     pub fn from_env(env: &impl Env) -> Result<Self, ConfigError> {
         let mut errors = ConfigError::default();
@@ -33,13 +45,22 @@ impl ApiConfig {
         ));
         let auth_key = errors.absorb(auth_key(env));
         let local_otp_code = errors.absorb(local_otp_code(env));
-        match (db, bind_addr, auth_key, local_otp_code) {
-            (Some(db), Some(bind_addr), Some(auth_key), Some(local_otp_code)) => Ok(Self {
-                db,
-                bind_addr,
-                auth_key,
-                local_otp_code,
-            }),
+        let sms = errors.absorb(sms_account(env));
+        if let (Some(Some(_)), Some(Some(_))) = (&local_otp_code, &sms) {
+            errors.push("set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY");
+            return Err(errors);
+        }
+        match (db, bind_addr, auth_key, local_otp_code, sms) {
+            (Some(db), Some(bind_addr), Some(auth_key), Some(local_otp_code), Some(sms)) => {
+                Ok(Self {
+                    db,
+                    bind_addr,
+                    auth_key,
+                    local_otp_code,
+                    sms,
+                    serve_docs: serve_docs(env),
+                })
+            }
             _ => Err(errors),
         }
     }
@@ -69,6 +90,51 @@ fn local_otp_code(env: &impl Env) -> Result<Option<OtpCode>, ConfigError> {
         .parse()
         .map(Some)
         .map_err(|_| ConfigError::new("AUTH_LOCAL_OTP_CODE must be six digits"))
+}
+
+/// An unreadable `SCANPAY_ENV` is reported by `DbConfig`; here it serves
+/// nothing.
+fn serve_docs(env: &impl Env) -> bool {
+    matches!(
+        Deployment::from_env(env),
+        Ok(Some(Deployment::Local | Deployment::Dev))
+    )
+}
+
+/// The sandbox reaches only Africa's Talking's simulator, so production
+/// refuses username `sandbox`: nobody would ever receive a code.
+fn sms_account(env: &impl Env) -> Result<Option<Account>, ConfigError> {
+    let key = env.var("AFRICAS_TALKING_API_KEY")?;
+    let username = env.var("AFRICAS_TALKING_USERNAME")?;
+    let sender_id = env.var("AFRICAS_TALKING_SENDER_ID")?;
+    let Some(key) = key else {
+        return match (username, sender_id) {
+            (None, None) => Ok(None),
+            (Some(_), _) => Err(ConfigError::new(
+                "AFRICAS_TALKING_API_KEY is required with AFRICAS_TALKING_USERNAME",
+            )),
+            (None, Some(_)) => Err(ConfigError::new(
+                "AFRICAS_TALKING_API_KEY is required with AFRICAS_TALKING_SENDER_ID",
+            )),
+        };
+    };
+    let username = username.map(|u| u.trim().to_owned()).ok_or_else(|| {
+        ConfigError::new(
+            "AFRICAS_TALKING_USERNAME is required with AFRICAS_TALKING_API_KEY: sandbox, or your live app's username",
+        )
+    })?;
+    let account = Account {
+        username,
+        api_key: ApiKey::new(&key)
+            .map_err(|_| ConfigError::new("AFRICAS_TALKING_API_KEY must not be empty"))?,
+        sender_id: sender_id.map(|s| s.trim().to_owned()),
+    };
+    if account.is_sandbox() && Deployment::from_env(env)? == Some(Deployment::Production) {
+        return Err(ConfigError::new(
+            "AFRICAS_TALKING_USERNAME=sandbox is refused when SCANPAY_ENV=production",
+        ));
+    }
+    Ok(Some(account))
 }
 
 #[cfg(test)]
@@ -149,5 +215,107 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(err.problems(), ["AUTH_LOCAL_OTP_CODE must be six digits"]);
+    }
+
+    #[test]
+    fn the_docs_are_served_only_in_local_and_dev() {
+        for (deployment, served) in [
+            (Some("local"), true),
+            (Some("dev"), true),
+            (Some("staging"), false),
+            (Some("production"), false),
+            (None, false),
+        ] {
+            let vars: Vec<_> = deployment.map(|d| ("SCANPAY_ENV", d)).into_iter().collect();
+            let config = ApiConfig::from_env(&env(&vars)).unwrap();
+            assert_eq!(config.serve_docs, served, "{deployment:?}");
+        }
+    }
+
+    const SECRET: &str = "atsk_secret_value";
+
+    #[test]
+    fn africas_talking_sandbox_or_live_is_read_and_the_key_never_echoed() {
+        for deployment in [None, Some("local"), Some("dev"), Some("staging")] {
+            let mut vars = vec![
+                ("AFRICAS_TALKING_API_KEY", SECRET),
+                ("AFRICAS_TALKING_USERNAME", "sandbox"),
+            ];
+            vars.extend(deployment.map(|d| ("SCANPAY_ENV", d)));
+            let config = ApiConfig::from_env(&env(&vars)).unwrap();
+            let sms = config.sms.as_ref().unwrap();
+            assert!(sms.is_sandbox(), "{deployment:?}");
+            assert_eq!(sms.sender_id, None);
+            assert!(!format!("{config:?}").contains(SECRET));
+        }
+        assert!(ApiConfig::from_env(&env(&[])).unwrap().sms.is_none());
+
+        for deployment in [Some("local"), Some("production")] {
+            let mut vars = vec![
+                ("AFRICAS_TALKING_API_KEY", SECRET),
+                ("AFRICAS_TALKING_USERNAME", " scanpay "),
+                ("AFRICAS_TALKING_SENDER_ID", "SCANPAY"),
+            ];
+            vars.extend(deployment.map(|d| ("SCANPAY_ENV", d)));
+            let sms = ApiConfig::from_env(&env(&vars)).unwrap().sms.unwrap();
+            assert!(!sms.is_sandbox());
+            assert_eq!(sms.username, "scanpay");
+            assert_eq!(sms.sender_id.as_deref(), Some("SCANPAY"));
+        }
+    }
+
+    #[test]
+    fn the_sandbox_is_refused_in_production() {
+        let err = ApiConfig::from_env(&env(&[
+            ("SCANPAY_ENV", "production"),
+            ("AFRICAS_TALKING_API_KEY", SECRET),
+            ("AFRICAS_TALKING_USERNAME", "sandbox"),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.problems(),
+            ["AFRICAS_TALKING_USERNAME=sandbox is refused when SCANPAY_ENV=production"]
+        );
+        assert!(!err.to_string().contains(SECRET));
+    }
+
+    #[test]
+    fn the_key_and_username_come_together() {
+        let err = ApiConfig::from_env(&env(&[("AFRICAS_TALKING_API_KEY", SECRET)])).unwrap_err();
+        assert_eq!(
+            err.problems(),
+            [
+                "AFRICAS_TALKING_USERNAME is required with AFRICAS_TALKING_API_KEY: sandbox, or your live app's username"
+            ]
+        );
+        assert!(!err.to_string().contains(SECRET));
+        for (name, value) in [
+            ("AFRICAS_TALKING_USERNAME", "sandbox"),
+            ("AFRICAS_TALKING_SENDER_ID", "SCANPAY"),
+        ] {
+            let err = ApiConfig::from_env(&env(&[(name, value)])).unwrap_err();
+            assert_eq!(
+                err.problems(),
+                [format!("AFRICAS_TALKING_API_KEY is required with {name}")]
+            );
+        }
+        // Blank means unset, as for every other variable (`Env::var`).
+        let config = ApiConfig::from_env(&env(&[("AFRICAS_TALKING_API_KEY", "  ")])).unwrap();
+        assert!(config.sms.is_none());
+    }
+
+    #[test]
+    fn a_fixed_local_code_and_africas_talking_are_not_set_together() {
+        let err = ApiConfig::from_env(&env(&[
+            ("SCANPAY_ENV", "local"),
+            ("AUTH_LOCAL_OTP_CODE", "123456"),
+            ("AFRICAS_TALKING_API_KEY", SECRET),
+            ("AFRICAS_TALKING_USERNAME", "sandbox"),
+        ]))
+        .unwrap_err();
+        assert_eq!(
+            err.problems(),
+            ["set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY"]
+        );
     }
 }

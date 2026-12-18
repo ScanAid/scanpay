@@ -41,8 +41,8 @@ pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), CodeNotSent>> +
 #[derive(Debug)]
 pub struct CodeNotSent;
 
-/// Delivers a code to a phone. No vendor is chosen and the channel (SMS or
-/// WhatsApp) is Open (02 §2), so no production sender exists yet.
+/// Delivers a code to a phone. The only sender is Africa's Talking by SMS,
+/// sandbox or live (`crate::sms`).
 pub trait CodeSender: Send + Sync {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a>;
 }
@@ -55,10 +55,7 @@ pub enum OtpDelivery {
     /// `SCANPAY_ENV=local` only (checked by config): every code is this one,
     /// and nothing is sent.
     LocalFixed(OtpCode),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no vendor yet (02 §2 Open); tests use it")
-    )]
+    /// A new random code for each challenge, delivered by this sender.
     Sender(Arc<dyn CodeSender>),
 }
 

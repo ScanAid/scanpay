@@ -174,7 +174,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261218000002`: organization's own producer reads `member_permissions_v1`
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why (decided by Mwapsam 18 Dec 2026, with member command authorization):** `CommandTx::run_member` authorizes every member command through `organization.member_permissions_v1` (05 TX-5). `20261218000000` granted the view to the seven other readers but not to `organization_producer`, so organization's own member commands (suspend, change role…) couldn't authorize.
 
 | # | Evidence |

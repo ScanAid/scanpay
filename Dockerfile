@@ -4,11 +4,14 @@
 # The image never contains a .env (.dockerignore): every setting comes from
 # the container environment, and each binary gets only its own database URL
 # (ADR-017 A6).
+#
+# Reproducible inputs: both base images are pinned by digest (the tag is only
+# a label), crates by Cargo.lock (--locked), and nothing is installed with a
+# package manager. To update a base image, change tag and digest together
+# (`docker buildx imagetools inspect <image>:<tag>` prints the digest).
+# Builds are not bit-for-bit identical (timestamps differ); the inputs are.
 
-ARG RUST_VERSION=1.99.1
-ARG DEBIAN_RELEASE=bookworm
-
-FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS build
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /src
 COPY . .
 # Migrations are embedded at compile time (scanpay_db::MIGRATOR); no database
@@ -19,13 +22,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir -p /out \
     && cp target/release/api target/release/worker target/release/migrate /out/
 
-FROM debian:${DEBIAN_RELEASE}-slim
-# ca-certificates: OTLP export over https. curl: the API healthcheck only.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin scanpay
+# Debian 12 (bookworm), as the build stage, so glibc matches. Holds glibc,
+# libgcc and CA certificates (OTLP export over https), with no shell and no
+# package manager. Runs as the image's nonroot user (uid 65532).
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /out/ /usr/local/bin/
 # An empty working directory: the binaries read ./.env from here, and there is none.
 WORKDIR /app
-USER scanpay
