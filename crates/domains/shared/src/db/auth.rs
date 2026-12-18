@@ -1,13 +1,15 @@
 //! Sign-in flows (05 §4; 02 §2): request a code, verify it and enroll the
-//! device, refresh a session. Each runs in one `AuthTx`: lookups through the
-//! `shared_auth` functions, then writes as the user they found (ADR-017 A2).
+//! device, refresh a session, select an organization. Each runs in one
+//! `AuthTx`: lookups through the `shared_auth` functions, then writes as the
+//! user they found (ADR-017 A2).
 //!
 //! Sign-in writes no audit record or event: both need an organization, and a
-//! signed-in user has none until `select_organization`. The new-device
+//! signed-in user has none until `select_organization`, which issues a
+//! session and changes nothing else, so it writes none either. The new-device
 //! notification (05 §4 Enrollment) comes in a later slice.
 
-use scanpay_tx::AuthTx;
-use scanpay_types::{PhoneE164, new_id};
+use scanpay_tx::{AuthTx, SignedIn};
+use scanpay_types::{OrganizationId, PhoneE164, new_id};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -92,11 +94,13 @@ impl SignInRefusal {
 }
 
 /// A newly issued session. The tokens are returned once and stored only as
-/// hashes. No organization: the client calls `select_organization` next.
+/// hashes. Sign-in issues one with no organization; the client calls
+/// `select_organization` next, and a refresh keeps the session's organization.
 #[derive(Debug)]
 pub struct Session {
     pub user_id: Uuid,
     pub session_id: Uuid,
+    pub organization_id: Option<OrganizationId>,
     pub new_user: bool,
     pub access_token: String,
     pub access_expires_in: i64,
@@ -293,9 +297,102 @@ pub async fn refresh_session(
     Ok(Some(session))
 }
 
-/// Inserts a session with new tokens. A refresh passes its family and the
-/// session it replaces, whose expiry the new one keeps; the access token
-/// never outlives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectRefusal {
+    /// Not a member of the organization, or no such organization: one
+    /// answer, so existence isn't revealed.
+    NotPermitted,
+    /// A member, but suspended.
+    MembershipInactive,
+    /// A member of an organization that is suspended or closed.
+    OrganizationInactive,
+    /// The calling session ended after it was authenticated.
+    Unauthenticated,
+}
+
+impl SelectRefusal {
+    /// The API refusal code (04 §8.0.4; 05 §2).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotPermitted => "not_permitted",
+            Self::MembershipInactive => "membership_inactive",
+            Self::OrganizationInactive => "organization_inactive",
+            Self::Unauthenticated => "unauthenticated",
+        }
+    }
+}
+
+/// `select_organization` (R-01): a live member of an active organization gets
+/// a new session bound to it, in the calling session's family and with its
+/// expiry. The calling session is left as it was, so a retry only issues
+/// another session (decided 18 Dec 2026). The membership is read through
+/// organization's `member_permissions_v1`, which shows live members only.
+pub async fn select_organization(
+    pool: &PgPool,
+    caller: &SignedIn,
+    organization_id: OrganizationId,
+) -> Result<Result<Session, SelectRefusal>, sqlx::Error> {
+    let user_id = caller.user_id();
+    let mut tx = AuthTx::begin(pool).await?;
+    tx.act_as_user(user_id).await?;
+    let calling: Option<(Uuid, Uuid)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT device_credential_id, family_id FROM shared.user_sessions \
+                 WHERE id = $1 AND rotated_at IS NULL AND revoked_at IS NULL \
+                   AND expires_at > clock_timestamp()",
+            )
+            .bind(caller.session_id()),
+        )
+        .await?;
+    let Some((credential_id, family_id)) = calling else {
+        return Ok(Err(SelectRefusal::Unauthenticated));
+    };
+
+    tx.enter_organization(organization_id).await?;
+    let membership: Option<(String,)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT membership_status FROM organization.member_permissions_v1 \
+                 WHERE user_id = $1 LIMIT 1",
+            )
+            .bind(user_id),
+        )
+        .await?;
+    match membership.as_ref().map(|(status,)| status.as_str()) {
+        None => return Ok(Err(SelectRefusal::NotPermitted)),
+        Some("active") => {}
+        Some(_) => return Ok(Err(SelectRefusal::MembershipInactive)),
+    }
+    let status: Option<(String,)> = tx
+        .fetch_optional(
+            sqlx::query_as("SELECT status FROM shared.organizations WHERE id = $1")
+                .bind(organization_id.as_uuid()),
+        )
+        .await?;
+    match status.as_ref().map(|(status,)| status.as_str()) {
+        // A membership without its organization: refuse as unknown.
+        None => return Ok(Err(SelectRefusal::NotPermitted)),
+        Some("active") => {}
+        Some(_) => return Ok(Err(SelectRefusal::OrganizationInactive)),
+    }
+
+    let session = issue_session(
+        &mut tx,
+        user_id,
+        credential_id,
+        Some(organization_id.as_uuid()),
+        Some((family_id, caller.session_id())),
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Ok(session))
+}
+
+/// Inserts a session with new tokens. A refresh or `select_organization`
+/// passes the family and the session it follows, whose expiry the new one
+/// keeps; the access token never outlives it.
 async fn issue_session(
     tx: &mut AuthTx,
     user_id: Uuid,
@@ -339,6 +436,8 @@ async fn issue_session(
     Ok(Session {
         user_id,
         session_id,
+        // A stored organization id is never nil.
+        organization_id: organization_id.and_then(|id| OrganizationId::try_from(id).ok()),
         new_user,
         access_token,
         access_expires_in,

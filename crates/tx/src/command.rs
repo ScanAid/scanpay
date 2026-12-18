@@ -1,9 +1,9 @@
-//! `CommandTx` (05 §4 TX-2, TX-6 to TX-9). Built so far: commands that come
-//! before any organization exists (`create_organization`; decided 17 Dec
-//! 2026), and system commands that an event triggers, with no user
-//! (organization's founding membership; 18 Dec 2026). Commands by a member
-//! of an organization authorize against organization's membership view
-//! (TX-5) and come next.
+//! `CommandTx` (05 §4 TX-2, TX-5 to TX-9): commands that come before any
+//! organization exists (`create_organization`; decided 17 Dec 2026), commands
+//! by a member of the session's organization, authorized against
+//! organization's membership view (TX-5; 18 Dec 2026), and system commands
+//! that an event triggers, with no user (organization's founding membership;
+//! 18 Dec 2026).
 //!
 //! The runner owns every step, so none can be skipped or reordered: role,
 //! timeout and context; authorization; the command key, then a savepoint;
@@ -60,6 +60,7 @@ pub struct Command {
     key: IdempotencyKey,
     fingerprint: Fingerprint,
     correlation_id: String,
+    sensitive: bool,
 }
 
 impl Command {
@@ -74,7 +75,15 @@ impl Command {
             key,
             fingerprint,
             correlation_id: correlation_id.to_owned(),
+            sensitive: false,
         }
+    }
+
+    /// Marks the command sensitive (R9): an authorization refusal is then
+    /// audited too, in its own committed transaction with no key (R-05).
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
     }
 }
 
@@ -514,39 +523,17 @@ impl CommandTx<Organization> {
             .await?;
 
         // Step 7: the key first, then the savepoint.
-        let key_id = new_id();
-        let inserted = sqlx::query(
-            "INSERT INTO organization.command_keys \
-             (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
-              fingerprint, created_at) \
-             VALUES ($1, $2, NULL, $3, $4, $5, $6, clock_timestamp()) \
-             ON CONFLICT (organization_id, command_kind, key) DO NOTHING",
-        )
-        .bind(key_id)
-        .bind(organization_id.as_uuid())
-        .bind(command.kind)
-        .bind(command.event_id)
-        .bind(command.fingerprint.version)
-        .bind(command.fingerprint.hash.as_slice())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if inserted == 0 {
-            return replay(
-                sqlx::query_as(
-                    "SELECT fingerprint_version, fingerprint, outcome, refusal_code, result \
-                     FROM organization.command_keys \
-                     WHERE organization_id = $1 AND command_kind = $2 AND key = $3",
-                )
-                .bind(organization_id.as_uuid())
-                .bind(command.kind)
-                .bind(command.event_id)
-                .fetch_one(&mut *tx)
-                .await?,
-                command.fingerprint,
-            );
-        }
-        sqlx::query("SAVEPOINT command").execute(&mut *tx).await?;
+        let key = OrganizationKey {
+            organization_id,
+            user_id: None,
+            kind: command.kind,
+            key: command.event_id,
+            fingerprint: command.fingerprint,
+        };
+        let key_id = match Self::insert_key(&mut tx, &key).await? {
+            Ok(key_id) => key_id,
+            Err(replayed) => return replayed,
+        };
 
         let mut handle = CommandTx {
             tx,
@@ -563,9 +550,15 @@ impl CommandTx<Organization> {
 
 mod keyed {
     /// The domains with a `command_keys` table, and the statements that
-    /// store a command's outcome there. Sealed: not nameable outside this
-    /// crate.
+    /// insert a command's organization-scoped key, read a stored one and
+    /// store its outcome. Sealed: not nameable outside this crate.
     pub trait KeyTable: crate::Domain {
+        /// `$1` id, `$2` organization, `$3` user (NULL for a system
+        /// command), `$4` kind, `$5` key, `$6` fingerprint version, `$7`
+        /// fingerprint. Inserts nothing for a duplicate.
+        const INSERT_KEY: &'static str;
+        /// `$1` organization, `$2` kind, `$3` key.
+        const STORED: &'static str;
         const SUCCEEDED: &'static str;
         const REFUSED: &'static str;
     }
@@ -573,6 +566,15 @@ mod keyed {
 use keyed::KeyTable;
 
 impl KeyTable for Shared {
+    const INSERT_KEY: &'static str = "INSERT INTO shared.command_keys \
+         (id, organization_id, user_id, command_kind, key, fingerprint_version, fingerprint, \
+          created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
+         ON CONFLICT (organization_id, command_kind, key) WHERE organization_id IS NOT NULL \
+         DO NOTHING";
+    const STORED: &'static str = "SELECT fingerprint_version, fingerprint, outcome, refusal_code, \
+         result FROM shared.command_keys \
+         WHERE organization_id = $1 AND command_kind = $2 AND key = $3";
     const SUCCEEDED: &'static str = "UPDATE shared.command_keys \
          SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
     const REFUSED: &'static str = "UPDATE shared.command_keys \
@@ -580,13 +582,232 @@ impl KeyTable for Shared {
 }
 
 impl KeyTable for Organization {
+    const INSERT_KEY: &'static str = "INSERT INTO organization.command_keys \
+         (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
+          fingerprint, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
+         ON CONFLICT (organization_id, command_kind, key) DO NOTHING";
+    const STORED: &'static str = "SELECT fingerprint_version, fingerprint, outcome, refusal_code, \
+         result FROM organization.command_keys \
+         WHERE organization_id = $1 AND command_kind = $2 AND key = $3";
     const SUCCEEDED: &'static str = "UPDATE organization.command_keys \
          SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
     const REFUSED: &'static str = "UPDATE organization.command_keys \
          SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
 }
 
+/// A command's key in its organization's scope (TX-7).
+struct OrganizationKey {
+    organization_id: OrganizationId,
+    user_id: Option<Uuid>,
+    kind: &'static str,
+    key: Uuid,
+    fingerprint: Fingerprint,
+}
+
+/// What authorization found, in TX-5's order.
+fn authorization_refusal(
+    membership: Option<(String, bool, bool)>,
+    organization_status: Option<String>,
+) -> Option<&'static str> {
+    let Some((status, permitted, step_up)) = membership else {
+        return Some("membership_inactive");
+    };
+    if status != "active" {
+        return Some("membership_inactive");
+    }
+    if organization_status.as_deref() != Some("active") {
+        return Some("organization_inactive");
+    }
+    if !permitted {
+        return Some("not_permitted");
+    }
+    // Step-up (CR-5) isn't built: fail closed (decided 18 Dec 2026).
+    if step_up {
+        return Some("step_up_required");
+    }
+    None
+}
+
 impl<D: KeyTable> CommandTx<D> {
+    /// Runs a command by a member of the session's organization (05 TX-2).
+    /// Inside the transaction, as `D`'s producer and with the session's
+    /// organization and user as context, it authorizes first (TX-5; R-11):
+    /// a live, active membership (`membership_inactive`), an active
+    /// organization (`organization_inactive`), `permission` held by the
+    /// member's role (`not_permitted`, DEC-31) and no step-up required
+    /// (`step_up_required`, until CR-5). A session with no organization is
+    /// refused `organization_not_selected` before anything runs.
+    ///
+    /// An authorization refusal stores no key, so a retry is checked again
+    /// (TX-8); for a sensitive command it is audited (R-05). Then the key,
+    /// the savepoint and the handler, as for every command. Serialization
+    /// failures and deadlocks rerun the whole command (R-09).
+    pub async fn run_member<F>(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        permission: &'static str,
+        command: Command,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
+    {
+        let Some(context) = signed_in.organization() else {
+            return Err(CommandError::Refused("organization_not_selected"));
+        };
+        let mut attempt = 1;
+        loop {
+            let result = Self::attempt_member(
+                pool,
+                context.organization_id(),
+                signed_in,
+                permission,
+                &command,
+                &mut handler,
+            )
+            .await;
+            match result {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt_member<F>(
+        pool: &PgPool,
+        organization_id: OrganizationId,
+        signed_in: &SignedIn,
+        permission: &'static str,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
+    {
+        let user_id = signed_in.user_id();
+        let actor = Actor::User {
+            user_id,
+            session_id: signed_in.session_id(),
+        };
+
+        // TX-2 steps 2 to 5: role, timeout, then the context, which comes
+        // only from the server-side session.
+        let mut tx = pool.begin().await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "SELECT set_config('app.organization_id', $1, true), \
+             set_config('app.user_id', $2, true)",
+        )
+        .bind(organization_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        // Step 6: authorize, before any domain work.
+        let membership: Option<(String, bool, bool)> = sqlx::query_as(
+            "SELECT membership_status, \
+                    coalesce(bool_or(permission_code = $2), false), \
+                    coalesce(bool_or(permission_code = $2 AND requires_step_up), false) \
+             FROM organization.member_permissions_v1 WHERE user_id = $1 \
+             GROUP BY membership_status",
+        )
+        .bind(user_id)
+        .bind(permission)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let organization_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM shared.organization_v1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(code) = authorization_refusal(membership, organization_status) {
+            if command.sensitive {
+                // R-05: the refusal is audited and nothing else is kept.
+                sqlx::query(
+                    "INSERT INTO shared.audit_records \
+                     (id, organization_id, producer, actor_kind, actor_ref, session_ref, action, \
+                      outcome, refusal_code, correlation_id, occurred_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'refused', $8, $9, clock_timestamp())",
+                )
+                .bind(new_id())
+                .bind(organization_id.as_uuid())
+                .bind(D::NAME)
+                .bind(actor.kind())
+                .bind(actor.user_id())
+                .bind(actor.session_id())
+                .bind(command.kind)
+                .bind(code)
+                .bind(&command.correlation_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+            return Err(CommandError::Refused(code));
+        }
+
+        // Step 7: the key first, then the savepoint.
+        let key = OrganizationKey {
+            organization_id,
+            user_id: Some(user_id),
+            kind: command.kind,
+            key: command.key.as_uuid(),
+            fingerprint: command.fingerprint,
+        };
+        let key_id = match Self::insert_key(&mut tx, &key).await? {
+            Ok(key_id) => key_id,
+            Err(replayed) => return replayed,
+        };
+
+        let mut handle = CommandTx {
+            tx,
+            organization_id,
+            actor,
+            key_id,
+            causation_id: key_id,
+            _domain: PhantomData,
+        };
+        let decision = handler(&mut handle).await?;
+        handle.complete(decision, &command.correlation_id).await
+    }
+
+    /// Inserts the key, then the savepoint, and returns the key's id; for a
+    /// duplicate, the stored outcome or a conflict instead. A concurrent
+    /// duplicate waits on the unique index until the first ends (shr_04).
+    async fn insert_key(
+        tx: &mut Transaction<'static, Postgres>,
+        key: &OrganizationKey,
+    ) -> Result<Result<Uuid, Result<Completed, CommandError>>, sqlx::Error> {
+        let key_id = new_id();
+        let inserted = sqlx::query(D::INSERT_KEY)
+            .bind(key_id)
+            .bind(key.organization_id.as_uuid())
+            .bind(key.user_id)
+            .bind(key.kind)
+            .bind(key.key)
+            .bind(key.fingerprint.version)
+            .bind(key.fingerprint.hash.as_slice())
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        if inserted == 0 {
+            let stored = sqlx::query_as(D::STORED)
+                .bind(key.organization_id.as_uuid())
+                .bind(key.kind)
+                .bind(key.key)
+                .fetch_one(&mut **tx)
+                .await?;
+            return Ok(Err(replay(stored, key.fingerprint)));
+        }
+        sqlx::query("SAVEPOINT command").execute(&mut **tx).await?;
+        Ok(Ok(key_id))
+    }
+
     async fn complete(
         mut self,
         decision: Decision,

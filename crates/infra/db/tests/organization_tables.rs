@@ -600,6 +600,29 @@ async fn member_permissions_v1_is_the_only_way_in_for_readers() {
     }
 }
 
+/// Member commands in organization authorize through the same view as every
+/// other domain (`CommandTx::run_member`; migration `20261218000002`).
+#[tokio::test]
+async fn organization_producer_reads_its_own_membership_view() {
+    let o = org(40);
+    activate(
+        &mut superuser().await,
+        &o,
+        &membership(40),
+        &user(40),
+        "owner",
+        true,
+    )
+    .await
+    .unwrap();
+    let mut conn = acting_as("organization_producer", Some(&o)).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM organization.member_permissions_v1")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 12, "the Owner's twelve permissions");
+}
+
 #[tokio::test]
 async fn member_permissions_v1_is_owned_by_the_contract_role_behind_a_barrier() {
     let (owner, options): (String, Vec<String>) = sqlx::query_as(

@@ -25,5 +25,86 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # Staging: the three binaries, from the Dockerfile. Off by default, so
+  # `docker compose up` still starts only PostgreSQL for local development:
+  #   docker compose --profile staging up -d --build
+  # Each binary gets only its own role's URL (ADR-017 A6), never the
+  # superuser's. The role passwords go into URLs unencoded, so they must be
+  # URL-safe (for example `openssl rand -hex 32`).
+
+  # Applies pending migrations, then exits. The API and worker start only
+  # after it succeeds, and refuse to start on a schema that is not current.
+  migrate:
+    profiles: [staging]
+    build: .
+    image: scanpay:${SCANPAY_IMAGE_TAG:-local}
+    command: ["migrate"]
+    environment:
+      SCANPAY_ENV: ${SCANPAY_ENV:-}
+      DATABASE_URL: postgres://scanpay_migrator:${SCANPAY_DB_MIGRATOR_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      RUST_LOG: ${RUST_LOG:-}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  api:
+    profiles: [staging]
+    image: scanpay:${SCANPAY_IMAGE_TAG:-local}
+    command: ["api"]
+    environment:
+      SCANPAY_ENV: ${SCANPAY_ENV:-}
+      DATABASE_URL: postgres://scanpay_app:${SCANPAY_DB_APP_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
+      API_BIND_ADDR: 0.0.0.0:3000
+      AUTH_HASH_KEY: ${AUTH_HASH_KEY:-}
+      RUST_LOG: ${RUST_LOG:-}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    # Loopback only: TLS terminates at an edge in front of this (05 §5).
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    # The shutdown sequence fits in 30 s (CLAUDE.md); Docker's default is 10 s.
+    stop_grace_period: 30s
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  worker:
+    profiles: [staging]
+    image: scanpay:${SCANPAY_IMAGE_TAG:-local}
+    command: ["worker"]
+    environment:
+      SCANPAY_ENV: ${SCANPAY_ENV:-}
+      DATABASE_URL: postgres://scanpay_worker:${SCANPAY_DB_WORKER_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
+      RUST_LOG: ${RUST_LOG:-}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Finishes the outbox event in hand before exiting.
+    stop_grace_period: 30s
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
 volumes:
   scanpay_postgres_data:

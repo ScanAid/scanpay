@@ -117,17 +117,23 @@ pub async fn authenticate(
 }
 
 /// A sign-in transaction (ADR-017 A2, decided 17 Dec 2026: lookup, then
-/// context). It runs as `shared_producer` and never has an organization
-/// context. It starts with no user context, so only the `shared_auth`
-/// functions reach anything; once the domain's lookup has found or created
-/// the user, `act_as_user` sets `app.user_id`, and from then on row-level
-/// security limits it to that user's rows. The user is chosen once.
+/// context). It runs as `shared_producer`. It starts with no user context, so
+/// only the `shared_auth` functions reach anything; once the domain's lookup
+/// has found or created the user, `act_as_user` sets `app.user_id`, and from
+/// then on row-level security limits it to that user's rows. The user is
+/// chosen once.
+///
+/// It has no organization context, except for `select_organization` (R-01),
+/// which enters the organization the user asked for so it can check their
+/// membership there through organization's view, and issues a session bound
+/// to it only if that check passes.
 ///
 /// The user id comes from the domain's lookup, not from this type: review
 /// every caller for that (05 TX-5 residual risk).
 pub struct AuthTx {
     tx: Transaction<'static, Postgres>,
     user_id: Option<Uuid>,
+    organization_id: Option<OrganizationId>,
 }
 
 impl AuthTx {
@@ -135,7 +141,11 @@ impl AuthTx {
         let mut tx = pool.begin().await?;
         sqlx::query(Shared::SET_ROLE).execute(&mut *tx).await?;
         sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
-        Ok(Self { tx, user_id: None })
+        Ok(Self {
+            tx,
+            user_id: None,
+            organization_id: None,
+        })
     }
 
     /// Sets the user context. Calling it again with the same user is
@@ -152,6 +162,35 @@ impl AuthTx {
                     .execute(&mut *self.tx)
                     .await?;
                 self.user_id = Some(user_id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets the organization context, after the user and once, so the caller
+    /// can check the user's membership there. Entering it grants nothing: rows
+    /// stay limited to the user's own and to what that organization's
+    /// policies show.
+    pub async fn enter_organization(
+        &mut self,
+        organization_id: OrganizationId,
+    ) -> Result<(), sqlx::Error> {
+        if self.user_id.is_none() {
+            return Err(sqlx::Error::Protocol(
+                "an auth transaction chooses its user before an organization".into(),
+            ));
+        }
+        match self.organization_id {
+            Some(current) if current == organization_id => Ok(()),
+            Some(_) => Err(sqlx::Error::Protocol(
+                "an auth transaction enters one organization only".into(),
+            )),
+            None => {
+                sqlx::query("SELECT set_config('app.organization_id', $1, true)")
+                    .bind(organization_id.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                self.organization_id = Some(organization_id);
                 Ok(())
             }
         }

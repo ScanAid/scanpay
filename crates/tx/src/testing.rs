@@ -13,6 +13,7 @@ use sqlx::{
 };
 use std::path::Path;
 
+use scanpay_types::OrganizationId;
 use uuid::Uuid;
 
 use crate::AccessToken;
@@ -168,4 +169,200 @@ pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
         token,
         bearer: format!("Bearer {text}"),
     }
+}
+
+/// Seeds an organization founded by `founder`, with the founder as its active
+/// Owner, as superuser. `status` is the organization's: `active`,
+/// `suspended` or `closed`.
+pub async fn seed_organization(
+    options: &PgConnectOptions,
+    founder: Uuid,
+    status: &str,
+) -> OrganizationId {
+    let id = OrganizationId::try_from(Uuid::now_v7()).expect("a new id is never nil");
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO shared.organizations \
+         (id, legal_name, status, created_by_user_id, created_at, version) \
+         VALUES ($1, 'Test Organization Ltd', 'active', $2, clock_timestamp(), 1)",
+    )
+    .bind(id.as_uuid())
+    .bind(founder)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    add_member(&mut conn, id, founder, "owner", true, "active").await;
+    if status != "active" {
+        sqlx::query("UPDATE shared.organizations SET status = $2, version = 2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(status)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    conn.close().await.unwrap();
+    id
+}
+
+/// Adds a member to a seeded organization, as superuser, with its history:
+/// `status` is `active` or `suspended`.
+pub async fn seed_member(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    user_id: Uuid,
+    role: &str,
+    status: &str,
+) {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    add_member(&mut conn, organization_id, user_id, role, false, status).await;
+    conn.close().await.unwrap();
+}
+
+/// One transaction, so the commit-time checks see the history rows.
+async fn add_member(
+    conn: &mut PgConnection,
+    organization_id: OrganizationId,
+    user_id: Uuid,
+    role: &str,
+    founding: bool,
+    status: &str,
+) {
+    let (org, membership) = (organization_id.as_uuid(), Uuid::now_v7());
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO organization.org_access_heads (organization_id, aggregate_version, created_at) \
+         VALUES ($1, 0, clock_timestamp()) ON CONFLICT DO NOTHING",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE organization.org_access_heads SET aggregate_version = aggregate_version + 1 \
+         WHERE organization_id = $1",
+    )
+    .bind(org)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO organization.memberships \
+         (id, organization_id, user_id, role_code, status, joined_at, founding, version) \
+         VALUES ($1, $2, $3, $4, 'active', clock_timestamp(), $5, 1)",
+    )
+    .bind(membership)
+    .bind(org)
+    .bind(user_id)
+    .bind(role)
+    .bind(founding)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO organization.membership_transitions \
+         (id, organization_id, membership_id, membership_version, transition_type, to_status, \
+          to_role_code, reason_code, actor_kind, occurred_at) \
+         VALUES ($1, $2, $3, 1, 'activated', 'active', $4, 'test', 'system', clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(membership)
+    .bind(role)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    if status != "active" {
+        sqlx::query("UPDATE organization.memberships SET status = $2, version = 2 WHERE id = $1")
+            .bind(membership)
+            .bind(status)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organization.membership_transitions \
+             (id, organization_id, membership_id, membership_version, transition_type, \
+              from_status, to_status, reason_code, actor_kind, occurred_at) \
+             VALUES ($1, $2, $3, 2, 'status_changed', 'active', $4, 'test', 'system', \
+                     clock_timestamp())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(membership)
+        .bind(status)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// Issues `user` another session, bound to `organization_id`, as
+/// `select_organization` leaves one, as superuser. It doesn't check the
+/// membership: tests use it to reach the checks that run per command.
+pub async fn seed_bound_session(
+    options: &PgConnectOptions,
+    user: &SeededUser,
+    organization_id: OrganizationId,
+) -> AccessToken {
+    let token: AccessToken = format!("test-token-{}", Uuid::now_v7().simple())
+        .parse()
+        .unwrap();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO shared.user_sessions \
+             (id, user_id, device_credential_id, organization_id, access_token_hash, \
+              access_expires_at, refresh_token_hash, family_id, expires_at, created_at) \
+         SELECT $1, user_id, device_credential_id, $2, $3, clock_timestamp() + interval '15 minutes', \
+                sha256($3), family_id, expires_at, clock_timestamp() \
+         FROM shared.user_sessions WHERE id = $4",
+    )
+    .bind(Uuid::now_v7())
+    .bind(organization_id.as_uuid())
+    .bind(token.hash().as_slice())
+    .bind(user.session_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    token
+}
+
+/// Changes a seeded member's status, with its history row, as superuser.
+pub async fn set_member_status(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    user_id: Uuid,
+    status: &str,
+) {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let (membership, from, version): (Uuid, String, i32) = sqlx::query_as(
+        "UPDATE organization.memberships m SET status = $3, version = m.version + 1 \
+         FROM (SELECT id, status FROM organization.memberships \
+               WHERE organization_id = $1 AND user_id = $2 \
+                 AND status IN ('active', 'suspended') FOR UPDATE) old \
+         WHERE m.id = old.id RETURNING m.id, old.status, m.version",
+    )
+    .bind(organization_id.as_uuid())
+    .bind(user_id)
+    .bind(status)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO organization.membership_transitions \
+         (id, organization_id, membership_id, membership_version, transition_type, \
+          from_status, to_status, reason_code, actor_kind, occurred_at) \
+         VALUES ($1, $2, $3, $4, 'status_changed', $5, $6, 'test', 'system', clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(organization_id.as_uuid())
+    .bind(membership)
+    .bind(version)
+    .bind(from)
+    .bind(status)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 }

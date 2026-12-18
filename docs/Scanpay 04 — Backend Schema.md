@@ -431,7 +431,8 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | Command | Permission (DEC-31) | Refusal codes |
 | --- | --- | --- |
 | `create_organization` | Any signed-in user | `user_held` (over HTTP a held user's token stops authenticating, so they get `401`; `user_held` is seen only if the hold lands after authentication) |
-| `select_organization` | A user with an active membership in it | `membership_inactive`, `organization_inactive`, `not_permitted` |
+| (every member command) | Checked by the transaction crate before the command's own rules: `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted`, `step_up_required` (05 TX-5; built 18 Dec 2026) | — |
+| `select_organization` | A user with an active membership in it | `membership_inactive`, `organization_inactive`, `not_permitted` (also for an unknown organization, so existence isn't revealed). Built 18 Dec 2026 with `POST /v1/sessions/organization`: no command key, no audit record or event (it only issues a session; 05 §2) |
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
 | `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
 | `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |

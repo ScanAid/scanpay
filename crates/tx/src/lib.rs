@@ -7,14 +7,14 @@
 //!
 //! **Built:** `authenticate` (an access token to its live session, through
 //! `shared_auth`), `CommandTx` for commands that run before an organization
-//! exists (`create_organization`), and `CommandTx::run_system` for commands
-//! an event triggers, with no user (organization's founding membership),
-//! and `DispatchTx`, which claims outbox events as `shared_dispatcher` for
-//! the worker.
-//! **Not built yet:** authorization of a member inside an organization
-//! (TX-5) against organization's `member_permissions_v1`, so no production
-//! code can build an [`Authenticated`] with permissions checked, and
-//! member commands wait for it.
+//! exists (`create_organization`), `CommandTx::run_member` for commands by a
+//! member of the session's organization, authorized inside the transaction
+//! against organization's `member_permissions_v1` (TX-5), and
+//! `CommandTx::run_system` for commands an event triggers, with no user
+//! (organization's founding membership), and `DispatchTx`, which claims
+//! outbox events as `shared_dispatcher` for the worker.
+//! **Not built yet:** POS authorization (device and cashier session, ADR-018)
+//! and step-up (CR-5): a permission that requires step-up is refused.
 //!
 //! A handle can't be built outside this crate:
 //!
@@ -125,7 +125,7 @@ mod sealed {
 }
 
 /// A domain whose producer role a transaction runs as (TX-4).
-pub trait Domain: sealed::Sealed {}
+pub trait Domain: sealed::Sealed + Send + Sync + 'static {}
 
 /// Who is calling, resolved from server-side records only (TX-2 step 1).
 /// The organization never comes from a request.

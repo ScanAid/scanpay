@@ -1,6 +1,8 @@
+mod bearer;
 mod config;
 mod error;
 mod organizations;
+mod sessions;
 mod sign_in;
 
 use std::{
@@ -158,7 +160,9 @@ async fn run(config: ApiConfig) -> ExitCode {
             key: auth_key.clone(),
             delivery,
         });
-        let routes = sign_in.merge(organizations::routes(pool.clone()));
+        let routes = sign_in
+            .merge(organizations::routes(pool.clone()))
+            .merge(sessions::routes(pool.clone()));
         match serve(listener, app(routes), shutdown_signal(), SHUTDOWN_GRACE).await {
             Ok(()) => {
                 info!("stopped");
@@ -432,5 +436,56 @@ mod tests {
         assert!(!is_loggable_request_id("a".repeat(129).as_bytes()));
         assert!(!is_loggable_request_id(b"a\nb"));
         assert!(!is_loggable_request_id("é".as_bytes()));
+    }
+
+    /// The API contract (05 §2) is kept in step with the code: every route
+    /// the API mounts is documented in `docs/api/openapi.yaml`, with each of
+    /// its methods, and the document names no route the API doesn't mount.
+    #[test]
+    fn every_route_is_documented_in_the_openapi_document() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = std::fs::read_to_string(root.join("../../docs/api/openapi.yaml"))
+            .expect("docs/api/openapi.yaml exists");
+        let mut mounted = Vec::new();
+        for entry in std::fs::read_dir(root.join("src")).unwrap() {
+            let source = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for part in source.split(".route(\"").skip(1) {
+                let (path, rest) = part.split_once('"').unwrap();
+                let method = rest
+                    .split_once('(')
+                    .map(|(m, _)| m.trim_start_matches([',', ' ', '\n', '\r']))
+                    .unwrap_or_default()
+                    .to_owned();
+                // A test-only route in this module's shutdown test.
+                if path != "/held" {
+                    mounted.push((path.to_owned(), method));
+                }
+            }
+        }
+        assert!(!mounted.is_empty());
+
+        let documented: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.starts_with("  /") && line.ends_with(':'))
+            .map(|line| line.trim().trim_end_matches(':'))
+            .collect();
+        for (path, method) in &mounted {
+            assert!(
+                documented.contains(&path.as_str()),
+                "{path} is not documented"
+            );
+            let section = spec.split(&format!("\n  {path}:")).nth(1).unwrap();
+            let section = section.split("\n  /").next().unwrap();
+            assert!(
+                section.contains(&format!("\n    {method}:")),
+                "{path} has no {method} operation"
+            );
+        }
+        for path in documented {
+            assert!(
+                mounted.iter().any(|(p, _)| p == path),
+                "{path} is documented but not mounted"
+            );
+        }
     }
 }

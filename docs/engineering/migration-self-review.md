@@ -171,3 +171,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration. It replaces the index `outbox_events_pending` from `20261217000010` (pending meant not published and not dead-lettered) with `outbox_events_undelivered` (not published), because the dispatcher must also see dead-lettered earlier versions, which hold back later events of the same aggregate. `20261217000010` itself is unchanged |
 | 9 | 04 §8.0.6, the shared README, the tx README, 06 decision log, `CLAUDE.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20261218000002`: organization's own producer reads `member_permissions_v1`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (decided by Mwapsam 18 Dec 2026, with member command authorization):** `CommandTx::run_member` authorizes every member command through `organization.member_permissions_v1` (05 TX-5). `20261218000000` granted the view to the seven other readers but not to `organization_producer`, so organization's own member commands (suspend, change role…) couldn't authorize.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000002_organization_member_view_own_read.sql` changes one grant on `organization.member_permissions_v1` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The view stays owned by `organization_contract`; the grant is made after `SET ROLE organization_contract` (held by `scanpay_owner` with SET only, as in `20261217000013`), then `SET ROLE scanpay_owner` |
+| 3 | No role created. One grant: SELECT on the view to `organization_producer`, which already reads the underlying tables, so no new data becomes reachable. Tests: `organization_producer_reads_its_own_membership_view`; `member_permissions_v1_is_the_only_way_in_for_readers` (the other readers and refusals) is unchanged |
+| 4 | Not applicable: no new table; RLS unchanged. The view still filters by `app.organization_id` |
+| 5 | Not applicable: nothing append-only changes |
+| 6 | `organization_producer_reads_its_own_membership_view` and `crates/tx/tests/member_command.rs` were written first and failed (`42501 permission denied for view member_permissions_v1`); all pass against PostgreSQL 17 under the real roles |
+| 7 | No Open decision. Step-up (CR-5) isn't built: a permission that requires it is refused (`step_up_required`), proven by a test |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 05 §4 (TX-5), 04 §8.0.4, the tx and organization READMEs, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |

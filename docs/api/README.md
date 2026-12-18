@@ -1,0 +1,149 @@
+# Testing the API by hand
+
+The API contract is [openapi.yaml](openapi.yaml): every endpoint built so far, with its request, responses and refusal codes. A test fails if a mounted route is missing from it (`every_route_is_documented_in_the_openapi_document` in `apps/api/src/main.rs`). Update it in the same change as any endpoint.
+
+This page walks through the endpoints on your own machine, from sign-in to choosing an organization.
+
+## Endpoints built so far
+
+| Endpoint | What it does | Needs a token? |
+| --- | --- | --- |
+| `GET /health` | Says the API is up | No |
+| `POST /v1/auth/otp` | Sends a one-time code to a phone | No |
+| `POST /v1/auth/otp/verify` | Checks the code, registers the device's key, starts a session | No |
+| `POST /v1/sessions/refresh` | Swaps a refresh token for new tokens | No (takes the refresh token) |
+| `POST /v1/organizations` | Creates an organization; the caller becomes its Owner | Yes, plus `Idempotency-Key` |
+| `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
+
+Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
+
+## Use an API client instead
+
+Postman, Insomnia and Bruno can import `docs/api/openapi.yaml` and build a request for every endpoint. Set the base URL to `http://127.0.0.1:3000`. For the endpoints that need a token, paste the `access_token` as a Bearer token. The verify step still needs a device key and proof: make them with steps 1 and 3 below.
+
+## One-time setup
+
+Add these to your `.env` (never commit it):
+
+```sh
+SCANPAY_ENV=local
+# Every sign-in code is this one, and nothing is sent. Refused outside local.
+AUTH_LOCAL_OTP_CODE=123456
+# The worker's login, for running the worker (it makes founders Owner).
+WORKER_DATABASE_URL=postgres://scanpay_worker:<SCANPAY_DB_WORKER_PASSWORD>@127.0.0.1:5432/scanpay
+```
+
+`AUTH_HASH_KEY` must already be set (`openssl rand -base64 32`). Nothing reads `WORKER_DATABASE_URL` itself; the commands below pass it in as `DATABASE_URL`, as for `MIGRATOR_DATABASE_URL`.
+
+## Start everything
+
+In PowerShell, from the repo folder:
+
+1. The database: `docker compose up -d`
+2. Migrations, as the migrator (see [the database-roles runbook](../runbooks/database-roles.md)):
+   ```powershell
+   $env:DATABASE_URL = ((Select-String -Path .env -Pattern '^MIGRATOR_DATABASE_URL=').Line -split '=', 2)[1]; cargo run -p migrate; Remove-Item Env:DATABASE_URL
+   ```
+3. The API, in its own terminal: `cargo run -p api`. It listens on `API_BIND_ADDR` (default `127.0.0.1:3000`).
+4. The worker, in another terminal:
+   ```powershell
+   $env:DATABASE_URL = ((Select-String -Path .env -Pattern '^WORKER_DATABASE_URL=').Line -split '=', 2)[1]; cargo run -p worker; Remove-Item Env:DATABASE_URL
+   ```
+
+The API and the worker refuse to start until every migration is applied ("schema not current"): run step 2 again after pulling new migrations.
+
+## Walk-through (Git Bash)
+
+Use Git Bash for this part: it has `curl` and `openssl`, which the device key needs. Run the steps in one Git Bash window, because later steps reuse variables from earlier ones.
+
+```sh
+API=http://127.0.0.1:3000
+PHONE=+260971234567
+# Pulls one string field out of a JSON response: field <name> <json>
+field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+```
+
+**0. Check the API is up.**
+
+```sh
+curl -s $API/health          # ok
+```
+
+**1. Make a device key** (once; it stands in for the phone's secure keystore):
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out device.pem
+PUBLIC_KEY=$(openssl ec -in device.pem -pubout -outform DER 2>/dev/null | base64 -w0)
+```
+
+Keep `device.pem` out of the repo.
+
+**2. Ask for a code.**
+
+```sh
+R=$(curl -s -X POST $API/v1/auth/otp -H 'content-type: application/json' \
+  -d "{\"phone\":\"$PHONE\"}"); echo "$R"
+CHALLENGE=$(field challenge_id "$R")
+```
+
+Expect `202` with `{"challenge_id":"…","expires_in":300}`. A second request within 60 seconds gets `429 otp_cooldown`.
+
+**3. Sign the challenge and verify the code.** The proof is the device's signature of `scanpay-enroll-v1:<challenge_id>`:
+
+```sh
+PROOF=$(printf 'scanpay-enroll-v1:%s' "$CHALLENGE" | openssl dgst -sha256 -sign device.pem | base64 -w0)
+R=$(curl -s -X POST $API/v1/auth/otp/verify -H 'content-type: application/json' -d "{
+  \"challenge_id\":\"$CHALLENGE\", \"phone\":\"$PHONE\", \"code\":\"123456\",
+  \"device\":{\"public_key\":\"$PUBLIC_KEY\",\"proof\":\"$PROOF\"},
+  \"display_name\":\"Test Owner\"}"); echo "$R"
+TOKEN=$(field access_token "$R"); REFRESH=$(field refresh_token "$R")
+```
+
+Expect `200` with tokens and `"new_user":true` the first time. A code works once: verifying it again gets `401 otp_invalid`, so start again from step 2.
+
+**4. Create an organization.** Each new organization needs a new lower-case UUID as its key:
+
+```sh
+KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+R=$(curl -s -X POST $API/v1/organizations -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -H "idempotency-key: $KEY" \
+  -d '{"legal_name":"Kabwe Traders Ltd","trading_name":"Kabwe Mart"}'); echo "$R"
+ORG=$(field organization_id "$R")
+```
+
+Expect `201` with `{"organization_id":"…"}`. Sending the same key and body again returns the same id; the same key with a different body gets `409 idempotency_conflict`.
+
+**5. Choose the organization.** The worker makes you its Owner a moment after step 4, so it must be running:
+
+```sh
+R=$(curl -s -X POST $API/v1/sessions/organization -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -d "{\"organization_id\":\"$ORG\"}"); echo "$R"
+ORG_TOKEN=$(field access_token "$R"); ORG_REFRESH=$(field refresh_token "$R")
+```
+
+Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization once they exist. `403 not_permitted` straight after step 4 means the worker hasn't run yet: check it's running and try again.
+
+**6. Refresh.**
+
+```sh
+curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \
+  -d "{\"refresh_token\":\"$ORG_REFRESH\"}"
+```
+
+Expect `200` with new tokens and the same `organization_id`. Each refresh token works once. Sending a used one again ends the whole sign-in (every session from step 3), and you must sign in again from step 2.
+
+## Seeing status codes and request ids
+
+Add `-i` to any `curl` command to see the status line and headers, including `x-request-id`. Send your own with `-H 'x-request-id: my-test-1'` to find the request in the API's logs.
+
+## When something fails
+
+| You see | Why | Fix |
+| --- | --- | --- |
+| `503 otp_unavailable` | No code sender, and `AUTH_LOCAL_OTP_CODE` isn't set | Set it in `.env` with `SCANPAY_ENV=local`, then restart the API |
+| `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
+| `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
+| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 6), or sign in again |
+| `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |
+| API or worker exits with "schema not current" | A migration isn't applied | Run the migrate command again |
+| `permission denied for schema public` from migrate | It ran as `scanpay_app` | Use the migrate command above, which runs as `scanpay_migrator` |

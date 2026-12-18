@@ -1,0 +1,294 @@
+openapi: 3.1.0
+info:
+  title: Scanpay API
+  version: 0.1.0
+  summary: The endpoints built so far. Every code here is Proposed (05 §2).
+  description: |
+    The contract between the Scanpay backend and its client apps (05 §2).
+    A test fails if a route the API mounts is missing from this file, or if
+    this file names a route the API doesn't mount
+    (`every_route_is_documented_in_the_openapi_document`).
+
+    Import this file into Postman, Insomnia or Bruno, or open it in any
+    OpenAPI viewer. For a step-by-step local walk-through, see
+    `docs/api/README.md`.
+
+    Every error has the same shape: `{ code, message, request_id }`. Clients
+    branch on `code` only; messages may change. Every response carries an
+    `x-request-id` header; send your own (1 to 128 characters from
+    `[A-Za-z0-9._-]`) to correlate a request with the server's logs.
+servers:
+  - url: http://127.0.0.1:3000
+    description: Local (API_BIND_ADDR)
+tags:
+  - name: health
+  - name: sign-in
+  - name: sessions
+  - name: organizations
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: The API is up
+      operationId: health
+      responses:
+        "200":
+          description: Always the text `ok`.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /v1/auth/otp:
+    post:
+      tags: [sign-in]
+      summary: Send a one-time sign-in code to a phone
+      description: |
+        No SMS provider is connected yet. With `SCANPAY_ENV=local` and
+        `AUTH_LOCAL_OTP_CODE` set, every code is that value and nothing is
+        sent. Anywhere else this answers `503 otp_unavailable`.
+        One code per phone per 60 seconds, at most 5 per phone per hour.
+      operationId: requestOtp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone:
+                  type: string
+                  description: E.164 (`+260971234567`) or the Zambian local form (`0971234567`).
+                  examples: ["+260971234567"]
+      responses:
+        "202":
+          description: A code was issued. Verify it against `challenge_id`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, expires_in]
+                properties:
+                  challenge_id: { type: string, format: uuid }
+                  expires_in: { type: integer, description: Seconds the code stays valid (300). }
+        "400":
+          description: "`invalid_request` (not JSON, or no `phone`) or `invalid_phone`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`otp_cooldown` (Retry-After: 60) or `rate_limited` (Retry-After: 3600)."
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503":
+          description: "`otp_unavailable` (no code sender) or `otp_not_sent` (sending failed)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/auth/otp/verify:
+    post:
+      tags: [sign-in]
+      summary: Verify the code, register this device's key and start a session
+      description: |
+        Creates the user if the phone number is new. The device proves it holds
+        its key by signing `scanpay-enroll-v1:<challenge_id>` with ECDSA P-256
+        and SHA-256. A code works once: a retry is refused `otp_invalid`, so
+        no idempotency key is used. The new session has no organization; call
+        `POST /v1/sessions/organization` next.
+      operationId: verifyOtp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, phone, code, device]
+              properties:
+                challenge_id: { type: string, format: uuid }
+                phone: { type: string, description: The same number the code was sent to. }
+                code: { type: string, pattern: "^[0-9]{6}$" }
+                device:
+                  type: object
+                  required: [public_key, proof]
+                  properties:
+                    public_key:
+                      type: string
+                      description: Base64 (standard alphabet) of the P-256 public key, SubjectPublicKeyInfo DER.
+                    proof:
+                      type: string
+                      description: Base64 of the DER ECDSA signature of `scanpay-enroll-v1:<challenge_id>`.
+                display_name:
+                  type: string
+                  maxLength: 100
+                  description: Used only when a new user is created. No control characters.
+      responses:
+        "200":
+          description: "Signed in. Never cached (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Tokens"
+                  - type: object
+                    required: [new_user]
+                    properties:
+                      new_user: { type: boolean }
+        "400":
+          description: "`invalid_request`, `invalid_phone` or `device_key_invalid` (the key isn't P-256 or the proof doesn't verify; the code stays unused)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`otp_invalid`: wrong, expired, used or unknown; one answer for all."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`account_unavailable`: the number belongs to a held or closed user."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`otp_locked`: five wrong codes on this challenge; request a new one."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sessions/refresh:
+    post:
+      tags: [sessions]
+      summary: Swap a refresh token for new tokens
+      description: |
+        The old refresh token stops working. Presenting a spent refresh token
+        again is treated as theft: the whole session family is revoked and the
+        user must sign in again. So don't retry a refresh blindly. The new
+        session keeps the old one's organization and family expiry (30 days
+        from sign-in).
+      operationId: refreshSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200":
+          description: New tokens. Never cached.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`: unknown, spent, expired or revoked; one answer for all."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sessions/organization:
+    post:
+      tags: [sessions]
+      summary: Choose the organization this session works in
+      description: |
+        A live, active member of an active organization gets a new session bound
+        to it (R-01). The calling session is left as it was. No idempotency
+        key: a retry just issues another session. Switching organization is
+        another call.
+      operationId: selectOrganization
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [organization_id]
+              properties:
+                organization_id:
+                  type: string
+                  format: uuid
+                  description: Lower-case, hyphenated.
+      responses:
+        "200":
+          description: Tokens for a session bound to the organization. Never cached.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } }
+        "400":
+          description: "`invalid_request` (not JSON, unknown fields, or an id that isn't a lower-case non-nil UUID)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked before the body is read."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: |
+            `not_permitted`: not a member, or no such organization (one answer,
+            so existence isn't revealed; also a founder before the worker has
+            made them Owner, who can retry in a moment).
+            `membership_inactive`: the membership is suspended.
+            `organization_inactive`: the organization is suspended or closed.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/organizations:
+    post:
+      tags: [organizations]
+      summary: Create an organization; the caller becomes its founder and Owner
+      description: |
+        Any signed-in user may create one. The founder's Owner membership is
+        made by the worker moments later, from the `organization.created`
+        event, so the worker must be running before `POST
+        /v1/sessions/organization` can succeed for the new organization.
+      operationId: createOrganization
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each organization. The same key and body returns the same result; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [legal_name]
+              properties:
+                legal_name: { type: string, minLength: 1, maxLength: 200 }
+                trading_name: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organization_id]
+                properties:
+                  organization_id: { type: string, format: uuid }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`user_held`: a hold landed after the token was checked."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The `access_token` from sign-in, refresh or organization selection. Valid 15 minutes.
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code: { type: string, description: Stable; branch on this. }
+        message: { type: string, description: For people; may change. }
+        request_id: { type: string }
+    Tokens:
+      type: object
+      required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]
+      properties:
+        user_id: { type: string, format: uuid }
+        organization_id:
+          type: string
+          format: uuid
+          description: Present when the session is bound to an organization.
+        access_token: { type: string }
+        access_expires_in: { type: integer, description: Seconds (900). }
+        refresh_token: { type: string }
+        refresh_expires_in: { type: integer, description: Seconds until the session family expires. }

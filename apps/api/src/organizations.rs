@@ -14,13 +14,16 @@ use axum::{
     routing::post,
 };
 use scanpay_shared::{db, domain::NewOrganization};
-use scanpay_tx::{AccessToken, CommandError, Completed, Outcome, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome, authenticate};
 use scanpay_types::IdempotencyKey;
 use serde::Deserialize;
 use sqlx::PgPool;
 use tracing::{error, info};
 
-use crate::error::{self, invalid_request, refuse, request_id, unauthenticated};
+use crate::{
+    bearer::bearer,
+    error::{self, invalid_request, refuse, request_id, unauthenticated},
+};
 
 /// Two names; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 16 * 1024;
@@ -134,16 +137,6 @@ async fn create(
         }
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "create_organization"),
     }
-}
-
-/// `Authorization: Bearer <token>`, the scheme in any case.
-fn bearer(headers: &HeaderMap) -> Option<AccessToken> {
-    let value = headers.get("authorization")?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("bearer")
-        .then(|| token.parse().ok())
-        .flatten()
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Option<IdempotencyKey> {

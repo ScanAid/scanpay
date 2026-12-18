@@ -232,8 +232,9 @@ async fn refresh(
     }
 }
 
-/// 200 with the session's tokens, never cached.
-fn tokens(session: &Session, new_user: Option<bool>) -> Response {
+/// 200 with the session's tokens, never cached. A session bound to an
+/// organization (R-01) also names it.
+pub(crate) fn tokens(session: &Session, new_user: Option<bool>) -> Response {
     let mut body = json!({
         "user_id": session.user_id,
         "access_token": session.access_token,
@@ -241,6 +242,9 @@ fn tokens(session: &Session, new_user: Option<bool>) -> Response {
         "refresh_token": session.refresh_token,
         "refresh_expires_in": session.refresh_expires_in,
     });
+    if let Some(organization_id) = session.organization_id {
+        body["organization_id"] = Value::String(organization_id.to_string());
+    }
     if let Some(new_user) = new_user {
         body["new_user"] = Value::Bool(new_user);
     }

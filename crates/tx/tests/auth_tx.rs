@@ -106,3 +106,43 @@ async fn an_auth_tx_leaves_its_connection_with_no_role_or_context() {
     .unwrap();
     assert_eq!((user.as_str(), person), ("scanpay_app", None));
 }
+
+const CONTEXT_ORGANIZATION: &str =
+    "SELECT nullif(current_setting('app.organization_id', true), '')";
+
+#[tokio::test]
+async fn an_organization_is_entered_once_and_only_after_the_user() {
+    let seeded = testing::seed_user(&options().await, 7).await;
+    let pool = testing::app_pool(&options().await, 1).await;
+    let new_org = || scanpay_types::OrganizationId::try_from(uuid::Uuid::now_v7()).unwrap();
+    let (a, b) = (new_org(), new_org());
+    let mut tx = AuthTx::begin(&pool).await.unwrap();
+    assert!(
+        tx.enter_organization(a).await.is_err(),
+        "the user comes first"
+    );
+    drop(tx);
+
+    let mut tx = AuthTx::begin(&pool).await.unwrap();
+    tx.act_as_user(seeded.user_id).await.unwrap();
+    tx.enter_organization(a).await.unwrap();
+    let org: Option<String> = tx
+        .fetch_scalar(sqlx::query_scalar(CONTEXT_ORGANIZATION))
+        .await
+        .unwrap();
+    assert_eq!(org, Some(a.to_string()));
+    tx.enter_organization(a)
+        .await
+        .expect("the same organization again is harmless");
+    assert!(
+        tx.enter_organization(b).await.is_err(),
+        "no switching organizations"
+    );
+    tx.commit().await.unwrap();
+
+    let org: Option<String> = sqlx::query_scalar(CONTEXT_ORGANIZATION)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(org, None, "the context ends with the transaction");
+}
