@@ -191,7 +191,8 @@ pub async fn enroll_device(
 
 /// `revoke_device` (04 §8.0.4): permission `device.manage`, sensitive.
 /// `device_not_found` (also for another organization's device) and
-/// `already_revoked` are stored. Revocation is immediate and final.
+/// `already_revoked` are stored. Revocation is immediate and final, and ends
+/// the device's cashier session.
 pub async fn revoke_device(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -245,6 +246,16 @@ pub async fn revoke_device(
                 .bind(revoker),
             )
             .await?;
+                // Revocation ends every cashier session on the device (04 §8.0.3).
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE shared.cashier_sessions SET state = 'revoked', \
+                         ended_reason = 'device_revoked', ended_at = clock_timestamp(), \
+                         version = version + 1 WHERE device_id = $1 AND state = 'active'",
+                    )
+                    .bind(device_id),
+                )
+                .await?;
                 Ok(Decision::Commit {
                     result: json!({ "device_id": device_id, "status": "revoked" }),
                     audit: Audit::new("revoke_device", "device", device_id),

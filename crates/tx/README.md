@@ -21,8 +21,9 @@ The transaction primitives from 05 §4 (TX-1 to TX-12; Draft 0.1, Proposed): the
 - `CommandTx::run_member` (18 Dec 2026): commands by a member of the session's organization, for any domain with a `command_keys` table (shared, organization). Authorizes inside the transaction against `organization.member_permissions_v1` and `shared.organization_v1` (05 TX-5 order and codes), audits a sensitive command's authorization refusal without a key (R-05), then key, savepoint and handler as for every command. Tests in `tests/member_command.rs`.
 - `tests/boundaries.rs`, on every `cargo test`: `tx_09` (no domain crate sets the role or tenant context in its SQL) and no infra dependency from a domain crate or this one.
 
+- POS commands (18 Dec 2026): `authenticate_cashier` resolves a cashier token through `shared.cashier_by_token`; `CommandTx::run_pos` and `ReadTx::begin_pos` check the cashier session and device through `shared.cashier_session_v1` inside the transaction (`session_not_active`, `device_revoked`), then the member checks of `run_member`. The audit record names the cashier session and device. `CommandTx::fetch_optional` and `ReadTx::fetch_optional` came with them. Tests in `tests/pos_command.rs`; `testing` gained `seed_till`, `seed_device` and `seed_cashier_session`.
+
 **Not built yet** (OPEN-CODE):
 
-- POS authentication (device credential and cashier session): devices and cashier sessions wait for ADR-018.
 - Step-up (CR-5): a permission with `requires_step_up` is refused `step_up_required` until it exists.
 - More query methods than `execute` and `fetch_scalar`: added test first when a domain needs them.

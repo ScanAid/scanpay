@@ -87,7 +87,13 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
     .unwrap();
     assert_eq!(
         tables.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
-        ["command_keys", "tills"]
+        [
+            "cash_movements",
+            "command_keys",
+            "till_session_counts",
+            "till_sessions",
+            "tills"
+        ]
     );
     assert!(
         tables.iter().all(|t| t.1 == "scanpay_owner" && t.2 && t.3),

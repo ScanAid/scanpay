@@ -116,6 +116,82 @@ pub async fn authenticate(
     ))
 }
 
+/// A cashier at an enrolled terminal (04 §8.0.1): a live cashier session,
+/// its device and till, its user and its organization, all from server-side
+/// records. POS commands run for this, never for a bare user session.
+#[derive(Debug, Clone)]
+pub struct Cashier {
+    cashier_session_id: Uuid,
+    organization_id: OrganizationId,
+    device_id: Uuid,
+    till_id: Uuid,
+    user_id: Uuid,
+}
+
+impl Cashier {
+    pub fn cashier_session_id(&self) -> Uuid {
+        self.cashier_session_id
+    }
+
+    pub fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+
+    /// The till the device is enrolled for.
+    pub fn till_id(&self) -> Uuid {
+        self.till_id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    pub(crate) fn context(&self) -> Authenticated {
+        Authenticated {
+            organization_id: self.organization_id,
+            user_id: self.user_id,
+        }
+    }
+}
+
+/// Resolves a cashier token (a bearer token on a POS request) to its live
+/// session through `shared.cashier_by_token`: active, within 12 hours of its
+/// start and 2 of its last request, on an active device, for an active
+/// user. Anything else is `None`, with no detail. The lookup marks an expired
+/// session so and moves `last_seen_at` forward, so this transaction commits.
+pub async fn authenticate_cashier(
+    pool: &PgPool,
+    token: &AccessToken,
+) -> Result<Option<Cashier>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(Shared::SET_ROLE).execute(&mut *tx).await?;
+    sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+    let row: Option<(Uuid, Uuid, Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT cashier_session_id, organization_id, device_id, till_ref, user_id \
+         FROM shared.cashier_by_token($1)",
+    )
+    .bind(token.hash().as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.and_then(
+        |(cashier_session_id, organization_id, device_id, till_id, user_id)| {
+            Some(Cashier {
+                cashier_session_id,
+                // A stored organization id is never nil.
+                organization_id: OrganizationId::try_from(organization_id).ok()?,
+                device_id,
+                till_id,
+                user_id,
+            })
+        },
+    ))
+}
+
 /// A sign-in transaction (ADR-017 A2, decided 17 Dec 2026: lookup, then
 /// context). It runs as `shared_producer`. It starts with no user context, so
 /// only the `shared_auth` functions reach anything; once the domain's lookup

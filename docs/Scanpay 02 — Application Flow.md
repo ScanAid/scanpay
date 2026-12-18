@@ -345,8 +345,10 @@ Nothing is reported as just "paid".
 
 1. Register the device once, as an admin: `POST /v1/devices`. Refusal: `device_already_bound`.
 2. Open a session as a cashier, on a bound device, with a float: `POST /v1/tills/{id}/sessions`. Refusals: `session_already_open`, `device_not_bound`, `permission_denied`.
-   One cashier per till session (R-10, decided 17 Dec 2026): signing a different cashier in on the device is refused `till_session_open` until the session is counted and closed.
+   One cashier per till session (R-10, decided 17 Dec 2026): signing a different cashier in on the device is refused `till_session_open` until the session is counted and closed. An Owner or Manager may sign in anyway, to count and close it (a takeover, audited; decided 18 Dec 2026, Proposed addition to R-10).
+   **Built 18 Dec 2026:** the cashier signs in at the terminal with `POST /v1/devices/{id}/challenges`, signs the challenge with the terminal's key, then `POST /v1/cashier-sessions` with their own token; POS requests then carry the `cashier_token`. The device's till session: `GET /v1/till-sessions/current`.
 3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically.
+   The cashier sends the counted cash. With no variance the session closes. With a variance the count is recorded and the session is held in `counting` (`409 variance_needs_approval`, with the figures) until a supervisor approves it (Phase 2; DEC-37 safe default); a recount with no variance closes it.
 
 ### 6.2 Cash sale (Phase 1)
 

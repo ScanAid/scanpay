@@ -18,12 +18,12 @@ use sha2::{Digest, Sha256};
 use sqlx::{
     FromRow, PgPool, Postgres, Transaction,
     postgres::{PgArguments, PgRow},
-    query::{Query, QueryScalar},
+    query::{Query, QueryAs, QueryScalar},
 };
 use uuid::Uuid;
 
 use crate::{
-    Domain, SignedIn, TRANSACTION_TIMEOUT,
+    Cashier, Domain, SignedIn, TRANSACTION_TIMEOUT,
     domain::{Organization, Retail, Shared},
     sealed::Sealed,
 };
@@ -115,23 +115,33 @@ impl SystemCommand {
 }
 
 /// Who a command runs for: recorded on its audit record and its events.
+/// A cashier is a user too; their session is the cashier session, and the
+/// device is recorded beside it (04 §8.0.1).
 #[derive(Debug, Clone, Copy)]
 enum Actor {
-    User { user_id: Uuid, session_id: Uuid },
+    User {
+        user_id: Uuid,
+        session_id: Uuid,
+    },
+    Cashier {
+        user_id: Uuid,
+        cashier_session_id: Uuid,
+        device_id: Uuid,
+    },
     System,
 }
 
 impl Actor {
     fn kind(self) -> &'static str {
         match self {
-            Actor::User { .. } => "user",
+            Actor::User { .. } | Actor::Cashier { .. } => "user",
             Actor::System => "system",
         }
     }
 
     fn user_id(self) -> Option<Uuid> {
         match self {
-            Actor::User { user_id, .. } => Some(user_id),
+            Actor::User { user_id, .. } | Actor::Cashier { user_id, .. } => Some(user_id),
             Actor::System => None,
         }
     }
@@ -139,7 +149,17 @@ impl Actor {
     fn session_id(self) -> Option<Uuid> {
         match self {
             Actor::User { session_id, .. } => Some(session_id),
+            Actor::Cashier {
+                cashier_session_id, ..
+            } => Some(cashier_session_id),
             Actor::System => None,
+        }
+    }
+
+    fn device_id(self) -> Option<Uuid> {
+        match self {
+            Actor::Cashier { device_id, .. } => Some(device_id),
+            Actor::User { .. } | Actor::System => None,
         }
     }
 }
@@ -287,6 +307,17 @@ impl<D: Domain> CommandTx<D> {
         query.fetch_one(&mut *self.tx).await
     }
 
+    /// Runs a query that returns at most one row.
+    pub async fn fetch_optional<'q, O>(
+        &mut self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+    ) -> Result<Option<O>, sqlx::Error>
+    where
+        O: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_optional(&mut *self.tx).await
+    }
+
     async fn write_audit(
         &mut self,
         audit: &Audit,
@@ -294,9 +325,10 @@ impl<D: Domain> CommandTx<D> {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO shared.audit_records \
-             (id, organization_id, producer, actor_kind, actor_ref, session_ref, action, \
-              target_type, target_id, outcome, correlation_id, occurred_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'succeeded', $10, clock_timestamp())",
+             (id, organization_id, producer, actor_kind, actor_ref, session_ref, device_ref, \
+              action, target_type, target_id, outcome, correlation_id, occurred_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'succeeded', $11, \
+                     clock_timestamp())",
         )
         .bind(new_id())
         .bind(self.organization_id.as_uuid())
@@ -304,6 +336,7 @@ impl<D: Domain> CommandTx<D> {
         .bind(self.actor.kind())
         .bind(self.actor.user_id())
         .bind(self.actor.session_id())
+        .bind(self.actor.device_id())
         .bind(audit.action)
         .bind(audit.target_type)
         .bind(audit.target_id)
@@ -648,6 +681,26 @@ pub(crate) async fn member_refusal(
     Ok(authorization_refusal(membership, organization_status))
 }
 
+/// Checks a cashier's session and device inside the transaction (05 TX-5),
+/// through shared's `cashier_session_v1`, which shows only the
+/// organization's active sessions. Returns `None` when both stand.
+pub(crate) async fn cashier_refusal(
+    tx: &mut Transaction<'static, Postgres>,
+    cashier: &Cashier,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let session: Option<(bool, String, Uuid)> = sqlx::query_as(
+        "SELECT live, device_status, device_id FROM shared.cashier_session_v1 WHERE id = $1",
+    )
+    .bind(cashier.cashier_session_id())
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(match session {
+        Some((_, status, _)) if status != "active" => Some("device_revoked"),
+        Some((true, _, device_id)) if device_id == cashier.device_id() => None,
+        _ => Some("session_not_active"),
+    })
+}
+
 /// What authorization found, in TX-5's order.
 fn authorization_refusal(
     membership: Option<(String, bool, bool)>,
@@ -754,14 +807,104 @@ impl<D: KeyTable> CommandTx<D> {
         .await?;
 
         // Step 6: authorize, before any domain work.
-        if let Some(code) = member_refusal(&mut tx, user_id, Some(permission)).await? {
+        let refusal = member_refusal(&mut tx, user_id, Some(permission)).await?;
+        Self::keyed(tx, organization_id, actor, refusal, command, handler).await
+    }
+
+    /// Runs a command by a cashier at an enrolled terminal (05 TX-2, TX-5;
+    /// 04 §8.0.1): in the cashier's organization, as `D`'s producer, it
+    /// checks first that the cashier session is still active and live on
+    /// this device (`session_not_active`) and the device still active
+    /// (`device_revoked`), through shared's `cashier_session_v1`, then the
+    /// membership and `permission` exactly as `run_member` does. Refusals are
+    /// handled as there; the audit record names the user, the cashier session
+    /// and the device. Serialization failures and deadlocks rerun the whole
+    /// command (R-09).
+    pub async fn run_pos<F>(
+        pool: &PgPool,
+        cashier: &Cashier,
+        permission: &'static str,
+        command: Command,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
+    {
+        let mut attempt = 1;
+        loop {
+            match Self::attempt_pos(pool, cashier, permission, &command, &mut handler).await {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt_pos<F>(
+        pool: &PgPool,
+        cashier: &Cashier,
+        permission: &'static str,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
+    {
+        let organization_id = cashier.organization_id();
+        let actor = Actor::Cashier {
+            user_id: cashier.user_id(),
+            cashier_session_id: cashier.cashier_session_id(),
+            device_id: cashier.device_id(),
+        };
+
+        // TX-2 steps 2 to 5, from the server-side cashier session only.
+        let mut tx = pool.begin().await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "SELECT set_config('app.organization_id', $1, true), \
+             set_config('app.user_id', $2, true)",
+        )
+        .bind(organization_id.to_string())
+        .bind(cashier.user_id().to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        // Step 6: the device and cashier session, then the member.
+        let refusal = match cashier_refusal(&mut tx, cashier).await? {
+            Some(code) => Some(code),
+            None => member_refusal(&mut tx, cashier.user_id(), Some(permission)).await?,
+        };
+        Self::keyed(tx, organization_id, actor, refusal, command, handler).await
+    }
+
+    /// TX-2 steps 6 (its outcome) to 12: an authorization refusal stores no
+    /// key and, for a sensitive command, is audited (R-05); otherwise the
+    /// key, the savepoint, the handler and the outcome.
+    async fn keyed<F>(
+        mut tx: Transaction<'static, Postgres>,
+        organization_id: OrganizationId,
+        actor: Actor,
+        refusal: Option<&'static str>,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
+    {
+        if let Some(code) = refusal {
             if command.sensitive {
                 // R-05: the refusal is audited and nothing else is kept.
                 sqlx::query(
                     "INSERT INTO shared.audit_records \
-                     (id, organization_id, producer, actor_kind, actor_ref, session_ref, action, \
-                      outcome, refusal_code, correlation_id, occurred_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'refused', $8, $9, clock_timestamp())",
+                     (id, organization_id, producer, actor_kind, actor_ref, session_ref, \
+                      device_ref, action, outcome, refusal_code, correlation_id, occurred_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'refused', $9, $10, \
+                             clock_timestamp())",
                 )
                 .bind(new_id())
                 .bind(organization_id.as_uuid())
@@ -769,6 +912,7 @@ impl<D: KeyTable> CommandTx<D> {
                 .bind(actor.kind())
                 .bind(actor.user_id())
                 .bind(actor.session_id())
+                .bind(actor.device_id())
                 .bind(command.kind)
                 .bind(code)
                 .bind(&command.correlation_id)
@@ -782,7 +926,7 @@ impl<D: KeyTable> CommandTx<D> {
         // Step 7: the key first, then the savepoint.
         let key = OrganizationKey {
             organization_id,
-            user_id: Some(user_id),
+            user_id: actor.user_id(),
             kind: command.kind,
             key: command.key.as_uuid(),
             fingerprint: command.fingerprint,

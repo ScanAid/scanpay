@@ -4,6 +4,7 @@ mod devices;
 mod docs;
 mod error;
 mod organizations;
+mod pos;
 mod sessions;
 mod sign_in;
 mod sms;
@@ -35,6 +36,7 @@ use tracing::{Level, error, info, info_span, warn};
 use crate::{
     config::ApiConfig,
     devices::DevicesState,
+    pos::PosState,
     sign_in::{OtpDelivery, SignInState},
     sms::SmsCodeSender,
 };
@@ -192,6 +194,10 @@ async fn run(config: ApiConfig) -> ExitCode {
                 pool: pool.clone(),
                 key: auth_key.clone(),
                 trusted_proxy,
+            }))
+            .merge(pos::routes(PosState {
+                pool: pool.clone(),
+                key: auth_key.clone(),
             }));
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");

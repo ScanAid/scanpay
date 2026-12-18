@@ -19,6 +19,11 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/device-enrollment-codes` | Issues a 10-minute, single-use code for one till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `POST /v1/devices` | A terminal enrolls with the code and its key | No (the code is the credential) |
 | `GET /v1/devices` · `DELETE /v1/devices/{id}` | Lists or revokes devices (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
+| `POST /v1/devices/{id}/challenges` | A challenge for the terminal to sign (2 minutes) | Yes |
+| `POST /v1/cashier-sessions` | Starts a cashier session on the terminal; answers a `cashier_token` (Owner, Manager, Cashier) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `DELETE /v1/cashier-sessions/current` | Signs the cashier out | The cashier token, plus `Idempotency-Key` |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Opens a till session with a float; counts and closes it | The cashier token, plus `Idempotency-Key` |
+| `GET /v1/till-sessions/current` | The live session of the terminal's till | The cashier token |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -172,7 +177,37 @@ curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
 
-**8. Refresh.**
+**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 9 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
+
+```sh
+newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
+DEVICE=$(field device_id "$(curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN")")
+C=$(curl -s -X POST $API/v1/devices/$DEVICE/challenges -H "authorization: Bearer $ORG_TOKEN"); echo "$C"
+CHALLENGE=$(field challenge "$C")
+SIG=$(printf 'scanpay-cashier-session-v1:%s' "$CHALLENGE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+S=$(curl -s -X POST $API/v1/cashier-sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d "{\"device_id\":\"$DEVICE\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIG\"}"); echo "$S"
+CASHIER=$(field cashier_token "$S")
+
+O=$(curl -s -X POST $API/v1/tills/$TILL/sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","float_minor":50000}'); echo "$O"
+SESSION=$(field till_session_id "$O")
+curl -s $API/v1/till-sessions/current -H "authorization: Bearer $CASHIER"; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":49500}'; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":50000}'; echo
+curl -s -X DELETE $API/v1/cashier-sessions/current -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+```
+
+Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` with `expected_cash_minor` 50000. The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
+
+**9. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \

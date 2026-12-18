@@ -13,9 +13,12 @@
 //! `ReadTx::begin_member`, a read authorized the same way, and
 //! `CommandTx::run_system` for commands an event triggers, with no user
 //! (organization's founding membership), and `DispatchTx`, which claims
-//! outbox events as `shared_dispatcher` for the worker.
-//! **Not built yet:** POS authorization (device and cashier session, ADR-018)
-//! and step-up (CR-5): a permission that requires step-up is refused.
+//! outbox events as `shared_dispatcher` for the worker. POS authorization
+//! (18 Dec 2026): `authenticate_cashier`, `CommandTx::run_pos` and
+//! `ReadTx::begin_pos`, which check the cashier session and its device
+//! inside the transaction before the membership and permission.
+//! **Not built yet:** step-up (CR-5): a permission that requires step-up is
+//! refused.
 //!
 //! A handle can't be built outside this crate:
 //!
@@ -30,7 +33,10 @@ mod outbox;
 #[cfg(feature = "test-support")]
 pub mod testing;
 
-pub use auth::{AccessToken, AuthTx, MalformedAccessToken, SignedIn, authenticate};
+pub use auth::{
+    AccessToken, AuthTx, Cashier, MalformedAccessToken, SignedIn, authenticate,
+    authenticate_cashier,
+};
 pub use command::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
     HandlerFuture, Outcome, SystemCommand,
@@ -209,6 +215,28 @@ impl<D: Domain> ReadTx<D> {
         Ok(read)
     }
 
+    /// Opens a read for a cashier at an enrolled terminal: the same
+    /// transaction as `begin`, in the cashier's organization, then the
+    /// cashier session and device checks of a POS command
+    /// (`session_not_active`, `device_revoked`) and the member checks of
+    /// `begin_member`. A refusal keeps nothing.
+    pub async fn begin_pos(
+        pool: &PgPool,
+        cashier: &Cashier,
+        permission: Option<&'static str>,
+    ) -> Result<Self, CommandError> {
+        let mut read = Self::begin(pool, &cashier.context()).await?;
+        if let Some(code) = command::cashier_refusal(&mut read.tx, cashier).await? {
+            return Err(CommandError::Refused(code));
+        }
+        if let Some(code) =
+            command::member_refusal(&mut read.tx, cashier.user_id(), permission).await?
+        {
+            return Err(CommandError::Refused(code));
+        }
+        Ok(read)
+    }
+
     /// Runs a query that returns one value.
     pub async fn fetch_scalar<'q, O>(
         &mut self,
@@ -219,6 +247,17 @@ impl<D: Domain> ReadTx<D> {
         (O,): Send + Unpin + for<'r> FromRow<'r, PgRow>,
     {
         query.fetch_one(&mut *self.tx).await
+    }
+
+    /// Runs a query that returns at most one row.
+    pub async fn fetch_optional<'q, O>(
+        &mut self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+    ) -> Result<Option<O>, sqlx::Error>
+    where
+        O: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_optional(&mut *self.tx).await
     }
 
     /// Runs a query that returns rows.

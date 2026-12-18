@@ -210,7 +210,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261218000004`: retail's `till_v1` contract view
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Not applied anywhere but the disposable test databases. Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why (Phase 1 slice 2, device enrollment, asked for by Mwapsam 18 Dec 2026):** shared checks the till before it issues an enrollment code (04 §8.0.3), and reads other domains only through contract views.
 
 | # | Evidence |
@@ -228,7 +228,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261218000005`: shared's device enrollment
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Not applied anywhere but the disposable test databases. Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why (Phase 1 slice 2, asked for by Mwapsam 18 Dec 2026, who made the choices below the same day):** a till terminal must be enrolled before any cashier session or sale (04 §8.0.3; POS-24). Failures counted in the database per HMAC of the client address; many devices per till, one device per public key; the key proven by signing the code; codes keyed by `AUTH_HASH_KEY`.
 
 | # | Evidence |
@@ -242,4 +242,40 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | ADR-018 is Open: no PIN credential, no cashier sessions here. The 10-minute expiry, the 10-failure limit and the `active`/`revoked` statuses are Proposed (R-06 values; 05 §2). The till is checked at issue only; nothing can retire a till yet |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0.2–8.0.4, 05 §2 (the devices row), the shared README, `docs/api/`, `.env.example` (`API_TRUSTED_PROXY`), 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000006`: retail's till sessions
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** a cashier opens a till with a float and counts it at close (POS-01; 04 §8.4). A count with a variance holds the session in `counting` (DEC-37's safe default: every variance needs approval, and approval is Phase 2).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000006_retail_till_sessions.sql` creates `retail.till_sessions`, `retail.till_session_counts`, `retail.cash_movements`, a trigger function and the view `retail.till_session_v1`, in schema `retail` only. Foreign keys only within retail (sessions to tills; counts and movements to sessions), each with the organization |
+| 2 | Opens with the guard. Tables and trigger function belong to `scanpay_owner`; the view to `retail_contract`. Test: `the_session_tables_are_owned_by_scanpay_owner_and_force_row_level_security` (tables, and both views with `security_barrier` and their owners) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on the three tables; UPDATE of `till_sessions`' state, close figures, `closed_at`, `closed_by_user_id` and `version` only; no UPDATE on counts or movements, no DELETE anywhere. `retail_contract` reads `till_sessions` under a context policy, for its view; `shared_producer` reads the view only. Tests: `dec37_a_session_closes_only_with_no_variance_and_closed_is_final` (the float is never edited, `42501`), `counts_and_cash_movements_are_append_only_and_stay_in_their_organization`, `r10_each_domain_sees_the_others_sessions_only_through_its_view` |
+| 4 | Every table has `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`; the view filters the same way. Tests: the append-only test (another organization sees nothing), the view test |
+| 5 | One live session per till (partial UNIQUE on `open`, `counting`); the trigger allows open → counting, open → closed and counting → closed only, closed is final and every change moves the version by one; CHECKs keep the close figures together and refuse a closed session with a variance; a count's variance is counted − expected. Test: `pos01_a_till_has_one_live_session_and_another_after_it_closes` and the dec37 test |
+| 6 | `pos_session_tables.rs` was written first and failed (7 of 7, the relations didn't exist); all 7 pass against PostgreSQL 17 under the real roles, with `roles.rs` (16) and `context_reset.rs` (4). Commands: `crates/domains/retail/tests/till_sessions.rs` (6) and the API's `pos` module |
+| 7 | DEC-37 is Open: its safe default is enforced (no closed session with a variance; approval not built). V28 untouched (`next_receipt_seq` unused). Cash movement kinds beyond `float_in` come with sales. The states and lifetimes are Proposed |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 02 §6.1, 05 §2, the retail README, 06 decision log, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000007`: shared's cashier sessions
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** POS commands need to know which cashier is at which enrolled terminal (04 §8.0.1). The cashier signs in with their own token and the terminal signs a challenge (ADR-018 at its safe default: no PIN); the session's token is stored only as a hash; 12 hours or 2 idle hours (Proposed).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000007_shared_cashier_sessions.sql` creates `shared.cashier_sessions`, a trigger function, the function `shared.cashier_by_token` and the view `shared.cashier_session_v1`, in schema `shared` only, plus a `shared_contract` read policy on `shared.devices`. No foreign keys; `till_ref` names retail's till by id only |
+| 2 | Opens with the guard. The table and trigger function belong to `scanpay_owner`; `shared.cashier_by_token` is created after `SET ROLE shared_auth`, so it belongs to `shared_auth` (ADR-017 A2), SECURITY DEFINER with `search_path = pg_catalog`; the view belongs to `shared_contract`. Tests: the ownership test, `cashier_by_token_finds_a_live_session_and_expires_an_idle_one` |
+| 3 | No role created. `shared_producer`: SELECT and INSERT; UPDATE of `state`, `ended_at`, `ended_reason`, `version` only; EXECUTE on the lookup; SELECT on the view. `shared_auth`, for its function: SELECT, and UPDATE of `last_seen_at` and the ending columns. `shared_contract`: SELECT on the table and on `devices` under context policies, for its view. `retail_producer`: SELECT on the view only. Tests: `a_device_has_one_active_cashier_and_an_ended_session_stays_ended` (a token is never replaced, no DELETE), the view test (retail reading the table directly is refused, `payments_producer` can't read the view), the lookup test (retail can't call it) |
+| 4 | `organization_id` on every row; ENABLE and FORCE ROW LEVEL SECURITY; the producer policy keyed to the context; `shared_auth`'s policy is `USING (true)` because a POS request holds only its token until the lookup finds its session, reachable only through the definer function, as for sign-in. The view filters both tables by the context. Tests: the one-active test (another organization sees nothing), the view test |
+| 5 | One active session per device (partial UNIQUE); `challenge_id` and `token_hash` unique (a challenge works once); the trigger keeps an ended session ended, never moves `last_seen_at` back, and moves the version only on an ending; CHECKs tie each state to its reasons. The lookup marks a session past 12 hours or idle for 2 as expired. Tests: the one-active test and the lookup test |
+| 6 | Written with `20261218000006` in `pos_session_tables.rs`, which failed first (7 of 7); all pass under the real roles. Behaviour: `crates/tx/tests/pos_command.rs` (5), `crates/domains/shared/tests/cashier_sessions.rs` (7, including `shr_26`), the API's `pos` module (4) |
+| 7 | ADR-018 is Open: no PIN, no `credential_locked` or PIN rate limit. The 12-hour and 2-hour lifetimes, the 2-minute challenge and the takeover rule are Proposed. Events `cashier_session.started`/`ended` aren't written (no consumer) |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.3–8.0.4, 05 §2 and TX-5, 02 §6.1, the shared and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
 | 10 | Pending: complete on the pull request |

@@ -2,3 +2,4 @@
 
 pub mod sale;
 pub mod till;
+pub mod till_session;

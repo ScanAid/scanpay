@@ -29,6 +29,8 @@ tags:
   - name: organizations
   - name: tills
   - name: devices
+  - name: pos
+    description: Cashier sessions and till sessions. POS requests carry the cashier token.
 paths:
   /health:
     get:
@@ -539,12 +541,294 @@ paths:
         "409":
           description: "`already_revoked` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices/{id}/challenges:
+    post:
+      tags: [pos]
+      summary: A challenge for a terminal to sign before a cashier signs in
+      description: >-
+        Any signed-in user. Stateless: sealed with the server key for this
+        device, valid 2 minutes (Proposed), used once. The terminal signs
+        `scanpay-cashier-session-v1:<challenge>` with its enrolled key
+        (ECDSA P-256, DER signature). The device is checked when the session
+        starts.
+      operationId: issueCashierChallenge
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Issued. `Cache-Control: no-store`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge, expires_in]
+                properties:
+                  challenge: { type: string, description: URL-safe base64. }
+                  expires_in: { type: integer, description: Seconds (120). }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/cashier-sessions:
+    post:
+      tags: [pos]
+      summary: Start a cashier session on an enrolled terminal
+      description: >-
+        Permission `till.operate` (Owner, Manager, Cashier), with the member's
+        own access token bound to the organization (ADR-018 safe default: no
+        PIN). The terminal's signed challenge proves the device. The device's
+        active session, if any, ends. While the till has a live till session
+        opened by someone else, only a member with `till.manage` (Owner,
+        Manager) may sign in, to count and close it (`takeover`, audited).
+        The session ends 12 hours after it starts or after 2 idle hours
+        (Proposed). A retry with the same key returns the same token.
+      operationId: startCashierSession
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id, challenge, signature]
+              additionalProperties: false
+              properties:
+                device_id: { type: string, format: uuid }
+                challenge: { type: string }
+                signature: { type: string, description: Standard base64 of the DER signature. }
+      responses:
+        "201":
+          description: Started. `Cache-Control: no-store`. Send `cashier_token` as the bearer token on POS requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, device_id, till_id, expires_at, takeover, cashier_token]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  device_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  expires_at: { type: string, format: date-time }
+                  takeover: { type: boolean }
+                  cashier_token: { type: string }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `challenge_invalid` or `challenge_expired` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), `device_not_bound` or `device_revoked` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`challenge_used` or `till_session_open` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/cashier-sessions/current:
+    delete:
+      tags: [pos]
+      summary: Sign the cashier out
+      description: With the cashier token. A retry after the session has ended answers 401.
+      operationId: endCashierSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ended.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, state]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  state: { type: string, enum: [ended] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/tills/{id}/sessions:
+    post:
+      tags: [pos]
+      summary: Open a till session with a float
+      description: >-
+        Permission `till.operate`, with the cashier token. Only the device's
+        own till; one live (open or counting) session per till. The float is
+        recorded as the session's first cash movement.
+      operationId: openTillSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency, float_minor]
+              additionalProperties: false
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                float_minor: { type: integer, format: int64, minimum: 0, description: Ngwee. }
+      responses:
+        "201":
+          description: Opened.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [till_session_id, till_id, state, currency, float_minor, opened_at]
+                properties:
+                  till_session_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open] }
+                  currency: { type: string }
+                  float_minor: { type: integer, format: int64 }
+                  opened_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative` or `unsupported_currency`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found`: not this device's till, or not active (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`session_already_open` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/till-sessions/{id}/close:
+    post:
+      tags: [pos]
+      summary: Count the cash and close the till session
+      description: >-
+        Permission `till.operate`, with the cashier token; the caller opened
+        the session or holds `till.manage`. Expected cash is the float (sales
+        add theirs later). Every count is kept. With no variance the session
+        closes (200). With a variance it is held in `counting` and the answer
+        is `409 variance_needs_approval` carrying the figures; the count is
+        recorded, so a retry with the same key gets the same answer. A later
+        count with no variance closes it; approving a variance comes with
+        Phase 2 (DEC-37 safe default).
+      operationId: closeTillSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency, counted_cash_minor]
+              additionalProperties: false
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                counted_cash_minor: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "200":
+          description: Closed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TillCount" }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller neither opened the session nor holds `till.manage`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_session_not_found`, also for another till's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `session_closed` (stored), or `idempotency_conflict`."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Error" }
+                  - allOf:
+                      - { $ref: "#/components/schemas/Error" }
+                      - { $ref: "#/components/schemas/TillCount" }
+  /v1/till-sessions/current:
+    get:
+      tags: [pos]
+      summary: The live session of this device's till
+      description: Permission `till.operate`, with the cashier token.
+      operationId: currentTillSession
+      security: [{ cashier: [] }]
+      responses:
+        "200":
+          description: Open or counting.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [till_session_id, till_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
+                properties:
+                  till_session_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open, counting] }
+                  currency: { type: string }
+                  float_minor: { type: integer, format: int64 }
+                  expected_cash_minor: { type: integer, format: int64 }
+                  opened_by_user_id: { type: string, format: uuid }
+                  opened_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_session_not_found`: no live session."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 components:
   securitySchemes:
     bearer:
       type: http
       scheme: bearer
       description: The `access_token` from sign-in, refresh or organization selection. Valid 15 minutes.
+    cashier:
+      type: http
+      scheme: bearer
+      description: The `cashier_token` from `POST /v1/cashier-sessions`, for POS requests. Ends after 12 hours or 2 idle hours, at sign-out, or when the device is revoked.
   schemas:
     Error:
       type: object
@@ -562,6 +846,16 @@ components:
         status: { type: string, enum: [active, revoked] }
         enrolled_at: { type: string, format: date-time }
         revoked_at: { type: string, format: date-time, nullable: true }
+    TillCount:
+      type: object
+      required: [till_session_id, state, currency, expected_cash_minor, counted_cash_minor, variance_minor]
+      properties:
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [closed, counting] }
+        currency: { type: string }
+        expected_cash_minor: { type: integer, format: int64 }
+        counted_cash_minor: { type: integer, format: int64 }
+        variance_minor: { type: integer, format: int64, description: Counted minus expected. }
     Till:
       type: object
       required: [till_id, code, name, status]

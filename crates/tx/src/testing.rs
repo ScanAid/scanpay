@@ -383,3 +383,106 @@ pub async fn set_member_status(
     .unwrap();
     tx.commit().await.unwrap();
 }
+
+/// Seeds an active till in `organization_id`, as superuser, with a code of
+/// its own.
+pub async fn seed_till(options: &PgConnectOptions, organization_id: OrganizationId) -> Uuid {
+    let id = Uuid::now_v7();
+    let code = format!("T{}", &id.simple().to_string()[25..32]).to_uppercase();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+         created_by_user_id, created_at, version) \
+         VALUES ($1, $2, $3, 'Front', 'active', 1, $1, clock_timestamp(), 1)",
+    )
+    .bind(id)
+    .bind(organization_id.as_uuid())
+    .bind(code)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    id
+}
+
+/// Seeds an active terminal for `till_id`, as enrollment leaves one, as
+/// superuser. `public_key` is its SPKI DER key, unique per device.
+pub async fn seed_device(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    till_id: Uuid,
+    public_key: &[u8],
+) -> Uuid {
+    let id = Uuid::now_v7();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO shared.devices \
+         (id, organization_id, kind, till_ref, public_key, status, enrolled_by_user_id, \
+          enrollment_code_id, enrolled_at, version) \
+         VALUES ($1, $2, 'pos_terminal', $3, $4, 'active', $1, $1, clock_timestamp(), 1)",
+    )
+    .bind(id)
+    .bind(organization_id.as_uuid())
+    .bind(till_id)
+    .bind(public_key)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    id
+}
+
+/// A cashier session as `start_cashier_session` leaves one.
+pub struct SeededCashier {
+    pub cashier_session_id: Uuid,
+    pub token: AccessToken,
+    /// The `Authorization` header value for HTTP tests: `Bearer <token>`.
+    pub bearer: String,
+}
+
+/// Starts a cashier session for `user` on `device_id`, as superuser, ending
+/// any active one there. It doesn't check the membership or R-10: tests use
+/// it to reach the checks that run per command.
+pub async fn seed_cashier_session(
+    options: &PgConnectOptions,
+    user: &SeededUser,
+    organization_id: OrganizationId,
+    device_id: Uuid,
+) -> SeededCashier {
+    let id = Uuid::now_v7();
+    let text = format!("cashier-token-{}", id.simple());
+    let token: AccessToken = text.parse().unwrap();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "UPDATE shared.cashier_sessions SET state = 'ended', ended_at = clock_timestamp(), \
+         ended_reason = 'replaced', version = version + 1 \
+         WHERE device_id = $1 AND state = 'active'",
+    )
+    .bind(device_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO shared.cashier_sessions \
+         (id, organization_id, device_id, till_ref, user_id, user_session_ref, challenge_id, \
+          token_hash, state, started_at, last_seen_at, expires_at, version) \
+         SELECT $1, $2, d.id, d.till_ref, $3, $4, $1, $5, 'active', clock_timestamp(), \
+                clock_timestamp(), clock_timestamp() + interval '12 hours', 1 \
+         FROM shared.devices d WHERE d.id = $6",
+    )
+    .bind(id)
+    .bind(organization_id.as_uuid())
+    .bind(user.user_id)
+    .bind(user.session_id)
+    .bind(token.hash().as_slice())
+    .bind(device_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    SeededCashier {
+        cashier_session_id: id,
+        token,
+        bearer: format!("Bearer {text}"),
+    }
+}
