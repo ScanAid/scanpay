@@ -318,6 +318,17 @@ impl<D: Domain> CommandTx<D> {
         query.fetch_optional(&mut *self.tx).await
     }
 
+    /// Runs a query that returns any number of rows.
+    pub async fn fetch_all<'q, O>(
+        &mut self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+    ) -> Result<Vec<O>, sqlx::Error>
+    where
+        O: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        query.fetch_all(&mut *self.tx).await
+    }
+
     async fn write_audit(
         &mut self,
         audit: &Audit,

@@ -11,6 +11,23 @@
 //! (DEC-37 safe default).
 
 use scanpay_types::{Money, ValidationError};
+use uuid::Uuid;
+
+/// The most lines a sale may have, and the largest quantity on one line
+/// (Proposed, 05 §2).
+pub const MAX_LINES: usize = 200;
+pub const MAX_QUANTITY: u32 = 9_999;
+/// The largest payable amount: K10,000,000 (Proposed, 05 §2).
+pub const PAYABLE_MAX: i64 = 1_000_000_000;
+/// The longest void reason, in characters (Proposed, 05 §2).
+pub const REASON_MAX: usize = 200;
+/// How far a sale id's timestamp may be behind or ahead of the server clock
+/// while online (decided 18 Dec 2026; Phase 3 widens it to V17's maximum
+/// offline age).
+pub const SALE_ID_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+pub const SALE_ID_MAX_AHEAD_MS: i64 = 2 * 60 * 1000;
+/// The branch code on every receipt number until U6 (branches) is decided.
+pub const BRANCH_CODE: &str = "B01";
 
 /// Why a sale command is refused. The codes are part of the API contract
 /// (05 §2, `POST /v1/sales`, `POST /v1/sales/{id}/tenders` and
@@ -39,6 +56,14 @@ pub enum SaleRefusal {
     ReasonRequired,
     #[error("the sale is not open")]
     SaleNotOpen,
+    #[error("a sale has at most 200 lines")]
+    TooManyLines,
+    #[error("the sale id must be a UUID v7 made within the last few minutes")]
+    SaleIdInvalid,
+    #[error("a void reason is at most 200 characters")]
+    ReasonTooLong,
+    #[error("a void reason can't contain control characters")]
+    ReasonInvalid,
 }
 
 impl SaleRefusal {
@@ -56,6 +81,10 @@ impl SaleRefusal {
             Self::SaleHasTender => "sale_has_tender",
             Self::ReasonRequired => "reason_required",
             Self::SaleNotOpen => "sale_not_open",
+            Self::TooManyLines => "too_many_lines",
+            Self::SaleIdInvalid => "sale_id_invalid",
+            Self::ReasonTooLong => "reason_too_long",
+            Self::ReasonInvalid => "reason_invalid",
         }
     }
 }
@@ -67,6 +96,59 @@ impl From<ValidationError> for SaleRefusal {
             _ => Self::AmountOutOfRange,
         }
     }
+}
+
+/// Checks a device-generated sale id: a UUID v7 whose timestamp is within
+/// [`SALE_ID_MAX_AGE_MS`] before and [`SALE_ID_MAX_AHEAD_MS`] after `now_ms`,
+/// the server's clock in Unix milliseconds.
+pub fn check_sale_id(id: Uuid, now_ms: i64) -> Result<(), SaleRefusal> {
+    if id.get_version_num() != 7 {
+        return Err(SaleRefusal::SaleIdInvalid);
+    }
+    // The first 48 bits of a v7 id are its Unix time in milliseconds.
+    let made_ms = i64::try_from(id.as_u128() >> 80).map_err(|_| SaleRefusal::SaleIdInvalid)?;
+    let age = now_ms.saturating_sub(made_ms);
+    if age > SALE_ID_MAX_AGE_MS || -age > SALE_ID_MAX_AHEAD_MS {
+        return Err(SaleRefusal::SaleIdInvalid);
+    }
+    Ok(())
+}
+
+/// Checks the shape of a sale's lines, given as quantities: 1 to
+/// [`MAX_LINES`] lines, each quantity 1 to [`MAX_QUANTITY`].
+pub fn check_lines(quantities: &[u32]) -> Result<(), SaleRefusal> {
+    if quantities.is_empty() {
+        return Err(SaleRefusal::EmptySale);
+    }
+    if quantities.len() > MAX_LINES {
+        return Err(SaleRefusal::TooManyLines);
+    }
+    if quantities.iter().any(|q| !(1..=MAX_QUANTITY).contains(q)) {
+        return Err(SaleRefusal::QuantityInvalid);
+    }
+    Ok(())
+}
+
+/// A void reason, trimmed: not blank, at most [`REASON_MAX`] characters, no
+/// control characters.
+pub fn void_reason(raw: &str) -> Result<String, SaleRefusal> {
+    let reason = raw.trim();
+    if reason.is_empty() {
+        return Err(SaleRefusal::ReasonRequired);
+    }
+    if reason.chars().count() > REASON_MAX {
+        return Err(SaleRefusal::ReasonTooLong);
+    }
+    if reason.chars().any(char::is_control) {
+        return Err(SaleRefusal::ReasonInvalid);
+    }
+    Ok(reason.to_owned())
+}
+
+/// A receipt number: branch, till code and the till's sequence, at least six
+/// digits (V28's safe default, for example `B01-T03-000123`).
+pub fn receipt_number(till_code: &str, seq: i64) -> String {
+    format!("{BRANCH_CODE}-{till_code}-{seq:06}")
 }
 
 /// One sale line, priced by the server from its catalogue.
@@ -82,6 +164,9 @@ pub fn payable(lines: &[SaleLine]) -> Result<Money, SaleRefusal> {
     let mut total = line_total(first)?;
     for line in rest {
         total = total.checked_add(line_total(line)?)?;
+    }
+    if total.amount_minor() > PAYABLE_MAX {
+        return Err(SaleRefusal::AmountOutOfRange);
     }
     Ok(total)
 }
@@ -381,9 +466,107 @@ mod tests {
             (SaleRefusal::SaleHasTender, "sale_has_tender"),
             (SaleRefusal::ReasonRequired, "reason_required"),
             (SaleRefusal::SaleNotOpen, "sale_not_open"),
+            (SaleRefusal::TooManyLines, "too_many_lines"),
+            (SaleRefusal::SaleIdInvalid, "sale_id_invalid"),
+            (SaleRefusal::ReasonTooLong, "reason_too_long"),
+            (SaleRefusal::ReasonInvalid, "reason_invalid"),
         ];
         for (refusal, code) in expected {
             assert_eq!(refusal.code(), code);
         }
+    }
+    /// A UUID v7 for `ms` since the Unix epoch.
+    fn v7(ms: i64) -> Uuid {
+        let bits = (u128::from(ms as u64) << 80) | (0x7u128 << 76) | (0x2u128 << 62) | 1;
+        Uuid::from_u128(bits)
+    }
+
+    const NOW: i64 = 1_797_000_000_000;
+
+    #[test]
+    fn a_sale_id_made_just_now_is_accepted() {
+        for ms in [NOW, NOW - SALE_ID_MAX_AGE_MS, NOW + SALE_ID_MAX_AHEAD_MS] {
+            assert_eq!(check_sale_id(v7(ms), NOW), Ok(()), "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_sale_id_too_old_or_too_far_ahead_is_refused() {
+        for ms in [
+            NOW - SALE_ID_MAX_AGE_MS - 1,
+            NOW + SALE_ID_MAX_AHEAD_MS + 1,
+            0,
+        ] {
+            assert_eq!(
+                check_sale_id(v7(ms), NOW),
+                Err(SaleRefusal::SaleIdInvalid),
+                "{ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sale_id_that_is_not_v7_is_refused() {
+        let v4 = Uuid::from_u128(v7(NOW).as_u128() & !(0xFu128 << 76) | (0x4u128 << 76));
+        assert_eq!(check_sale_id(v4, NOW), Err(SaleRefusal::SaleIdInvalid));
+        assert_eq!(
+            check_sale_id(Uuid::nil(), NOW),
+            Err(SaleRefusal::SaleIdInvalid)
+        );
+    }
+
+    #[test]
+    fn a_sale_has_one_to_two_hundred_lines() {
+        assert_eq!(check_lines(&[]), Err(SaleRefusal::EmptySale));
+        assert_eq!(check_lines(&[1; MAX_LINES]), Ok(()));
+        assert_eq!(
+            check_lines(&[1; MAX_LINES + 1]),
+            Err(SaleRefusal::TooManyLines)
+        );
+    }
+
+    #[test]
+    fn a_quantity_is_one_to_9999() {
+        assert_eq!(check_lines(&[1, MAX_QUANTITY]), Ok(()));
+        for bad in [0, MAX_QUANTITY + 1] {
+            assert_eq!(
+                check_lines(&[1, bad]),
+                Err(SaleRefusal::QuantityInvalid),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_payable_amount_is_at_most_ten_million_kwacha() {
+        assert_eq!(payable(&[line(1, PAYABLE_MAX)]), Ok(k(PAYABLE_MAX)));
+        assert_eq!(
+            payable(&[line(1, PAYABLE_MAX), line(1, 1)]),
+            Err(SaleRefusal::AmountOutOfRange)
+        );
+    }
+
+    #[test]
+    fn a_void_reason_is_trimmed_and_checked() {
+        assert_eq!(
+            void_reason("  customer left "),
+            Ok("customer left".to_owned())
+        );
+        assert_eq!(
+            void_reason(&"x".repeat(REASON_MAX)),
+            Ok("x".repeat(REASON_MAX))
+        );
+        assert_eq!(void_reason(" \t "), Err(SaleRefusal::ReasonRequired));
+        assert_eq!(
+            void_reason(&"x".repeat(REASON_MAX + 1)),
+            Err(SaleRefusal::ReasonTooLong)
+        );
+        assert_eq!(void_reason("bad\nline"), Err(SaleRefusal::ReasonInvalid));
+    }
+
+    #[test]
+    fn v28_a_receipt_number_is_branch_till_and_six_digit_sequence() {
+        assert_eq!(receipt_number("T03", 123), "B01-T03-000123");
+        assert_eq!(receipt_number("FRONT1", 1_234_567), "B01-FRONT1-1234567");
     }
 }

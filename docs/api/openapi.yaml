@@ -33,6 +33,8 @@ tags:
   - name: devices
   - name: pos
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
+  - name: sales
+    description: Cash sales, tenders, voids and receipt numbers. Commands carry the cashier token; reading also takes a member's token.
 paths:
   /health:
     get:
@@ -530,6 +532,208 @@ paths:
         "409":
           description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales:
+    post:
+      tags: [sales]
+      summary: Create an open sale with its lines
+      description: |
+        Permission `sale.create` (Owner, Manager, Cashier), with the cashier
+        token, by the cashier who opened the till's session (an R-10
+        takeover may count, close and void, never sell). The sale goes on
+        the device's till session, which must be `open`. The device makes
+        the sale id, a UUID v7 made within the last 10 minutes and at most 2
+        ahead of the server clock; it is also the idempotency key, so send
+        no Idempotency-Key header. Each line is a product and a quantity; the
+        server snapshots each product's name and price, computes the payable
+        amount, and returns it. No receipt number until the sale is
+        tendered. Same sale id and body returns the same sale; a different
+        body is `idempotency_conflict`.
+      operationId: createSale
+      security: [{ cashier: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, lines]
+              properties:
+                sale_id: { type: string, format: uuid, description: A UUID v7 made by the device. }
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [product_id, quantity]
+                    properties:
+                      product_id: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1, maximum: 9999 }
+      responses:
+        "201":
+          description: Created open. A retry with the same sale id and body returns the same sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `empty_sale`, `too_many_lines`, `quantity_invalid` (these four are not stored), `sale_id_invalid`, `amount_out_of_range` (over K10,000,000) or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller didn't open the till session)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`, also for another organization's product (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}:
+    get:
+      tags: [sales]
+      summary: A sale, its lines, its tender and its receipt number
+      description: |
+        A member's token bound to the organization needs `sale.read` (Owner,
+        Manager, Finance, Viewer). A till terminal's cashier token reads any
+        sale with `sale.read`, and with `sale.read_own` (Cashier) the sales
+        of the till sessions its cashier opened. A sale the reader may not
+        see, or another organization's, is `sale_not_found`.
+      operationId: readSale
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}/tenders:
+    post:
+      tags: [sales]
+      summary: Tender an open sale in cash; completes it and issues its receipt number
+      description: |
+        Permission `sale.create`, with the cashier token, by the till
+        session's opener on its till. Phase 1 takes one cash tender, which
+        must cover the payable amount stored when the sale was created
+        (never today's prices). Send the figures the till shows; the server
+        computes its own and compares them, so a difference is refused and
+        nothing is recorded. Overpayment is change. On success the sale is
+        `completed`, its receipt number is issued (`B01-<till code>-<6+
+        digit sequence>`, unique in the organization; B01 until branches are
+        decided), and the till's expected cash rises by the cash received
+        less the change.
+      operationId: tenderSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each tender attempt.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currency, payable_minor, cash_received_minor, change_minor]
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, minimum: 0, example: 8500, description: The payable amount the sale was created with. }
+                cash_received_minor: { type: integer, format: int64, minimum: 0, example: 10000 }
+                change_minor: { type: integer, format: int64, minimum: 0, example: 1500 }
+      responses:
+        "200":
+          description: Completed, with its tender and receipt number. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored when the caller isn't the opener or the sale is another till's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`total_mismatch` or `change_mismatch`: the till's figures differ from the server's (stored; nothing recorded). `sale_not_open`: already completed or voided (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`underpaid`: less cash than the payable amount (stored; nothing recorded; the sale stays open for a new tender with a new key)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}/void:
+    post:
+      tags: [sales]
+      summary: Void an open sale, with a reason
+      description: |
+        With the cashier token, at a terminal of the sale's till. A member
+        with `sale.void` (Owner, Manager) voids any open sale there, also in
+        an R-10 takeover, so a till whose cashier left can be cleared and
+        closed; a Cashier with `sale.void_own` voids only sales they created
+        in the till session they hold. Only before any tender. The sale and
+        its lines are kept, marked `voided`, and never get a receipt number.
+        Audited.
+      operationId: voidSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200, example: customer left, description: Trimmed; no control characters. }
+      responses:
+        "200":
+          description: Voided. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored; also for a sale of another till)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sale_has_tender`: a tendered sale can't be voided; returns come in Phase 2 (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/device-enrollment-codes:
     post:
       tags: [devices]
@@ -889,8 +1093,10 @@ paths:
       summary: Count the cash and close the till session
       description: >-
         Permission `till.operate`, with the cashier token; the caller opened
-        the session or holds `till.manage`. Expected cash is the float (sales
-        add theirs later). Every count is kept. With no variance the session
+        the session or holds `till.manage`. Refused `open_sales_remain` while
+        the session has an open sale: tender or void each one first. Expected
+        cash is the float plus the cash received by tenders, less the change
+        given. Every count is kept. With no variance the session
         closes (200). With a variance it is held in `counting` and the answer
         is `409 variance_needs_approval` carrying the figures; the count is
         recorded, so a retry with the same key gets the same answer. A later
@@ -937,7 +1143,7 @@ paths:
           description: "`till_session_not_found`, also for another till's or organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `session_closed` (stored), or `idempotency_conflict`."
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
           content:
             application/json:
               schema:
@@ -1028,6 +1234,43 @@ components:
         barcode: { type: string, nullable: true, example: "6001234567890" }
         active: { type: boolean }
         version: { type: integer, description: Send it back to change the product. }
+    Sale:
+      type: object
+      required: [sale_id, till_session_id, state, currency, payable_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender]
+      properties:
+        sale_id: { type: string, format: uuid }
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [open, completed, voided] }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500, description: Computed by the server when the sale was created; never changes. }
+        created_by_user_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+        void_reason: { type: string, nullable: true }
+        voided_at: { type: string, format: date-time, nullable: true }
+        receipt_number: { type: string, nullable: true, example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [line_no, product_id, product_name, quantity, unit_price_minor, line_total_minor]
+            properties:
+              line_no: { type: integer }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string, description: As it was when the sale was created. }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer, format: int64, description: As it was when the sale was created. }
+              line_total_minor: { type: integer, format: int64 }
+        tender:
+          type: object
+          nullable: true
+          description: The cash tender; null until the sale is completed.
+          required: [origin, amount_minor, cash_received_minor, change_minor]
+          properties:
+            origin: { type: string, enum: [cash] }
+            amount_minor: { type: integer, format: int64, description: Applied to the sale. }
+            cash_received_minor: { type: integer, format: int64 }
+            change_minor: { type: integer, format: int64 }
     Till:
       type: object
       required: [till_id, code, name, status]

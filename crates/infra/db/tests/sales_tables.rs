@@ -1,0 +1,602 @@
+//! retail's Phase 1 cash sales (04 §8.4; POS-02 to POS-06; CR-V20), against
+//! real PostgreSQL with the real roles: `pos_sales`, `sale_lines`, `tenders`,
+//! `receipts`, the sale and tender cash movements and the till's receipt
+//! counter. Their commands are tested in the retail crate.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL` (see `common`). Uses the database
+//! `scanpay_sales_test`. Each test uses its own organization and ids.
+
+use sqlx::{Connection, Executor, PgConnection, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+
+mod common;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn superuser() -> PgConnection {
+    let options = PREPARED
+        .get_or_init(|| common::migrated_database("scanpay_sales_test"))
+        .await
+        .clone();
+    PgConnection::connect_with(&options).await.unwrap()
+}
+
+/// A UUID v7 numbered `n` within organization number `o`.
+fn id(o: u32, n: u32) -> String {
+    format!("0193b3a0-{o:04x}-7000-8000-{n:012x}")
+}
+fn org(o: u32) -> String {
+    id(o, 0)
+}
+const TILL: u32 = 1;
+const SESSION: u32 = 2;
+const PRODUCT: u32 = 3;
+const SALE: u32 = 10;
+
+/// Logs in as `scanpay_app`, then acts as `retail_producer` with `org` as
+/// the tenant context, as a transaction from `scanpay-tx` would.
+async fn producer(org: &str) -> PgConnection {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_app"))
+        .await
+        .unwrap();
+    conn.execute(sqlx::raw_sql("SET ROLE retail_producer"))
+        .await
+        .unwrap();
+    sqlx::query("SELECT set_config('app.organization_id', $1, false)")
+        .bind(org)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn
+}
+
+fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
+    let err = result.err()?;
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+/// Organization `o` with a till, an open till session and a K15 product, as
+/// superuser.
+async fn seed(o: u32) -> String {
+    let org = org(o);
+    let mut conn = superuser().await;
+    for statement in [
+        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+           created_by_user_id, created_at, version) \
+         VALUES ($2::uuid, $1::uuid, 'T03', 'Till', 'active', 1, $2::uuid, clock_timestamp(), 1)",
+        "INSERT INTO retail.till_sessions (id, organization_id, till_id, device_ref, \
+           cashier_session_ref, opened_by_user_id, currency, float_minor, state, opened_at, \
+           version) \
+         VALUES ($3::uuid, $1::uuid, $2::uuid, $2::uuid, $2::uuid, $2::uuid, 'ZMW', 0, 'open', \
+           clock_timestamp(), 1)",
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+           currency, created_by_user_id, created_at, updated_at, version) \
+         VALUES ($4::uuid, $1::uuid, 'Soda', true, 1500, 'ZMW', $2::uuid, clock_timestamp(), \
+           clock_timestamp(), 1)",
+    ] {
+        sqlx::query(statement)
+            .bind(&org)
+            .bind(id(o, TILL))
+            .bind(id(o, SESSION))
+            .bind(id(o, PRODUCT))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    org
+}
+
+async fn insert_sale(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    o: u32,
+    payable: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.pos_sales (id, organization_id, till_session_id, created_by_user_id, \
+           device_ref, cashier_session_ref, state, currency, payable_minor, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $4::uuid, $4::uuid, 'open', 'ZMW', $5, \
+           clock_timestamp(), 1)",
+    )
+    .bind(sale)
+    .bind(org)
+    .bind(id(o, SESSION))
+    .bind(id(o, TILL))
+    .bind(payable)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn insert_line(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    o: u32,
+    line_no: i16,
+    quantity: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.sale_lines (organization_id, sale_id, line_no, product_ref, \
+           product_name, quantity, unit_price_minor, line_total_minor) \
+         VALUES ($1::uuid, $2::uuid, $3, $4::uuid, 'Soda', $5, 1500, $5 * 1500)",
+    )
+    .bind(org)
+    .bind(sale)
+    .bind(line_no)
+    .bind(id(o, PRODUCT))
+    .bind(quantity)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// An open K30 sale (two sodas), committed.
+async fn open_sale(org: &str, o: u32, n: u32) -> String {
+    let sale = id(o, n);
+    let mut conn = producer(org).await;
+    let mut tx = conn.begin().await.unwrap();
+    insert_sale(&mut tx, org, &sale, o, 3000).await.unwrap();
+    insert_line(&mut tx, org, &sale, o, 1, 2).await.unwrap();
+    tx.commit().await.unwrap();
+    sale
+}
+
+async fn insert_tender(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    applied: i64,
+    received: i64,
+    change: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.tenders (id, organization_id, sale_id, origin, currency, \
+           amount_minor, cash_received_minor, change_minor, cash_returned_minor, \
+           recorded_by_user_id, recorded_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'cash', 'ZMW', $3, $4, $5, 0, $2::uuid, \
+           clock_timestamp())",
+    )
+    .bind(org)
+    .bind(sale)
+    .bind(applied)
+    .bind(received)
+    .bind(change)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn insert_receipt(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    o: u32,
+    number: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.receipts (id, organization_id, sale_id, till_id, number, issued_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4, clock_timestamp())",
+    )
+    .bind(org)
+    .bind(sale)
+    .bind(id(o, TILL))
+    .bind(number)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn complete(conn: &mut PgConnection, sale: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE retail.pos_sales SET state = 'completed', completed_at = clock_timestamp(), \
+         version = version + 1 WHERE id = $1::uuid",
+    )
+    .bind(sale)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn void(
+    conn: &mut PgConnection,
+    sale: &str,
+    reason: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE retail.pos_sales SET state = 'voided', void_reason = $2, \
+         voided_by_user_id = $1::uuid, voided_at = clock_timestamp(), version = version + 1 \
+         WHERE id = $1::uuid",
+    )
+    .bind(sale)
+    .bind(reason)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Tenders `sale` (K30) with K50 and completes it with `number`, committed.
+async fn tender_and_complete(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    o: u32,
+    number: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    insert_tender(&mut tx, org, sale, 3000, 5000, 2000).await?;
+    insert_receipt(&mut tx, org, sale, o, number).await?;
+    complete(&mut tx, sale).await?;
+    tx.commit().await
+}
+
+#[tokio::test]
+async fn pos02_a_sale_commits_only_with_lines_that_add_up_to_its_payable_amount() {
+    let o = 1;
+    let org = seed(o).await;
+    open_sale(&org, o, SALE).await;
+
+    let mut conn = producer(&org).await;
+    let mut tx = conn.begin().await.unwrap();
+    let short = id(o, SALE + 1);
+    insert_sale(&mut tx, &org, &short, o, 4500).await.unwrap();
+    insert_line(&mut tx, &org, &short, o, 1, 2).await.unwrap();
+    assert_eq!(
+        code(tx.commit().await).as_deref(),
+        Some("23514"),
+        "K30 of lines for K45"
+    );
+
+    let mut tx = conn.begin().await.unwrap();
+    insert_sale(&mut tx, &org, &id(o, SALE + 2), o, 3000)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(tx.commit().await).as_deref(),
+        Some("23514"),
+        "no lines"
+    );
+}
+
+#[tokio::test]
+async fn no_line_is_added_to_a_sale_after_it_is_created() {
+    let o = 2;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    let mut tx = conn.begin().await.unwrap();
+    insert_line(&mut tx, &org, &sale, o, 2, 1).await.unwrap();
+    assert_eq!(code(tx.commit().await).as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+async fn a_sale_id_is_a_uuid_v7_and_a_payable_amount_is_bounded() {
+    let o = 3;
+    let org = seed(o).await;
+    let v4 = format!("0193b3a0-{o:04x}-4000-8000-000000000001");
+    let result = insert_sale(&mut producer(&org).await, &org, &v4, o, 3000).await;
+    assert_eq!(code(result).as_deref(), Some("23514"), "v4 id");
+    for payable in [0, 1_000_000_001] {
+        let result = insert_sale(&mut producer(&org).await, &org, &id(o, SALE), o, payable).await;
+        assert_eq!(code(result).as_deref(), Some("23514"), "payable {payable}");
+    }
+    for quantity in [0, 10_000] {
+        let mut conn = producer(&org).await;
+        let mut tx = conn.begin().await.unwrap();
+        insert_sale(&mut tx, &org, &id(o, SALE), o, 1500)
+            .await
+            .unwrap();
+        let line = insert_line(&mut tx, &org, &id(o, SALE), o, 1, quantity).await;
+        assert_eq!(code(line).as_deref(), Some("23514"), "quantity {quantity}");
+    }
+}
+
+#[tokio::test]
+async fn pos04_a_sale_completes_with_a_tender_covering_it_exactly_and_a_receipt() {
+    let o = 4;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    tender_and_complete(&mut conn, &org, &sale, o, "B01-T03-000001")
+        .await
+        .unwrap();
+
+    let short = open_sale(&org, o, SALE + 1).await;
+    let mut tx = conn.begin().await.unwrap();
+    insert_tender(&mut tx, &org, &short, 2000, 2000, 0)
+        .await
+        .unwrap();
+    insert_receipt(&mut tx, &org, &short, o, "B01-T03-000002")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(complete(&mut tx, &short).await).as_deref(),
+        Some("23514"),
+        "K20 of K30"
+    );
+    drop(tx);
+
+    let mut tx = conn.begin().await.unwrap();
+    insert_tender(&mut tx, &org, &short, 3000, 3000, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(complete(&mut tx, &short).await).as_deref(),
+        Some("23514"),
+        "no receipt"
+    );
+}
+
+#[tokio::test]
+async fn a_tender_or_receipt_alone_never_commits() {
+    let o = 5;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    let mut tx = conn.begin().await.unwrap();
+    insert_tender(&mut tx, &org, &sale, 3000, 3000, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(tx.commit().await).as_deref(),
+        Some("23514"),
+        "tender alone"
+    );
+    let mut tx = conn.begin().await.unwrap();
+    insert_receipt(&mut tx, &org, &sale, o, "B01-T03-000001")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(tx.commit().await).as_deref(),
+        Some("23514"),
+        "receipt alone"
+    );
+}
+
+#[tokio::test]
+async fn v29_cash_is_conserved_and_phase_1_takes_cash_only() {
+    let o = 6;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    for (applied, received, change) in [(3000, 5000, 1000), (3000, 2000, 0), (3000, 5000, -2000)] {
+        let result = insert_tender(
+            &mut producer(&org).await,
+            &org,
+            &sale,
+            applied,
+            received,
+            change,
+        )
+        .await;
+        assert_eq!(
+            code(result).as_deref(),
+            Some("23514"),
+            "{applied} {received} {change}"
+        );
+    }
+    let recorded = sqlx::query(
+        "INSERT INTO retail.tenders (id, organization_id, sale_id, origin, currency, \
+           amount_minor, cash_received_minor, change_minor, cash_returned_minor, \
+           recorded_by_user_id, recorded_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'recorded_external', 'ZMW', 3000, 3000, \
+           0, 0, $2::uuid, clock_timestamp())",
+    )
+    .bind(&org)
+    .bind(&sale)
+    .execute(&mut producer(&org).await)
+    .await;
+    assert_eq!(code(recorded).as_deref(), Some("23514"), "V25: cash only");
+}
+
+#[tokio::test]
+async fn cr_v20_a_completed_or_voided_sale_never_changes_again() {
+    let o = 7;
+    let org = seed(o).await;
+    let mut conn = producer(&org).await;
+    let done = open_sale(&org, o, SALE).await;
+    tender_and_complete(&mut conn, &org, &done, o, "B01-T03-000001")
+        .await
+        .unwrap();
+    let voided = open_sale(&org, o, SALE + 1).await;
+    void(&mut conn, &voided, Some("customer left"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        code(void(&mut conn, &done, Some("late")).await).as_deref(),
+        Some("23514")
+    );
+    assert_eq!(
+        code(complete(&mut conn, &voided).await).as_deref(),
+        Some("23514")
+    );
+    let tender = insert_tender(&mut conn, &org, &voided, 3000, 3000, 0).await;
+    assert_eq!(
+        code(tender).as_deref(),
+        Some("23514"),
+        "no tender on a voided sale"
+    );
+}
+
+#[tokio::test]
+async fn cr_v20_a_void_needs_a_reason_and_no_tender() {
+    let o = 8;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    for reason in [None, Some(""), Some(" padded ")] {
+        assert_eq!(
+            code(void(&mut conn, &sale, reason).await).as_deref(),
+            Some("23514"),
+            "{reason:?}"
+        );
+    }
+    let mut tx = conn.begin().await.unwrap();
+    insert_tender(&mut tx, &org, &sale, 3000, 3000, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(void(&mut tx, &sale, Some("changed mind")).await).as_deref(),
+        Some("23514")
+    );
+}
+
+#[tokio::test]
+async fn the_producer_never_edits_a_sale_its_lines_tenders_or_receipts() {
+    let o = 9;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    tender_and_complete(&mut conn, &org, &sale, o, "B01-T03-000001")
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE retail.pos_sales SET payable_minor = 1 WHERE id = $1::uuid",
+        "UPDATE retail.pos_sales SET till_session_id = id WHERE id = $1::uuid",
+        "DELETE FROM retail.pos_sales WHERE id = $1::uuid",
+        "UPDATE retail.sale_lines SET quantity = 1 WHERE sale_id = $1::uuid",
+        "DELETE FROM retail.sale_lines WHERE sale_id = $1::uuid",
+        "UPDATE retail.tenders SET change_minor = 0 WHERE sale_id = $1::uuid",
+        "DELETE FROM retail.tenders WHERE sale_id = $1::uuid",
+        "UPDATE retail.receipts SET number = 'B01-T03-000009' WHERE sale_id = $1::uuid",
+        "DELETE FROM retail.receipts WHERE sale_id = $1::uuid",
+    ] {
+        let result = sqlx::query(statement).bind(&sale).execute(&mut conn).await;
+        assert_eq!(code(result).as_deref(), Some("42501"), "{statement}");
+    }
+}
+
+#[tokio::test]
+async fn r8_sales_are_reached_only_in_their_own_organization() {
+    let (a, b) = (10, 11);
+    let org_a = seed(a).await;
+    let org_b = seed(b).await;
+    let sale = open_sale(&org_a, a, SALE).await;
+
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM retail.pos_sales WHERE id = $1::uuid) \
+              + (SELECT count(*) FROM retail.sale_lines WHERE sale_id = $1::uuid)",
+    )
+    .bind(&sale)
+    .fetch_one(&mut producer(&org_b).await)
+    .await
+    .unwrap();
+    assert_eq!(seen, 0, "invisible to another organization");
+
+    let into_other = insert_sale(
+        &mut producer(&org_b).await,
+        &org_a,
+        &id(a, SALE + 1),
+        a,
+        3000,
+    )
+    .await;
+    assert_eq!(code(into_other).as_deref(), Some("42501"), "RLS check");
+    // The same device id in another organization is another sale.
+    let mut conn = producer(&org_b).await;
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO retail.pos_sales (id, organization_id, till_session_id, created_by_user_id, \
+           device_ref, cashier_session_ref, state, currency, payable_minor, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $3::uuid, $3::uuid, $3::uuid, 'open', 'ZMW', 1500, \
+           clock_timestamp(), 1)",
+    )
+    .bind(&sale)
+    .bind(&org_b)
+    .bind(id(b, SESSION))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO retail.sale_lines (organization_id, sale_id, line_no, product_ref, \
+           product_name, quantity, unit_price_minor, line_total_minor) \
+         VALUES ($1::uuid, $2::uuid, 1, $3::uuid, 'Soda', 1, 1500, 1500)",
+    )
+    .bind(&org_b)
+    .bind(&sale)
+    .bind(id(b, PRODUCT))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.expect("same id, other organization");
+}
+
+#[tokio::test]
+async fn v28_a_receipt_number_is_unique_within_its_organization_and_well_formed() {
+    let o = 12;
+    let org = seed(o).await;
+    let mut conn = producer(&org).await;
+    let first = open_sale(&org, o, SALE).await;
+    tender_and_complete(&mut conn, &org, &first, o, "B01-T03-000001")
+        .await
+        .unwrap();
+    let second = open_sale(&org, o, SALE + 1).await;
+    let again = tender_and_complete(&mut conn, &org, &second, o, "B01-T03-000001").await;
+    assert_eq!(code(again).as_deref(), Some("23505"), "same number");
+    for bad in ["B01-T03-1", "b01-T03-000002", "B01T03000002", ""] {
+        let result = tender_and_complete(&mut conn, &org, &second, o, bad).await;
+        assert_eq!(code(result).as_deref(), Some("23514"), "{bad:?}");
+    }
+
+    let other = 13;
+    let org_other = seed(other).await;
+    let sale = open_sale(&org_other, other, SALE).await;
+    tender_and_complete(
+        &mut producer(&org_other).await,
+        &org_other,
+        &sale,
+        other,
+        "B01-T03-000001",
+    )
+    .await
+    .expect("another organization's numbers are its own");
+}
+
+#[tokio::test]
+async fn a_tills_receipt_counter_only_moves_forward() {
+    let o = 14;
+    let org = seed(o).await;
+    let mut conn = producer(&org).await;
+    let set = |seq: i64| {
+        sqlx::query("UPDATE retail.tills SET next_receipt_seq = $2 WHERE id = $1::uuid")
+            .bind(id(o, TILL))
+            .bind(seq)
+    };
+    set(2).execute(&mut conn).await.expect("forward");
+    assert_eq!(
+        code(set(1).execute(&mut conn).await).as_deref(),
+        Some("23514"),
+        "back"
+    );
+}
+
+#[tokio::test]
+async fn a_tender_records_cash_in_and_change_out() {
+    let o = 15;
+    let org = seed(o).await;
+    let mut conn = producer(&org).await;
+    let movement = |kind: &'static str| {
+        sqlx::query(
+            "INSERT INTO retail.cash_movements (id, organization_id, till_session_id, kind, \
+               amount_minor, source_ref, occurred_at) \
+             VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3, 100, NULL, clock_timestamp())",
+        )
+        .bind(org.clone())
+        .bind(id(o, SESSION))
+        .bind(kind)
+    };
+    for kind in ["sale_in", "change_out"] {
+        movement(kind).execute(&mut conn).await.expect(kind);
+    }
+    for kind in ["refund_out", "drop_out"] {
+        assert_eq!(
+            code(movement(kind).execute(&mut conn).await).as_deref(),
+            Some("23514"),
+            "{kind}"
+        );
+    }
+}

@@ -347,7 +347,7 @@ Nothing is reported as just "paid".
 2. Open a session as a cashier, on a bound device, with a float: `POST /v1/tills/{id}/sessions`. Refusals: `session_already_open`, `device_not_bound`, `permission_denied`.
    One cashier per till session (R-10, decided 17 Dec 2026): signing a different cashier in on the device is refused `till_session_open` until the session is counted and closed. An Owner or Manager may sign in anyway, to count and close it (a takeover, audited; decided 18 Dec 2026, Proposed addition to R-10).
    **Built 18 Dec 2026:** the cashier signs in at the terminal with `POST /v1/devices/{id}/challenges`, signs the challenge with the terminal's key, then `POST /v1/cashier-sessions` with their own token; POS requests then carry the `cashier_token`. The device's till session: `GET /v1/till-sessions/current`.
-3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically.
+3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically. **Built 18 Dec 2026.**
    The cashier sends the counted cash. With no variance the session closes. With a variance the count is recorded and the session is held in `counting` (`409 variance_needs_approval`, with the figures) until a supervisor approves it (Phase 2; DEC-37 safe default); a recount with no variance closes it.
 
 ### 6.2 Cash sale (Phase 1)
@@ -359,10 +359,12 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 2. **Create:** `POST /v1/sales` with the sale id and the lines.
    - The server recomputes and snapshots each line's name and unit price and the payable amount, and stores the sale as **open**. It returns the sale with the server's payable amount. No receipt number yet.
    - **Refusals:** `empty_sale`, `quantity_invalid`, `price_invalid`, `currency_mismatch`, `amount_out_of_range` (malformed lines), `product_inactive`, `session_closed`.
+   - **Built 18 Dec 2026:** each line is `{product_id, quantity}` (decided 18 Dec 2026; so `price_invalid` can't occur), only the cashier who opened the till session sells, and the sale id must be a UUID v7 at most 10 minutes old (`sale_id_invalid`). Also `too_many_lines` (over 200), `product_not_found`, `not_permitted`.
 3. **Tender:** `POST /v1/sales/{id}/tenders` with an idempotency key, the payable amount the client shows, and cash received, applied and change.
    - The server locks the sale, requires it to be open, and checks the figures against the payable amount stored at creation (not current prices). In Phase 1 the one cash tender must cover the payable amount exactly.
    - **Refusals:** `underpaid` (nothing recorded; the sale stays open), `total_mismatch` or `change_mismatch` (the client's figures differ from the server's), `sale_not_open` (already completed or voided).
    - **Success:** the sale is **completed**, a receipt number is issued (branch–till–sequence), and the till's expected cash rises by the net retained amount.
+   - **Built 18 Dec 2026:** the receipt number is `B01-<till code>-<sequence>` (B01 until U6), returned with the sale; `underpaid` is 422, the mismatches 409. `GET /v1/sales/{id}` reads it back.
 4. **Lost connection:** the device resends with the same sale id (create) or the same key (tender) and gets the stored result. The same id or key with a different body gets `idempotency_conflict`. Nothing is duplicated.
 5. **Example:** goods K85, cash K100: applied K85, change K15, net retained K85.
 
@@ -376,6 +378,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
    - `sale_not_open`: the sale is already voided
    - `permission_denied` (DEC-31: Owner and Manager; a Cashier only their own sales)
 4. The voided sale keeps its record and audit trail, and never gets a receipt number.
+5. **Built 18 Dec 2026**, at a terminal of the sale's till only (decided 18 Dec 2026): an Owner or Manager there, also in a takeover, voids any open sale, so a till whose cashier left can be cleared and closed; a Cashier only their own. The refusal is `not_permitted`. Also `reason_too_long`, `reason_invalid`.
 
 ### 6.4 Reprint (Phase 1)
 

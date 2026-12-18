@@ -18,6 +18,13 @@ use crate::domain::till_session::TillSessionState;
 /// DEC-31: Owner, Manager and Cashier operate tills.
 const OPERATE: &str = "till.operate";
 
+/// Expected cash (04 §8.4; V29): the float and cash received in, change out.
+/// `$1` is the till session.
+const EXPECTED_CASH: &str = "SELECT coalesce(sum(CASE WHEN kind = 'change_out' \
+                                                  THEN -amount_minor \
+                                                  ELSE amount_minor END), 0)::bigint \
+                             FROM retail.cash_movements WHERE till_session_id = $1";
+
 fn canonical(id: Uuid, amount: Money) -> Vec<u8> {
     format!("{id}\n{}\n{}", amount.currency(), amount.amount_minor()).into_bytes()
 }
@@ -141,8 +148,9 @@ pub async fn open_till_session(
 /// same lock. No variance closes it; any variance holds it in `counting`
 /// (DEC-37's safe default), and a later count may close it. Stored
 /// refusals: `till_session_not_found` (also for another till's or
-/// organization's), `session_closed`, `currency_mismatch`. Open sales will
-/// refuse a close once sales exist.
+/// organization's), `session_closed`, `currency_mismatch`, and
+/// `open_sales_remain` while the session has an open sale (each is tendered
+/// or voided first).
 pub async fn close_till_session(
     pool: &PgPool,
     cashier: &Cashier,
@@ -218,15 +226,24 @@ pub async fn close_till_session(
                     }
                 }
 
-                let expected: i64 = tx
-                .fetch_scalar(
-                    sqlx::query_scalar(
-                        "SELECT coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_movements \
-                         WHERE till_session_id = $1 AND kind = 'float_in'",
+                let open_sales: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.pos_sales \
+                             WHERE till_session_id = $1 AND state = 'open')",
+                        )
+                        .bind(till_session_id),
                     )
-                    .bind(till_session_id),
-                )
-                .await?;
+                    .await?;
+                if open_sales {
+                    return Ok(Decision::Refuse {
+                        code: "open_sales_remain",
+                    });
+                }
+
+                let expected: i64 = tx
+                    .fetch_scalar(sqlx::query_scalar(EXPECTED_CASH).bind(till_session_id))
+                    .await?;
                 let variance = counted
                     .amount_minor()
                     .checked_sub(expected)
@@ -329,9 +346,10 @@ pub async fn current_till_session(
             sqlx::query_as(
                 "SELECT s.id AS till_session_id, s.till_id, s.state, s.currency::text AS currency, \
                         s.float_minor, \
-                        (SELECT coalesce(sum(m.amount_minor), 0)::bigint \
-                         FROM retail.cash_movements m \
-                         WHERE m.till_session_id = s.id AND m.kind = 'float_in') \
+                        (SELECT coalesce(sum(CASE WHEN m.kind = 'change_out' \
+                                                  THEN -m.amount_minor \
+                                                  ELSE m.amount_minor END), 0)::bigint \
+                         FROM retail.cash_movements m WHERE m.till_session_id = s.id) \
                             AS expected_cash_minor, \
                         s.opened_by_user_id, \
                         to_char(s.opened_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \

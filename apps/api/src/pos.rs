@@ -142,6 +142,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "session_already_open" => (StatusCode::CONFLICT, "this till already has a session open"),
         "session_closed" => (StatusCode::CONFLICT, "this till session is closed"),
+        "open_sales_remain" => (
+            StatusCode::CONFLICT,
+            "this till session has open sales; tender or void each one first",
+        ),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
             "the count is in another currency than the session",

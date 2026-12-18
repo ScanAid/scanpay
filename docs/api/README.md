@@ -26,6 +26,9 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `GET /v1/till-sessions/current` | The live session of the terminal's till | The cashier token |
 | `POST /v1/products` · `PATCH /v1/products/{id}` | Creates a product; changes its name, price, SKU, barcode or active flag (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `GET /v1/products` | Lists the catalogue, 100 a page (`?cursor=`, `?limit=` up to 500, `?active=true`) | Yes, bound to an organization, or the cashier token |
+| `POST /v1/sales` | Creates an open sale with its lines; answers the payable amount (the till session's opener) | The cashier token; the sale id is the key, so no `Idempotency-Key` |
+| `POST /v1/sales/{id}/tenders` · `POST /v1/sales/{id}/void` | Tenders a sale in cash (completes it, issues its receipt number); voids an open sale with a reason | The cashier token, plus `Idempotency-Key` |
+| `GET /v1/sales/{id}` | A sale with its lines, tender and receipt number | Yes, bound to an organization (`sale.read`), or the cashier token |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -179,7 +182,7 @@ curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
 
-**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 10 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
+**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 11 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
 
 ```sh
 newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
@@ -224,7 +227,34 @@ curl -s "$API/v1/products?limit=100" -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `product_id`, the SKU upper-cased and `version` 1; then `200` with the new price and `version` 2; then `{"products":[…],"next_cursor":null}`. Another product with the same SKU or barcode gets `409 sku_taken` or `409 barcode_taken`. Sending `"version":1` again gets `409 version_conflict`: read the product again and send its current version. `"sku":null` clears a SKU, and `"active":false` takes a product off sale (products are never deleted). A terminal reads what it can sell with its cashier token (sign in again as in step 8): `curl -s "$API/v1/products?active=true" -H "authorization: Bearer $CASHIER"`. A Cashier's own token can read but not write (`403 not_permitted`).
 
-**10. Refresh.**
+**10. Sell: create a sale, tender it, void another.** Needs the migration `20261218000009`, the product from step 9 (now K12.00) and a cashier signed in at the till as in step 8 (a new challenge gives a new `CASHIER`). The device makes each sale id, a UUID v7 used within 10 minutes; `newsale` makes one from the clock:
+
+```sh
+newsale() { ms=$(($(date +%s%N)/1000000)); r=$(newkey | tr -d '-'); h=$(printf '%012x' $ms)
+  printf '%s-%s-7%s-8%s-%s\n' ${h:0:8} ${h:8:4} ${r:13:3} ${r:17:3} ${r:20:12}; }
+O=$(curl -s -X POST $API/v1/tills/$TILL/sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","float_minor":10000}'); SESSION=$(field till_session_id "$O")
+SALE=$(newsale)
+curl -s -X POST $API/v1/sales -H 'content-type: application/json' -H "authorization: Bearer $CASHIER" \
+  -d "{\"sale_id\":\"$SALE\",\"lines\":[{\"product_id\":\"$PRODUCT\",\"quantity\":2}]}"; echo
+curl -s -X POST $API/v1/sales/$SALE/tenders -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","payable_minor":2400,"cash_received_minor":5000,"change_minor":2600}'; echo
+OTHER=$(newsale)
+curl -s -X POST $API/v1/sales -H 'content-type: application/json' -H "authorization: Bearer $CASHIER" \
+  -d "{\"sale_id\":\"$OTHER\",\"lines\":[{\"product_id\":\"$PRODUCT\",\"quantity\":1}]}"; echo
+curl -s -X POST $API/v1/sales/$OTHER/void -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" -d '{"reason":"customer left"}'; echo
+curl -s $API/v1/sales/$SALE -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":12400}'; echo
+```
+
+Expect `201` with the sale `open` and `payable_minor` 2400 (2 × K12, priced by the server); then `200` with it `completed`, the tender and a `receipt_number` such as `B01-T01-000001`; then the second sale `open` and `200` with it `voided` (no receipt number, ever); then the sale read back with your own token; then the session `closed`, since the expected cash is the float plus K50 received less K26 change. Closing while a sale is still open gets `409 open_sales_remain`. Sending the same sale id with other lines, or the same key with another body, gets `409 idempotency_conflict`; the same id or key and body returns the stored answer. Wrong figures get `409 total_mismatch` or `409 change_mismatch`, too little cash `422 underpaid`, and nothing is recorded. A tendered sale can't be voided (`409 sale_has_tender`).
+
+**11. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \
@@ -247,7 +277,7 @@ Add `-i` to any `curl` command to see the status line and headers, including `x-
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
 | `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
 | `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
-| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 10), or sign in again |
+| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 11), or sign in again |
 | `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |
 | API or worker exits with "schema not current" | A migration isn't applied | Run the migrate command again |
 | `permission denied for schema public` from migrate | It ran as `scanpay_app` | Use the migrate command above, which runs as `scanpay_migrator` |
