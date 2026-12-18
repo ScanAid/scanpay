@@ -6,11 +6,15 @@
 //! `set_config` (checked by `tests/boundaries.rs`).
 //!
 //! **Built:** `authenticate` (an access token to its live session, through
-//! `shared_auth`), and `CommandTx` for commands that run before an
-//! organization exists (`create_organization`). **Not built yet:**
-//! authorization inside an organization (TX-5) needs organization's
-//! membership view, so no production code can build an [`Authenticated`]
-//! with permissions checked, and organization-scoped commands wait for it.
+//! `shared_auth`), `CommandTx` for commands that run before an organization
+//! exists (`create_organization`), and `CommandTx::run_system` for commands
+//! an event triggers, with no user (organization's founding membership),
+//! and `DispatchTx`, which claims outbox events as `shared_dispatcher` for
+//! the worker.
+//! **Not built yet:** authorization of a member inside an organization
+//! (TX-5) against organization's `member_permissions_v1`, so no production
+//! code can build an [`Authenticated`] with permissions checked, and
+//! member commands wait for it.
 //!
 //! A handle can't be built outside this crate:
 //!
@@ -21,14 +25,16 @@
 
 mod auth;
 mod command;
+mod outbox;
 #[cfg(feature = "test-support")]
 pub mod testing;
 
 pub use auth::{AccessToken, AuthTx, MalformedAccessToken, SignedIn, authenticate};
 pub use command::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
-    HandlerFuture, Outcome,
+    HandlerFuture, Outcome, SystemCommand,
 };
+pub use outbox::{ConsumeError, ConsumerFuture, DispatchTx, OutboxEvent};
 
 use std::marker::PhantomData;
 

@@ -1,6 +1,6 @@
 # shared (chunk 1)
 
-**Status:** Phase 1 (foundation: users, credentials, devices, sessions, organizations, audit, outbox). Tables and the first command built (17 Dec 2026).
+**Status:** Phase 1 (foundation: users, credentials, devices, sessions, organizations, audit, outbox). Tables and the first command built (17 Dec 2026). The outbox dispatcher (`db::outbox::dispatch_one`, with the retry policy in `domain::outbox`) built 18 Dec 2026: the worker delivers each due event to its consumers, then publishes, retries with backoff (Proposed: 1 s doubling, 10 attempts) or dead-letters it (04 §8.0.6). Tests: `tests/outbox_dispatch.rs`.
 
 **Specification:** 04 §8.0, Draft 0.1 (17 Dec 2026), Proposed and not reviewed (Phase 1 entry condition 5, 06 §2A); Shared draft 0.7 was superseded by the repo specs on 17 Dec 2026.
 

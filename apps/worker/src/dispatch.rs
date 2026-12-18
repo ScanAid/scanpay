@@ -1,0 +1,152 @@
+//! The worker's outbox loop: which consumer handles which event, and the
+//! loop that delivers due events until shutdown (04 §8.0.6; decided 18 Dec
+//! 2026). The mechanics are shared's (`scanpay_shared::db::outbox`); each
+//! consumer is its domain's.
+
+use std::{
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
+    task::Poll,
+    time::Duration,
+};
+
+use scanpay_shared::db::outbox::{Consumer, dispatch_one};
+use sqlx::PgPool;
+use tracing::error;
+
+/// Every consumer, by event type and version.
+pub fn consumers() -> Vec<Consumer> {
+    vec![Consumer {
+        event_type: "organization.created",
+        event_version: 1,
+        name: "organization.founding_membership",
+        consume: scanpay_organization::consumers::organization_created,
+    }]
+}
+
+/// How long the loop waits when nothing is due (Proposed).
+pub const IDLE_POLL: Duration = Duration::from_secs(1);
+
+/// Delivers due events until `shutdown` resolves. The event in hand is
+/// finished first, so no outbox row is left half-dispatched.
+pub async fn run(pool: &PgPool, consumers: &[Consumer], shutdown: impl Future<Output = ()>) {
+    let mut shutdown = pin!(shutdown);
+    loop {
+        // Checked between events only: a delivery is never cut off midway.
+        if resolved(shutdown.as_mut()).await {
+            return;
+        }
+        let idle = match dispatch_one(pool, consumers).await {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(err) => {
+                error!(
+                    sqlstate = err
+                        .as_database_error()
+                        .and_then(|e| e.code())
+                        .as_deref()
+                        .unwrap_or("none"),
+                    "outbox dispatch failed"
+                );
+                true
+            }
+        };
+        if idle {
+            tokio::select! {
+                biased;
+                () = shutdown.as_mut() => return,
+                () = tokio::time::sleep(IDLE_POLL) => {}
+            }
+        }
+    }
+}
+
+/// Whether `future` has resolved, without waiting for it.
+async fn resolved<F: Future<Output = ()>>(mut future: Pin<&mut F>) -> bool {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_ready())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scanpay_shared::{db, db::outbox::dispatch_one, domain::NewOrganization};
+    use scanpay_tx::{Outcome, authenticate, testing};
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_new_organization_gets_its_founder_as_its_owner() {
+        let options = testing::database("scanpay_worker_dispatch_test").await;
+        let seeded = testing::seed_user(&options, 1).await;
+        let app = testing::app_pool(&options, 2).await;
+        let signed_in = authenticate(&app, &seeded.token).await.unwrap().unwrap();
+        let created = db::create_organization(
+            &app,
+            &signed_in,
+            "0193b3a0-0000-7000-8000-000000000001".parse().unwrap(),
+            "req-e2e",
+            &NewOrganization::parse("Kabwe Traders Ltd", None).unwrap(),
+        )
+        .await
+        .unwrap();
+        let Outcome::Succeeded(result) = created.outcome else {
+            panic!("{created:?}")
+        };
+        let org: Uuid = result["organization_id"].as_str().unwrap().parse().unwrap();
+
+        let worker = testing::worker_pool(&options, 3).await;
+        let consumers = consumers();
+        let mut delivered = 0;
+        while dispatch_one(&worker, &consumers).await.unwrap().is_some() {
+            delivered += 1;
+        }
+        assert_eq!(
+            delivered, 2,
+            "organization.created, then membership.activated"
+        );
+
+        let mut su = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap();
+        let owner: (Uuid, String, String) = sqlx::query_as(
+            "SELECT user_id, role_code, status FROM organization.memberships \
+             WHERE organization_id = $1",
+        )
+        .bind(org)
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+        assert_eq!(owner, (seeded.user_id, "owner".into(), "active".into()));
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.outbox_events \
+             WHERE organization_id = $1 AND published_at IS NULL",
+        )
+        .bind(org)
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn the_loop_stops_when_shutdown_resolves() {
+        let options = testing::database("scanpay_worker_loop_test").await;
+        let worker = testing::worker_pool(&options, 2).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&worker, &consumers(), std::future::ready(())),
+        )
+        .await
+        .expect("the loop returned");
+    }
+
+    #[test]
+    fn organization_created_v1_has_exactly_one_consumer() {
+        let consumers = consumers();
+        let matching: Vec<&str> = consumers
+            .iter()
+            .filter(|c| c.event_type == "organization.created" && c.event_version == 1)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(matching, ["organization.founding_membership"]);
+    }
+}

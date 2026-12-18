@@ -185,6 +185,24 @@ Every endpoint here is tested, before its handler exists, for:
 
 - Every handler resolves an `Actor` (user, business membership and role, or staff grant) and checks the permission catalogue (Baseline 2.0 §11) per action, reading the member's current role on each request. Actions that need approval create a workflow request instead of executing (§7).
 - Business-scoped queries always filter by `organization_id` from the authenticated membership, never from the request body (USR-05).
+- **Permission codes** (Proposed, 18 Dec 2026; one per row of DEC-31's matrix, which is decided). Stored as reference data in `organization.permissions` and `organization.role_permissions` (migration `20261218000000`), and read through `organization.member_permissions_v1`. A conditional row of the matrix is two codes, so the view stays one row per permission:
+
+| Code | Owner | Manager | Finance | Cashier | Viewer | DEC-31 row |
+| --- | --- | --- | --- | --- | --- | --- |
+| `team.manage` | ✓ | | | | | Invite or change any member (Owner or Finance needs a second Owner's approval and step-up) |
+| `team.manage_staff` | ✓ | ✓ | | | | Invite or change Cashier and Viewer members |
+| `device.manage` | ✓ | ✓ | | | | Register or revoke a device; issue an enrollment code |
+| `till.manage` | ✓ | ✓ | | | | Create or edit tills |
+| `catalogue.manage` | ✓ | ✓ | | | | Create or edit products and prices |
+| `till.operate` | ✓ | ✓ | | ✓ | | Start a cashier session; open or close a till session |
+| `sale.create` | ✓ | ✓ | | ✓ | | Submit a sale |
+| `sale.void` | ✓ | ✓ | | | | Void any open sale (V20) |
+| `sale.void_own` | | | | ✓ | | Void one's own open sales (V20) |
+| `receipt.reprint` | ✓ | ✓ | | ✓ | | Record a reprint |
+| `sale.read` | ✓ | ✓ | ✓ | | ✓ | Read sales and receipts |
+| `sale.read_own` | | | | ✓ | | Read the sales of one's own till session |
+| `catalogue.read` | ✓ | ✓ | ✓ | ✓ | ✓ | Read products |
+| `cash.approve` | ✓ | ✓ | | | | Phase 2: approve a cash-up variance or a cash refund, never one's own (R7) |
 - Ops endpoints live on a separate host, require SSO + MFA, and are audit-logged.
 
 ## 3. Payment provider integration (Phase 5; multi-provider; MTN first)
@@ -346,7 +364,7 @@ This is the implementation specification for the guarantees in 04 §8.0.8. 04 §
 - `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
 - Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
 - Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
-- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` alone creates the pool, connects and checks the role; the transaction crate never connects, and is the only place that begins a transaction and sets its role, tenant context and timeout (refinement **decided 17 Dec 2026 by Mwapsam**: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing; a dependency from the transaction crate on `scanpay-db` was rejected because it breaks this item's rule). Built as `crates/tx` (`scanpay-tx`): `ReadTx`, then `authenticate` and `CommandTx` for commands that come before an organization exists (17 Dec 2026); organization-scoped commands come with organization's membership view. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
+- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` alone creates the pool, connects and checks the role; the transaction crate never connects, and is the only place that begins a transaction and sets its role, tenant context and timeout (refinement **decided 17 Dec 2026 by Mwapsam**: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing; a dependency from the transaction crate on `scanpay-db` was rejected because it breaks this item's rule). Built as `crates/tx` (`scanpay-tx`): `ReadTx`, then `authenticate` and `CommandTx` for commands that come before an organization exists (17 Dec 2026); then `CommandTx::run_system` (18 Dec 2026) for system commands, which an event triggers with no user: they run as the domain's producer with only the organization context, are keyed by the triggering event's id (Organization 0.4 §5.0) in that domain's `command_keys`, and record `actor_kind = 'system'` with the event as causation. Commands by a member authorize against organization's `member_permissions_v1` (built in migration `20261218000000`) and come next. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
 - **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
 
 #### TX-2 `CommandTx` lifecycle

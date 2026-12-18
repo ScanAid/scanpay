@@ -1822,6 +1822,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1843,6 +1844,16 @@ version = "0.1.0"
 [[package]]
 name = "scanpay-organization"
 version = "0.1.0"
+dependencies = [
+ "scanpay-tx",
+ "scanpay-types",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "scanpay-payments"
@@ -3030,8 +3041,14 @@ version = "0.1.0"
 dependencies = [
  "scanpay-config",
  "scanpay-db",
+ "scanpay-organization",
+ "scanpay-shared",
  "scanpay-telemetry",
+ "scanpay-tx",
+ "sqlx",
+ "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

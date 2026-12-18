@@ -2,6 +2,7 @@
 //! always through a `scanpay-tx` handle.
 
 pub mod auth;
+pub mod outbox;
 
 use scanpay_tx::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, SignedIn,
@@ -31,13 +32,13 @@ pub async fn create_organization(
         Fingerprint::new(1, &request.canonical()),
         correlation_id,
     );
+    let founder = signed_in.user_id();
     CommandTx::run_before_organization(pool, signed_in, command, |tx: &mut CommandTx<Shared>| {
         // The handler owns its inputs (HandlerFuture), and reruns on a
         // retry, so it takes a fresh copy each time.
         let request = request.clone();
         Box::pin(async move {
             let id = tx.organization_id().as_uuid();
-            let founder = tx.user_id();
             tx.execute(
                 sqlx::query(
                     "INSERT INTO shared.organizations \

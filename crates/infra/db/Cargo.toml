@@ -16,6 +16,7 @@ tracing.workspace = true
 # environment, else the workspace .env. scanpay-tx never depends on this crate.
 scanpay-tx = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

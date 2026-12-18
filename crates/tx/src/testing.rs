@@ -106,6 +106,22 @@ pub async fn app_pool(options: &PgConnectOptions, max_connections: u32) -> PgPoo
         .unwrap()
 }
 
+/// A pool whose connections log in as `scanpay_worker`, as the worker's do.
+pub async fn worker_pool(options: &PgConnectOptions, max_connections: u32) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_worker"))
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options.clone())
+        .await
+        .unwrap()
+}
+
 /// A user as sign-in leaves one: `active`, a verified phone, an app key and
 /// one live session with no organization.
 pub struct SeededUser {

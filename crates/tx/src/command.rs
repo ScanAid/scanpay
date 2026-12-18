@@ -1,7 +1,9 @@
-//! `CommandTx` (05 §4 TX-2, TX-6 to TX-9). This first slice runs commands
-//! that come before any organization exists (`create_organization`; decided
-//! 17 Dec 2026). Commands in an organization need organization's membership
-//! view for their authorization (TX-5) and come with it.
+//! `CommandTx` (05 §4 TX-2, TX-6 to TX-9). Built so far: commands that come
+//! before any organization exists (`create_organization`; decided 17 Dec
+//! 2026), and system commands that an event triggers, with no user
+//! (organization's founding membership; 18 Dec 2026). Commands by a member
+//! of an organization authorize against organization's membership view
+//! (TX-5) and come next.
 //!
 //! The runner owns every step, so none can be skipped or reordered: role,
 //! timeout and context; authorization; the command key, then a savepoint;
@@ -20,7 +22,11 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::{Domain, SignedIn, TRANSACTION_TIMEOUT, domain::Shared, sealed::Sealed};
+use crate::{
+    Domain, SignedIn, TRANSACTION_TIMEOUT,
+    domain::{Organization, Shared},
+    sealed::Sealed,
+};
 
 /// TX-6, Proposed (TX-12 item 6): attempts in all, for serialization
 /// failures and deadlocks only.
@@ -72,6 +78,63 @@ impl Command {
     }
 }
 
+/// A command no user sent: an event triggered it (Organization 0.4 §5.0).
+/// Its key is the triggering event's id, so a redelivered event replays the
+/// stored outcome, and its events name that event as their cause.
+#[derive(Debug, Clone)]
+pub struct SystemCommand {
+    kind: &'static str,
+    event_id: Uuid,
+    fingerprint: Fingerprint,
+    correlation_id: String,
+}
+
+impl SystemCommand {
+    pub fn new(
+        kind: &'static str,
+        event_id: Uuid,
+        fingerprint: Fingerprint,
+        correlation_id: &str,
+    ) -> Self {
+        Self {
+            kind,
+            event_id,
+            fingerprint,
+            correlation_id: correlation_id.to_owned(),
+        }
+    }
+}
+
+/// Who a command runs for: recorded on its audit record and its events.
+#[derive(Debug, Clone, Copy)]
+enum Actor {
+    User { user_id: Uuid, session_id: Uuid },
+    System,
+}
+
+impl Actor {
+    fn kind(self) -> &'static str {
+        match self {
+            Actor::User { .. } => "user",
+            Actor::System => "system",
+        }
+    }
+
+    fn user_id(self) -> Option<Uuid> {
+        match self {
+            Actor::User { user_id, .. } => Some(user_id),
+            Actor::System => None,
+        }
+    }
+
+    fn session_id(self) -> Option<Uuid> {
+        match self {
+            Actor::User { session_id, .. } => Some(session_id),
+            Actor::System => None,
+        }
+    }
+}
+
 /// The audit record a successful command writes (R9). Actor, session,
 /// organization, outcome and time are filled in by the runner.
 #[derive(Debug, Clone)]
@@ -92,8 +155,8 @@ impl Audit {
 }
 
 /// An event for the outbox (04 §8.0.6). Id, producer, organization, time,
-/// correlation, causation (the command key) and actor are filled in by the
-/// runner.
+/// correlation, causation (the command key, or the event that triggered a
+/// system command) and actor are filled in by the runner.
 #[derive(Debug, Clone)]
 pub struct Event {
     event_type: &'static str,
@@ -176,9 +239,9 @@ pub enum CommandError {
 pub struct CommandTx<D: Domain> {
     tx: Transaction<'static, Postgres>,
     organization_id: OrganizationId,
-    user_id: Uuid,
-    session_id: Uuid,
+    actor: Actor,
     key_id: Uuid,
+    causation_id: Uuid,
     _domain: PhantomData<D>,
 }
 
@@ -189,8 +252,10 @@ impl<D: Domain> CommandTx<D> {
         self.organization_id
     }
 
-    pub fn user_id(&self) -> Uuid {
-        self.user_id
+    /// The signed-in user the command runs for; `None` for a system
+    /// command.
+    pub fn user_id(&self) -> Option<Uuid> {
+        self.actor.user_id()
     }
 
     /// Runs a statement; returns the rows affected.
@@ -222,13 +287,14 @@ impl<D: Domain> CommandTx<D> {
             "INSERT INTO shared.audit_records \
              (id, organization_id, producer, actor_kind, actor_ref, session_ref, action, \
               target_type, target_id, outcome, correlation_id, occurred_at) \
-             VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, $8, 'succeeded', $9, clock_timestamp())",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'succeeded', $10, clock_timestamp())",
         )
         .bind(new_id())
         .bind(self.organization_id.as_uuid())
         .bind(D::NAME)
-        .bind(self.user_id)
-        .bind(self.session_id)
+        .bind(self.actor.kind())
+        .bind(self.actor.user_id())
+        .bind(self.actor.session_id())
         .bind(audit.action)
         .bind(audit.target_type)
         .bind(audit.target_id)
@@ -248,7 +314,7 @@ impl<D: Domain> CommandTx<D> {
              (event_id, event_type, event_version, producer, organization_id, aggregate_type, \
               aggregate_id, aggregate_version, occurred_at, correlation_id, causation_id, \
               actor_kind, actor_ref, payload) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), $9, $10, 'user', $11, $12)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), $9, $10, $11, $12, $13)",
         )
         .bind(new_id())
         .bind(event.event_type)
@@ -259,8 +325,9 @@ impl<D: Domain> CommandTx<D> {
         .bind(event.aggregate_id)
         .bind(event.aggregate_version)
         .bind(correlation_id)
-        .bind(self.key_id)
-        .bind(self.user_id)
+        .bind(self.causation_id)
+        .bind(self.actor.kind())
+        .bind(self.actor.user_id())
         .bind(&event.payload)
         .execute(&mut *self.tx)
         .await?;
@@ -383,15 +450,143 @@ impl CommandTx<Shared> {
         let mut handle = CommandTx {
             tx,
             organization_id,
-            user_id,
-            session_id: signed_in.session_id(),
+            actor: Actor::User {
+                user_id,
+                session_id: signed_in.session_id(),
+            },
             key_id,
+            causation_id: key_id,
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
         handle.complete(decision, &command.correlation_id).await
     }
+}
 
+impl CommandTx<Organization> {
+    /// Runs a system command in `organization_id`: no user, no session and
+    /// no authorization, because no one asked for it; an event did, and only
+    /// the worker's consumer of that event calls this. Keyed by the event's
+    /// id (Organization 0.4 §5.0), so a redelivery replays the stored
+    /// outcome. Serialization failures and deadlocks rerun the whole command
+    /// (R-09).
+    pub async fn run_system<F>(
+        pool: &PgPool,
+        organization_id: OrganizationId,
+        command: SystemCommand,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+    {
+        let mut attempt = 1;
+        loop {
+            match Self::attempt_system(pool, organization_id, &command, &mut handler).await {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt_system<F>(
+        pool: &PgPool,
+        organization_id: OrganizationId,
+        command: &SystemCommand,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+    {
+        // TX-2 steps 2 to 5, with no user context.
+        let mut tx = pool.begin().await?;
+        sqlx::query(Organization::SET_ROLE)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query("SELECT set_config('app.organization_id', $1, true)")
+            .bind(organization_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        // Step 7: the key first, then the savepoint.
+        let key_id = new_id();
+        let inserted = sqlx::query(
+            "INSERT INTO organization.command_keys \
+             (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
+              fingerprint, created_at) \
+             VALUES ($1, $2, NULL, $3, $4, $5, $6, clock_timestamp()) \
+             ON CONFLICT (organization_id, command_kind, key) DO NOTHING",
+        )
+        .bind(key_id)
+        .bind(organization_id.as_uuid())
+        .bind(command.kind)
+        .bind(command.event_id)
+        .bind(command.fingerprint.version)
+        .bind(command.fingerprint.hash.as_slice())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 0 {
+            return replay(
+                sqlx::query_as(
+                    "SELECT fingerprint_version, fingerprint, outcome, refusal_code, result \
+                     FROM organization.command_keys \
+                     WHERE organization_id = $1 AND command_kind = $2 AND key = $3",
+                )
+                .bind(organization_id.as_uuid())
+                .bind(command.kind)
+                .bind(command.event_id)
+                .fetch_one(&mut *tx)
+                .await?,
+                command.fingerprint,
+            );
+        }
+        sqlx::query("SAVEPOINT command").execute(&mut *tx).await?;
+
+        let mut handle = CommandTx {
+            tx,
+            organization_id,
+            actor: Actor::System,
+            key_id,
+            causation_id: command.event_id,
+            _domain: PhantomData,
+        };
+        let decision = handler(&mut handle).await?;
+        handle.complete(decision, &command.correlation_id).await
+    }
+}
+
+mod keyed {
+    /// The domains with a `command_keys` table, and the statements that
+    /// store a command's outcome there. Sealed: not nameable outside this
+    /// crate.
+    pub trait KeyTable: crate::Domain {
+        const SUCCEEDED: &'static str;
+        const REFUSED: &'static str;
+    }
+}
+use keyed::KeyTable;
+
+impl KeyTable for Shared {
+    const SUCCEEDED: &'static str = "UPDATE shared.command_keys \
+         SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
+    const REFUSED: &'static str = "UPDATE shared.command_keys \
+         SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
+}
+
+impl KeyTable for Organization {
+    const SUCCEEDED: &'static str = "UPDATE organization.command_keys \
+         SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
+    const REFUSED: &'static str = "UPDATE organization.command_keys \
+         SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
+}
+
+impl<D: KeyTable> CommandTx<D> {
     async fn complete(
         mut self,
         decision: Decision,
@@ -407,30 +602,22 @@ impl CommandTx<Shared> {
                 for event in &events {
                     self.write_event(event, correlation_id).await?;
                 }
-                sqlx::query(
-                    "UPDATE shared.command_keys \
-                     SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() \
-                     WHERE id = $1",
-                )
-                .bind(self.key_id)
-                .bind(&result)
-                .execute(&mut *self.tx)
-                .await?;
+                sqlx::query(D::SUCCEEDED)
+                    .bind(self.key_id)
+                    .bind(&result)
+                    .execute(&mut *self.tx)
+                    .await?;
                 Outcome::Succeeded(result)
             }
             Decision::Refuse { code } => {
                 sqlx::query("ROLLBACK TO SAVEPOINT command")
                     .execute(&mut *self.tx)
                     .await?;
-                sqlx::query(
-                    "UPDATE shared.command_keys \
-                     SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() \
-                     WHERE id = $1",
-                )
-                .bind(self.key_id)
-                .bind(code)
-                .execute(&mut *self.tx)
-                .await?;
+                sqlx::query(D::REFUSED)
+                    .bind(self.key_id)
+                    .bind(code)
+                    .execute(&mut *self.tx)
+                    .await?;
                 Outcome::Refused(code.to_owned())
             }
         };

@@ -394,7 +394,8 @@ async fn dispatcher_sees_every_organization_and_updates_delivery_columns_only() 
 
     let updated = sqlx::query(
         "UPDATE shared.outbox_events SET published_at = clock_timestamp(), attempts = attempts + 1, \
-         last_error = NULL, dead_lettered_at = NULL WHERE event_id = $1::uuid",
+         last_error = NULL, dead_lettered_at = NULL, next_attempt_at = clock_timestamp() \
+         WHERE event_id = $1::uuid",
     )
     .bind(id(300))
     .execute(&mut conn)
@@ -414,6 +415,39 @@ async fn dispatcher_sees_every_organization_and_updates_delivery_columns_only() 
             "{statement}"
         );
     }
+}
+
+#[tokio::test]
+async fn only_the_dispatcher_schedules_the_next_attempt() {
+    let org = id(18);
+    let mut conn = producer("retail", Some(&org)).await;
+    let result = conn
+        .execute(
+            sqlx::query(
+                "INSERT INTO shared.outbox_events \
+                 (event_id, event_type, event_version, producer, organization_id, aggregate_type, \
+                  aggregate_id, aggregate_version, occurred_at, correlation_id, actor_kind, payload, \
+                  next_attempt_at) \
+                 VALUES ($1::uuid, 'test.happened', 1, 'retail', $2::uuid, 'test', $2::uuid, 1, \
+                         clock_timestamp(), 'req-1', 'user', '{}', clock_timestamp())",
+            )
+            .bind(id(302))
+            .bind(&org),
+        )
+        .await;
+    assert_eq!(code(result).as_deref(), Some("42501"), "a producer sets it");
+
+    insert_event(&mut superuser().await, 303, &org, "retail")
+        .await
+        .unwrap();
+    let due: bool = sqlx::query_scalar(
+        "SELECT next_attempt_at IS NULL FROM shared.outbox_events WHERE event_id = $1::uuid",
+    )
+    .bind(id(303))
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert!(due, "a new event is due at once");
 }
 
 #[tokio::test]

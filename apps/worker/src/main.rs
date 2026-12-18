@@ -1,3 +1,5 @@
+mod dispatch;
+
 use std::process::ExitCode;
 
 use scanpay_config::DbConfig;
@@ -25,8 +27,42 @@ fn main() -> ExitCode {
                 error!(error = %err, "database startup failed");
                 return ExitCode::FAILURE;
             }
-            info!("no jobs implemented yet; exiting");
+            let consumers = dispatch::consumers();
+            info!(consumers = consumers.len(), "dispatching the outbox");
+            dispatch::run(pool, &consumers, shutdown_signal()).await;
+            info!("outbox dispatch stopped");
             ExitCode::SUCCESS
         }),
     )
+}
+
+/// Resolves on Ctrl-C, or SIGTERM on Unix.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            error!(error = %err, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                error!(error = %err, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    info!("shutdown signal received; finishing the event in hand");
 }

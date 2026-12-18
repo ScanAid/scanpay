@@ -135,3 +135,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; `20261217000011` is left unchanged so its approval stays true to the file. Dropping `issue_otp` is safe: nothing is deployed and no code calls it |
 | 9 | 05 §4, 04 §8.0, the shared README, 06 decision log, `CLAUDE.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20261218000000`: organization memberships, transitions, roles and permissions, command keys and `member_permissions_v1`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam, 18 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Why (scoped by Mwapsam 18 Dec 2026):** a new organization has no members, so nothing can be selected or authorized. Organization Draft 0.4 §3 puts memberships in `organization`, and every other domain authorizes against its membership view (05 §4 TX-5). Decided with it: tables, view and the founding command only (invitations, delegable grants and `branch_scope` wait); one permission code per row of DEC-31's matrix (Proposed, 05 §2); roles keyed by their text code rather than a uuid (a departure from 0.4 §3.5).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000000_organization_memberships.sql` creates objects in `organization` only. No cross-schema foreign key: `organization_id` and `user_id` reference shared's rows by value. It grants USAGE on `organization` and SELECT on `member_permissions_v1` to seven other producers, as 0.4 §7 lists them plus `shared` |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. Tables, functions and triggers belong to `scanpay_owner`; the view is handed to `organization_contract` (held by `scanpay_owner` with SET only, as for `shared_contract`). Test: `member_permissions_v1_is_owned_by_the_contract_role_behind_a_barrier` |
+| 3 | No role created. `organization_producer`: SELECT and INSERT on the four tenant tables, UPDATE only on `memberships (role_code, status, version)`, `org_access_heads (aggregate_version)` and the command key's outcome columns; SELECT only on the reference data. `organization_contract`: CREATE on the schema (to own the view) and SELECT on the four tables the view reads. Readers: SELECT on the view only. Tests: `reference_data_is_read_only_at_runtime`, `identity_columns_never_change`, `member_permissions_v1_is_the_only_way_in_for_readers`, `adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing` (now expects the seven readers on `organization`) |
+| 4 | `org_access_heads`, `memberships`, `membership_transitions` and `command_keys` carry `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, with policies keyed to `nullif(current_setting('app.organization_id', true), '')::uuid`. The reference tables (`roles`, `permissions`, `role_permissions`) are platform data with no organization and no RLS; nothing at runtime can write them. Tests: `the_producer_reaches_only_its_session_organization` (cross-organization read and write), `every_organization_tenant_table_forces_row_level_security`, `member_permissions_v1_lists_live_members_of_the_session_organization`, and `context_reset.rs` (every new policy and the view use `nullif`; reads after a reset return no rows) |
+| 5 | `membership_transitions`: SELECT and INSERT only for the producer, and a trigger refuses UPDATE and DELETE even by the table owner. Nothing in the migration grants DELETE. Test: `transitions_are_append_only` |
+| 6 | `organization_tables.rs` (19 tests) and the `roles.rs` and `context_reset.rs` changes were written first and failed (relations missing; USAGE not granted); all pass against PostgreSQL 17 under the real roles. The founding command's tests (`founding_membership.rs`, 5) and the runner's (`system_command.rs`, 5) also failed first |
+| 7 | DEC-31 is decided; the codes that name its matrix are Proposed in 05 §2. U6 (branches) is Open, so there is no `branch_scope` column. Invitations wait for the CR-4 lookup; delegable grants wait for messaging. No other Open decision is used |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §1 and §8.0, 05 §2 (permission codes) and §4 (TX-1, `run_system`), the organization README, the tx README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000001`: outbox `next_attempt_at`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (decided by Mwapsam 18 Dec 2026, with the worker's outbox dispatcher):** 04 §8.0.6 asks for exponential backoff between delivery attempts, but `outbox_events` had no column for when to try next, so a failing event would use up its attempts within seconds. Backoff values are Proposed: 1 s doubling, 10 attempts, then dead-lettered.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000001_shared_outbox_next_attempt.sql` changes `shared.outbox_events` and its indexes only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The column and the two new indexes belong to `scanpay_owner` with their table |
+| 3 | No role created. One grant: UPDATE (`next_attempt_at`) to `shared_dispatcher`, beside its other delivery columns (ADR-017 A3). Producers' INSERT grant is a column list that leaves the new column out. Tests: `only_the_dispatcher_schedules_the_next_attempt` (a producer setting it is refused `42501`; a new event is due at once), `dispatcher_sees_every_organization_and_updates_delivery_columns_only` (now updates it too) |
+| 4 | Not applicable: no new table. The table's RLS and policies are unchanged |
+| 5 | The outbox stays append-only for producers (INSERT only); only delivery columns change, by the dispatcher |
+| 6 | The `shared_tables.rs` changes were written first and failed (`column "next_attempt_at" does not exist`); all 13 pass against PostgreSQL 17. `crates/tx/tests/dispatch_tx.rs` (7), `crates/domains/shared/tests/outbox_dispatch.rs` (7) and the worker's end-to-end test use the column |
+| 7 | No Open decision. The backoff values are Proposed (04 §8.0.6) |
+| 8 | A new migration. It replaces the index `outbox_events_pending` from `20261217000010` (pending meant not published and not dead-lettered) with `outbox_events_undelivered` (not published), because the dispatcher must also see dead-lettered earlier versions, which hold back later events of the same aggregate. `20261217000010` itself is unchanged |
+| 9 | 04 §8.0.6, the shared README, the tx README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |

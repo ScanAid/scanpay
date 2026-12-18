@@ -279,15 +279,28 @@ async fn adr017_login_roles_alone_reach_no_domain_schema() {
 #[tokio::test]
 /// Every producer also uses `shared`, where it inserts its audit records and
 /// outbox events and reads shared's contract views (04 §8.0.5–8.0.7; owner,
-/// 17 Dec 2026). Table grants, not schema usage, limit what it can do there.
+/// 17 Dec 2026). The readers of organization's `member_permissions_v1`
+/// (Organization 0.4 §7, plus shared for authorization) use `organization`.
+/// Table grants, not schema usage, limit what each can do there.
 async fn adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing() {
+    const MEMBERSHIP_READERS: [&str; 7] = [
+        "shared",
+        "workflow",
+        "payments",
+        "commerce",
+        "retail",
+        "finance",
+        "messaging",
+    ];
     let mut conn = superuser().await;
     for producer_domain in DOMAINS {
         let producer = format!("{producer_domain}_producer");
         for domain in DOMAINS {
             assert_eq!(
                 schema_privilege(&mut conn, &producer, domain, "USAGE").await,
-                domain == producer_domain || domain == "shared",
+                domain == producer_domain
+                    || domain == "shared"
+                    || (domain == "organization" && MEMBERSHIP_READERS.contains(&producer_domain)),
                 "{producer} USAGE on {domain}"
             );
             assert!(

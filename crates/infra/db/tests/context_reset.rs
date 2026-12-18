@@ -101,6 +101,27 @@ async fn reads_after_a_reset_return_no_rows_without_an_error() {
         assert_eq!(rows.map_err(|e| e.to_string()), Ok(0), "{sql}");
     }
 
+    let mut organization = after_a_reset("organization").await;
+    for sql in [
+        "SELECT count(*) FROM organization.memberships",
+        "SELECT count(*) FROM organization.membership_transitions",
+        "SELECT count(*) FROM organization.org_access_heads",
+        "SELECT count(*) FROM organization.command_keys",
+    ] {
+        let rows: Result<i64, _> = sqlx::query_scalar(sql).fetch_one(&mut organization).await;
+        assert_eq!(rows.map_err(|e| e.to_string()), Ok(0), "{sql}");
+    }
+    let mut reader = after_a_reset("retail").await;
+    let rows: Result<i64, _> =
+        sqlx::query_scalar("SELECT count(*) FROM organization.member_permissions_v1")
+            .fetch_one(&mut reader)
+            .await;
+    assert_eq!(
+        rows.map_err(|e| e.to_string()),
+        Ok(0),
+        "member_permissions_v1"
+    );
+
     let mut retail = after_a_reset("retail").await;
     let rows: Result<i64, _> = sqlx::query_scalar("SELECT count(*) FROM shared.organization_v1")
         .fetch_one(&mut retail)
