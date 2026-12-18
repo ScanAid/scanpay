@@ -22,6 +22,9 @@ static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 const ADMIN_URL: &str = "SCANPAY_TEST_ADMIN_URL";
 
+/// The advisory-lock key that serializes runs of the role script.
+const BOOTSTRAP_LOCK: i64 = 0x5343_414e_5041_5901;
+
 /// `SCANPAY_TEST_ADMIN_URL`: `from_env` if set, else the value in `dotenv`.
 /// The file is only read, never loaded into the process environment.
 pub fn admin_url_from(from_env: Option<String>, dotenv: &Path) -> Option<String> {
@@ -62,11 +65,21 @@ pub async fn database(database: &'static str) -> PgConnectOptions {
     ))))
     .await
     .unwrap();
-    conn.close().await.unwrap();
 
+    // The role script is cluster-wide: two runs at once fail with "tuple
+    // concurrently updated". An advisory lock in the admin database queues
+    // every preparation, in this process or another; closing the admin
+    // connection releases it.
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BOOTSTRAP_LOCK)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let test_db = admin.database(database);
-    let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-    conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+    let mut test_conn = PgConnection::connect_with(&test_db).await.unwrap();
+    test_conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+    conn.close().await.unwrap();
+    let mut conn = test_conn;
     conn.execute(sqlx::raw_sql(
         "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
     ))
@@ -99,15 +112,16 @@ pub struct SeededUser {
     pub user_id: Uuid,
     pub session_id: Uuid,
     pub token: AccessToken,
+    /// The `Authorization` header value for HTTP tests: `Bearer <token>`.
+    pub bearer: String,
 }
 
 /// Seeds a user as superuser. `n` makes the phone number unique: give each
 /// test its own.
 pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
     let (user_id, session_id) = (Uuid::now_v7(), Uuid::now_v7());
-    let token: AccessToken = format!("test-token-{}", Uuid::now_v7().simple())
-        .parse()
-        .unwrap();
+    let text = format!("test-token-{}", Uuid::now_v7().simple());
+    let token: AccessToken = text.parse().unwrap();
     let mut conn = PgConnection::connect_with(options).await.unwrap();
     sqlx::query(
         "WITH u AS (INSERT INTO shared.users (id, display_name, status, created_at, version) \
@@ -136,5 +150,6 @@ pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
         user_id,
         session_id,
         token,
+        bearer: format!("Bearer {text}"),
     }
 }

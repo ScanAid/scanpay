@@ -29,8 +29,9 @@ use scanpay_types::PhoneE164;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tracing::error;
 use uuid::Uuid;
+
+use crate::error::{self, invalid_request, refuse, unauthenticated};
 
 /// Sign-in bodies are small; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 16 * 1024;
@@ -269,15 +270,6 @@ fn refusal(headers: &HeaderMap, refused: SignInRefusal) -> Response {
     refuse(headers, status, refused.code(), message)
 }
 
-fn invalid_request(headers: &HeaderMap) -> Response {
-    refuse(
-        headers,
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-        "the request body is not valid",
-    )
-}
-
 fn invalid_phone(headers: &HeaderMap) -> Response {
     refuse(
         headers,
@@ -287,44 +279,9 @@ fn invalid_phone(headers: &HeaderMap) -> Response {
     )
 }
 
-fn unauthenticated(headers: &HeaderMap) -> Response {
-    refuse(
-        headers,
-        StatusCode::UNAUTHORIZED,
-        "unauthenticated",
-        "sign in again",
-    )
-}
-
-/// Logged by SQLSTATE only: a database message can carry values.
+/// 500, logged by SQLSTATE only.
 fn internal(headers: &HeaderMap, err: &sqlx::Error) -> Response {
-    let sqlstate = err
-        .as_database_error()
-        .and_then(|e| e.code())
-        .map(|c| c.into_owned());
-    error!(
-        sqlstate = sqlstate.as_deref().unwrap_or("none"),
-        "sign-in request failed"
-    );
-    refuse(
-        headers,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal_error",
-        "something went wrong; try again",
-    )
-}
-
-/// The stable error shape (05 §2): `{ code, message, request_id }`.
-fn refuse(headers: &HeaderMap, status: StatusCode, code: &str, message: &str) -> Response {
-    let request_id = headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    (
-        status,
-        Json(json!({ "code": code, "message": message, "request_id": request_id })),
-    )
-        .into_response()
+    error::internal(headers, err, "sign-in request")
 }
 
 fn with_retry_after(mut response: Response, seconds: u32) -> Response {
@@ -664,12 +621,20 @@ mod tests {
             .execute(&mut admin)
             .await
             .unwrap();
-        // The cooldown has to pass before a second code: wind the clock back.
-        sqlx::query("UPDATE shared.otp_challenges SET created_at = created_at - interval '2 minutes', expires_at = expires_at - interval '2 minutes'")
-            .execute(&mut admin)
-            .await
-            .unwrap();
+        // The cooldown has to pass before a second code: wind this phone's
+        // clock back, and only this phone's, so parallel tests are untouched.
         let phone = phone(11);
+        let identifier = AuthKey::new(&[5; 32])
+            .unwrap()
+            .phone_hash(&PhoneE164::parse(&phone).unwrap());
+        sqlx::query(
+            "UPDATE shared.otp_challenges SET created_at = created_at - interval '2 minutes', \
+             expires_at = expires_at - interval '2 minutes' WHERE identifier_hash = $1",
+        )
+        .bind(identifier.as_slice())
+        .execute(&mut admin)
+        .await
+        .unwrap();
         let challenge = challenge(&api, &phone).await;
         let code = api.sent.code_for(&phone);
         let response = verify(&api, &phone, &challenge, &code, &Device::new(11)).await;

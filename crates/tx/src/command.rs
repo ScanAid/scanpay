@@ -8,7 +8,7 @@
 //! the handler; then the audit record, the events and the key's outcome, all
 //! in one transaction. The handler only decides.
 
-use std::{marker::PhantomData, time::Duration};
+use std::{future::Future, marker::PhantomData, pin::Pin, time::Duration};
 
 use scanpay_types::{IdempotencyKey, OrganizationId, new_id};
 use serde_json::Value;
@@ -268,6 +268,14 @@ impl<D: Domain> CommandTx<D> {
     }
 }
 
+/// What a command handler returns: its decision, as a boxed `Send` future
+/// that borrows only the transaction. Boxed because stable Rust can't
+/// require an async closure's future to be `Send`, and every HTTP handler
+/// must be. So a handler owns what it uses: clone inputs into it, and use an
+/// `Arc` for anything shared with the caller.
+pub type HandlerFuture<'t> =
+    Pin<Box<dyn Future<Output = Result<Decision, sqlx::Error>> + Send + 't>>;
+
 impl CommandTx<Shared> {
     /// Runs a command that comes before any organization exists, keyed to the
     /// signed-in user (05 TX-7). The handle's organization id is generated
@@ -281,7 +289,7 @@ impl CommandTx<Shared> {
         mut handler: F,
     ) -> Result<Completed, CommandError>
     where
-        F: AsyncFnMut(&mut CommandTx<Shared>) -> Result<Decision, sqlx::Error>,
+        F: for<'t> FnMut(&'t mut CommandTx<Shared>) -> HandlerFuture<'t> + Send,
     {
         let mut attempt = 1;
         loop {
@@ -304,7 +312,7 @@ impl CommandTx<Shared> {
         handler: &mut F,
     ) -> Result<Completed, CommandError>
     where
-        F: AsyncFnMut(&mut CommandTx<Shared>) -> Result<Decision, sqlx::Error>,
+        F: for<'t> FnMut(&'t mut CommandTx<Shared>) -> HandlerFuture<'t> + Send,
     {
         let organization_id =
             OrganizationId::try_from(new_id()).expect("a new UUIDv7 is never nil");

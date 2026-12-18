@@ -219,12 +219,14 @@ async fn a_command_runs_as_shared_producer_with_a_server_generated_organization(
         &pool,
         &signed_in,
         command(10, "a"),
-        async |tx: &mut CommandTx<Shared>| {
-            let role: String = tx
-                .fetch_scalar(sqlx::query_scalar("SELECT current_user::text"))
-                .await?;
-            assert_eq!(role, "shared_producer");
-            create_org(tx, "create_organization").await
+        |tx: &mut CommandTx<Shared>| {
+            Box::pin(async move {
+                let role: String = tx
+                    .fetch_scalar(sqlx::query_scalar("SELECT current_user::text"))
+                    .await?;
+                assert_eq!(role, "shared_producer");
+                create_org(tx, "create_organization").await
+            })
         },
     )
     .await
@@ -249,9 +251,9 @@ async fn shr_05_replay_returns_the_original_result_without_running_again() {
             &pool,
             &signed_in,
             command(11, "a"),
-            async |tx: &mut CommandTx<Shared>| {
+            |tx: &mut CommandTx<Shared>| {
                 runs.fetch_add(1, Ordering::SeqCst);
-                create_org(tx, "create_organization").await
+                Box::pin(create_org(tx, "create_organization"))
             },
         )
         .await
@@ -277,12 +279,14 @@ async fn shr_06_a_business_refusal_is_stored_and_replayed() {
             &pool,
             &signed_in,
             command(12, "a"),
-            async |tx: &mut CommandTx<Shared>| {
+            |tx: &mut CommandTx<Shared>| {
                 runs.fetch_add(1, Ordering::SeqCst);
-                // Work done before the refusal is rolled back to the savepoint.
-                create_org(tx, "create_organization").await?;
-                Ok(Decision::Refuse {
-                    code: "example_refusal",
+                Box::pin(async move {
+                    // Work done before the refusal is rolled back to the savepoint.
+                    create_org(tx, "create_organization").await?;
+                    Ok(Decision::Refuse {
+                        code: "example_refusal",
+                    })
                 })
             },
         )
@@ -303,13 +307,13 @@ async fn the_same_key_with_a_different_request_is_an_idempotency_conflict() {
     let seeded = testing::seed_user(&options().await, 13).await;
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    CommandTx::run_before_organization(&pool, &signed_in, command(13, "a"), async |tx| {
-        create_org(tx, "create_organization").await
+    CommandTx::run_before_organization(&pool, &signed_in, command(13, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .unwrap();
-    let err = CommandTx::run_before_organization(&pool, &signed_in, command(13, "b"), async |tx| {
-        create_org(tx, "create_organization").await
+    let err = CommandTx::run_before_organization(&pool, &signed_in, command(13, "b"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .unwrap_err();
@@ -325,8 +329,8 @@ async fn another_users_identical_key_is_a_separate_command() {
     for seeded in [&a, &b] {
         let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
         let completed =
-            CommandTx::run_before_organization(&pool, &signed_in, command(14, "a"), async |tx| {
-                create_org(tx, "create_organization").await
+            CommandTx::run_before_organization(&pool, &signed_in, command(14, "a"), |tx| {
+                Box::pin(create_org(tx, "create_organization"))
             })
             .await
             .unwrap();
@@ -341,11 +345,13 @@ async fn shr_04_concurrent_duplicates_run_once() {
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
     let runs = AtomicU32::new(0);
     let run = || {
-        CommandTx::run_before_organization(&pool, &signed_in, command(16, "a"), async |tx| {
+        CommandTx::run_before_organization(&pool, &signed_in, command(16, "a"), |tx| {
             runs.fetch_add(1, Ordering::SeqCst);
-            // Hold the key long enough for the other to queue behind it.
-            tx.execute(sqlx::query("SELECT pg_sleep(0.3)")).await?;
-            create_org(tx, "create_organization").await
+            Box::pin(async move {
+                // Hold the key long enough for the other to queue behind it.
+                tx.execute(sqlx::query("SELECT pg_sleep(0.3)")).await?;
+                create_org(tx, "create_organization").await
+            })
         })
     };
     let (first, second) = tokio::join!(run(), run());
@@ -361,8 +367,8 @@ async fn tx_08_an_audit_failure_rolls_back_the_business_change_and_the_key() {
     let seeded = testing::seed_user(&options().await, 17).await;
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    let err = CommandTx::run_before_organization(&pool, &signed_in, command(17, "a"), async |tx| {
-        create_org(tx, "fail_audit").await
+    let err = CommandTx::run_before_organization(&pool, &signed_in, command(17, "a"), |tx| {
+        Box::pin(create_org(tx, "fail_audit"))
     })
     .await
     .unwrap_err();
@@ -371,12 +377,11 @@ async fn tx_08_an_audit_failure_rolls_back_the_business_change_and_the_key() {
     assert_eq!(events_of(seeded.user_id).await, 0);
     assert_eq!(keys_of(seeded.user_id).await, 0, "a retry runs afresh");
 
-    let completed =
-        CommandTx::run_before_organization(&pool, &signed_in, command(17, "a"), async |tx| {
-            create_org(tx, "create_organization").await
-        })
-        .await
-        .unwrap();
+    let completed = CommandTx::run_before_organization(&pool, &signed_in, command(17, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
+    })
+    .await
+    .unwrap();
     assert!(!completed.replayed);
 }
 
@@ -385,24 +390,27 @@ async fn shr_07_an_outbox_failure_leaves_no_business_audit_or_key_rows() {
     let seeded = testing::seed_user(&options().await, 18).await;
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    let err = CommandTx::run_before_organization(&pool, &signed_in, command(18, "a"), async |tx| {
-        let Decision::Commit { result, audit, .. } = create_org(tx, "create_organization").await?
-        else {
-            unreachable!()
-        };
-        // event_version 0 breaks the outbox CHECK.
-        let bad = Event::new(
-            "organization.created",
-            0,
-            "organization",
-            Uuid::now_v7(),
-            1,
-            json!({}),
-        );
-        Ok(Decision::Commit {
-            result,
-            audit,
-            events: vec![bad],
+    let err = CommandTx::run_before_organization(&pool, &signed_in, command(18, "a"), |tx| {
+        Box::pin(async move {
+            let Decision::Commit { result, audit, .. } =
+                create_org(tx, "create_organization").await?
+            else {
+                unreachable!()
+            };
+            // event_version 0 breaks the outbox CHECK.
+            let bad = Event::new(
+                "organization.created",
+                0,
+                "organization",
+                Uuid::now_v7(),
+                1,
+                json!({}),
+            );
+            Ok(Decision::Commit {
+                result,
+                audit,
+                events: vec![bad],
+            })
         })
     })
     .await
@@ -419,10 +427,11 @@ async fn tx_11_a_serialization_failure_is_retried_with_one_effect() {
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
     let runs = AtomicU32::new(0);
-    let completed =
-        CommandTx::run_before_organization(&pool, &signed_in, command(19, "a"), async |tx| {
+    let completed = CommandTx::run_before_organization(&pool, &signed_in, command(19, "a"), |tx| {
+        let first_attempt = runs.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
             let decision = create_org(tx, "create_organization").await?;
-            if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            if first_attempt {
                 tx.execute(sqlx::query(
                     "DO $$ BEGIN RAISE EXCEPTION 'forced' USING ERRCODE = '40001'; END $$",
                 ))
@@ -430,8 +439,9 @@ async fn tx_11_a_serialization_failure_is_retried_with_one_effect() {
             }
             Ok(decision)
         })
-        .await
-        .unwrap();
+    })
+    .await
+    .unwrap();
     assert!(!completed.replayed);
     assert_eq!(runs.load(Ordering::SeqCst), 2, "retried once");
     assert_eq!(organizations_of(seeded.user_id).await, 1);
@@ -446,8 +456,8 @@ async fn a_user_held_after_sign_in_is_refused_and_the_refusal_is_not_stored() {
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
     set_status(seeded.user_id, "held").await;
-    let err = CommandTx::run_before_organization(&pool, &signed_in, command(20, "a"), async |tx| {
-        create_org(tx, "create_organization").await
+    let err = CommandTx::run_before_organization(&pool, &signed_in, command(20, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .unwrap_err();
@@ -459,8 +469,8 @@ async fn a_user_held_after_sign_in_is_refused_and_the_refusal_is_not_stored() {
     );
 
     set_status(seeded.user_id, "active").await;
-    CommandTx::run_before_organization(&pool, &signed_in, command(20, "a"), async |tx| {
-        create_org(tx, "create_organization").await
+    CommandTx::run_before_organization(&pool, &signed_in, command(20, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .expect("the same key runs once the hold is lifted");
@@ -471,8 +481,8 @@ async fn shr_19_the_event_and_audit_record_carry_the_full_envelope() {
     let seeded = testing::seed_user(&options().await, 21).await;
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    CommandTx::run_before_organization(&pool, &signed_in, command(21, "a"), async |tx| {
-        create_org(tx, "create_organization").await
+    CommandTx::run_before_organization(&pool, &signed_in, command(21, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .unwrap();
@@ -517,8 +527,8 @@ async fn tx_05_a_command_leaves_its_connection_with_no_role_or_context() {
     let seeded = testing::seed_user(&options().await, 22).await;
     let pool = pool(1).await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    CommandTx::run_before_organization(&pool, &signed_in, command(22, "a"), async |tx| {
-        create_org(tx, "create_organization").await
+    CommandTx::run_before_organization(&pool, &signed_in, command(22, "a"), |tx| {
+        Box::pin(create_org(tx, "create_organization"))
     })
     .await
     .unwrap();
@@ -531,4 +541,17 @@ async fn tx_05_a_command_leaves_its_connection_with_no_role_or_context() {
     .await
     .unwrap();
     assert_eq!((user.as_str(), org, person), ("scanpay_app", None, None));
+}
+
+/// HTTP handlers must be `Send` (axum), so the runner's future must be too,
+/// whatever the command does. Checked by the compiler; nothing runs.
+#[test]
+fn the_runner_future_is_send() {
+    fn is_send<T: Send>(_: &T) {}
+    let _probe = |pool: &PgPool, signed_in: &scanpay_tx::SignedIn| {
+        let future = CommandTx::run_before_organization(pool, signed_in, command(99, "a"), |tx| {
+            Box::pin(create_org(tx, "create_organization"))
+        });
+        is_send(&future);
+    };
 }

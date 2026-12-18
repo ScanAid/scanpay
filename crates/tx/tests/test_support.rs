@@ -34,3 +34,16 @@ fn neither_gives_none() {
     assert_eq!(admin_url_from(None, &path), None);
     assert_eq!(admin_url_from(None, &path.with_extension("missing")), None);
 }
+
+/// The role script is cluster-wide, so preparing two databases at once (two
+/// test files in one binary) must not run it concurrently: PostgreSQL then
+/// fails one with "tuple concurrently updated".
+#[tokio::test]
+async fn two_databases_can_be_prepared_at_once() {
+    for _ in 0..3 {
+        tokio::join!(
+            scanpay_tx::testing::database("scanpay_tx_support_a_test"),
+            scanpay_tx::testing::database("scanpay_tx_support_b_test"),
+        );
+    }
+}

@@ -31,11 +31,11 @@ pub async fn create_organization(
         Fingerprint::new(1, &request.canonical()),
         correlation_id,
     );
-    CommandTx::run_before_organization(
-        pool,
-        signed_in,
-        command,
-        async |tx: &mut CommandTx<Shared>| {
+    CommandTx::run_before_organization(pool, signed_in, command, |tx: &mut CommandTx<Shared>| {
+        // The handler owns its inputs (HandlerFuture), and reruns on a
+        // retry, so it takes a fresh copy each time.
+        let request = request.clone();
+        Box::pin(async move {
             let id = tx.organization_id().as_uuid();
             let founder = tx.user_id();
             tx.execute(
@@ -62,7 +62,7 @@ pub async fn create_organization(
                     json!({ "organization_id": id, "founding_user_id": founder }),
                 )],
             })
-        },
-    )
+        })
+    })
     .await
 }

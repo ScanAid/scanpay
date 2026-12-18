@@ -120,7 +120,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261217000014`: OTP limits per phone (`request_otp` replaces `issue_otp`)
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is to be completed on the pull request.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
 - **Why (sign-in slice, scoped by Mwapsam 17 Dec 2026):** `issue_otp` from `20261217000011` had no limit, so a caller could send unlimited codes to one phone. 05 §4 Lockout values (Proposed): at most one code every 60 seconds and five per hour per phone.
 
 | # | Evidence |

@@ -1,4 +1,6 @@
 mod config;
+mod error;
+mod organizations;
 mod sign_in;
 
 use std::{
@@ -156,7 +158,8 @@ async fn run(config: ApiConfig) -> ExitCode {
             key: auth_key.clone(),
             delivery,
         });
-        match serve(listener, app(sign_in), shutdown_signal(), SHUTDOWN_GRACE).await {
+        let routes = sign_in.merge(organizations::routes(pool.clone()));
+        match serve(listener, app(routes), shutdown_signal(), SHUTDOWN_GRACE).await {
             Ok(()) => {
                 info!("stopped");
                 ExitCode::SUCCESS

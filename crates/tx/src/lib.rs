@@ -26,7 +26,8 @@ pub mod testing;
 
 pub use auth::{AccessToken, AuthTx, MalformedAccessToken, SignedIn, authenticate};
 pub use command::{
-    Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, Outcome,
+    Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
+    HandlerFuture, Outcome,
 };
 
 use std::marker::PhantomData;

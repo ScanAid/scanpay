@@ -358,7 +358,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 **Built (17 Dec 2026, migration `20261217000011`; self-review approved by Mwapsam 17 Dec 2026, merges once CI passes on the pull request):** `users`, `user_identifiers`, `user_credentials`, `user_sessions` and `otp_challenges`, with five `shared_auth` lookup functions (`issue_otp`, `verify_otp`, `user_by_phone`, `session_by_access_token`, `session_by_refresh_token`). Decided with it (owner, 17 Dec 2026): access tokens are opaque and checked in the database on every request; sign-in looks up through the functions, then writes as `shared_producer` with `app.user_id` set, under RLS keyed to that user; OTP challenges are reached only through two functions; `user_identifiers_v1` waits for invitations and will be an exact lookup, not a list. Columns differ from the table above as follows: `user_sessions.device_id` is `device_credential_id` (the app's key in `user_credentials`, not a POS device) and gains `access_token_hash`, `access_expires_at`, `created_at` and `rotated_at` (a refresh makes a new row in the family and marks the old one rotated); `user_credentials` has no `secret_hash` until ADR-018 allows PINs; `otp_challenges` gains `created_at` and `consumed_at`, and `purpose` is `sign_in` only. Revocation, rotation, verification and OTP use are final once set.
 
-**Built (17 Dec 2026, migration `20261217000014`; self-review awaiting Mwapsam's approval):** `request_otp` replaces `issue_otp` and limits codes per phone (one per 60 seconds, five per hour; Proposed, 05 §4) under a transaction-scoped advisory lock, with an index on `otp_challenges (identifier_hash, created_at)`. Only `shared_producer` may execute it, as before.
+**Built (17 Dec 2026, migration `20261217000014`; self-review approved by Mwapsam 17 Dec 2026, merges once CI passes on the pull request):** `request_otp` replaces `issue_otp` and limits codes per phone (one per 60 seconds, five per hour; Proposed, 05 §4) under a transaction-scoped advisory lock, with an index on `otp_challenges (identifier_hash, created_at)`. Only `shared_producer` may execute it, as before.
 
 **Takes from, never restates:** the role set and the permission for each command come from **DEC-31**; the PostgreSQL roles, ownership and grants come from **ADR-017** (accepted 17 Dec 2026, option B). Where either is still Open, this section names the dependency and its safe default (OPEN-CODE).
 
@@ -430,7 +430,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 
 | Command | Permission (DEC-31) | Refusal codes |
 | --- | --- | --- |
-| `create_organization` | Any signed-in user | `user_held` |
+| `create_organization` | Any signed-in user | `user_held` (over HTTP a held user's token stops authenticating, so they get `401`; `user_held` is seen only if the hold lands after authentication) |
 | `select_organization` | A user with an active membership in it | `membership_inactive`, `organization_inactive`, `not_permitted` |
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
 | `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |

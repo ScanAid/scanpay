@@ -27,6 +27,18 @@ pub enum OrganizationError {
     ControlCharacter,
 }
 
+impl OrganizationError {
+    /// The API refusal code (400), stable for clients.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LegalNameRequired => "legal_name_required",
+            Self::LegalNameTooLong => "legal_name_too_long",
+            Self::TradingNameTooLong => "trading_name_too_long",
+            Self::ControlCharacter => "name_has_control_character",
+        }
+    }
+}
+
 impl NewOrganization {
     /// Trims both names; a blank trading name means none.
     pub fn parse(legal_name: &str, trading_name: Option<&str>) -> Result<Self, OrganizationError> {
@@ -72,6 +84,25 @@ fn name(raw: &str, too_long: OrganizationError) -> Result<Option<String>, Organi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_name_error_has_a_stable_api_code() {
+        let codes = [
+            (OrganizationError::LegalNameRequired, "legal_name_required"),
+            (OrganizationError::LegalNameTooLong, "legal_name_too_long"),
+            (
+                OrganizationError::TradingNameTooLong,
+                "trading_name_too_long",
+            ),
+            (
+                OrganizationError::ControlCharacter,
+                "name_has_control_character",
+            ),
+        ];
+        for (err, code) in codes {
+            assert_eq!(err.code(), code);
+        }
+    }
 
     #[test]
     fn names_are_trimmed_and_an_empty_trading_name_is_none() {

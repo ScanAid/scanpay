@@ -134,6 +134,7 @@ Every endpoint here is tested, before its handler exists, for:
 | Method and path | Purpose | Permission · idempotency · refusal codes (examples) |
 | --- | --- | --- |
 | `POST /v1/auth/otp` · `POST /v1/auth/otp/verify` · `POST /v1/sessions/refresh` | Sign-in and sessions | Rate-limited per phone and IP |
+| `POST /v1/organizations` `{legal_name, trading_name?}` | Create an organization; the caller is its founder, named by `organization.created` (CR-3). Built 18 Dec 2026; codes Proposed | Any signed-in user (`Authorization: Bearer`) · `Idempotency-Key`, scoped to the caller (TX-7) · `201 {organization_id}` (a replay returns the same); `401 unauthenticated` (checked first; also a held user, whose token stops authenticating); `400 invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`; `403 user_held` (a hold landing after authentication); `409 idempotency_conflict` |
 | `POST /v1/sessions/organization` | Select the organization for the business workspace: checks an active membership and returns a new session bound to it (R-01, decided 17 Dec 2026). Switching organization is another call | Any member of that organization · key · `membership_inactive`, `organization_inactive` |
 | `POST /v1/devices` · `DELETE /v1/devices/{id}` | Register or revoke a till device (shared) | Owner, Manager · key · `device_already_bound` |
 | `POST /v1/tills` · `GET /v1/tills` | Tills per branch | Owner, Manager (writes); all roles read · key · `till_code_taken` |
