@@ -25,6 +25,17 @@ Roles are never created by migrations (A5).
    ```sh
    DATABASE_URL=postgres://scanpay_migrator:<password>@127.0.0.1:5432/scanpay cargo run -p migrate
    ```
+   To avoid typing the password, keep the migrator's URL in `.env` as `MIGRATOR_DATABASE_URL` (nothing reads that name; it is only for these commands) and pass it in for one run, so it never appears on screen.
+
+   Git Bash:
+   ```sh
+   DATABASE_URL="$(grep '^MIGRATOR_DATABASE_URL=' .env | cut -d= -f2-)" cargo run -p migrate
+   ```
+   PowerShell:
+   ```powershell
+   $env:DATABASE_URL = ((Select-String -Path .env -Pattern '^MIGRATOR_DATABASE_URL=').Line -split '=', 2)[1]; cargo run -p migrate; Remove-Item Env:DATABASE_URL
+   ```
+   Plain `cargo run -p migrate` (or `--bin migrate`) reads `DATABASE_URL` from `.env`, which is the API's `scanpay_app` URL, and fails with `permission denied for schema public`. That refusal is intended: only `scanpay_migrator` may apply migrations.
 4. In `.env`, set the API to connect as `scanpay_app` (`DATABASE_URL=postgres://scanpay_app:…`), and delete any `DATABASE_ALLOW_PRIVILEGED_ROLE` line: the setting was removed, and the binaries refuse to start while it is set.
 
 ## Local: a volume that already exists

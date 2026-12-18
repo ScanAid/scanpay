@@ -156,7 +156,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261218000001`: outbox `next_attempt_at`
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why (decided by Mwapsam 18 Dec 2026, with the worker's outbox dispatcher):** 04 §8.0.6 asks for exponential backoff between delivery attempts, but `outbox_events` had no column for when to try next, so a failing event would use up its attempts within seconds. Backoff values are Proposed: 1 s doubling, 10 attempts, then dead-lettered.
 
 | # | Evidence |
