@@ -748,6 +748,36 @@ mod tests {
         }
     }
 
+    /// A real page, compressed for a caller that asks, still decodes to the
+    /// documented answer (the contract check runs inside the compression).
+    #[tokio::test]
+    async fn the_list_is_gzipped_for_a_caller_that_asks() {
+        let router = router().await;
+        let owner = user(11).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        for (n, name) in (41..).zip(["Bread 700g", "Milk 1l", "Sugar 2kg"]) {
+            let body = json!({ "name": name, "unit_price_minor": 2500, "currency": "ZMW" });
+            created(&router, &bearer, n, body).await;
+        }
+
+        let request = Request::builder()
+            .uri("/v1/products")
+            .header("authorization", &bearer)
+            .header("accept-encoding", "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut plain)
+            .unwrap();
+        let page: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(page["products"].as_array().unwrap().len(), 3, "{page}");
+    }
+
     #[tokio::test]
     async fn a_session_with_no_organization_is_403_organization_not_selected() {
         let router = router().await;
