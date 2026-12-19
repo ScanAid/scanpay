@@ -288,6 +288,106 @@ paths:
             `organization_inactive`: the organization is suspended or closed.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sessions/step-up/challenges:
+    post:
+      tags: [sessions]
+      summary: A one-time step-up challenge for one command
+      description: |
+        Step-up (TEAM-05 and CR-5; decided by Mwapsam 19 Dec 2026) is a fresh
+        signature from the session's sign-in device key, the key registered at
+        `POST /v1/auth/otp/verify`, bound to one command and consumed by it
+        once. Name the command (`action`) and the idempotency key it will
+        carry (`request_key`). The challenge is sealed by the server for that
+        command, this session and the session's organization, and lasts 2
+        minutes; nothing is stored until it is signed.
+      operationId: issueStepUpChallenge
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, request_key]
+              properties:
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval], description: The command that needs the step-up. }
+                request_key: { type: string, format: uuid, description: "The `Idempotency-Key` the command will carry." }
+      responses:
+        "201":
+          description: The challenge. Never cached.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [challenge, expires_in]
+                properties:
+                  challenge: { type: string, description: "URL-safe base64, no padding." }
+                  expires_in: { type: integer, description: Seconds the challenge stays valid. }
+        "400":
+          description: "`invalid_request` (not JSON, unknown fields, an action that takes no step-up, or a request key that isn't a UUID)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`: every step-up command runs in an organization."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sessions/step-up:
+    post:
+      tags: [sessions]
+      summary: Sign a step-up challenge for one command
+      description: |
+        Records one step-up result for the named command and idempotency key.
+        The command with that kind and key, sent from this session, consumes
+        it once, inside its own transaction, before the challenge's 2 minutes
+        are up; a refused command leaves it unconsumed. It authorizes no
+        other command and no other key. No idempotency key of its own: the
+        challenge is the key, so a retry with the same challenge shows the
+        same result. Sign `scanpay-step-up-v2:<action>:<request_key>:<challenge>`
+        with ECDSA P-256 / SHA-256.
+      operationId: stepUp
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [challenge, action, request_key, signature]
+              properties:
+                challenge: { type: string }
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval] }
+                request_key: { type: string, format: uuid }
+                signature: { type: string, description: "Standard base64 of the DER ECDSA signature of `scanpay-step-up-v2:<action>:<request_key>:<challenge>`." }
+      responses:
+        "200":
+          description: The step-up result. Never cached.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [step_up_id, expires_in]
+                properties:
+                  step_up_id: { type: string, format: uuid }
+                  expires_in: { type: integer, description: Whole seconds left to use it. }
+        "400":
+          description: |
+            `invalid_request` (not JSON, unknown fields, an action that takes no step-up, or a signature that isn't base64).
+            `challenge_invalid`: not issued by this server for this session, organization, action and request key, or the signature doesn't verify with the session's sign-in key.
+            `challenge_expired`: ask for a new one.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, also when the session's sign-in key has been revoked."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/organizations:
     post:
       tags: [organizations]

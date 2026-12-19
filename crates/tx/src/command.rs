@@ -323,6 +323,10 @@ pub struct CommandTx<D: Domain> {
     actor: Actor,
     key_id: Uuid,
     causation_id: Uuid,
+    /// The command's kind and idempotency key (for a system command, its
+    /// event id): what a step-up is bound to.
+    kind: &'static str,
+    request_key: Uuid,
     _domain: PhantomData<D>,
 }
 
@@ -337,6 +341,26 @@ impl<D: Domain> CommandTx<D> {
     /// command.
     pub fn user_id(&self) -> Option<Uuid> {
         self.actor.user_id()
+    }
+
+    /// Consumes this command's step-up (TEAM-05 and CR-5): the signed-in
+    /// user's unconsumed, unexpired step-up result for this session and
+    /// organization, made for this command's kind and idempotency key, while
+    /// the session and its sign-in key are live. True if one was consumed.
+    /// Call it after deciding the command needs one: a refusal rolls back to
+    /// the savepoint, so a refused command leaves the step-up unconsumed. A
+    /// cashier or system command never has one.
+    pub async fn consume_step_up(&mut self) -> Result<bool, sqlx::Error> {
+        let Actor::User { session_id, .. } = self.actor else {
+            return Ok(false);
+        };
+        sqlx::query_scalar("SELECT shared.consume_step_up($1, $2, $3, $4)")
+            .bind(session_id)
+            .bind(self.kind)
+            .bind(self.request_key)
+            .bind(self.key_id)
+            .fetch_one(&mut *self.tx)
+            .await
     }
 
     /// Runs a statement; returns the rows affected.
@@ -561,6 +585,8 @@ impl CommandTx<Shared> {
             },
             key_id,
             causation_id: key_id,
+            kind: command.kind,
+            request_key: command.key.as_uuid(),
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
@@ -637,6 +663,8 @@ impl<D: KeyTable> CommandTx<D> {
             actor: Actor::System,
             key_id,
             causation_id: command.event_id,
+            kind: command.kind,
+            request_key: command.event_id,
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
@@ -1076,6 +1104,8 @@ impl<D: KeyTable> CommandTx<D> {
             actor,
             key_id,
             causation_id: key_id,
+            kind: command.kind,
+            request_key: command.key.as_uuid(),
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;

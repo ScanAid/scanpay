@@ -715,3 +715,144 @@ async fn tx_08_a_refusal_audit_that_fails_keeps_neither_the_audit_nor_the_refusa
     assert_eq!(count(KEYS_IN, org.as_uuid()).await, 0, "no key kept");
     assert_eq!(count(AUDITS_IN, org.as_uuid()).await, 0, "no audit kept");
 }
+
+/// Consumes the command's step-up, then commits with whether it did, or
+/// refuses after consuming when `refuse` is set.
+fn consume_step_up<D: Domain>(
+    refuse: bool,
+) -> impl for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send {
+    move |tx| {
+        Box::pin(async move {
+            let org = tx.organization_id().as_uuid();
+            let consumed = tx.consume_step_up().await?;
+            if refuse {
+                return Ok(Decision::Refuse {
+                    code: "test_refused",
+                });
+            }
+            Ok(Decision::Commit {
+                result: json!({ "consumed": consumed }),
+                audit: Audit::new("change_member_role", "organization", org),
+                events: vec![],
+            })
+        })
+    }
+}
+
+/// A step-up result for `caller`'s session in `org`, for `action` and the
+/// idempotency key `key(request)`, `ago` before now and lasting 2 minutes
+/// from then.
+async fn step_up(
+    caller: &SignedIn,
+    org: OrganizationId,
+    action: &str,
+    request: u32,
+    ago: &str,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO shared.step_up_results \
+         (id, user_id, session_id, organization_id, action, request_key, completed_at, expires_at) \
+         SELECT $1, $2, $3, $4, $5, $6, at - $7::interval, at - $7::interval + interval '2 minutes' \
+         FROM (SELECT clock_timestamp() AS at) AS instant",
+    )
+    .bind(id)
+    .bind(caller.user_id())
+    .bind(caller.session_id())
+    .bind(org.as_uuid())
+    .bind(action)
+    .bind(key(request).as_uuid())
+    .bind(ago)
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+    id
+}
+
+async fn consumed_by(step_up: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT consumed_by_key FROM shared.step_up_results WHERE id = $1")
+        .bind(step_up)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn team_05_a_command_consumes_the_step_up_for_its_own_kind_and_key_once() {
+    let pool = pool().await;
+    let owner = user(29).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let run = |kind: &'static str, n: u32, refuse: bool| {
+        let pool = pool.clone();
+        let caller = caller.clone();
+        async move {
+            CommandTx::<Organization>::run_member(
+                &pool,
+                &caller,
+                "team.manage",
+                Command::new(kind, key(n), Fingerprint::new(1, b"a"), "req-member"),
+                consume_step_up(refuse),
+            )
+            .await
+            .unwrap()
+            .outcome
+        }
+    };
+    let consumed = |outcome: Outcome| match outcome {
+        Outcome::Succeeded(value) => value["consumed"].as_bool().unwrap(),
+        other => panic!("{other:?}"),
+    };
+
+    assert!(
+        !consumed(run("change_member_role", 30, false).await),
+        "no step-up"
+    );
+    let other_request = step_up(&caller, org, "change_member_role", 31, "0 seconds").await;
+    assert!(
+        !consumed(run("change_member_role", 32, false).await),
+        "another request's"
+    );
+    assert!(
+        !consumed(run("invite_member", 31, false).await),
+        "another command's"
+    );
+    assert_eq!(consumed_by(other_request).await, None);
+    let expired = step_up(&caller, org, "change_member_role", 33, "3 minutes").await;
+    assert!(
+        !consumed(run("change_member_role", 33, false).await),
+        "expired"
+    );
+    assert_eq!(consumed_by(expired).await, None);
+
+    let refused = step_up(&caller, org, "change_member_role", 34, "0 seconds").await;
+    assert!(matches!(
+        run("change_member_role", 34, true).await,
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        consumed_by(refused).await,
+        None,
+        "a refused command consumes nothing"
+    );
+
+    let own = step_up(&caller, org, "change_member_role", 35, "0 seconds").await;
+    assert!(
+        consumed(run("change_member_role", 35, false).await),
+        "its own"
+    );
+    assert!(
+        consumed_by(own).await.is_some(),
+        "names the command key that used it"
+    );
+    assert!(
+        consumed(run("change_member_role", 35, false).await),
+        "a retry returns the stored result"
+    );
+    let second = step_up(&caller, org, "change_member_role", 35, "0 seconds").await;
+    assert_eq!(
+        consumed_by(second).await,
+        None,
+        "a retry consumes nothing more"
+    );
+}

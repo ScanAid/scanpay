@@ -16,6 +16,7 @@ mod sales;
 mod sessions;
 mod sign_in;
 mod sms;
+mod step_up;
 mod team;
 mod tills;
 
@@ -206,6 +207,11 @@ fn api_routes(
         key: key.clone(),
         limits: limits.clone(),
         trusted_proxies,
+    }))
+    .merge(step_up::routes(step_up::StepUpState {
+        pool: pool.clone(),
+        key: key.clone(),
+        limits: limits.clone(),
     }))
     .merge(pos::routes(PosState {
         pool: pool.clone(),

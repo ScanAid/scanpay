@@ -86,7 +86,7 @@ What it shows:
 3. **One request is left pending.** The Owner's own K12 refund (`refund2`, made for the self-approval check) stays `requested` with its approval pending, because only another Owner or Manager can decide it and the organization has none. It's kept as an unresolved test record: once a second approver exists, it is decided through the normal audited workflow, never deleted or rewritten (Mwapsam).
 4. **Audit attribution: confirmed on staging and closed by Mwapsam (19 Dec 2026)** (see "Who did what").
 5. **Manager-role authorization not proven on staging.** The Owner did the Manager steps. Tests cover the Manager role (`crates/domains/retail/tests/refunds.rs`), but this run doesn't.
-6. **Business refusals of sensitive commands weren't audited: a gap against 05, found from the audit query. Fix approved by Mwapsam and built test first in the working copy (19 Dec 2026), not yet reviewed, committed or deployed; the rules are in 05 §4 TX-8, "Refusal audit records".** 05 §4 (TX-2 step 11 and the error table) says a business refusal of a sensitive command writes a refusal audit record. `crates/tx/src/command.rs` doesn't: on `Decision::Refuse` it rolls back to the savepoint and stores the refusal on the command key only. So `refund_not_authorized`, `insufficient_cash`, `self_approval` and every other business refusal of a sensitive command are kept in the domain's `command_keys`, not in `shared.audit_records`. Authorization refusals (`not_permitted`) of sensitive commands *are* audited (R-05), but without a target, so the query above can't find them. This applies to every sensitive command, not only refunds; it predates this slice.
+6. **Business refusals of sensitive commands weren't audited: a gap against 05, found from the audit query. Fix approved by Mwapsam, built test first, committed (f04f1e3) and deployed (19 Dec 2026), and seen working on staging (see "Refusal audit check after the fix"); the rules are in 05 §4 TX-8, "Refusal audit records". Closing it is Mwapsam's decision.** 05 §4 (TX-2 step 11 and the error table) says a business refusal of a sensitive command writes a refusal audit record. `crates/tx/src/command.rs` doesn't: on `Decision::Refuse` it rolls back to the savepoint and stores the refusal on the command key only. So `refund_not_authorized`, `insufficient_cash`, `self_approval` and every other business refusal of a sensitive command are kept in the domain's `command_keys`, not in `shared.audit_records`. Authorization refusals (`not_permitted`) of sensitive commands *are* audited (R-05), but without a target, so the query above can't find them. This applies to every sensitive command, not only refunds; it predates this slice.
 
 ## Cleanup
 
@@ -119,3 +119,20 @@ Run against commit baebbaf, deployed by Mwapsam, after the smoke suite passed 20
 Not covered on staging: concurrent payouts (the database test covers them; a race over the internet would prove little).
 
 Cleanup on the server: both terminals revoked, which ended both cashier sessions; both sign-ins ended by refresh reuse. Afterwards every access, organization and cashier token answered `401`. The local keys and tokens were deleted.
+
+## Refusal audit check after the fix (19 Dec 2026, 18:34 UTC)
+
+Run against commit f04f1e3 (defect 6), deployed by Mwapsam. Same organization; the two phones signed in with codes from the sandbox outbox, and one newly enrolled terminal on T09. Two refusals that change nothing:
+1. The Cashier at the terminal pays out the K24 refund already paid out: `409 refund_not_authorized`.
+2. The Owner approves their own pending K12 refund (defect 3's record): `403 self_approval`. The request stays pending, unchanged.
+
+Mwapsam then queried `shared.audit_records` on the host for refused rows in the organization since 18:00 UTC. Two rows, both as expected:
+
+| occurred_at (UTC) | producer | action | target | actor | device | refusal_code |
+| --- | --- | --- | --- | --- | --- | --- |
+| 18:34:38.023 | retail | `execute_cash_refund` | `cash_refund` `01a28f4e-9f5f-751f-8471-785258227ba4` | Cashier `01a28da2-634d…` | `01a28f95-8efc-773e-9b06-2ff4d885e48c` | `refund_not_authorized` |
+| 18:34:40.846 | workflow | `decide_approval` | `approval_request` `01a28f4f-0118-7653-9e63-353e68248977` | Owner `01a28da2-57d0…` | none (not at a terminal) | `self_approval` |
+
+Each refusal is audited once, with its producer, the command as its action, the record it named, the actor, and the device for the terminal command.
+
+Cleanup on the server: the cashier session signed out, the terminal revoked, both sign-ins ended by refresh reuse; afterwards every token answered `401`. The local keys and tokens were deleted.
