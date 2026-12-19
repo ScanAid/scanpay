@@ -1,7 +1,8 @@
-//! Step-up (TEAM-05; decided by Mwapsam 19 Dec 2026): a signed-in user signs
-//! a one-time server challenge with their session's sign-in device key, and
-//! the session is stepped up for 5 minutes. Against real PostgreSQL with the
-//! real roles.
+//! Step-up (TEAM-05 and CR-5; decided by Mwapsam 19 Dec 2026): a signed-in
+//! user signs a one-time server challenge, bound to their session, its
+//! organization, one command kind and that command's idempotency key, with
+//! their session's sign-in device key. That records one step-up result for
+//! the command to consume. Against real PostgreSQL with the real roles.
 //!
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_shared_step_up_test`.
 
@@ -13,7 +14,10 @@ use p256::{
 };
 use scanpay_shared::{
     db::step_up::{self, StepUpRefusal},
-    domain::{auth::AuthKey, step_up::StepUpChallenge},
+    domain::{
+        auth::AuthKey,
+        step_up::{StepUpAction, StepUpChallenge},
+    },
 };
 use scanpay_tx::{
     SignedIn, authenticate,
@@ -51,9 +55,13 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-/// A seeded user whose sign-in key is `seed`'s, signed in.
+const ROLE: StepUpAction = StepUpAction::ChangeMemberRole;
+
+/// A seeded user whose sign-in key is `seed`'s, signed in to an
+/// organization they founded.
 async fn user(pool: &PgPool, n: u32, seed: u8) -> (SeededUser, SigningKey, SignedIn) {
-    let seeded = testing::seed_user(&options().await, n).await;
+    let options = options().await;
+    let seeded = testing::seed_user(&options, n).await;
     let signing = SigningKey::from_slice(&[seed; 32]).unwrap();
     let spki = VerifyingKey::from(&signing).to_public_key_der().unwrap();
     sqlx::query("UPDATE shared.user_credentials SET public_key = $2 WHERE user_id = $1")
@@ -62,99 +70,167 @@ async fn user(pool: &PgPool, n: u32, seed: u8) -> (SeededUser, SigningKey, Signe
         .execute(&mut superuser().await)
         .await
         .unwrap();
-    let signed_in = authenticate(pool, &seeded.token).await.unwrap().unwrap();
+    let organization = testing::seed_organization(&options, seeded.user_id, "active").await;
+    let token = testing::seed_bound_session(&options, &seeded, organization).await;
+    let signed_in = authenticate(pool, &token).await.unwrap().unwrap();
     (seeded, signing, signed_in)
 }
 
-fn sign(signing: &SigningKey, text: &str) -> Vec<u8> {
-    let signature: Signature = signing.sign(&StepUpChallenge::signed_message(text));
+fn sign(signing: &SigningKey, action: StepUpAction, request: Uuid, text: &str) -> Vec<u8> {
+    let signature: Signature =
+        signing.sign(&StepUpChallenge::signed_message(action, request, text));
     signature.to_der().as_bytes().to_vec()
 }
 
-async fn step_ups_of(session: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM shared.session_step_ups WHERE session_id = $1")
-        .bind(session)
-        .fetch_one(&mut superuser().await)
-        .await
-        .unwrap()
+/// The step-up results of `session`: (action, request key, organization).
+async fn results_of(session: Uuid) -> Vec<(String, Uuid, Uuid)> {
+    sqlx::query_as(
+        "SELECT action, request_key, organization_id FROM shared.step_up_results \
+         WHERE session_id = $1",
+    )
+    .bind(session)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn team_05_a_signed_challenge_steps_the_session_up_for_five_minutes_once() {
+async fn team_05_a_challenge_signed_for_one_command_records_one_step_up_result() {
     let pool = pool().await;
-    let (seeded, signing, caller) = user(&pool, 1, 1).await;
-    let challenge = StepUpChallenge::issue(&key(), caller.session_id(), now());
-    let signature = sign(&signing, challenge.as_str());
+    let (_, signing, caller) = user(&pool, 1, 1).await;
+    let request = Uuid::now_v7();
+    let challenge = step_up::issue_challenge(&caller, &key(), ROLE, request).unwrap();
+    let signature = sign(&signing, ROLE, request, challenge.as_str());
 
-    let stepped = step_up::step_up(&pool, &caller, &key(), challenge.as_str(), &signature)
-        .await
-        .unwrap()
-        .unwrap();
+    let stepped = step_up::step_up(
+        &pool,
+        &caller,
+        &key(),
+        challenge.as_str(),
+        ROLE,
+        request,
+        &signature,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
-        (295..=300).contains(&stepped.expires_in),
+        (115..=120).contains(&stepped.expires_in),
         "{}",
         stepped.expires_in
     );
-    let again = step_up::step_up(&pool, &caller, &key(), challenge.as_str(), &signature)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        again.expires_in <= stepped.expires_in,
-        "a retry shows the same step-up"
+    let again = step_up::step_up(
+        &pool,
+        &caller,
+        &key(),
+        challenge.as_str(),
+        ROLE,
+        request,
+        &signature,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        again.step_up_id, stepped.step_up_id,
+        "a retry shows the same result"
     );
-    assert_eq!(step_ups_of(seeded.session_id).await, 1, "used once");
+    let organization = caller.organization().unwrap().organization_id().as_uuid();
+    assert_eq!(
+        results_of(caller.session_id()).await,
+        vec![("change_member_role".to_owned(), request, organization)],
+        "one result, bound to its command, request and organization"
+    );
 }
 
 #[tokio::test]
-async fn a_challenge_for_another_session_or_signed_by_another_key_is_invalid() {
+async fn a_challenge_for_another_session_command_or_request_or_signed_by_another_key_is_invalid() {
     let pool = pool().await;
     let (_, signing, caller) = user(&pool, 2, 2).await;
-    let (other_seeded, other_signing, other) = user(&pool, 3, 3).await;
+    let (_, other_signing, other) = user(&pool, 3, 3).await;
+    let request = Uuid::now_v7();
+    let attempt = |challenge: String, action: StepUpAction, request: Uuid, signature: Vec<u8>| {
+        let (pool, caller) = (pool.clone(), &caller);
+        async move {
+            step_up::step_up(
+                &pool,
+                caller,
+                &key(),
+                &challenge,
+                action,
+                request,
+                &signature,
+            )
+            .await
+            .unwrap()
+        }
+    };
 
-    let theirs = StepUpChallenge::issue(&key(), other.session_id(), now());
+    let theirs = step_up::issue_challenge(&other, &key(), ROLE, request).unwrap();
+    let text = theirs.as_str().to_owned();
     assert_eq!(
-        step_up::step_up(
-            &pool,
-            &caller,
-            &key(),
-            theirs.as_str(),
-            &sign(&signing, theirs.as_str())
+        attempt(
+            text.clone(),
+            ROLE,
+            request,
+            sign(&signing, ROLE, request, &text)
         )
-        .await
-        .unwrap(),
+        .await,
         Err(StepUpRefusal::ChallengeInvalid),
         "a challenge issued to another session"
     );
-    let mine = StepUpChallenge::issue(&key(), caller.session_id(), now());
+    let mine = step_up::issue_challenge(&caller, &key(), ROLE, request).unwrap();
+    let text = mine.as_str().to_owned();
+    let invite = StepUpAction::InviteMember;
     assert_eq!(
-        step_up::step_up(
-            &pool,
-            &caller,
-            &key(),
-            mine.as_str(),
-            &sign(&other_signing, mine.as_str())
+        attempt(
+            text.clone(),
+            invite,
+            request,
+            sign(&signing, invite, request, &text)
         )
-        .await
-        .unwrap(),
+        .await,
+        Err(StepUpRefusal::ChallengeInvalid),
+        "presented for another command"
+    );
+    let elsewhere = Uuid::now_v7();
+    assert_eq!(
+        attempt(
+            text.clone(),
+            ROLE,
+            elsewhere,
+            sign(&signing, ROLE, elsewhere, &text)
+        )
+        .await,
+        Err(StepUpRefusal::ChallengeInvalid),
+        "presented for another request"
+    );
+    assert_eq!(
+        attempt(
+            text.clone(),
+            ROLE,
+            request,
+            sign(&other_signing, ROLE, request, &text)
+        )
+        .await,
         Err(StepUpRefusal::ChallengeInvalid),
         "signed with another device's key"
     );
-    let expired = StepUpChallenge::issue(&key(), caller.session_id(), now() - 600);
+    let bound = step_up::request_for(&caller, ROLE, request).unwrap();
+    let expired = StepUpChallenge::issue(&key(), &bound, now() - 600);
+    let text = expired.as_str().to_owned();
     assert_eq!(
-        step_up::step_up(
-            &pool,
-            &caller,
-            &key(),
-            expired.as_str(),
-            &sign(&signing, expired.as_str())
+        attempt(
+            text.clone(),
+            ROLE,
+            request,
+            sign(&signing, ROLE, request, &text)
         )
-        .await
-        .unwrap(),
+        .await,
         Err(StepUpRefusal::ChallengeExpired)
     );
-    assert_eq!(step_ups_of(caller.session_id()).await, 0);
-    assert_eq!(step_ups_of(other_seeded.session_id).await, 0);
+    assert!(results_of(caller.session_id()).await.is_empty());
+    assert!(results_of(other.session_id()).await.is_empty());
     assert_eq!(StepUpRefusal::ChallengeInvalid.code(), "challenge_invalid");
     assert_eq!(StepUpRefusal::ChallengeExpired.code(), "challenge_expired");
 }
@@ -162,9 +238,10 @@ async fn a_challenge_for_another_session_or_signed_by_another_key_is_invalid() {
 #[tokio::test]
 async fn a_revoked_sign_in_key_or_an_ended_session_cannot_step_up() {
     let pool = pool().await;
+    let request = Uuid::now_v7();
     let (seeded, signing, caller) = user(&pool, 4, 4).await;
-    let challenge = StepUpChallenge::issue(&key(), caller.session_id(), now());
-    let signature = sign(&signing, challenge.as_str());
+    let challenge = step_up::issue_challenge(&caller, &key(), ROLE, request).unwrap();
+    let signature = sign(&signing, ROLE, request, challenge.as_str());
     sqlx::query(
         "UPDATE shared.user_credentials SET revoked_at = clock_timestamp() WHERE user_id = $1",
     )
@@ -173,16 +250,25 @@ async fn a_revoked_sign_in_key_or_an_ended_session_cannot_step_up() {
     .await
     .unwrap();
     assert_eq!(
-        step_up::step_up(&pool, &caller, &key(), challenge.as_str(), &signature)
-            .await
-            .unwrap(),
+        step_up::step_up(
+            &pool,
+            &caller,
+            &key(),
+            challenge.as_str(),
+            ROLE,
+            request,
+            &signature
+        )
+        .await
+        .unwrap(),
         Err(StepUpRefusal::Unauthenticated)
     );
 
-    let (seeded, signing, caller) = user(&pool, 5, 5).await;
-    let challenge = StepUpChallenge::issue(&key(), caller.session_id(), now());
+    let (_, signing, caller) = user(&pool, 5, 5).await;
+    let challenge = step_up::issue_challenge(&caller, &key(), ROLE, request).unwrap();
+    let signature = sign(&signing, ROLE, request, challenge.as_str());
     sqlx::query("UPDATE shared.user_sessions SET revoked_at = clock_timestamp() WHERE id = $1")
-        .bind(seeded.session_id)
+        .bind(caller.session_id())
         .execute(&mut superuser().await)
         .await
         .unwrap();
@@ -192,10 +278,41 @@ async fn a_revoked_sign_in_key_or_an_ended_session_cannot_step_up() {
             &caller,
             &key(),
             challenge.as_str(),
-            &sign(&signing, challenge.as_str())
+            ROLE,
+            request,
+            &signature
         )
         .await
         .unwrap(),
         Err(StepUpRefusal::Unauthenticated)
+    );
+}
+
+#[tokio::test]
+async fn a_session_with_no_organization_cannot_step_up() {
+    let pool = pool().await;
+    let seeded = testing::seed_user(&options().await, 6).await;
+    let caller = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
+    assert_eq!(
+        step_up::issue_challenge(&caller, &key(), ROLE, Uuid::now_v7()).err(),
+        Some(StepUpRefusal::OrganizationNotSelected)
+    );
+    assert_eq!(
+        step_up::step_up(
+            &pool,
+            &caller,
+            &key(),
+            "anything",
+            ROLE,
+            Uuid::now_v7(),
+            b"sig"
+        )
+        .await
+        .unwrap(),
+        Err(StepUpRefusal::OrganizationNotSelected)
+    );
+    assert_eq!(
+        StepUpRefusal::OrganizationNotSelected.code(),
+        "organization_not_selected"
     );
 }

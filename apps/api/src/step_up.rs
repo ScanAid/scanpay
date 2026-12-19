@@ -1,16 +1,19 @@
-//! Step-up endpoints (TEAM-05; decided by Mwapsam 19 Dec 2026): a fresh
-//! signature from the session's sign-in device key over a one-time server
-//! challenge.
+//! Step-up endpoints (TEAM-05 and CR-5; decided by Mwapsam 19 Dec 2026): a
+//! fresh signature from the session's sign-in device key over a one-time
+//! server challenge, bound to one command and consumed by it once.
 //!
-//! - `POST /v1/sessions/step-up/challenges`: a challenge for this session.
-//! - `POST /v1/sessions/step-up`: the signed challenge; the session is
-//!   stepped up for 5 minutes.
+//! - `POST /v1/sessions/step-up/challenges` with the command kind (`action`)
+//!   and the idempotency key the command will carry (`request_key`): a
+//!   challenge for exactly that command, this session and its organization.
+//! - `POST /v1/sessions/step-up`: the challenge, the same `action` and
+//!   `request_key`, and the sign-in key's signature over
+//!   `scanpay-step-up-v2:<action>:<request_key>:<challenge>`. Records one
+//!   step-up result, which the command with that kind and key consumes once
+//!   within the challenge's 2 minutes.
 //!
-//! No idempotency key: the challenge is the key, so a retry with the same
-//! challenge shows the same step-up. Challenges, signatures and bodies are
-//! never logged.
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! No idempotency key of their own: the challenge is the key, so a retry
+//! with the same challenge shows the same result. Challenges, signatures and
+//! bodies are never logged.
 
 use axum::{
     Json, Router,
@@ -24,13 +27,14 @@ use scanpay_shared::{
     db::step_up::{self, StepUpRefusal},
     domain::{
         auth::AuthKey,
-        step_up::{CHALLENGE_VALID_FOR, StepUpChallenge},
+        step_up::{CHALLENGE_VALID_FOR, StepUpAction},
     },
 };
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::{
     caller::signed_in,
@@ -56,13 +60,6 @@ pub fn routes(state: StepUpState) -> Router {
         .with_state(state)
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .as_secs() as i64
-}
-
 fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
@@ -70,14 +67,43 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
+fn organization_not_selected(headers: &HeaderMap) -> Response {
+    refuse(
+        headers,
+        StatusCode::FORBIDDEN,
+        StepUpRefusal::OrganizationNotSelected.code(),
+        "select an organization first",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeBody {
+    action: String,
+    request_key: Uuid,
+}
+
 /// No database work: the challenge is sealed with the server key for this
-/// session, and checked when it is used.
-async fn challenge(State(state): State<StepUpState>, headers: HeaderMap) -> Response {
+/// command, session and organization, and checked when it is signed.
+async fn challenge(
+    State(state): State<StepUpState>,
+    headers: HeaderMap,
+    body: Result<Json<ChallengeBody>, JsonRejection>,
+) -> Response {
     let caller = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(caller) => caller,
         Err(response) => return *response,
     };
-    let challenge = StepUpChallenge::issue(&state.key, caller.session_id(), now_unix());
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let Some(action) = StepUpAction::parse(&body.action) else {
+        return invalid_request(&headers);
+    };
+    let challenge = match step_up::issue_challenge(&caller, &state.key, action, body.request_key) {
+        Ok(challenge) => challenge,
+        Err(_) => return organization_not_selected(&headers),
+    };
     no_store(
         (
             StatusCode::CREATED,
@@ -94,6 +120,8 @@ async fn challenge(State(state): State<StepUpState>, headers: HeaderMap) -> Resp
 #[serde(deny_unknown_fields)]
 struct StepUpBody {
     challenge: String,
+    action: String,
+    request_key: Uuid,
     signature: String,
 }
 
@@ -109,7 +137,10 @@ async fn step_up(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let Ok(signature) = STANDARD.decode(&body.signature) else {
+    let (Some(action), Ok(signature)) = (
+        StepUpAction::parse(&body.action),
+        STANDARD.decode(&body.signature),
+    ) else {
         return invalid_request(&headers);
     };
     match step_up::step_up(
@@ -117,6 +148,8 @@ async fn step_up(
         &caller,
         &state.key,
         &body.challenge,
+        action,
+        body.request_key,
         &signature,
     )
     .await
@@ -139,6 +172,7 @@ async fn step_up(
             )
         }
         Ok(Err(StepUpRefusal::Unauthenticated)) => unauthenticated(&headers),
+        Ok(Err(StepUpRefusal::OrganizationNotSelected)) => organization_not_selected(&headers),
         Ok(Err(refused)) => {
             warn!(target: "security", command_key = "step_up", refusal = refused.code());
             let message = match refused {
@@ -163,11 +197,13 @@ mod tests {
         ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer},
         pkcs8::EncodePublicKey,
     };
-    use scanpay_tx::testing::{self, SeededUser};
+    use scanpay_shared::domain::step_up::StepUpChallenge;
+    use scanpay_tx::testing;
     use serde_json::{Value, json};
     use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
     use tokio::sync::OnceCell;
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -189,18 +225,22 @@ mod tests {
         }))
     }
 
-    /// A seeded user whose sign-in key is `seed`'s.
-    async fn user(n: u32, seed: u8) -> (SeededUser, SigningKey) {
-        let seeded = testing::seed_user(&options().await, n).await;
+    /// A seeded user whose sign-in key is `seed`'s, and a bearer for a
+    /// session bound to an organization they founded.
+    async fn user(n: u32, seed: u8) -> (String, SigningKey) {
+        let options = options().await;
+        let seeded = testing::seed_user(&options, n).await;
         let signing = SigningKey::from_slice(&[seed; 32]).unwrap();
         let spki = VerifyingKey::from(&signing).to_public_key_der().unwrap();
         sqlx::query("UPDATE shared.user_credentials SET public_key = $2 WHERE user_id = $1")
             .bind(seeded.user_id)
             .bind(spki.as_bytes())
-            .execute(&mut PgConnection::connect_with(&options().await).await.unwrap())
+            .execute(&mut PgConnection::connect_with(&options).await.unwrap())
             .await
             .unwrap();
-        (seeded, signing)
+        let organization = testing::seed_organization(&options, seeded.user_id, "active").await;
+        let bearer = testing::seed_bound_bearer(&options, &seeded, organization).await;
+        (bearer, signing)
     }
 
     async fn post(
@@ -239,12 +279,14 @@ mod tests {
         body["code"].as_str().unwrap().to_owned()
     }
 
-    async fn challenge(router: &Router, who: &SeededUser) -> String {
+    const ROLE: &str = "change_member_role";
+
+    async fn challenge(router: &Router, bearer: &str, action: &str, request: Uuid) -> String {
         let response = post(
             router,
             "/v1/sessions/step-up/challenges",
-            Some(&who.bearer),
-            None,
+            Some(bearer),
+            Some(json!({ "action": action, "request_key": request })),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -254,25 +296,33 @@ mod tests {
         body["challenge"].as_str().unwrap().to_owned()
     }
 
-    fn signed(signing: &SigningKey, challenge: &str) -> Value {
-        let signature: Signature = signing.sign(&StepUpChallenge::signed_message(challenge));
+    fn signed(signing: &SigningKey, challenge: &str, action: &str, request: Uuid) -> Value {
+        let message = StepUpChallenge::signed_message(
+            StepUpAction::parse(action).unwrap(),
+            request,
+            challenge,
+        );
+        let signature: Signature = signing.sign(&message);
         json!({
             "challenge": challenge,
+            "action": action,
+            "request_key": request,
             "signature": STANDARD.encode(signature.to_der().as_bytes()),
         })
     }
 
     #[tokio::test]
-    async fn team_05_a_session_steps_up_by_signing_its_challenge() {
+    async fn team_05_a_signed_challenge_records_a_step_up_for_one_command() {
         let router = router().await;
         let (owner, signing) = user(1, 1).await;
-        let text = challenge(&router, &owner).await;
+        let request = Uuid::now_v7();
+        let text = challenge(&router, &owner, ROLE, request).await;
 
         let response = post(
             &router,
             "/v1/sessions/step-up",
-            Some(&owner.bearer),
-            Some(signed(&signing, &text)),
+            Some(&owner),
+            Some(signed(&signing, &text, ROLE, request)),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -280,15 +330,15 @@ mod tests {
         let body = json_body(response).await;
         assert!(body["step_up_id"].is_string());
         assert!(
-            (295..=300).contains(&body["expires_in"].as_i64().unwrap()),
+            (115..=120).contains(&body["expires_in"].as_i64().unwrap()),
             "{body}"
         );
 
         let again = post(
             &router,
             "/v1/sessions/step-up",
-            Some(&owner.bearer),
-            Some(signed(&signing, &text)),
+            Some(&owner),
+            Some(signed(&signing, &text, ROLE, request)),
         )
         .await;
         assert_eq!(
@@ -300,39 +350,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_key_or_another_sessions_challenge_is_challenge_invalid() {
+    async fn a_challenge_for_another_command_request_session_or_key_is_challenge_invalid() {
         let router = router().await;
         let (owner, signing) = user(2, 2).await;
         let (other, other_signing) = user(3, 3).await;
-        let mine = challenge(&router, &owner).await;
+        let request = Uuid::now_v7();
+        let mine = challenge(&router, &owner, ROLE, request).await;
+        let theirs = challenge(&router, &other, ROLE, request).await;
+        for (body, why) in [
+            (
+                signed(&other_signing, &mine, ROLE, request),
+                "another device's key",
+            ),
+            (
+                signed(&signing, &theirs, ROLE, request),
+                "another session's challenge",
+            ),
+            (
+                signed(&signing, &mine, "invite_member", request),
+                "another command",
+            ),
+            (
+                signed(&signing, &mine, ROLE, Uuid::now_v7()),
+                "another request",
+            ),
+        ] {
+            assert_eq!(
+                refusal(
+                    post(&router, "/v1/sessions/step-up", Some(&owner), Some(body)).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "challenge_invalid",
+                "{why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_organization_is_refused_organization_not_selected() {
+        let router = router().await;
+        let seeded = testing::seed_user(&options().await, 5).await;
+        let request = Uuid::now_v7();
         assert_eq!(
             refusal(
                 post(
                     &router,
-                    "/v1/sessions/step-up",
-                    Some(&owner.bearer),
-                    Some(signed(&other_signing, &mine)),
+                    "/v1/sessions/step-up/challenges",
+                    Some(&seeded.bearer),
+                    Some(json!({ "action": ROLE, "request_key": request })),
                 )
                 .await,
-                StatusCode::BAD_REQUEST
+                StatusCode::FORBIDDEN
             )
             .await,
-            "challenge_invalid"
+            "organization_not_selected"
         );
-        let theirs = challenge(&router, &other).await;
         assert_eq!(
             refusal(
                 post(
                     &router,
                     "/v1/sessions/step-up",
-                    Some(&owner.bearer),
-                    Some(signed(&signing, &theirs)),
+                    Some(&seeded.bearer),
+                    Some(json!({
+                        "challenge": "x", "action": ROLE, "request_key": request, "signature": "AAAA"
+                    })),
                 )
                 .await,
-                StatusCode::BAD_REQUEST
+                StatusCode::FORBIDDEN
             )
             .await,
-            "challenge_invalid"
+            "organization_not_selected"
         );
     }
 
@@ -351,20 +439,37 @@ mod tests {
                 "{uri}"
             );
         }
+        let request = Uuid::now_v7();
         for body in [
-            json!({ "challenge": "x" }),
-            json!({ "challenge": "x", "signature": "not base64!" }),
-            json!({ "challenge": "x", "signature": "AAAA", "extra": 1 }),
+            json!({ "action": ROLE }),
+            json!({ "action": "void_sale", "request_key": request }),
+            json!({ "action": ROLE, "request_key": "not-a-uuid" }),
+            json!({ "action": ROLE, "request_key": request, "extra": 1 }),
         ] {
             assert_eq!(
                 refusal(
                     post(
                         &router,
-                        "/v1/sessions/step-up",
-                        Some(&owner.bearer),
+                        "/v1/sessions/step-up/challenges",
+                        Some(&owner),
                         Some(body)
                     )
                     .await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request"
+            );
+        }
+        for body in [
+            json!({ "challenge": "x", "action": ROLE, "request_key": request }),
+            json!({ "challenge": "x", "action": ROLE, "request_key": request, "signature": "not base64!" }),
+            json!({ "challenge": "x", "action": "void_sale", "request_key": request, "signature": "AAAA" }),
+            json!({ "challenge": "x", "action": ROLE, "request_key": request, "signature": "AAAA", "extra": 1 }),
+        ] {
+            assert_eq!(
+                refusal(
+                    post(&router, "/v1/sessions/step-up", Some(&owner), Some(body)).await,
                     StatusCode::BAD_REQUEST
                 )
                 .await,

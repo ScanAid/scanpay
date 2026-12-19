@@ -17,7 +17,7 @@ use p256::{
 use scanpay_shared::domain::{
     auth::{AuthKey, enrollment_message},
     cashier::CashierChallenge,
-    step_up::StepUpChallenge,
+    step_up::{StepUpAction, StepUpChallenge},
 };
 use scanpay_tx::{OutboxEvent, testing};
 use scanpay_types::OrganizationId;
@@ -290,27 +290,6 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let invitee = bearer(&text(&tokens, "access_token"));
-    let challenge = walk
-        .expect(
-            201,
-            "POST",
-            "/v1/sessions/step-up/challenges",
-            Some(&invitee),
-            None,
-        )
-        .await;
-    let challenge = text(&challenge, "challenge");
-    walk.expect(
-        200,
-        "POST",
-        "/v1/sessions/step-up",
-        Some(&invitee),
-        Some(json!({
-            "challenge": challenge,
-            "signature": phone_key.sign(&StepUpChallenge::signed_message(&challenge)),
-        })),
-    )
-    .await;
     walk.expect(
         201,
         "POST",
@@ -334,6 +313,48 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         .await;
     let owner_bearer = bearer(&text(&selected, "access_token"));
     let owner_bearer = owner_bearer.as_str();
+
+    // Step-up for one command, signed with the owner's sign-in key.
+    let owner_key = Key::new(42);
+    let spki = owner_key.0.verifying_key().to_public_key_der().unwrap();
+    sqlx::query("UPDATE shared.user_credentials SET public_key = $2 WHERE user_id = $1")
+        .bind(owner.user_id)
+        .bind(spki.as_bytes())
+        .execute(
+            &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let request_key = Uuid::now_v7();
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/sessions/step-up/challenges",
+            Some(owner_bearer),
+            Some(json!({ "action": "change_member_role", "request_key": request_key })),
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    walk.expect(
+        200,
+        "POST",
+        "/v1/sessions/step-up",
+        Some(owner_bearer),
+        Some(json!({
+            "challenge": challenge,
+            "action": "change_member_role",
+            "request_key": request_key,
+            "signature": owner_key.sign(&StepUpChallenge::signed_message(
+                StepUpAction::ChangeMemberRole,
+                request_key,
+                &challenge,
+            )),
+        })),
+    )
+    .await;
     let cashier = testing::seed_user(&options, 2).await;
     testing::seed_member(&options, org, cashier.user_id, "cashier", "active").await;
     let cashier_member = testing::seed_bound_bearer(&options, &cashier, org).await;

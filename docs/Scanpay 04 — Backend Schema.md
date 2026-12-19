@@ -402,7 +402,7 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 | `devices` | `id`, `organization_id`, `kind` (`pos_terminal`), `till_ref`, `public_key`, `status` (`pending`, `active`, `revoked`), `enrolled_by_user_id`, `enrolled_at`, `revoked_at`, `version` | One organization for life. `till_ref` names retail's till; checked through retail's contract view at enrollment. Revocation is immediate and ends every session on the device |
 | `device_enrollment_codes` | `id`, `organization_id`, `till_ref`, `code_hash`, `issued_by_user_id`, `expires_at`, `used_at` | Single use, 10-minute expiry, issued only by an authorised administrator (DEC-31). The code is 10 characters from an unambiguous 32-character alphabet (about 50 bits), typed or scanned; `code_hash` is HMAC-SHA-256 with a server-held key. Guessing is limited to 10 failures per source address per 10 minutes (`rate_limited`), and a global failure rate above a threshold raises an alert; both are audited as security signals (R-06, decided 17 Dec 2026; ADR-018 may refine) |
 | `cashier_sessions` | `id`, `organization_id`, `device_id`, `user_id`, `state` (`active`, `ended`, `expired`, `revoked`), `started_at`, `last_seen_at`, `expires_at`, `ended_reason` | At most one `active` per device (partial UNIQUE). Signing in a different cashier on the device ends the previous session in the same transaction, but is refused `till_session_open` while the device's till has an open till session: one cashier per till session (R-10, decided 17 Dec 2026) |
-| `step_up_results` | `id`, `user_id`, `organization_id`, `purpose`, `request_id`, `completed_at`, `consumed_at` | Bound to one user, organization, purpose and request id; consumed once (CR-5). Freshness window and method are DEC-29/DEC-30 |
+| `step_up_results` | `id` (the challenge's), `user_id`, `session_id`, `organization_id`, `action` (the command kind: `change_member_role`, `invite_member`, `decide_approval`), `request_key` (that command's idempotency key), `completed_at`, `expires_at`, `consumed_at`, `consumed_by_key` | Bound to one user, their session, the session's organization (composite foreign key to `user_sessions`), one command kind and one idempotency key; consumed once by that command, in its own transaction, through `consume_step_up`; a refused command leaves it unconsumed (CR-5). Method: a fresh signature from the session's sign-in device key over a one-time server challenge; the challenge and the result last 2 minutes (TEAM-05, decided by Mwapsam 19 Dec 2026; migration `20261219000008`, awaiting approval). Never updated except to consume; never deleted |
 | `staff_grants` | `grant_id`, `user_id`, `scope`, `granted_at`, `granted_by`, `revoked_at`, `grant_version` | Platform staff only. Revoked grants stay visible. Exposed as `staff_grants_v1` (CR-11) |
 | `audit_records` | `id`, `organization_id`, `producer`, `actor_kind`, `actor_ref`, `session_ref`, `device_ref`, `action`, `target_type`, `target_id`, `reason`, `outcome`, `refusal_code`, `approval_ref`, `correlation_id`, `occurred_at` | Append-only (R9). Written in the command's transaction (CR-8). No personal data beyond references |
 | `outbox_events` | the 13-field envelope (§8.0.6) plus `published_at`, `attempts`, `dead_lettered_at` | Written in the producing transaction (CR-1) |
@@ -450,7 +450,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | `end_member_cashier_sessions` | System, on organization's membership events | None: ending no session is a success (built 19 Dec 2026) |
 | `set_pos_pin`, `reset_pos_pin` (if ADR-018) | The cashier (set); administrator (reset) | `pin_too_weak`, `not_permitted` |
 | `impose_user_hold`, `lift_user_hold` | Staff with grant; second person approves (R7) | `approval_required`, `self_approval` |
-| `complete_step_up` | The user | `challenge_invalid`, `challenge_expired` |
+| `complete_step_up` (`POST /v1/sessions/step-up`; built 19 Dec 2026) | The user, in a session with an organization | `organization_not_selected`, `challenge_invalid`, `challenge_expired`, `unauthenticated` |
 
 #### 8.0.5 Contract views (read-only, owned by `shared_contract`)
 
@@ -461,8 +461,9 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | `user_identifiers_v1` | organization (invitations) | The context user's own verified identifiers only (CR-4; filtered on `app.user_id`, not the organization). Built 19 Dec 2026 |
 | `device_binding_v1` | retail | Devices of the session's organization: status, `till_ref` |
 | `cashier_session_v1` | retail and every POS command | Active cashier sessions of the session's organization |
-| `step_up_results_v1` | workflow, organization | Unconsumed results for the session's organization (CR-5) |
 | `staff_grants_v1` | workflow only | All grants, including revoked (CR-11) |
+
+Step-up results are not a view: consuming one is a write, and only `shared` writes its tables. `shared.consume_step_up(session, action, request_key, command_key)` (SECURITY DEFINER, owned by `shared_auth`; EXECUTE for `organization_producer` and `workflow_producer`) consumes the context user's matching result in the context organization, once, while the session and its sign-in key are live, and returns whether it did. Commands call it through `CommandTx::consume_step_up` (CR-5; built 19 Dec 2026)
 
 Each view filters by `app.organization_id` and is granted SELECT only to the consuming domains' producer roles (CR-7; ADR-017 option B, Organization 0.4 §7.2).
 
@@ -553,7 +554,7 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 | CR-2 | Does `organizations.verification_status` exist, and who maintains it | **Not added.** `organization`'s KYB summary is the only one (Organization 0.4 fallback). KYB is Phase 5; `shr_20` | Proposed |
 | CR-3 | Event on organization creation naming the founding user | `organization.created` (§8.0.6); `shr_21` | Proposed |
 | CR-4 | Read-only view of a user's verified identifiers | `user_identifiers_v1` (§8.0.5); `shr_22` | Proposed |
-| CR-5 | Step-up result bindable to user, organization, purpose and request id | `step_up_results` (§8.0.2); method and window DEC-29/30 | Proposed; method Open |
+| CR-5 | Step-up result bindable to user, organization, purpose and request id | `step_up_results` (§8.0.2), bound to user, session, organization, command kind and idempotency key; `consume_step_up` (§8.0.5); `step_up_tables.rs` | Method decided for TEAM-05 (Mwapsam, 19 Dec 2026); migration awaiting approval |
 | CR-6 | User-level sign-in hold, staff-imposed with dual control | `user_holds` (§8.0.2), Phase 2 or later; `shr_23` | Proposed |
 | CR-7 | Named cross-schema read-only views allowed under producer roles | §8.0.5; ADR-017 option B; `shr_24` | Proposed |
 | CR-8 | How a domain writes audit records, transactionally | Direct INSERT in the command transaction (§8.0.7); ADR-019; `shr_07`, `tx_08` | Proposed; ADR-019 not written |
@@ -570,7 +571,7 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 | ADR-018 (Proposed, not written) | Device enrollment and cashier sign-in method (PIN or user credential), session lifetimes | `devices`, `cashier_sessions`, PINs | Cashier signs in with their own user credential; no PIN |
 | ADR-019 (Proposed, not written) | Audit and outbox write grants (INSERT-only, or a definer function) | `audit_records`, `outbox_events` grants | INSERT-only |
 | U6 | Branches | `branches` table | `branch_ref` nullable |
-| DEC-29/30 | Step-up method and freshness | `step_up_results` use | No step-up-gated command is built |
+| DEC-29/30 | Step-up method and freshness | `step_up_results` use | Decided for TEAM-05 only (Mwapsam, 19 Dec 2026): device signature, 2 minutes, one command. Other step-up uses (USR-06, payouts) stay Open |
 | N7 | Audit retention period | Audit archiving | Keep everything |
 | V17 | Offline sync | Offline device commands | Online only |
 
