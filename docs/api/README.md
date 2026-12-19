@@ -327,7 +327,7 @@ Add `-i` to any `curl` command to see the status line and headers, including `x-
 
 | You see | Why | Fix |
 | --- | --- | --- |
-| `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API |
+| `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API. On staging (Docker Compose) only the variables listed under the service in `compose.yaml` reach the container: `docker compose --profile staging up -d api` after changing `.env` |
 | `503 otp_not_sent` | Africa's Talking refused or didn't answer | Check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
 | API exits: "AFRICAS_TALKING_USERNAME is required…" | The key is set without a username | Add `AFRICAS_TALKING_USERNAME=sandbox` (or your live username) |
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
