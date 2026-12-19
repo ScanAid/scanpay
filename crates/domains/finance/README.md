@@ -1,12 +1,12 @@
 # finance (chunk 7)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Phase 5. Before then, operational reports come from read models, not the ledger (V27, safe default: no posting). No tables yet.
 
 **Specification:** 04 §3 and §8.3
 
 **Owns:** Ledger (accounts, journal entries, postings, balances), statement imports, matching, reconciliation cases.
 
-**Blocking decisions:** DEC-01, 18, 17; C3.
+**Open decisions and what they block (OPEN-CODE):** V27 ledger scope before Phase 5; DEC-01, 18, 17; C3; V11, V14, V15 (Phase 5).
 
 ## Rules
 

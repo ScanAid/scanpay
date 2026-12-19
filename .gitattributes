@@ -1,0 +1,5 @@
+# Shell and SQL files run inside the Linux postgres container (bind-mounted by
+# compose). CRLF endings from a Windows checkout break them: `set -eu\r` fails
+# in sh, and a failed init script leaves the volume without roles.
+*.sh  text eol=lf
+*.sql text eol=lf

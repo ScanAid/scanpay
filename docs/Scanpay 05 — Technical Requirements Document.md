@@ -1,14 +1,35 @@
 # Scanpay 05 — Technical Requirements Document
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## 1. Architecture and Rust stack
 
 Scanpay is rebuilt as a single Rust modular monolith on PostgreSQL, deployed as two process types (API and workers); this is the simplest design that can guarantee payment correctness, and modules can be split out later if measurements justify it.
 
-**Governed by 00.** The commit boundary (T1–T4), provider failure matrix (F1–F15), state-and-evidence matrix (00 §2.9), stop rules and invariants are defined in the 00 Product and Financial Integrity Contract; this document specifies how the Rust system implements and operates them. Scanpay is multi-provider (00 GD-1) and the pilot is planned within the BoZ Regulatory Sandbox, subject to acceptance (00 GD-2). This is a greenfield build: Rust backend, React Native (Expo) app and Infratel Zambia hosting, with no legacy code, schema or data carried forward (00 GD-3, GD-4).
+**Governed by 00.** The commit boundary (T1–T4), provider failure matrix (F1–F15), state-and-evidence matrix (00 §2.9), stop rules and invariants are defined in the 00 Product and Financial Integrity Contract; this document specifies how the Rust system implements and operates them. Scanpay is a POS platform first, and multi-provider once payments arrive in Phase 5 (00 GD-1, v1.3). 00 v1.3 supersedes the BoZ sandbox pathway of GD-2. This is a greenfield build: a Rust backend (this repo, **backend only**), client apps in separate repos, and Infratel Zambia hosting, with no legacy code, schema or data carried forward (00 GD-3, GD-4).
 
 *Business summary.* One well-structured system is cheaper to build, test and operate than many small services, and it keeps every payment change in one database transaction. Rust is chosen for safety and efficiency; correctness comes from the design, not the language alone.
+
+**Version 1.3 (17 Dec 2026): POS-first, provider-agnostic, backend only.** The first build is the POS (01 §3.16). Its API contract and API rules are in §2, and the retail–payments dependency boundary is in 04 §8.4. Provider integration (§3) is Phase 5. The adapter trait arrives only then, when there are two real implementations. This repo is the backend only. Clients depend on the published API contract, and their security rules (§4, mobile) are listed for the client repos.
+
+### Engineering principles (always applied; owner, 17 Dec 2026)
+
+- **TDD is mandatory.**
+  - **Cycle.** Red → green → refactor: write a failing test, watch it fail, write the minimum code to pass, then refactor with the tests green. No production code without a failing test that demanded it; review refuses behaviour without a test.
+  - **Test names.** Requirement IDs go on acceptance and API tests (for example `pos_01_sale_completes_only_when_fully_paid`) or on the test module. Unit tests use plain descriptive names.
+  - **What runs where.** Pure logic in `src/domain/` is unit-tested without I/O. Database, roles, RLS and concurrency are tested against real PostgreSQL with the real roles.
+  - **CI.** CI fails on any failing test, clippy warning or formatting error. No test is skipped or ignored to get a green build.
+- **SOLID, applied to Rust.**
+  - **Single responsibility:** handlers parse, authorise and call the domain; a `src/db/` module touches only its own schema.
+  - **Open/closed:** each industry product (Retail, Restaurant, Fuel, Transit) is an independently bounded module within the retail domain, owning its tables, lifecycle, commands, refusal codes and metrics. A new industry is a new module and never extends or modifies another industry's lifecycle; shared infrastructure is reached through documented contracts (04 §8.4; V1 amended 17 Dec 2026). New providers are new adapters.
+  - **Liskov:** every implementation of a trait passes the same contract test suite.
+  - **Interface segregation:** small, role-specific traits.
+  - **Dependency inversion:** domains define the traits they need, and infrastructure implements them. Domain crates never depend on `crates/infra/*`.
+- **KISS and YAGNI.**
+  - The simplest design that meets the requirement and its invariants.
+  - No speculative abstraction.
+  - Plain functions and enums before traits; a trait only with two real implementations or a needed test seam.
+  - Explicit over clever.
 
 **Version 1.2 (21 Oct 2026).** The domain architecture is now defined in [Architecture Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS), with two domains detailed in [Organization Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) and [Workflow Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72). This TRD now points to them rather than restating them. Main changes: ten domains with one PostgreSQL schema and one writer each (§7); tenant context, contract views and the evaluation-instant rule (§4); per-domain command keys replacing one platform idempotency table (§2); approvals as their own domain (§7); text conversations moved to G1 (§5); PostgreSQL self-managed by Scanpay (§6). Everything remains Proposed unless marked Decided.
 
@@ -28,9 +49,9 @@ Clients reach the API through the edge; workers make the slow and retryable call
 | Outbound HTTP | reqwest with rustls | Timeouts, TLS without OpenSSL | hyper directly |
 | Password/passcode hashing | argon2 (Argon2id) | Current recommended KDF | bcrypt |
 | Observability | tracing + OpenTelemetry | Structured logs, traces, metrics | log + custom |
-| Background jobs | Postgres-backed queue (shared 0.7 jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
+| Background jobs | Postgres-backed queue (shared-domain jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
 | Config and secrets | Environment + managed secret store; no secrets in repo | Rotation, audit | — |
-| Mobile client | React Native with Expo, Android and iOS, built new (decided) | One codebase for both platforms; typed client generated from the OpenAPI contract; Expo build and update tooling | — |
+| Mobile client | React Native with Expo, Android and iOS, built new (decided), **in a separate client repo** | One codebase for both platforms; typed client generated from the API contract; Expo build and update tooling | — |
 | Ops console | Separate web app with its own sign-in; framework open. The business web workspace is a second web app; its framework is also open | Internal users only | — |
 
 ### Code structure
@@ -44,10 +65,45 @@ Clients reach the API through the edge; workers make the slow and retryable call
 
 Every state-changing request is idempotent and every response states the true current state; clients never infer outcomes.
 
+### The API contract is a first-class deliverable
+
+The contract is the agreement between this backend and the client apps. It lives in this repo, is reviewed like code, and is kept in step with 02. For every endpoint it defines:
+- request and response schemas
+- authentication and the permission required
+- success codes and every refusal code
+- idempotency (same key and body; same key, different body)
+- pagination and filtering
+- retry guidance
+- concurrency and conflict responses
+- version compatibility: only additive changes within a version; a breaking change gets a new version with a deprecation window
+
+Contract tests are written first (TDD), and the server must pass them in CI.
+
+### API rules every POS endpoint meets
+
+- **Secure:**
+  - Authentication, then a server-side permission check on every command (DEC-31).
+  - From Phase 4, a server-side product check on every command: an organization running another product gets `product_not_enabled` (POS-26; 04 §8.4). The product comes from `organization_product_v1`, never from the request.
+  - The organization comes from the authenticated session, never from the request body. `SET LOCAL app.organization_id` is set, and RLS is forced (R8).
+  - A cross-organization test runs on every endpoint.
+  - Inputs are parsed at the edge into `crates/types` values.
+  - No personal data in logs or spans.
+  - Rate limits per device and per organization.
+  - Sensitive commands are audited in `shared` (R9).
+- **Correct under retries:**
+  - Every write takes an idempotency key; the device-generated sale id is the sale's key.
+  - Command key first, then a savepoint; refusals are stored.
+  - The server recomputes totals, tax and change and never trusts client figures.
+- **Efficient:**
+  - Cursor pagination with bounded page sizes.
+  - Reports from read models, never from scans of live tables per request. Reporting contracts are product-aware: shared read-model infrastructure, metrics defined by each product, with no retail assumptions imposed on Fuel or Transit.
+  - Indexed lookups by organization and branch.
+  - A sale is two requests, each one transaction: create it open with its lines, then tender it (CR-V20, approved 17 Dec 2026).
+
 ### Conventions
 
 - JSON over HTTPS; resource-oriented REST under `/v1`. Breaking changes require `/v2`; additive changes don't.
-- OpenAPI specification generated from code and published to the client teams; contract tests in CI.
+- The API contract (OpenAPI) is published to the client teams, with contract tests in CI.
 - Errors use a stable shape: `{ "code": "merchant_inactive", "message": "…", "request_id": "…" }`. Codes are documented; messages are not parsed by clients.
 - Pagination by cursor, not offset.
 - All money as `{ "amount_minor": 125000, "currency": "ZMW" }`.
@@ -60,11 +116,55 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 2. Each domain stores the key, a versioned request fingerprint and the outcome in its own `command_keys` table, written first in the same transaction as the effect (Organization 0.4 §3.8 is the reference). A business refusal is stored, so a retry returns the same refusal; an infrastructure failure rolls back everything, key included, so a retry runs afresh.
 3. Same key, same fingerprint, finished → the original response with the operation's **current** state.
 4. Same key, same fingerprint, still in progress → `202 Accepted` with the operation ID and a status URL; the client polls that URL. No second operation is ever created.
-5. Same key, different fingerprint → `409 idempotency_mismatch`.
+5. Same key, different fingerprint → `409 idempotency_conflict` (R-07, decided 17 Dec 2026).
 6. A retry after an uncertain result resumes the existing operation; it never creates a new intent or provider request.
-7. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
+7. Inside the transaction, keys follow "Transaction primitives" TX-7 in §4 (scope, concurrent duplicates, refusal storage).
+8. Key retention covers the longest retry, reconciliation and recovery window; the period is open (N12), and a compact key-and-fingerprint record may be kept after the full record is archived so a late retry never creates a new request.
 
-### Core G1 endpoints (illustrative)
+### Phase 1 POS endpoints (illustrative; the contract governs)
+
+**The built endpoints are documented in `docs/api/openapi.yaml`** (OpenAPI 3.1: requests, responses, refusal codes, headers), with a local testing walk-through in `docs/api/README.md` (added 18 Dec 2026, asked for by Mwapsam). A test fails if a mounted route is missing from the document or the document names one that isn't mounted, so it changes with the endpoint. This table stays the design list, including endpoints not built yet.
+
+Every endpoint here is tested, before its handler exists, for:
+- success
+- each refusal code
+- idempotent retry
+- same key with a different body
+- a cross-organization denial
+- a permission denial
+
+| Method and path | Purpose | Permission · idempotency · refusal codes (examples) |
+| --- | --- | --- |
+| `POST /v1/auth/otp` · `POST /v1/auth/otp/verify` · `POST /v1/sessions/refresh` | Sign-in and sessions | Rate-limited per phone and IP |
+| `POST /v1/organizations` `{legal_name, trading_name?}` | Create an organization; the caller is its founder, named by `organization.created` (CR-3). Built 18 Dec 2026; codes Proposed | Any signed-in user (`Authorization: Bearer`) · `Idempotency-Key`, scoped to the caller (TX-7) · `201 {organization_id}` (a replay returns the same); `401 unauthenticated` (checked first; also a held user, whose token stops authenticating); `400 invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`; `403 user_held` (a hold landing after authentication); `409 idempotency_conflict` |
+| `POST /v1/sessions/organization` `{organization_id}` | Select the organization for the business workspace: checks an active membership and returns a new session bound to it (R-01, decided 17 Dec 2026). Switching organization is another call. Built 18 Dec 2026; codes Proposed | An active member of an active organization (`Authorization: Bearer`) · **no idempotency key** (decided by Mwapsam 18 Dec 2026): a stored key can't replay tokens without storing them, so a retry issues another session; the new session joins the caller's family with its expiry, and the calling session is left as it was · `200` with the sign-in token body plus `organization_id`, `Cache-Control: no-store`; `401 unauthenticated` (checked first); `400 invalid_request`; `403 not_permitted` (not a member, or no such organization: one answer, so existence isn't revealed; also a founder before the worker has activated their membership, who can retry); `403 membership_inactive` (suspended member); `403 organization_inactive` (suspended or closed organization). A refresh of a bound session also returns `organization_id` |
+| `POST /v1/device-enrollment-codes` · `POST /v1/devices` · `GET /v1/devices` · `DELETE /v1/devices/{id}` | Issue an enrollment code, enroll a terminal with it, list and revoke devices (shared). **Built 18 Dec 2026** | Issue, list, revoke: Owner, Manager (`device.manage`; issue and revoke are sensitive, so refusals are audited) · key. Enroll: no token, the code is the credential; no key (the same code and public key return the same device) · `till_not_found` (404), `code_invalid`, `code_used`, `code_expired` (401), `device_key_invalid` (400), `device_already_bound`, `already_revoked` (409), `device_not_found` (404), `rate_limited` (429, `Retry-After: 600`). The client address is the TCP peer, or the last `X-Forwarded-For` entry only when the peer is `API_TRUSTED_PROXY` (off by default) |
+| `POST /v1/tills` · `GET /v1/tills` | Tills of the organization (per branch once U6 decides branches). **Built 18 Dec 2026** | Owner, Manager (writes, `till.manage`); every active member reads · key (writes) · `till_code_taken` (409, stored). Proposed: code 1–8 letters or digits, upper-cased (`till_code_invalid`); name 1–80 characters (`till_name_required`, `till_name_too_long`); the list returns at most 500, unpaged |
+| `POST /v1/devices/{id}/challenges` · `POST /v1/cashier-sessions` · `DELETE /v1/cashier-sessions/current` | A challenge for the terminal to sign, start a cashier session with it, sign out (shared). **Built 18 Dec 2026** | Challenge: any signed-in user, no key, stateless. Start: `till.operate`, the member's own token bound to the organization, key, sensitive; answers a `cashier_token` (a retry returns the same one). Sign out: the cashier token, key · `challenge_invalid`, `challenge_expired` (400), `challenge_used`, `till_session_open` (409), `device_not_bound`, `device_revoked` (403), `session_not_active` (401) |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` · `GET /v1/till-sessions/current` | Open, count and close a till session; the device's live session. **Built 18 Dec 2026** (POS requests: the cashier token) | Owner, Manager, Cashier (`till.operate`); closing also needs to be the opener or hold `till.manage` · key · `till_not_found`, `till_session_not_found` (404), `session_already_open`, `session_closed`, `variance_needs_approval` (409: the count is recorded and the session held in `counting`, DEC-37's safe default), `amount_negative`, `unsupported_currency`, `currency_mismatch` (400); `open_sales_remain` (409, stored; built with sales 18 Dec 2026) |
+| `GET /v1/products?cursor=…&limit=…&active=…` · `POST /v1/products` · `PATCH /v1/products/{id}` | Minimum product catalogue (retail's: V4a, decided 18 Dec 2026): create, page through, and change name, price, SKU, barcode or active flag; never deleted. **Built 18 Dec 2026** (migration approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request) | Owner, Manager (writes, `catalogue.manage`); every role reads (`catalogue.read`), with a member's token or a till terminal's cashier token · key (writes); an update carries the product's `version` · `sku_taken`, `barcode_taken`, `version_conflict` (409, stored), `product_not_found` (404, stored). Decided by Mwapsam 18 Dec 2026: price 1–100,000,000 ngwee (`price_invalid`); SKU and barcode unique per organization, inactive products included. Proposed: `product_name_required`, `product_name_too_long`, `sku_invalid` (1–64 letters, digits, `.`, `_`, `-`, upper-cased), `barcode_invalid` (1–64 letters or digits), `nothing_to_change`, `version_invalid`; 100 a page by default, at most 500 |
+| `POST /v1/sales` | Create an open sale with its lines, keyed by the device's sale id; returns the server's payable amount, no receipt number (CR-V20). **Built 18 Dec 2026** (POS requests: the cashier token; migration `20261218000009`, self-review approved by Mwapsam 18 Dec 2026) | Owner, Manager, Cashier (`sale.create`), only the till session's opener · sale id · `empty_sale`, `too_many_lines`, `quantity_invalid` (400, not stored), `sale_id_invalid`, `amount_out_of_range`, `currency_mismatch` (400), `product_not_found` (404), `product_inactive`, `session_closed` (409), `not_permitted` (403), `device_not_bound`, `idempotency_conflict`. `price_invalid` can't occur: lines carry no price (decided 18 Dec 2026). Proposed: 1–200 lines, quantity 1–9,999, payable at most K10,000,000; the sale id a UUID v7 at most 10 minutes old and 2 ahead (decided 18 Dec 2026) |
+| `POST /v1/sales/{id}/tenders` | Tender an open sale in cash; in Phase 1 the tender must cover the payable amount stored at creation exactly, and completes the sale and issues its receipt number (`B01-<till code>-<sequence>`; decided 18 Dec 2026). Locks the sale first (CR-V20). **Built 18 Dec 2026** | Owner, Manager, Cashier (`sale.create`), only the till session's opener · key · `underpaid` (422), `total_mismatch`, `change_mismatch`, `sale_not_open` (409), `sale_not_found` (404), `not_permitted` (403), `amount_negative`, `unsupported_currency`, `currency_mismatch` (400), `idempotency_conflict` |
+| `POST /v1/sales/{id}/void` | Void an open sale (before any tender), with a reason. Locks the sale first, so a racing tender and void have one winner (CR-V20). **Built 18 Dec 2026**, at a terminal of the sale's till only (decided 18 Dec 2026) | Owner, Manager (`sale.void`, also in an R-10 takeover); a Cashier only their own sales in the till session they hold (`sale.void_own`) · key · `sale_has_tender`, `sale_not_open` (409), `sale_not_found` (404), `not_permitted` (403), `reason_required`, `reason_too_long`, `reason_invalid` (400, not stored; Proposed: 1–200 characters), `idempotency_conflict`. Audited |
+| `GET /v1/sales/{id}` · `GET /v1/sales?cursor=…&limit=…&till_session_id=…&state=…` | Sale, allocations and receipt; the list is summaries (no lines), newest first, 50 a page by default and at most 200 (Proposed). **Built 18 Dec 2026** (the list with migration `20261218000010`, self-review approved by Mwapsam 18 Dec 2026) | Owner, Manager, Finance, Viewer (`sale.read`, a member's token or a terminal); a Cashier only their own till session's sales, at the terminal (`sale.read_own`); organization from session · `sale_not_found` (404) |
+| `GET /v1/receipts/{number}` · `POST /v1/receipts/{number}/reprints` | Receipt data (number, issue time, organization name, till, lines, cash tender, reprint count); record a reprint, numbered per receipt (POS-09). **Built 18 Dec 2026** (migration `20261218000010`, self-review approved by Mwapsam 18 Dec 2026) | Read: as a sale is (`sale.read`, a member's token or a terminal; `sale.read_own` at the terminal for one's own till sessions); corrected 18 Dec 2026, this row listed `receipt.reprint`'s holders. Reprint: `receipt.reprint` (Owner, Manager, Cashier) at a till terminal, and able to read the receipt; key · `receipt_not_found` (404), `not_permitted` (403), `idempotency_conflict` (409) |
+| Phase 2: `POST /v1/returns`, `POST /v1/cash-refunds`, `POST /v1/cash-refunds/{id}/authorize`, `POST /v1/cash-refunds/{id}/execute`, `GET /v1/reports/*`, `GET /v1/exports/*` | Returns, three-step cash refunds, reports, export | Approvals: Owner, Manager, never one's own (R7); DEC-37 sets thresholds · key · `exceeds_refundable`, `self_approval` |
+| Phase 3: `POST /v1/sync/sales` | Offline cash sales (V17) | Cashier · sale id per item · `too_old` (review queue), `device_revoked`, per-item results |
+| Phase 4 (Proposed; not designed): `/v1/restaurant/…`, then `/v1/fuel/…`, then `/v1/transit/…` | One namespace per product, so no endpoint serves two lifecycles. Retail keeps the endpoints above, unchanged | Each: `product_not_enabled` plus its own refusal codes. Fuel examples: `price_changed`, `outstanding_transactions`, `tender_kind_disabled` (V25) |
+
+**Device and sale-id trust.**
+- A device-generated UUID v7 is an identifier only.
+- On every submission the server checks the device credential, its binding to the organization and till, the open session for the authenticated cashier, and the permission.
+- The id's timestamp must fall inside an accepted window.
+- Receipt numbers are issued only by the server (04 §8.4).
+
+**Retail–payments boundary.** The rules are in 04 §8.4:
+- Cash never leaves retail.
+- Payment requests are outbox events with their own keys.
+- Duplicate or late answers are harmless.
+- Undelivered events leave the allocation "verification pending" and raise an alert.
+
+### Deferred and Phase 5 endpoints (illustrative)
 
 | Method and path | Purpose | Notes |
 | --- | --- | --- |
@@ -88,19 +188,39 @@ The canonical rule is in 00 §4; every money-moving endpoint implements it the s
 
 - Every handler resolves an `Actor` (user, business membership and role, or staff grant) and checks the permission catalogue (Baseline 2.0 §11) per action, reading the member's current role on each request. Actions that need approval create a workflow request instead of executing (§7).
 - Business-scoped queries always filter by `organization_id` from the authenticated membership, never from the request body (USR-05).
+- **Permission codes** (Proposed, 18 Dec 2026; one per row of DEC-31's matrix, which is decided). Stored as reference data in `organization.permissions` and `organization.role_permissions` (migration `20261218000000`), and read through `organization.member_permissions_v1`. A conditional row of the matrix is two codes, so the view stays one row per permission:
+
+| Code | Owner | Manager | Finance | Cashier | Viewer | DEC-31 row |
+| --- | --- | --- | --- | --- | --- | --- |
+| `team.manage` | ✓ | | | | | Invite or change any member (Owner or Finance needs a second Owner's approval and step-up) |
+| `team.manage_staff` | ✓ | ✓ | | | | Invite or change Cashier and Viewer members |
+| `device.manage` | ✓ | ✓ | | | | Register or revoke a device; issue an enrollment code |
+| `till.manage` | ✓ | ✓ | | | | Create or edit tills |
+| `catalogue.manage` | ✓ | ✓ | | | | Create or edit products and prices |
+| `till.operate` | ✓ | ✓ | | ✓ | | Start a cashier session; open or close a till session |
+| `sale.create` | ✓ | ✓ | | ✓ | | Submit a sale |
+| `sale.void` | ✓ | ✓ | | | | Void any open sale (V20) |
+| `sale.void_own` | | | | ✓ | | Void one's own open sales (V20) |
+| `receipt.reprint` | ✓ | ✓ | | ✓ | | Record a reprint |
+| `sale.read` | ✓ | ✓ | ✓ | | ✓ | Read sales and receipts |
+| `sale.read_own` | | | | ✓ | | Read the sales of one's own till session |
+| `catalogue.read` | ✓ | ✓ | ✓ | ✓ | ✓ | Read products |
+| `cash.approve` | ✓ | ✓ | | | | Phase 2: approve a cash-up variance or a cash refund, never one's own (R7) |
 - Ops endpoints live on a separate host, require SSO + MFA, and are audit-logged.
 
-## 3. Payment provider integration (multi-provider; MTN first)
+## 3. Payment provider integration (Phase 5; multi-provider; MTN first)
+
+> **Phase 5.** Nothing in this section is built in Phases 1–4. Provider documents received so far are summarised in `docs/providers/`; none is a confirmation. Settlement design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`. Platform facts from the Ericsson Open API doc (PA9) to carry into the adapter once MTN Zambia confirms them: callbacks are sent once with no retry, so every pending item is polled; errors arrive as HTTP 500 with codes; a duplicate reference returns 409.
 
 A callback is treated as a hint, not proof: Scanpay acts only on an outcome it has confirmed by querying MTN directly.
 
-**Assumption to verify before G0 exit:** the description below follows the general shape of MTN's MoMo Open API (collection request-to-pay with a client-supplied reference ID, a status query by that ID, an optional callback URL, and a separate disbursement product). The current version, Zambia-specific behaviour, callback authentication, rate limits and sandbox fidelity must be confirmed from MTN documentation and our commercial agreement.
+**Assumption to verify before G4:** the description below follows the general shape of MTN's MoMo Open API (collection request-to-pay with a client-supplied reference ID, a status query by that ID, an optional callback URL, and a separate disbursement product). The current version, Zambia-specific behaviour, callback authentication, rate limits and sandbox fidelity must be confirmed from MTN documentation and our commercial agreement.
 
 Generic MoMo documentation is not assumed to match MTN Zambia's current contract or sandbox behaviour; Phase 0 confirms them in writing. The same confirmation is required for every later provider before its adapter is built.
 
 ### Provider adapter
 
-- A `PaymentProvider` Rust trait: `request_collection`, `query_collection`, `request_disbursement`, `query_disbursement`, `parse_callback`. MTN is the first implementation; a fake provider with scripted failures is used in tests (06 §5).
+- A `PaymentProvider` Rust trait: `request_collection`, `query_collection`, `request_disbursement`, `query_disbursement`, `parse_callback`. It is introduced in Phase 5, when MTN and the simulated provider give it two real implementations (KISS). Both pass the same contract test suite (Liskov), including scripted failures (06 §5).
 - The client-generated provider reference (UUID) is stored on the intent **before** the outbound call, so a timeout can always be queried.
 - Outbound calls have explicit connect and total timeouts; retries only on safe operations (queries), never by re-sending a collection request with a new reference.
 - Provider credentials and API keys live in the secret store, are rotated on a schedule, and are never logged.
@@ -195,13 +315,30 @@ The values below are proposals to confirm with security before G0 passes; the st
 | Support role | Support can start recovery and revoke devices. Support can never set credentials, skip the waiting period or change a payout destination without second-person approval; every action is audit-logged. |
 | Logout / uninstall | Local keys are deleted and the device is revoked server-side on logout; tokens left on an uninstalled device expire and cannot be refreshed. |
 
-### BoZ sandbox controls (GD-2)
+**Built (17 Dec 2026): enrollment and refresh.** Scoped by Mwapsam the same day; every value below is **Proposed** until security confirms it before G0.
 
-The exact controls depend on the conditions BoZ approves; the system is built so they are configuration, not code changes.
+- **Endpoints and refusals.** Every error body is `{code, message, request_id}`.
+
+  | Endpoint | Success | Refusals |
+  | --- | --- | --- |
+  | `POST /v1/auth/otp` `{phone}` | `202 {challenge_id, expires_in}` | `400 invalid_request`, `400 invalid_phone`, `429 otp_cooldown` (`Retry-After: 60`), `429 rate_limited` (`Retry-After: 3600`), `503 otp_unavailable`, `503 otp_not_sent` |
+  | `POST /v1/auth/otp/verify` `{challenge_id, phone, code, device_public_key, device_proof, display_name?}` | `200 {user_id, session_id, new_user, access_token, access_expires_in, refresh_token, refresh_expires_in}`, `Cache-Control: no-store` | `400 invalid_request`, `400 device_key_invalid`, `401 otp_invalid` (one answer for a wrong, expired, used or unknown challenge), `429 otp_locked`, `403 account_unavailable` |
+  | `POST /v1/sessions/refresh` `{refresh_token}` | `200`, same body as verify | `401 unauthenticated` for anything else (spent, expired, revoked, malformed) |
+
+- **Values.** OTP: six digits, valid 5 minutes, 5 attempts, one code per phone every 60 s and five per hour (enforced in `shared.request_otp`, migration `20261217000014`). Access token 15 minutes; refresh token 30 days, absolute for the family (rotation never extends it). Per-address limits are the edge proxy's.
+- **Token format.** Access and refresh tokens are 32 random bytes, base64url without padding; only their SHA-256 is stored. Phones and codes are stored as HMAC-SHA256 under `AUTH_HASH_KEY` (base64, at least 32 random bytes; required at startup).
+- **Device key.** ECDSA P-256; the public key is sent as SPKI DER (base64). Enrollment proves possession by signing `scanpay-enroll-v1:{challenge_id}` (DER signature, base64); the proof is checked before the code is spent.
+- **Code delivery.** A `CodeSender` port in the API. Its one sender is Africa's Talking by SMS, sandbox or live (owner, 18 Dec 2026): `AFRICAS_TALKING_API_KEY`, `AFRICAS_TALKING_USERNAME` and an optional `AFRICAS_TALKING_SENDER_ID` (`crates/infra/sms`). As in Africa's Talking's official SDKs, username `sandbox` selects the sandbox host and any other username that live app, so switching is configuration only. The request is a form-encoded `POST` to `/version1/messaging` with a `User-Agent` (the gateway answers 403 without one), built from those SDKs because the documentation site refuses automated reads. A message counts as sent only when the HTTP answer is 2xx **and** the one recipient's `statusCode` is 100–102: the sandbox answered an invalid number with HTTP 201 and `statusCode` 403 (checked 18 Dec 2026), and anything unrecognised is not sent. The sandbox reaches only Africa's Talking's simulator, so config refuses username `sandbox` in production, and refuses Africa's Talking together with `AUTH_LOCAL_OTP_CODE`. Send timeout 10 s (Proposed); a failed send answers `503 otp_not_sent`. Message text (Proposed, owned by 03): "`<code>` is your Scanpay sign-in code. It expires in 5 minutes. Never share it." Before live use with real users: confirm the data-protection position on sending phone numbers to Africa's Talking (Open; owner). With no sender configured the OTP endpoint answers `503 otp_unavailable` and stores nothing. `AUTH_LOCAL_OTP_CODE` gives a fixed code only when `SCANPAY_ENV=local`, and config refuses it anywhere else. Codes, tokens, phones and the API key are never logged; a failed send logs its kind and HTTP status only.
+- **Refresh.** Rotation under `FOR UPDATE`, so concurrent refreshes with one token rotate once. Reusing a spent token revokes the whole family and is logged on the `security` target (ids only).
+- **Not built yet:** challenge-signature sign-in on a registered device, step-up, logout and device revocation (`DELETE /v1/sessions/{id}`), the new-device notification, lockout notifications, refresh-token binding to a device signature, recovery.
+
+### Legal and provider conditions (Phase 5; replaces the BoZ sandbox controls)
+
+The exact controls depend on the conditions in the legal confirmation (V6) and the provider approvals (V7 and equivalents). The system is built so that they are configuration, not code changes.
 
 - **Limits and eligibility:** defined in the organization domain (limit definitions, limit requirements, eligibility decisions; Organization 0.4 §4) and enforced by payments, which reserves limit capacity atomically when a request is created; changes need a second staff approver and are audit-logged.
 - **Disclosures and consent:** versioned disclosure text served by the API; consent recorded with version and timestamp.
-- **Reporting:** reports BoZ requires generated from source data, stored immutably with query and data hash.
+- **Reporting:** reports a regulator or provider requires are generated from source data and stored immutably with their query and data hash.
 - **Monitoring:** dashboards for pilot volume against approved limits; alerts before a limit is approached.
 - **Access:** pilot configuration changes restricted to named roles with MFA.
 - **Deployment:** pilot cohort, enabled providers and limits set per environment through reviewed configuration; nothing outside the approved scope is enabled in production.
@@ -213,6 +350,7 @@ The exact controls depend on the conditions BoZ approves; the system is built so
 - Services connect as `scanpay_app` or `scanpay_worker` and cannot write ledger tables directly; all money moves through owner-role transition and posting functions (00 §5, 04 §3).
 - Each domain has its own schema and producer role and writes only its own tables. Each request transaction sets `SET LOCAL app.organization_id` (and `app.user_id` where needed) after authorization, never from a request field. Row-level security, forced on every base table, reads these settings. Other domains read only through owner-privilege contract views and functions (Organization 0.4 §7.2). Limit stated plainly: the database cannot authenticate these settings, so row-level security protects against application mistakes, not compromised backend code (Workflow 0.3 §2.1).
 - Adversarial integration tests run as the real service roles in CI against real PostgreSQL.
+- How every transaction sets its role and tenant context, and the order of authorization, command key, locks, audit and outbox: "Transaction primitives" below (TX-1 to TX-12, Proposed).
 
 **Time and failure rules (from Baseline 2.0 drafts):**
 
@@ -220,7 +358,172 @@ The exact controls depend on the conditions BoZ approves; the system is built so
 - Errors are classified: business refusals are stored after rolling back to a savepoint; serialization failures, deadlocks, timeouts and connection loss roll back the whole transaction (Organization 0.4 §3.8).
 - Where a transaction duration bound is used (Workflow 0.3 §6.0): PostgreSQL 17's `transaction_timeout` ends the whole session, can fire mid-statement, and when set with `SET LOCAL` mid-transaction counts from the `SET`, not from `BEGIN` (observed on 17.10, 21 Oct 2026). Clients treat the resulting connection loss as an unknown outcome and check the command key.
 
-### Mobile app security (React Native with Expo)
+### Transaction primitives: `CommandTx` and `ReadTx` (Draft 0.1, Proposed, 17 Dec 2026; not reviewed)
+
+This is the implementation specification for the guarantees in 04 §8.0.8. 04 §8.0 says what the shared domain guarantees; this subsection says how the application and the database enforce it. Review them together: the security review checks that these rules really deliver what 04 §8.0 claims. Nothing here decides anything that belongs to **ADR-017** (database roles), **ADR-019** (audit and outbox grants), **ADR-018** (device and cashier sign-in) or **DEC-31** (permissions). Where this draft depends on one of them, TX-12 says so and gives the safe default. Nothing here is implemented.
+
+#### TX-1 Purpose and boundaries
+
+- `CommandTx` and `ReadTx` are the **only** way domain code reaches PostgreSQL. Every API handler, worker job handler and outbox consumer uses one of them.
+- Domain code never receives a pool, a connection or an unwrapped `sqlx::Transaction`. It receives `&mut CommandTx<D>` or `&mut ReadTx<D>`, where `D` is the domain, and runs its own `&'static str` queries through them. The wrapper exposes no method that runs `SET`, `RESET`, `SET ROLE` or `set_config`.
+- Only `apps/migrate` connects outside these types, as `scanpay_migrator` (ADR-017).
+- **Where the types live: a small dedicated crate (TX-12 item 1, decided 17 Dec 2026 by Mwapsam).** It holds only `CommandTx`, `ReadTx` and `Authenticated`, and depends on sqlx and `scanpay-types`, never on `crates/infra/*`. Domain crates depend on it. The crate opens the handles itself, from a pool only the binaries hold; `scanpay-db` alone creates the pool, connects and checks the role; the transaction crate never connects, and is the only place that begins a transaction and sets its role, tenant context and timeout (refinement **decided 17 Dec 2026 by Mwapsam**: a constructor called from `scanpay-db` would have to be public to every crate, so it protected nothing; a dependency from the transaction crate on `scanpay-db` was rejected because it breaks this item's rule). Built as `crates/tx` (`scanpay-tx`): `ReadTx`, then `authenticate` and `CommandTx` for commands that come before an organization exists (17 Dec 2026); then `CommandTx::run_system` (18 Dec 2026) for system commands, which an event triggers with no user: they run as the domain's producer with only the organization context, are keyed by the triggering event's id (Organization 0.4 §5.0) in that domain's `command_keys`, and record `actor_kind = 'system'` with the event as causation. Commands by a member authorize against organization's `member_permissions_v1` (built in migration `20261218000000`) and come next. The CI dependency check enforces the direction: domains → transaction crate, never domains → infra.
+- **CI rule, mechanical:** a check fails the build if any crate under `crates/domains/` contains `SET ROLE`, `RESET`, `set_config`, `app.organization_id` or `app.user_id` in its SQL. Only the transaction crate may contain them.
+
+#### TX-2 `CommandTx` lifecycle
+
+1. **Authenticate**, outside the transaction. This resolves the caller to server-side records only: a user session, or a device credential plus an active cashier session (04 §8.0.3). The result is an `Authenticated` value holding `user_id`, `device_id` (POS), `cashier_session_id` (POS) and `organization_id`. **`organization_id` is taken from the server-side session or device record, never from the request.** A business-workspace session gets its organization only from `select_organization` (R-01, decided 17 Dec 2026: the organization is bound to the session); a session without one reaches no tenant data. A POS request takes it from the device record, and the cashier session must belong to the same organization.
+2. **Begin** the transaction, at READ COMMITTED unless the command declares SERIALIZABLE (for example Baseline 2.0's Finance-membership rule).
+3. `SET LOCAL ROLE <domain>_producer` (TX-4).
+4. `SET LOCAL transaction_timeout` (TX-6).
+5. `SET LOCAL app.organization_id` and `app.user_id` from the `Authenticated` value (TX-5).
+6. **Authorize, inside the transaction**, before any domain operation (TX-5). Failure ends the transaction with a refusal. No `CommandTx` handle exists until it succeeds.
+7. **Insert the command key**, then `SAVEPOINT command` (TX-7). A duplicate returns the stored outcome and ends.
+8. **Lock**, in the domain's declared order, then capture `t_eval = clock_timestamp()` (TX-6).
+9. **Run** the domain command through the handle.
+10. **On success:** write the result to the command key row, the audit record and the outbox rows (TX-9), then commit.
+11. **On a business refusal:** `ROLLBACK TO SAVEPOINT command`, store the refusal on the command key row, write the refusal audit record where required, then commit (TX-8).
+12. **On an infrastructure error:** roll back the whole transaction (TX-8).
+
+The API is typed so the steps can't be skipped or reordered. `begin` returns a handle only after steps 2–6, and `commit` requires the outcome, the audit entry where the command is marked sensitive, and the events. A handle dropped without `commit` rolls back.
+
+> **Why authorization runs inside the transaction** (R-11, decided 17 Dec 2026; 04 §8.0.8 follows this order): the check and the command use the same connection, role and organization context, and a refusal can be audited in the same transaction (TX-8). The organization context set in step 5 comes only from the server-side session record in step 1. No request field can set it, and no domain code runs before step 6 succeeds.
+>
+> **What revocation guarantees** (R-04, decided 17 Dec 2026): a suspension or revocation committed **before** a command's authorization check refuses that command. A command already past its check may still complete; at READ COMMITTED nothing stops it. The window is bounded by the transaction timeout (TX-6, Proposed 5 s), and shared ends the user's cashier sessions when it consumes the membership event. No Phase 1 command moves money out of a business or grants access. Locking the membership row (it needs UPDATE on organization's table, which breaks one-writer) or SERIALIZABLE on both sides is revisited for Phase 2 refunds if DEC-37 asks for it. Tested by `tx_10`.
+
+#### TX-3 `ReadTx` lifecycle
+
+1. Authenticate as in TX-2 step 1.
+2. `BEGIN READ ONLY`, then `SET LOCAL ROLE`, `SET LOCAL transaction_timeout` and the organization context, from the `Authenticated` value only.
+3. Authorize the read (DEC-31) inside the transaction.
+4. Domain code runs queries through `&mut ReadTx<D>`, which has no commit-with-outcome method and no write helpers.
+5. End with commit, or roll back on any error.
+
+- **Tenant reads need context.** A tenant-scoped read without an organization context is a programming error, refused by the type. In the database it returns no rows (TX-5).
+- **A `ReadTx` can't become a write.** The transaction is READ ONLY from its first statement, and the type offers no way to change it.
+- Reads use the domain's producer role inside the READ ONLY transaction; there are no separate reader roles (ADR-017 A4, accepted).
+
+#### TX-4 Role establishment (ADR-017, accepted 17 Dec 2026)
+
+- The API logs in as `scanpay_app` and the worker as `scanpay_worker`. Neither has table privileges of its own (ADR-017 option B: producer roles granted `WITH INHERIT FALSE, SET TRUE`).
+- Each transaction runs `SET LOCAL ROLE <domain>_producer` for the one domain `D` its type names. A command never switches domain mid-transaction. Cross-domain effects go through the outbox or a contract view.
+- `SET LOCAL` ends with the transaction, so a pooled connection goes back to the pool as the login role, with no privileges and no tenant context.
+- A transaction that forgets its role has no privileges and fails closed (`42501`).
+- **Authentication lookups** (before any organization context) go only through `SECURITY DEFINER` functions owned by `shared_auth` (ADR-017 A2). **Platform workers** run as `shared_dispatcher` and `shared_job_runner`, which read across organizations and update progress columns only (A3).
+- **The role bootstrap is built** (17 Dec 2026): `ops/postgres/bootstrap.sql`, run by the compose init script locally and by `docs/runbooks/database-roles.md` on servers. ADR-017's gate tests are in `crates/infra/db/tests/roles.rs` and run in CI against PostgreSQL 17. Local development connects as `scanpay_app`. The API and worker refuse a superuser or BYPASSRLS role in every deployment, and refuse a login role that owns, or is a member of a role that owns, a schema or table; `DATABASE_ALLOW_PRIVILEGED_ROLE` is removed (17 Dec 2026). Tests that need domain tables (another schema refused with `42501`, append-only refused, contract views filtered) join with the first tables.
+
+#### TX-5 Tenant context and authorization
+
+- `app.organization_id` and `app.user_id` are set only by the transaction crate, only with `SET LOCAL`, and only from an `Authenticated` value built from server-side records.
+- **Every RLS policy reads the setting with `current_setting('app.organization_id', true)`.** A missing setting is NULL, the comparison is never true, and no tenant row is visible or writable. On a pooled connection that once had the setting, it reads as `''` instead, so every policy and view reads it as `nullif(current_setting(…, true), '')::uuid`; a bare `::uuid` would raise `22P02` (fixed in migration `20261217000013`; checked for every policy and view by `crates/infra/db/tests/context_reset.rs`). A missing setting never raises an error that someone could catch and route around. Tested by `shr_01`.
+- **Membership authorizes the cashier session** (04 §8.0.1). A valid user credential alone never authorizes anyone to operate an organization's till:
+
+| Check (every POS command, inside the transaction) | Refusal |
+| --- | --- |
+| The device is `active` | `device_revoked` |
+| The device's organization, the cashier session's organization and the session's `organization_id` are the same | `organization_mismatch` (also audited as a security signal) |
+| The cashier session is `active` on this device and not expired | `session_not_active` |
+| The user has an **active** membership in that organization (organization's membership contract view) | `membership_inactive` |
+| The membership's role permits the command (DEC-31) | `not_permitted` |
+
+- **Suspended or revoked membership:** a later command on an existing cashier session is refused `membership_inactive`. organization publishes the membership change, and shared ends that user's cashier sessions in that organization when it consumes the event. The per-command check is the guarantee; ending sessions on the event is cleanup.
+- **Organization suspended or closed:** every command except the reads DEC-31 allows is refused `organization_inactive`.
+- **Business-workspace member commands (built 18 Dec 2026, `CommandTx::run_member`; decided by Mwapsam, codes Proposed):** checked in this order inside the transaction, as the domain's producer with the session's organization and user as context: a session with no organization is refused `organization_not_selected` before anything runs; no live membership, or a suspended one, `membership_inactive` (05 governs here: Organization 0.4's ORG-04 says "not found" and is listed for its owner to update); the organization not `active`, `organization_inactive`; the permission not held by the member's role, `not_permitted` (DEC-31, through `organization.member_permissions_v1`); a permission with `requires_step_up`, `step_up_required` until CR-5 is built (fail closed; none is flagged today). A command marks itself sensitive with `Command::sensitive()`; its authorization refusals are then audited (TX-8, R-05). Tested in `crates/tx/tests/member_command.rs`, including `tx_03` and `tx_10`.
+- **POS commands (built 18 Dec 2026, `authenticate_cashier`, `CommandTx::run_pos`, `ReadTx::begin_pos`; ADR-018 at its safe default):** a POS request carries the cashier token, which `shared.cashier_by_token` resolves to a live cashier session (active, within 12 hours and 2 idle hours, on an active device, for an active user); the organization comes from that session. Inside the transaction, through `shared.cashier_session_v1`: the device not `active`, `device_revoked`; the session no longer active and live on this device, `session_not_active`; then the member checks above. `organization_mismatch` can't arise: the token binds one organization and the view shows only that organization's sessions. The audit record names the user, the cashier session (`session_ref`) and the device (`device_ref`). Tested in `crates/tx/tests/pos_command.rs`.
+- **Starting a cashier session** applies the same checks, minus the session check, before the session row is created.
+- **Residual risk (stated plainly):** compromised application code holding `scanpay_app`'s credentials can change `app.organization_id` or `SET ROLE` to any producer role within its own transaction. RLS and the role layout protect against application mistakes, not compromised code (ADR-017). The trust boundary is the authorization step. The mitigations are code review, the CI rule in TX-1, least-privilege credentials, and audit records written by the same transaction.
+
+#### TX-6 Time, locking and concurrency
+
+- **One evaluation instant:** `t_eval = clock_timestamp()`, captured after the locks and used for every time check in the command. `now()` is never used in a check.
+- **Lock order:** each domain declares one fixed order for the rows its commands lock: aggregate type in a documented rank, then id ascending. A command takes locks only in that order, so two commands of the same domain can't deadlock on each other.
+- **Isolation:** READ COMMITTED by default with explicit row locks. SERIALIZABLE only where a command declares it.
+- **Transaction timeout:** `SET LOCAL transaction_timeout` (Proposed default: 5 s for API commands; per-kind for jobs). PostgreSQL ends the whole session when it fires, and counts from the `SET` (§4 "Time and failure rules"). The caller sees an unknown outcome and checks the command key.
+- **Retries:** serialization failures (`40001`) and deadlocks (`40P01`) roll back everything, key included. `CommandTx` retries the whole command automatically, bounded (Proposed: 3 attempts with jitter), before answering. Any other infrastructure error goes back to the caller as retryable with the same idempotency key.
+- **Handlers can be re-run** (R-09, decided 17 Dec 2026): a command handler has no effect outside its transaction (no HTTP calls, messages, files or shared in-memory state). External effects go through the outbox or a job. The handler receives only the `CommandTx` handle, so it has nothing else to call, and it must be safe to run again from the start. Tested by `tx_11`.
+
+#### TX-7 Idempotency
+
+This applies the existing rule (§2 "Idempotency") inside the transaction:
+- **Scope:** each domain's `command_keys` table, UNIQUE (`organization_id`, `command_kind`, `key`). A key used by another organization never collides and never leaks a result. **Commands that run before an organization exists** (`create_organization`) are keyed to the authenticated user instead: UNIQUE (`user_id`, `command_kind`, `key`), with the same request fingerprint and stored outcome. The organization, its key record, audit record and outbox event are written in one transaction; later commands use the organization scope (decided 17 Dec 2026 by Mwapsam). For POS sales the key is the device-generated sale id.
+- **Insert first:** `INSERT … ON CONFLICT DO NOTHING RETURNING`, before any other effect.
+- **Concurrent duplicates:** a second transaction with the same key waits on the unique index until the first ends.
+  - If the first committed, the second finds the stored row and returns its outcome: the result, or the refusal. It never executes.
+  - If the first rolled back, the second proceeds as the only execution.
+
+  This gives exactly one execution (`shr_04`).
+- **Same key, different request:** the fingerprint (a versioned hash of the canonical request) is compared, and a mismatch is refused with `409 idempotency_conflict`.
+- **Replay** returns the stored outcome (`shr_05`, `shr_06`). Phase 5 provider operations may instead return `202` with a status URL while a provider call is pending (§2, rule 4).
+- **Retention:** N12.
+
+#### TX-8 Refusals and rollback
+
+| Outcome | What happens | Stored? |
+| --- | --- | --- |
+| Business refusal (a domain rule says no) | `ROLLBACK TO SAVEPOINT command`. The refusal code and response are written to the command key row. The refusal audit record is written for sensitive commands. Commit | Yes: a retry returns the same refusal |
+| Authorization refusal (TX-5) | No domain work has run. For sensitive commands and every `organization_mismatch`, the transaction crate (not domain code) inserts the audit record in the same transaction, under the domain's producer role, writes no command key, and commits only that row (R-05, decided 17 Dec 2026). Its organization is the device's for POS requests and the session's otherwise; for `organization_mismatch` the other organization's id is the record's target (`target_type = 'organization'`). Otherwise the transaction rolls back | No: a retry is checked again, because access may have changed |
+| Infrastructure error (serialization, deadlock, timeout, lost connection, constraint failure not mapped to a refusal) | Whole transaction rolled back, key included | No: a retry runs afresh |
+| Lost connection after commit was sent | Unknown to the caller | The caller retries with the same key and gets the stored outcome |
+
+A constraint failure that a domain maps to a refusal (for example a unique receipt number) is handled as a business refusal only if it happens after the savepoint. Otherwise it's an infrastructure error.
+
+#### TX-9 Audit and outbox
+
+- **Atomic:** the audit record and the outbox rows are inserted in the command's own transaction, after the business change and before commit. If either insert fails, the whole transaction rolls back, so no business change commits without them and no event survives a rollback (`shr_07`).
+- **Required by type:** a command marked sensitive can't call `commit` without an audit entry. The one audit-only commit is the transaction crate's own, after an authorization refusal (TX-8). Every command declares the events it may emit.
+- **Producer permissions:** INSERT only, for the session's organization and its own `producer` value (04 §8.0.7). This is the safe default until **ADR-019** decides. UPDATE and DELETE are denied (`shr_09`).
+- **Dispatch:** the outbox dispatcher runs in the worker under its own role (ADR-017, ADR-019). Retry, dead letter and replay follow 04 §8.0.6 (CR-9).
+
+#### TX-10 Security guarantees
+
+| Guarantee | Enforced by | Residual risk |
+| --- | --- | --- |
+| No unrestricted database access from domain code | Typed handles; CI rule (TX-1) | Code review must catch raw SQL that the CI rule's patterns miss |
+| Tenant context only after authentication, from server-side records | `Authenticated` built only by the auth layer; `SET LOCAL` only in the transaction crate | Compromised code can set it (TX-5) |
+| No tenant data without context | RLS with `current_setting(…, true)`; forced RLS; runtime roles never own tables (ADR-017) | None known; tested by `shr_01` |
+| One writer per schema | Producer roles; `42501` on another schema | ADR-017 accepted; holds once the grants are built and tested |
+| Exactly one execution per key | Unique index; insert first | None known; `shr_04` |
+| Business change, audit and outbox are atomic | One transaction; typed `commit` | None known; `shr_07` |
+| Append-only audit and outbox | No UPDATE or DELETE grants; producers aren't owners; workers update progress columns only (ADR-017 A3) | Depends on ADR-019 |
+
+#### TX-11 Testing
+
+All of these run in CI against real PostgreSQL, as the real login and producer roles, never mocks. Tests from 04 §8.0.9 are referenced, not repeated. **Built 17 Dec 2026** in `crates/tx`: `shr_16`, `tx_02`, `tx_05` and `tx_09`; then, for commands that come before an organization exists (`create_organization`), `tx_01` (compile-fail doc test), `shr_04` to `shr_07`, `shr_19`, `tx_05`, `tx_08` and `tx_11`, with `shr_21` in `scanpay-shared`. The rest come with organization-scoped commands, devices and cashier sessions. Access tokens are 32 to 128 URL-safe characters, hashed with SHA-256 (Proposed, with session issue):
+
+| Test | Covers |
+| --- | --- |
+| `shr_01`–`shr_03` | Missing context; cross-tenant read and write (TX-5) |
+| `shr_04`–`shr_06` | Concurrency, replay, refusal replay (TX-7) |
+| `shr_07`, `shr_09` | Atomic audit and outbox; no update or delete (TX-9) |
+| `shr_08` | Producer can't write another schema (TX-4) |
+| `shr_16` | `ReadTx` can't write (TX-3) |
+| `tx_01_no_handle_before_authorization` | The handle can't be built without a passing authorization (type-level, with a compile-fail test) |
+| `tx_02_login_role_alone_reads_nothing` | `scanpay_app` with no `SET ROLE` sees no table (ADR-017 test) |
+| `tx_03_suspended_membership_refused_mid_session` | `membership_inactive` on an existing cashier session |
+| `tx_04_organization_mismatch_refused_and_audited` | `organization_mismatch`; audit record written |
+| `tx_05_role_and_context_reset_after_commit` | A pooled connection returns with no role and no `app.*` settings |
+| `tx_06_deadlock_retried_once_then_succeeds` | Bounded automatic retry; one execution |
+| `tx_07_timeout_gives_unknown_then_replay_resolves` | `transaction_timeout` fires; retry with the same key returns the stored outcome or runs afresh |
+| `tx_08_audit_insert_failure_rolls_back_business_change` | No business row, no outbox row |
+| `tx_09_domain_crates_contain_no_role_or_context_sql` | The CI rule in TX-1, plus no infra dependency from a domain crate or the transaction crate |
+| `tx_10_suspension_committed_before_check_refuses` | A suspension committed before the check gives `membership_inactive` (R-04) |
+| `tx_11_retried_command_has_one_effect` | `40001` forced on the first attempt; one business row, one audit row, one outbox row (R-09) |
+
+#### TX-12 Open dependencies
+
+| # | Item | Owner | Safe default until decided |
+| --- | --- | --- | --- |
+| 1 | **Decided 17 Dec 2026: (a).** Where the transaction types live. **(a) A small dedicated crate** holding only the handle types and the `Authenticated` value, which domains may depend on; `scanpay-db` builds the handles. It keeps the rule that domains never depend on `crates/infra/*`, at the cost of one more crate. **(b) A named exception** letting domains depend on `scanpay-db` for these types only. No new crate, but the boundary rule gains an exception that the CI dependency check must encode precisely. Recommended: (a), unless the engineering lead finds (b) simpler to enforce | Engineering lead | Not built |
+| 2 | ADR-017: **accepted 17 Dec 2026** (option B, A1–A7). Reads under the producer role; authentication lookups through `shared_auth` | Mwapsam (engineering-lead and security review still owed) | Not built yet; local superuser only until it is |
+| 3 | ADR-019: audit and outbox write grants | Engineering lead + security | INSERT-only |
+| 4 | DEC-31: **decided 17 Dec 2026**; permissions in 05 §2 | Mwapsam | — |
+| 5 | ADR-018: cashier sign-in method and session lifetimes | Engineering lead + security | Cashier's own user credential; no PIN |
+| 6 | Values: transaction timeout, retry count, lock rank per domain | Engineering lead | 5 s; 3 attempts; each domain documents its rank before its first command |
+| 7 | N12: command key retention | Product + compliance | Keep all |
+
+### Mobile app security (React Native with Expo; requirements for the client repos)
+
+> This repo is the backend only. These rules are listed for the client repos. The backend never relies on them: every rule that matters for money or data is enforced on the server.
 
 - Tokens and device keys are kept in the platform keystore (iOS Keychain, Android Keystore) via secure storage, never in plain async storage.
 - Biometrics only unlock the device key; no biometric data leaves the device.
@@ -230,7 +533,7 @@ The exact controls depend on the conditions BoZ approves; the system is built so
 
 ## 5. Real-time messaging and calling
 
-Messaging ships in two steps — text with record cards over WebSocket at G1, because the first slice requests payment from a conversation; media and calls at G4 — and the G4 build starts only after a cost estimate and a provider decision.
+**Deferred (POS-first, 15 Dec 2026).** Messaging and calling are not scheduled. The design below is kept as input. When scheduled, text with record cards comes first; media and calls only after a cost estimate and a provider decision.
 
 ### G1: text messaging and record cards
 
@@ -269,11 +572,11 @@ Targets are set from measurement during G0–G1, not guessed; the first job is t
 
 ### Operations
 
-- Environments: local, CI, staging (MTN sandbox), production. Infrastructure as code.
+- Environments: local, CI, staging (the simulated provider; the MTN sandbox from Phase 5), production. Infrastructure as code.
 - Hosting: Infratel Zambia (selected; confirmation of data locations, network and physical security and the disaster-recovery site still pending). PostgreSQL is self-managed by Scanpay (decided 21 Oct 2026): Scanpay installs and runs it, including the btree\_gist extension, WAL archiving, point-in-time recovery and backups. Set RPO and RTO targets and prove them with a restore drill.
 - Backups: PITR enabled; restore drill before pilot; RPO/RTO targets set in 06.
 - Deploys: CI builds a reproducible container; migrations run before rollout; feature flags for gated features; blue-green or rolling deploy.
-- Runbooks: uncertain payment backlog, MTN outage, reconciliation break, credential rotation, incident communication.
+- Runbooks: restore of a merchant's data (before the pilot), credential rotation, incident communication, offline sync review queue (Phase 3), allocation stuck in "verification pending" (Phase 2+); Phase 5: uncertain payment backlog, MTN outage, reconciliation break, settlement delays, provider termination (MTN 30 days, Zamtel 2 months).
 
 ### Durable jobs and outbox
 
@@ -321,6 +624,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-014 | Approvals in a separate workflow domain with an execution contract | Proposed |
 | ADR-015 | Cross-domain reads through owner-privilege contract views, forced row-level security | Proposed; depends on shared 0.7 (CR-7) |
 | ADR-016 | Web framework for the business workspace and the operations console | Open |
+| ADR-017 | Database role layout: owner, per-domain producer and contract roles, two login roles (docs/adr/ADR-017) | Accepted 17 Dec 2026 (Mwapsam); engineering-lead and security review still owed |
 
 Each proposed or open ADR gets an owner, alternatives, decision criteria, consequences and a decision deadline in Phase 0. Provider-integration and ledger ADRs are decided on verified capability, accounting and failure behaviour, not coding convenience.
 

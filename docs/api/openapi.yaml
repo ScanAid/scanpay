@@ -1,0 +1,1493 @@
+openapi: 3.1.0
+info:
+  title: Scanpay API
+  version: 0.1.0
+  summary: The endpoints built so far. Every code here is Proposed (05 §2).
+  description: |
+    The contract between the Scanpay backend and its client apps (05 §2).
+    A test fails if a route the API mounts is missing from this file, or if
+    this file names a route the API doesn't mount
+    (`every_route_is_documented_in_the_openapi_document`).
+
+    Import this file into Postman, Insomnia or Bruno, or open it in any
+    OpenAPI viewer. For a step-by-step local walk-through, see
+    `docs/api/README.md`.
+
+    Every error has the same shape: `{ code, message, request_id }`. Clients
+    branch on `code` only; messages may change. Every response carries an
+    `x-request-id` header; send your own (1 to 128 characters from
+    `[A-Za-z0-9._-]`) to correlate a request with the server's logs.
+servers:
+  - url: http://127.0.0.1:3000
+    description: Local (API_BIND_ADDR)
+tags:
+  - name: docs
+    description: Only when `SCANPAY_ENV` is `local` or `dev`; 404 elsewhere.
+  - name: health
+  - name: sign-in
+  - name: sessions
+  - name: organizations
+  - name: tills
+  - name: catalogue
+    description: Products and prices. Reading also takes a till terminal's cashier token.
+  - name: devices
+  - name: pos
+    description: Cashier sessions and till sessions. POS requests carry the cashier token.
+  - name: sales
+    description: Cash sales, tenders, voids, receipts and reprints. Commands carry the cashier token; reading also takes a member's token.
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: The API is up
+      operationId: health
+      responses:
+        "200":
+          description: Always the text `ok`.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+  /docs:
+    get:
+      tags: [docs]
+      summary: This contract as a Swagger UI page (local and dev only)
+      description: |
+        Loads Swagger UI from the jsDelivr CDN and reads the spec from
+        `/docs/openapi.yaml`, so "Try it out" calls this API.
+      operationId: docsPage
+      responses:
+        "200":
+          description: An HTML page.
+          content:
+            text/html:
+              schema:
+                type: string
+  /docs/openapi.yaml:
+    get:
+      tags: [docs]
+      summary: This file, as compiled into the running API (local and dev only)
+      operationId: docsSpec
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /v1/auth/otp:
+    post:
+      tags: [sign-in]
+      summary: Send a one-time sign-in code to a phone
+      description: |
+        With `AFRICAS_TALKING_API_KEY` and `AFRICAS_TALKING_USERNAME` set, a
+        random code goes by SMS through Africa's Talking: to its simulator
+        for username `sandbox` (refused in production), or to the phone for
+        a live app.
+        With `SCANPAY_ENV=local` and `AUTH_LOCAL_OTP_CODE` set instead,
+        every code is that value and nothing is sent. With neither, this
+        answers `503 otp_unavailable`.
+        One code per phone per 60 seconds, at most 5 per phone per hour.
+      operationId: requestOtp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone:
+                  type: string
+                  description: E.164 (`+260971234567`) or the Zambian local form (`0971234567`).
+                  examples: ["+260971234567"]
+      responses:
+        "202":
+          description: A code was issued. Verify it against `challenge_id`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, expires_in]
+                properties:
+                  challenge_id: { type: string, format: uuid }
+                  expires_in: { type: integer, description: Seconds the code stays valid (300). }
+        "400":
+          description: "`invalid_request` (not JSON, or no `phone`) or `invalid_phone`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`otp_cooldown` (Retry-After: 60) or `rate_limited` (Retry-After: 3600)."
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503":
+          description: "`otp_unavailable` (no code sender) or `otp_not_sent` (sending failed)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/auth/otp/verify:
+    post:
+      tags: [sign-in]
+      summary: Verify the code, register this device's key and start a session
+      description: |
+        Creates the user if the phone number is new. The device proves it holds
+        its key by signing `scanpay-enroll-v1:<challenge_id>` with ECDSA P-256
+        and SHA-256. A code works once: a retry is refused `otp_invalid`, so
+        no idempotency key is used. The new session has no organization; call
+        `POST /v1/sessions/organization` next.
+      operationId: verifyOtp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, phone, code, device]
+              properties:
+                challenge_id: { type: string, format: uuid }
+                phone: { type: string, description: The same number the code was sent to. }
+                code: { type: string, pattern: "^[0-9]{6}$" }
+                device:
+                  type: object
+                  required: [public_key, proof]
+                  properties:
+                    public_key:
+                      type: string
+                      description: Base64 (standard alphabet) of the P-256 public key, SubjectPublicKeyInfo DER.
+                    proof:
+                      type: string
+                      description: Base64 of the DER ECDSA signature of `scanpay-enroll-v1:<challenge_id>`.
+                display_name:
+                  type: string
+                  maxLength: 100
+                  description: Used only when a new user is created. No control characters.
+      responses:
+        "200":
+          description: "Signed in. Never cached (`Cache-Control: no-store`)."
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Tokens"
+                  - type: object
+                    required: [new_user]
+                    properties:
+                      new_user: { type: boolean }
+        "400":
+          description: "`invalid_request`, `invalid_phone` or `device_key_invalid` (the key isn't P-256 or the proof doesn't verify; the code stays unused)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`otp_invalid`: wrong, expired, used or unknown; one answer for all."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`account_unavailable`: the number belongs to a held or closed user."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`otp_locked`: five wrong codes on this challenge; request a new one."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sessions/refresh:
+    post:
+      tags: [sessions]
+      summary: Swap a refresh token for new tokens
+      description: |
+        The old refresh token stops working. Presenting a spent refresh token
+        again is treated as theft: the whole session family is revoked and the
+        user must sign in again. So don't retry a refresh blindly. The new
+        session keeps the old one's organization and family expiry (30 days
+        from sign-in).
+      operationId: refreshSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200":
+          description: New tokens. Never cached.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`: unknown, spent, expired or revoked; one answer for all."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sessions/organization:
+    post:
+      tags: [sessions]
+      summary: Choose the organization this session works in
+      description: |
+        A live, active member of an active organization gets a new session bound
+        to it (R-01). The calling session is left as it was. No idempotency
+        key: a retry just issues another session. Switching organization is
+        another call.
+      operationId: selectOrganization
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [organization_id]
+              properties:
+                organization_id:
+                  type: string
+                  format: uuid
+                  description: Lower-case, hyphenated.
+      responses:
+        "200":
+          description: Tokens for a session bound to the organization. Never cached.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Tokens" } } }
+        "400":
+          description: "`invalid_request` (not JSON, unknown fields, or an id that isn't a lower-case non-nil UUID)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked before the body is read."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: |
+            `not_permitted`: not a member, or no such organization (one answer,
+            so existence isn't revealed; also a founder before the worker has
+            made them Owner, who can retry in a moment).
+            `membership_inactive`: the membership is suspended.
+            `organization_inactive`: the organization is suspended or closed.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/organizations:
+    post:
+      tags: [organizations]
+      summary: Create an organization; the caller becomes its founder and Owner
+      description: |
+        Any signed-in user may create one. The founder's Owner membership is
+        made by the worker moments later, from the `organization.created`
+        event, so the worker must be running before `POST
+        /v1/sessions/organization` can succeed for the new organization.
+      operationId: createOrganization
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each organization. The same key and body returns the same result; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [legal_name]
+              properties:
+                legal_name: { type: string, minLength: 1, maxLength: 200 }
+                trading_name: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same id.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organization_id]
+                properties:
+                  organization_id: { type: string, format: uuid }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`user_held`: a hold landed after the token was checked."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/tills:
+    get:
+      tags: [tills]
+      summary: List the session organization's tills, by code
+      description: |
+        Any active member, every role (05 §2). At most 500 tills, unpaged.
+      operationId: listTills
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The tills.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tills]
+                properties:
+                  tills:
+                    type: array
+                    items: { $ref: "#/components/schemas/Till" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [tills]
+      summary: Create a till in the session organization
+      description: |
+        Permission `till.manage` (Owner, Manager). The till starts `active`.
+        The code is trimmed and upper-cased, so `t01` and `T01` are one code;
+        it appears in receipt numbers. The organization comes from the session.
+      operationId: createTill
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each till. The same key and body returns the same till; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: T01 }
+                name: { type: string, minLength: 1, maxLength: 80, example: Front counter }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same till.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Till" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `till_code_invalid`, `till_name_required`, `till_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected` (call `POST /v1/sessions/organization` first), `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/products:
+    get:
+      tags: [catalogue]
+      summary: List the session organization's products, by id, a page at a time
+      description: |
+        Permission `catalogue.read` (every role). Send a member's token bound
+        to the organization, or a till terminal's cashier token: the terminal
+        caches the catalogue to build sales. Pages run in creation order; pass
+        `next_cursor` back as `cursor` until it is `null`.
+      operationId: listProducts
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Products per page, 1 to 500 (default 100; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: active
+          in: query
+          required: false
+          description: "`true` returns only active products: what a till can sell."
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [products, next_cursor]
+                properties:
+                  products:
+                    type: array
+                    items: { $ref: "#/components/schemas/Product" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `cursor`, `limit` or `active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound` or `device_revoked`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [catalogue]
+      summary: Create a product in the session organization
+      description: |
+        Permission `catalogue.manage` (Owner, Manager). The product starts
+        active at version 1. The SKU is trimmed and upper-cased, so `soda-1`
+        and `SODA-1` are one SKU; the barcode is kept as scanned. A SKU or a
+        barcode belongs to at most one product of the organization, inactive
+        ones included. Prices are in ngwee; only ZMW is accepted.
+      operationId: createProduct
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each product. The same key and body returns the same product; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, unit_price_minor, currency]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 120, example: Soda 500ml }
+                unit_price_minor: { type: integer, format: int64, minimum: 1, maximum: 100000000, example: 1500, description: "Ngwee: 1500 is K15.00." }
+                currency: { type: string, enum: [ZMW] }
+                sku: { type: string, pattern: "^[A-Za-z0-9._-]{1,64}$", example: SODA-500 }
+                barcode: { type: string, pattern: "^[A-Za-z0-9]{1,64}$", example: "6001234567890" }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same product.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `product_name_required`, `product_name_too_long`, `name_has_control_character`, `price_invalid`, `unsupported_currency`, `sku_invalid` or `barcode_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sku_taken` or `barcode_taken` (stored: a retry gets the same answer), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/products/{id}:
+    patch:
+      tags: [catalogue]
+      summary: Change a product's name, price, SKU, barcode or active flag
+      description: |
+        Permission `catalogue.manage` (Owner, Manager). Send the `version` you
+        last read and only the fields to change; a field left out keeps its
+        value, and `sku` or `barcode` sent as `null` is cleared. Deactivate a
+        product instead of deleting it. Sales keep the name and price they
+        were created with, so a change never alters a recorded sale. Every
+        price change is kept, with who made it. A change that changes nothing
+        succeeds and keeps the version.
+      operationId: updateProduct
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1, description: The product's version when you read it. }
+                name: { type: string, minLength: 1, maxLength: 120 }
+                unit_price_minor: { type: integer, format: int64, minimum: 1, maximum: 100000000 }
+                sku: { type: string, nullable: true, pattern: "^[A-Za-z0-9._-]{1,64}$" }
+                barcode: { type: string, nullable: true, pattern: "^[A-Za-z0-9]{1,64}$" }
+                active: { type: boolean }
+      responses:
+        "200":
+          description: The product as it now is. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` (also a malformed id), `nothing_to_change`, `version_invalid`, or a field's code as for creating."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales:
+    get:
+      tags: [sales]
+      summary: List sale summaries, newest first, a page at a time
+      description: |
+        A member's token bound to the organization needs `sale.read` (Owner,
+        Manager, Finance, Viewer). A till terminal's cashier token lists
+        every sale with `sale.read`, and with `sale.read_own` (Cashier) only
+        the sales of till sessions its cashier opened. Newest first, by
+        created time then id; pass `next_cursor` back as `cursor` until it is
+        `null`. An unknown cursor returns an empty page. Each row is a
+        summary; read the lines and tender with `GET /v1/sales/{id}`.
+      operationId: listSales
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page (a sale id).
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Sales per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: till_session_id
+          in: query
+          required: false
+          description: Only this till session's sales.
+          schema: { type: string, format: uuid }
+        - name: state
+          in: query
+          required: false
+          schema: { type: string, enum: [open, completed, voided] }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sales, next_cursor]
+                properties:
+                  sales:
+                    type: array
+                    items: { $ref: "#/components/schemas/SaleSummary" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id` or `state`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    post:
+      tags: [sales]
+      summary: Create an open sale with its lines
+      description: |
+        Permission `sale.create` (Owner, Manager, Cashier), with the cashier
+        token, by the cashier who opened the till's session (an R-10
+        takeover may count, close and void, never sell). The sale goes on
+        the device's till session, which must be `open`. The device makes
+        the sale id, a UUID v7 made within the last 10 minutes and at most 2
+        ahead of the server clock; it is also the idempotency key, so send
+        no Idempotency-Key header. Each line is a product and a quantity; the
+        server snapshots each product's name and price, computes the payable
+        amount, and returns it. No receipt number until the sale is
+        tendered. Same sale id and body returns the same sale; a different
+        body is `idempotency_conflict`.
+      operationId: createSale
+      security: [{ cashier: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, lines]
+              properties:
+                sale_id: { type: string, format: uuid, description: A UUID v7 made by the device. }
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [product_id, quantity]
+                    properties:
+                      product_id: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1, maximum: 9999 }
+      responses:
+        "201":
+          description: Created open. A retry with the same sale id and body returns the same sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `empty_sale`, `too_many_lines`, `quantity_invalid` (these four are not stored), `sale_id_invalid`, `amount_out_of_range` (over K10,000,000) or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller didn't open the till session)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`, also for another organization's product (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}:
+    get:
+      tags: [sales]
+      summary: A sale, its lines, its tender and its receipt number
+      description: |
+        A member's token bound to the organization needs `sale.read` (Owner,
+        Manager, Finance, Viewer). A till terminal's cashier token reads any
+        sale with `sale.read`, and with `sale.read_own` (Cashier) the sales
+        of the till sessions its cashier opened. A sale the reader may not
+        see, or another organization's, is `sale_not_found`.
+      operationId: readSale
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}/tenders:
+    post:
+      tags: [sales]
+      summary: Tender an open sale in cash; completes it and issues its receipt number
+      description: |
+        Permission `sale.create`, with the cashier token, by the till
+        session's opener on its till. Phase 1 takes one cash tender, which
+        must cover the payable amount stored when the sale was created
+        (never today's prices). Send the figures the till shows; the server
+        computes its own and compares them, so a difference is refused and
+        nothing is recorded. Overpayment is change. On success the sale is
+        `completed`, its receipt number is issued (`B01-<till code>-<6+
+        digit sequence>`, unique in the organization; B01 until branches are
+        decided), and the till's expected cash rises by the cash received
+        less the change.
+      operationId: tenderSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each tender attempt.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currency, payable_minor, cash_received_minor, change_minor]
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, minimum: 0, example: 8500, description: The payable amount the sale was created with. }
+                cash_received_minor: { type: integer, format: int64, minimum: 0, example: 10000 }
+                change_minor: { type: integer, format: int64, minimum: 0, example: 1500 }
+      responses:
+        "200":
+          description: Completed, with its tender and receipt number. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored when the caller isn't the opener or the sale is another till's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`total_mismatch` or `change_mismatch`: the till's figures differ from the server's (stored; nothing recorded). `sale_not_open`: already completed or voided (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`underpaid`: less cash than the payable amount (stored; nothing recorded; the sale stays open for a new tender with a new key)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/sales/{id}/void:
+    post:
+      tags: [sales]
+      summary: Void an open sale, with a reason
+      description: |
+        With the cashier token, at a terminal of the sale's till. A member
+        with `sale.void` (Owner, Manager) voids any open sale there, also in
+        an R-10 takeover, so a till whose cashier left can be cleared and
+        closed; a Cashier with `sale.void_own` voids only sales they created
+        in the till session they hold. Only before any tender. The sale and
+        its lines are kept, marked `voided`, and never get a receipt number.
+        Audited.
+      operationId: voidSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200, example: customer left, description: Trimmed; no control characters. }
+      responses:
+        "200":
+          description: Voided. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored; also for a sale of another till)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sale_has_tender`: a tendered sale can't be voided; returns come in Phase 2 (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/receipts/{number}:
+    get:
+      tags: [sales]
+      summary: A receipt's data, to show or print
+      description: |
+        Read as its sale is: a member's token with `sale.read` (Owner,
+        Manager, Finance, Viewer), or a till terminal's cashier token with
+        `sale.read`, or `sale.read_own` (Cashier) for receipts of till
+        sessions its cashier opened. A receipt the reader may not see, or
+        another organization's, is `receipt_not_found`. `reprint` is null:
+        this is not a reprint, and records nothing.
+      operationId: readReceipt
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+      responses:
+        "200":
+          description: The receipt.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Receipt" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/receipts/{number}/reprints:
+    post:
+      tags: [sales]
+      summary: Record a reprint and get the receipt marked as one
+      description: |
+        Permission `receipt.reprint` (Owner, Manager, Cashier), with the
+        cashier token: a reprint records the device's till. The caller must
+        also be able to read the receipt: any of the organization's with
+        `sale.read` (Owner, Manager), or with `sale.read_own` (Cashier) one
+        from a till session they opened; otherwise `not_permitted`. The till
+        needs no open session. Each reprint of a receipt takes its next
+        number (1, 2, 3...), returned in `reprint.reprint_no` so the printout
+        can say "REPRINT 2". It never creates a sale or a new receipt number.
+        No body. Same Idempotency-Key and receipt returns the same reprint;
+        another receipt with that key is `idempotency_conflict`. Audited,
+        refusals included.
+      operationId: reprintReceipt
+      security: [{ cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each reprint.
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Recorded. A retry with the same key returns the same reprint.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Receipt" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/device-enrollment-codes:
+    post:
+      tags: [devices]
+      summary: Issue a single-use code that enrolls one terminal for a till
+      description: |
+        Permission `device.manage` (Owner, Manager). The code lasts 10 minutes
+        and works once. It is never stored: a retry with the same key and body
+        shows the same code. Show it to the person setting up the terminal;
+        never log it.
+      operationId: issueDeviceEnrollmentCode
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each code.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [till_id]
+              properties:
+                till_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: "The code. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enrollment_code_id, till_id, code, expires_at]
+                properties:
+                  enrollment_code_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  code: { type: string, example: 7K3QXM9D2A, description: "10 characters, Crockford base32." }
+                  expires_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found`: no active till with this id in the session's organization (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices:
+    post:
+      tags: [devices]
+      summary: Enroll a terminal with an enrollment code
+      description: |
+        No token: the code is the credential. The terminal makes an ECDSA P-256
+        key pair in its keystore and sends the public key (base64 SPKI DER) and
+        a signature (base64 DER, SHA-256) of `scanpay-device-enroll-v1:<CODE>`,
+        the code as issued (upper case, no spaces or hyphens). Typed codes may
+        use any case, spaces and hyphens. Sending the same code and key again
+        returns the same device. 10 wrong, used or expired codes from one
+        client address within 10 minutes lock that address out for the rest of
+        the 10 minutes.
+      operationId: enrollDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, public_key, proof]
+              properties:
+                code: { type: string }
+                public_key: { type: string, format: byte }
+                proof: { type: string, format: byte }
+      responses:
+        "201":
+          description: Enrolled (or already enrolled with this code and key).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, organization_id, till_id]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  organization_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+        "400":
+          description: "`invalid_request`, or `device_key_invalid` (not a P-256 key, or the proof doesn't verify for this code)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`code_invalid`, `code_used` (by another key) or `code_expired`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`device_already_bound`: this key is already another device's."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`rate_limited`, with `Retry-After: 600`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    get:
+      tags: [devices]
+      summary: List the session organization's devices, newest first
+      description: Permission `device.manage` (Owner, Manager). At most 500, unpaged.
+      operationId: listDevices
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items: { $ref: "#/components/schemas/Device" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices/{id}:
+    delete:
+      tags: [devices]
+      summary: Revoke a device, at once and for good
+      description: Permission `device.manage` (Owner, Manager).
+      operationId: revokeDevice
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, status]
+                properties:
+                  device_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`device_not_found`, also for another organization's device (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`already_revoked` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/devices/{id}/challenges:
+    post:
+      tags: [pos]
+      summary: A challenge for a terminal to sign before a cashier signs in
+      description: >-
+        Any signed-in user. Stateless: sealed with the server key for this
+        device, valid 2 minutes (Proposed), used once. The terminal signs
+        `scanpay-cashier-session-v1:<challenge>` with its enrolled key
+        (ECDSA P-256, DER signature). The device is checked when the session
+        starts.
+      operationId: issueCashierChallenge
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: "Issued. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge, expires_in]
+                properties:
+                  challenge: { type: string, description: URL-safe base64. }
+                  expires_in: { type: integer, description: Seconds (120). }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/cashier-sessions:
+    post:
+      tags: [pos]
+      summary: Start a cashier session on an enrolled terminal
+      description: >-
+        Permission `till.operate` (Owner, Manager, Cashier), with the member's
+        own access token bound to the organization (ADR-018 safe default: no
+        PIN). The terminal's signed challenge proves the device. The device's
+        active session, if any, ends. While the till has a live till session
+        opened by someone else, only a member with `till.manage` (Owner,
+        Manager) may sign in, to count and close it (`takeover`, audited).
+        The session ends 12 hours after it starts or after 2 idle hours
+        (Proposed). A retry with the same key returns the same token.
+      operationId: startCashierSession
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id, challenge, signature]
+              additionalProperties: false
+              properties:
+                device_id: { type: string, format: uuid }
+                challenge: { type: string }
+                signature: { type: string, description: Standard base64 of the DER signature. }
+      responses:
+        "201":
+          description: "Started. `Cache-Control: no-store`. Send `cashier_token` as the bearer token on POS requests."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, device_id, till_id, expires_at, takeover, cashier_token]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  device_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  expires_at: { type: string, format: date-time }
+                  takeover: { type: boolean }
+                  cashier_token: { type: string }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `challenge_invalid` or `challenge_expired` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), `device_not_bound` or `device_revoked` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`challenge_used` or `till_session_open` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/cashier-sessions/current:
+    delete:
+      tags: [pos]
+      summary: Sign the cashier out
+      description: With the cashier token. A retry after the session has ended answers 401.
+      operationId: endCashierSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ended.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, state]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  state: { type: string, enum: [ended] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/tills/{id}/sessions:
+    post:
+      tags: [pos]
+      summary: Open a till session with a float
+      description: >-
+        Permission `till.operate`, with the cashier token. Only the device's
+        own till; one live (open or counting) session per till. The float is
+        recorded as the session's first cash movement.
+      operationId: openTillSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency, float_minor]
+              additionalProperties: false
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                float_minor: { type: integer, format: int64, minimum: 0, description: Ngwee. }
+      responses:
+        "201":
+          description: Opened.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [till_session_id, till_id, state, currency, float_minor, opened_at]
+                properties:
+                  till_session_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open] }
+                  currency: { type: string }
+                  float_minor: { type: integer, format: int64 }
+                  opened_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative` or `unsupported_currency`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found`: not this device's till, or not active (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`session_already_open` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/till-sessions/{id}/close:
+    post:
+      tags: [pos]
+      summary: Count the cash and close the till session
+      description: >-
+        Permission `till.operate`, with the cashier token; the caller opened
+        the session or holds `till.manage`. Refused `open_sales_remain` while
+        the session has an open sale: tender or void each one first. Expected
+        cash is the float plus the cash received by tenders, less the change
+        given. Every count is kept. With no variance the session
+        closes (200). With a variance it is held in `counting` and the answer
+        is `409 variance_needs_approval` carrying the figures; the count is
+        recorded, so a retry with the same key gets the same answer. A later
+        count with no variance closes it; approving a variance comes with
+        Phase 2 (DEC-37 safe default).
+      operationId: closeTillSession
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency, counted_cash_minor]
+              additionalProperties: false
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                counted_cash_minor: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "200":
+          description: Closed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TillCount" }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller neither opened the session nor holds `till.manage`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_session_not_found`, also for another till's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Error" }
+                  - allOf:
+                      - { $ref: "#/components/schemas/Error" }
+                      - { $ref: "#/components/schemas/TillCount" }
+  /v1/till-sessions/current:
+    get:
+      tags: [pos]
+      summary: The live session of this device's till
+      description: Permission `till.operate`, with the cashier token.
+      operationId: currentTillSession
+      security: [{ cashier: [] }]
+      responses:
+        "200":
+          description: Open or counting.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [till_session_id, till_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
+                properties:
+                  till_session_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open, counting] }
+                  currency: { type: string }
+                  float_minor: { type: integer, format: int64 }
+                  expected_cash_minor: { type: integer, format: int64 }
+                  opened_by_user_id: { type: string, format: uuid }
+                  opened_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_session_not_found`: no live session."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The `access_token` from sign-in, refresh or organization selection. Valid 15 minutes.
+    cashier:
+      type: http
+      scheme: bearer
+      description: The `cashier_token` from `POST /v1/cashier-sessions`, for POS requests. Ends after 12 hours or 2 idle hours, at sign-out, or when the device is revoked.
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code: { type: string, description: Stable; branch on this. }
+        message: { type: string, description: For people; may change. }
+        request_id: { type: string }
+    Device:
+      type: object
+      required: [device_id, till_id, status, enrolled_at]
+      properties:
+        device_id: { type: string, format: uuid }
+        till_id: { type: string, format: uuid }
+        status: { type: string, enum: [active, revoked] }
+        enrolled_at: { type: string, format: date-time }
+        revoked_at: { type: string, format: date-time, nullable: true }
+    TillCount:
+      type: object
+      required: [till_session_id, state, currency, expected_cash_minor, counted_cash_minor, variance_minor]
+      properties:
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [closed, counting] }
+        currency: { type: string }
+        expected_cash_minor: { type: integer, format: int64 }
+        counted_cash_minor: { type: integer, format: int64 }
+        variance_minor: { type: integer, format: int64, description: Counted minus expected. }
+    Product:
+      type: object
+      required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version]
+      properties:
+        product_id: { type: string, format: uuid }
+        name: { type: string, example: Soda 500ml }
+        unit_price_minor: { type: integer, format: int64, example: 1500, description: Ngwee. }
+        currency: { type: string, example: ZMW }
+        sku: { type: string, nullable: true, example: SODA-500 }
+        barcode: { type: string, nullable: true, example: "6001234567890" }
+        active: { type: boolean }
+        version: { type: integer, description: Send it back to change the product. }
+    Sale:
+      type: object
+      required: [sale_id, till_session_id, state, currency, payable_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender]
+      properties:
+        sale_id: { type: string, format: uuid }
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [open, completed, voided] }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500, description: Computed by the server when the sale was created; never changes. }
+        created_by_user_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+        void_reason: { type: string, nullable: true }
+        voided_at: { type: string, format: date-time, nullable: true }
+        receipt_number: { type: string, nullable: true, example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [line_no, product_id, product_name, quantity, unit_price_minor, line_total_minor]
+            properties:
+              line_no: { type: integer }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string, description: As it was when the sale was created. }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer, format: int64, description: As it was when the sale was created. }
+              line_total_minor: { type: integer, format: int64 }
+        tender:
+          type: object
+          nullable: true
+          description: The cash tender; null until the sale is completed.
+          required: [origin, amount_minor, cash_received_minor, change_minor]
+          properties:
+            origin: { type: string, enum: [cash] }
+            amount_minor: { type: integer, format: int64, description: Applied to the sale. }
+            cash_received_minor: { type: integer, format: int64 }
+            change_minor: { type: integer, format: int64 }
+    SaleSummary:
+      type: object
+      required: [sale_id, till_session_id, state, currency, payable_minor, receipt_number, created_at, completed_at, voided_at]
+      properties:
+        sale_id: { type: string, format: uuid }
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [open, completed, voided] }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500 }
+        receipt_number: { type: string, nullable: true, example: B01-T03-000123 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+        voided_at: { type: string, format: date-time, nullable: true }
+    Receipt:
+      type: object
+      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, lines, tender, reprint_count, reprint]
+      properties:
+        receipt_number: { type: string, example: B01-T03-000123 }
+        issued_at: { type: string, format: date-time }
+        organization_name: { type: string, description: The trading name, else the legal name. }
+        till:
+          type: object
+          description: The till that issued it.
+          required: [till_id, code, name]
+          properties:
+            till_id: { type: string, format: uuid }
+            code: { type: string, example: T03 }
+            name: { type: string }
+        sale_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500 }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [line_no, product_id, product_name, quantity, unit_price_minor, line_total_minor]
+            properties:
+              line_no: { type: integer }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer, format: int64 }
+              line_total_minor: { type: integer, format: int64 }
+        tender:
+          type: object
+          required: [origin, amount_minor, cash_received_minor, change_minor]
+          properties:
+            origin: { type: string, enum: [cash] }
+            amount_minor: { type: integer, format: int64 }
+            cash_received_minor: { type: integer, format: int64 }
+            change_minor: { type: integer, format: int64 }
+        reprint_count: { type: integer, description: How many reprints have been recorded. }
+        reprint:
+          type: object
+          nullable: true
+          description: Null when reading; the reprint just recorded, from a reprint.
+          required: [reprint_no, printed_at, till_id, till_code]
+          properties:
+            reprint_no: { type: integer, example: 2, description: "Print \"REPRINT 2\"." }
+            printed_at: { type: string, format: date-time }
+            till_id: { type: string, format: uuid, description: The till where it was reprinted. }
+            till_code: { type: string, example: T03 }
+    Till:
+      type: object
+      required: [till_id, code, name, status]
+      properties:
+        till_id: { type: string, format: uuid }
+        code: { type: string, example: T01 }
+        name: { type: string }
+        status: { type: string, enum: [active, retired] }
+    Tokens:
+      type: object
+      required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]
+      properties:
+        user_id: { type: string, format: uuid }
+        organization_id:
+          type: string
+          format: uuid
+          description: Present when the session is bound to an organization.
+        access_token: { type: string }
+        access_expires_in: { type: integer, description: Seconds (900). }
+        refresh_token: { type: string }
+        refresh_expires_in: { type: integer, description: Seconds until the session family expires. }

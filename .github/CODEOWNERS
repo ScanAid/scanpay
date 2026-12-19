@@ -1,0 +1,36 @@
+# CODEOWNERS (draft, 17 Dec 2026; Phase 1 entry condition 8, 06 §2A)
+#
+# Settings that make this binding: docs/engineering/branch-protection.md.
+# The last matching pattern wins, so the general rule comes first.
+#
+# OPEN: a second engineer must be added before the first migration. A pull
+# request author can't approve their own change, so while @Mwapsam is the only
+# owner, a migration authored by @Mwapsam can't merge. That's intended: it
+# forces a second reviewer. Replace @SECOND-ENGINEER below with a real GitHub
+# handle (or @org/team) and uncomment those lines. GitHub flags an unknown
+# handle as an error, so don't uncomment a placeholder.
+
+# No catch-all owner on purpose: with one maintainer, a catch-all rule would
+# make every pull request need an approval its author can't give. Only the
+# paths below need a code owner's approval.
+
+# Database migrations and database security: a second engineer must approve
+/migrations/                        @Mwapsam
+/apps/migrate/                      @Mwapsam
+/crates/infra/db/                   @Mwapsam
+/compose.yaml                       @Mwapsam
+/ops/postgres/                      @Mwapsam
+/docs/runbooks/database-roles.md    @Mwapsam
+/docs/adr/ADR-017-database-role-layout.md  @Mwapsam
+# /migrations/                      @Mwapsam @SECOND-ENGINEER
+# /apps/migrate/                    @Mwapsam @SECOND-ENGINEER
+# /crates/infra/db/                 @Mwapsam @SECOND-ENGINEER
+# /compose.yaml                     @Mwapsam @SECOND-ENGINEER
+# /ops/postgres/                    @Mwapsam @SECOND-ENGINEER
+# /docs/runbooks/database-roles.md  @Mwapsam @SECOND-ENGINEER
+# /docs/adr/ADR-017-database-role-layout.md  @Mwapsam @SECOND-ENGINEER
+
+# CI, branch rules and this file: changing them changes the controls themselves
+/.github/                           @Mwapsam
+/deny.toml                          @Mwapsam
+/docs/engineering/branch-protection.md  @Mwapsam

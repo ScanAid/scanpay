@@ -1,0 +1,8 @@
+# Never send secrets or build output to the image build.
+.env
+.env.*
+**/target/
+.git/
+spikes/
+docs/
+coverage/

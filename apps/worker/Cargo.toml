@@ -7,8 +7,16 @@ publish = false
 [dependencies]
 scanpay-config.workspace = true
 scanpay-db.workspace = true
+scanpay-organization = { path = "../../crates/domains/organization" }
+scanpay-shared = { path = "../../crates/domains/shared" }
 scanpay-telemetry.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+scanpay-tx = { workspace = true, features = ["test-support"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

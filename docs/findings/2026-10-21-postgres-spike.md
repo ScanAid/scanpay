@@ -11,4 +11,18 @@ Observed by the throwaway spike in `spikes/postgres/` on PostgreSQL 17.11 (compo
 | Q5 | Session killed by the server (`pg_terminate_backend`) | Next query returns `sqlx::Error::Database` with SQLSTATE `57P01`, not `Error::Io`. After a `transaction_timeout`, the following query fails with an I/O-style protocol error. | "Connection lost" must cover `57P01`, `08*` and `Error::Io` / protocol errors, not I/O alone. |
 | — | SQLx 0.9 ergonomics | Query APIs accept only `&'static str` SQL; a built string must be wrapped in `AssertSqlSafe` (with `raw_sql` for several statements). The `uuid` type needs the `uuid` feature. | Good fit for money paths: dynamic SQL becomes an explicit, greppable decision. Static queries are unaffected. |
 
+Q3 detail: the 600 ms timeout fired while `pg_sleep(1)` was running, so it fires mid-statement, not only between statements.
+
+## Where these were carried (22 Oct 2026)
+
+| # | Carried into |
+| --- | --- |
+| Q1 | Organization 0.4 §7.2: the policy expression became `nullif(current_setting('app.organization_id', true), '')::uuid`, and "if unset, policies see null" now says when the setting reads `''` |
+| Q2 | Organization 0.4 §7.2: no change needed; the observed behaviour matches the design |
+| Q3 | 05 §4 (already stated). Workflow 0.3 "Bounding commit": the timeout is the transaction's first statement, before the `execute_by` check; it can fire mid-statement and ends the session; `statement_timeout` plus `lock_timeout` do not bound a transaction (Open: whether that fallback stays) |
+| Q4 | Organization 0.4 §3.8: already classifies by SQLSTATE; no change |
+| Q5 | Organization 0.4 §3.8: connection loss now names 57P01, class 08, 25P04 and I/O or protocol errors, and says the outcome is unknown and the retry checks the command key first |
+
+The spike code was deleted after this; it is in git history (commit `b94f840`).
+
 Not covered: real serialization failures and deadlocks between concurrent transactions (only their codes were checked), and MTN sandbox behaviour (DEC-27; needs MTN access).

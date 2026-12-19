@@ -2,6 +2,8 @@
 
 Oct 18, 2026 · @TCS
 
+> **17 Dec 2026: client UX is owned by the client repos.** This repo is the backend only, so this brief is not updated here. The API status vocabulary is in 02 and 05: sale, tender, verification and settlement are four separate concepts, and the tender origins are `cash`, `recorded_external` ("recorded by cashier"), `simulated` and `provider_verified`. The POS-first needs for the client repos are listed in 06 §6: cashier screens, the "recorded" and "REPRINT" labels, offline indicators and printing. The "freeze" milestones below are design and copy milestones for the client teams, not the removed architecture freeze gate.
+
 ## 1. Purpose, brand and voice
 
 Scanpay's design must make one thing unmistakable on every screen: where the customer's money is right now. Trust and clarity come before decoration.

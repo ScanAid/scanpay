@@ -1,12 +1,12 @@
 # commerce (chunk 3)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** customers later (V24); invoices deferred. The product catalogue is retail's (V4a, decided by Mwapsam 18 Dec 2026). No tables yet.
 
 **Specification:** 04 §8.2
 
 **Owns:** Customers and contacts, products and prices, invoices, adjustments and allocations.
 
-**Blocking decisions:** DEC-25, 26, 17; C4; N9.
+**Open decisions and what they block (OPEN-CODE):** V4b blocks stock (Phase 2); V24 blocks customer records (walk-in sales only until then). Deferred invoicing: DEC-25, 26, 17; C4; N9.
 
 ## Rules
 

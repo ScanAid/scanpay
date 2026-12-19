@@ -1,12 +1,12 @@
 # workflow (chunk 4)
 
-**Status:** Not frozen as of 21 Oct 2026. No tables, migrations or domain logic until this chunk passes its freeze gate (06 §2A).
+**Status:** Phase 2 minimum (supervisor approvals for refunds and cash-up variances, R7). No tables yet.
 
 **Specification:** Workflow Draft 0.3 (Claude Docs)
 
 **Owns:** Approval requests, decisions and their execution contract.
 
-**Blocking decisions:** DEC-23, 29/30, 31; N1, N3.
+**Open decisions and what they block (OPEN-CODE):** DEC-37 (approvers are Owner and Manager, never one's own request, per DEC-31, decided 17 Dec 2026; approval thresholds; safe default: approval for every refund and variance); DEC-23, 29/30; N1, N3.
 
 ## Rules
 

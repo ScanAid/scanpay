@@ -1,112 +1,184 @@
 # Scanpay 06 — Implementation Plan
 
-Oct 18, 2026 · @TCS
+Oct 18, 2026 · @TCS · v1.3, 17 Dec 2026
 
 ## 1. Approach
 
-We deliver the full scope (01 §2) through six gates, starting with a discovery phase and a payment-integrity foundation; no dates are committed until discovery sizes the work.
+**Version 1.3 (17 Dec 2026): POS-first, provider-agnostic.** This version replaces the payments-first plan of v1.2.
 
-**Governed by 00.** Exit criteria below prove the 00 Product and Financial Integrity Contract. Strategy: shared financial-integrity foundation (G0) → MTN end to end (G1) → Airtel Money, Zamtel Kwacha and cards as independently validated adapters (G1+) → pilot within the BoZ Regulatory Sandbox once accepted (G5). A provider in the architecture is not available to users until its sub-gate passes. This is a greenfield build (00 GD-3, GD-4): Rust backend, React Native (Expo) app and Infratel Zambia hosting. There is no data migration or legacy refactoring; the old system is retired under §4.
+**Owner decisions:**
+- **V1 (15 Dec 2026):** Scanpay is one unified POS platform, retail first. **Amended 17 Dec 2026:** four products (Retail, Restaurant, Fuel, Transit) on one platform, one per organization, each with its own transaction lifecycle as a module inside `retail`. The amended sections are Proposed until the 01–06 review; the amendment authorises no Phase 4 implementation, no migration and no change to Phase 1.
+- **V22 (15 Dec 2026):** payments are Phase 5, and no POS feature depends on a provider.
+- **Freeze process removed (15 Dec 2026):** replaced by rule OPEN-CODE (§2A).
+- **Backend only (17 Dec 2026):** this repo holds the backend only.
 
-*Business summary.* The plan front-loads the riskiest, most valuable work — money that is always correct — and makes every later feature earn its place by passing tests and operational checks. Leadership approves each gate on evidence, not on a calendar.
+**Approving this rewrite implies no implementation or migration work.** Building starts only after the rewritten 01–06 are reviewed and approved.
 
-**Version 1.2 (21 Oct 2026).** Adds the architecture design-and-freeze stage that now runs inside Phase 0 (§2A), updates G1–G3 to the scope in PRD 1.2, and records the 21 October decisions. Nothing in this plan authorizes production code or database changes before the relevant design chunk passes its freeze gate. 21 Oct 2026 (later): gate 1 asks for test cases specified, not test code; adds the optional pre-freeze spike and defines the MVP as the first build slice (§2A).
+**The test for every Phase 1–4 requirement:**
 
-&#91;embedded content: delivery phases and gates · not to scale\]
+> Scanpay must be a useful, complete POS product even if no payment provider ever integrates with it.
 
-The accent marks G0: nothing customer-facing ships until payment integrity is proven. G5 is a readiness check for the scope BoZ approves; it may follow G1 directly and need not wait for later gates.
+**Regulatory position (verbatim in 01 and CLAUDE.md):**
+
+> Scanpay is POS software. During Phases 1–4, Scanpay does not initiate payment transactions, receive or hold customer funds. Before any Phase 5 payment integration is enabled beyond sandbox, written legal confirmation and the relevant provider approvals are required.
+
+**Governed by 00 for its rules and invariants.** 00's R1–R8 and I1–I11 govern, and so do Baseline 2.0's R1–R10 as summarised in `CLAUDE.md` (the two documents number their rules differently). 00 v1.3 (17 Dec 2026, through CR-00-01) follows the POS-first direction.
+
+This is a greenfield build: a Rust backend in this repo, and clients in separate repos. There is no data migration; the old system is retired under §4.
+
+*Business summary.* Build a POS that businesses can run on every day, with cash. Pilot it with real merchants. Then add industries. Add payment integrations last, behind legal and provider approval.
 
 ### Working rules
 
-- Each gate has written exit criteria (§5); the gate review is a meeting with evidence, signed off by product, engineering and operations.
-- Features for later gates sit behind flags; code may merge early, but it is not enabled for users before its gate.
+- Each gate has written exit criteria (§5). The gate review is a meeting with evidence, signed off by product, engineering and operations.
+- **Nothing unlocks automatically when a phase begins.** Each capability is enabled only after its Open decision is settled and its tests pass. Until then it stays off behind configuration (OPEN-CODE).
+- **TDD is mandatory.** Every requirement is proven by tests written before the code (red → green → refactor). The traceability table (§5) names those tests.
+- **Evidence levels.** Every traceability row carries one: Designed · Simulated · Sandbox · Production-approved. None of these means Verified until gate 3 (§2A).
 - The old system is retired under the controls in §4; its code and data are not carried forward.
 - Estimates are produced at the end of Phase 0 and re-forecast at every gate.
 
-## 2. Phase 0 (Discovery) and G0 (Foundation)
-
-Discovery replaces assumptions with facts; G0 builds and proves the payment-integrity core before any user-facing rebuild work is enabled.
-
-### Phase 0 — Discovery
+## 2. Phase 0 (Discovery)
 
 | Workstream | Output | Owner (to assign) |
 | --- | --- | --- |
-| Legacy containment | Every legacy credential rotated or revoked; old provider-integration code read for lessons only; list of outstanding merchant balances and unresolved payments to settle | Engineering lead |
-| Clean foundations | Repositories, environments, CI/CD, secrets management, Rust service skeleton, PostgreSQL with service roles (04 §6), Expo app skeleton | Engineering |
-| Provider confirmation | MTN Zambia's current contract in writing (API version, callback authentication, status query, rate limits, statements, sandbox, terms); first assessment of Airtel, Zamtel and card partners; direct vs aggregator evaluation (ADR-010); capability matrix per provider (00 §4) | Product + partnerships |
-| Regulatory check | Which obligations apply (05 §4); BoZ sandbox eligibility, application contents (test plan, safeguards, exit strategy) and expected conditions | Legal / compliance |
-| Accounting model | Finance sign-off on accounts, sign convention, settlement model and fees (00 §5) | Finance + engineering lead |
-| Infratel confirmation | Written confirmation of arrangement, data locations, security controls and DR site; proposed RPO/RTO. PostgreSQL itself is self-managed by Scanpay (decided 21 Oct), so backups, WAL archiving and restore drills are Scanpay's | Engineering lead |
-| Estimates | Sized backlog for G0–G1; first forecast for G2–G4 | Engineering + product |
-| Immediate risk fixes | Rotate exposed secrets in the current system now | Engineering |
+| Legacy containment | Every legacy credential rotated or revoked; old code read for lessons only; outstanding merchant balances and unresolved payments listed for settlement | Engineering lead |
+| Clean foundations | Repositories, environments, CI/CD, secrets management, the Rust service skeleton, PostgreSQL with service roles (ADR-017) | Engineering |
+| POS decisions | V4a, V20, V29, V23, V25, U6, DEC-31 and DEC-37 each get an owner and a decision point (§6) | Product |
+| API contract | The Phase 1 API contract drafted (05 §2): schemas, auth, refusal codes, idempotency, pagination, versioning | Engineering lead |
+| Pilot preparation | ZRA receipt position (Smart Invoice) for pilot merchants; data-protection basics; pilot success measures (V26) | Product + compliance |
+| Infratel confirmation | Written confirmation of the arrangement, data locations, security controls and DR site; proposed RPO/RTO. PostgreSQL is self-managed by Scanpay (decided 21 Oct), so backups, WAL archiving and restore drills are Scanpay's | Engineering lead |
+| Provider requests (Phase 5 input, non-blocking) | Questions to MTN (V7, V9, V11), Zamtel (V12, V13) and, later, Airtel (V18); legal question (V6). See `docs/providers/` | Partnerships + legal |
+| Estimates | Sized backlog for Phase 1; first forecast for Phases 2–4 | Engineering + product |
 
-**Exit:** all of the above documented and reviewed; open decisions in 01 §9 each with a named owner, a deadline or gate dependency, and a consequence (register in §6).
+**Exit:** all of the above documented and reviewed. Every Phase 1 Open decision has a named owner, a decision point and a safe default (§6).
 
-### 2A. Architecture design and freeze (within Phase 0)
+### 2A. Architecture design (OPEN-CODE replaces the freeze gate)
 
-The system is designed domain by domain in nine chunks ([Baseline 2.0](https://claude.ai/artifact/3TaqDBgNAXW9Y8P6cUW3xS) §16). Chunks can be drafted in parallel; each is frozen only when its decisions and its contracts with neighbouring chunks are settled.
+The system is designed domain by domain (Baseline 2.0 §16). **There is no freeze gate:** it was removed by the owner on 15 Dec 2026.
 
-| Chunk | Domain | Status on 21 Oct 2026 | Blocking decisions |
+**Rule OPEN-CODE (Proposed, engineering lead):**
+- Code and tables may be built for any domain designed in 04.
+- An **Open** decision is never coded as if decided. Either the behaviour isn't built yet, or it's built with its documented safe default behind configuration, with a test proving that default.
+- A table whose shape depends on an Open decision waits for that decision.
+- Each domain README lists its Open decisions and the code each one blocks.
+
+| Chunk | Domain | Phase | Open decisions (blocks) |
 | --- | --- | --- | --- |
-| 1 | shared | Draft 0.7 exists; not frozen; its text was not available to the architecture review | 0.7 freeze checklist; CR-1 to CR-11 |
-| 2 | organization | [Draft 0.4](https://claude.ai/artifact/K1jPBwUKMcLFrJxCxbaoRF) | DEC-31, 34, 35, 23, 28–30; N1, N2, N5, N6, N7, N12; KYB evidence list |
-| 3 | commerce | Specified in 04 §8 (design level) | DEC-25, 26, 17; C4; N9 |
-| 4 | workflow | [Draft 0.3](https://claude.ai/artifact/7Re3AyWYUhyf6Z4fjAbE72) | DEC-23, 29/30, 31; N1, N3 |
-| 5 | retail | Specified in 04 §8 (design level) | DEC-37 |
-| 6 | payments | Specified in 04 §8 (design level) | C1, C2, C5, C6, N13; DEC-27, 34, 35; N4, N8, N10, N11 |
-| 7 | finance | Specified in 04 §8 (design level) | DEC-01, 18, 17; C3 |
-| 8 | messaging | Specified in 04 §8 (design level) | DEC-32, 36 |
-| 9 | notifications, support | Specified in 04 §8 (design level) | DEC-36 |
+| 1 | shared | 1 (users, devices, sessions, organizations, audit, outbox) | The shared-domain specification in 04 §8.0 (Phase 1 entry condition 5; Draft 0.1, not reviewed), which must meet CR-1 to CR-11; ADR-017 (first migration); DEC-31 |
+| 2 | organization | 1 (profile, settings, branches); KYB and eligibility in 5 | U6, DEC-31; Phase 5: DEC-34, 35, 23, 28–30, N-series |
+| 3 | commerce | Customers later (V24); the catalogue is retail's (V4a, decided 18 Dec 2026) | V4b, V24 |
+| 4 | workflow | 2 (minimum approvals for refunds and variances) | DEC-31, DEC-37, DEC-23; N1, N3 |
+| 5 | retail | 1–4 (owns the catalogue: V4a, decided 18 Dec 2026) | V20, V29, V23, V25, V28, V17, DEC-37, U6; V3, V5 (Phase 4) |
+| 6 | payments | 2 (`recorded_external`, after V25); 5 (providers) | V25; Phase 5: SM, V6–V19, C1, C2, C5, C6, N13 |
+| 7 | finance | 5 (reports from read models before then) | V27; Phase 5: DEC-01, 18, 17; C3 |
+| 8 | messaging | Deferred | DEC-32, 36 |
+| 9 | notifications, support | Deferred | DEC-36 |
 
-Each chunk passes three gates in order (Baseline §16.2):
+**Two gates remain** (Baseline §16.2 gates 2 and 3):
+1. **Implementation acceptance:** the tests pass in CI and on staging against the real implementation.
+2. **Verification:** someone other than the implementer reviews the evidence. Only then is an item marked Verified.
 
-1. **Freeze readiness:** blocking decisions signed by their owners; shared 0.7 frozen; schema, transitions and events specified and consistent; contracts reviewed by both sides; security review; acceptance test cases specified: inputs, expected outcomes, and the invariant or requirement each proves, covering concurrency, idempotency, authorization, policy and failure recovery. Test code is written during the build. Passing it authorizes migrations (reviewed by a second engineer) and code for that chunk.
-2. **Implementation acceptance:** the tests pass in CI and on staging against the real implementation.
-3. **Verification:** someone other than the implementer reviews the evidence; only then is an item marked Verified.
+**Kept without change:**
+- every migration is reviewed by a second engineer
+- only `apps/migrate` applies migrations
+- the API and worker refuse an unapplied, failed or changed migration
 
-**Pre-freeze spike (optional).** Before any chunk is frozen, throwaway code may run against a disposable database to answer questions only a build can answer: PostgreSQL behaviour (`transaction_timeout`, row-level security through contract views), whether SQLx fits, and how the MTN sandbox behaves (DEC-27). Its schema is not the production schema and none of its code is kept. Its findings are first recorded as observed in `docs/findings/`, then carried into the chunk draft, 05 or an ADR; only after that is the spike deleted. A spike is not a database change under the freeze rule.
+**The migration stream before production is V21 (Open).** Resettable until G5 is recommended. Until V21 is decided, the stream is strictly forward-only.
 
-**MVP: the first build slice.** A business requests payment from a conversation, through the MTN sandbox; pending and timeout handled correctly; outcome verified; receipt issued; ledger posted; duplicate and late answers shown harmless; unresolved payments never falsely settled.
+**Spikes (optional).**
+- Throwaway code may answer questions only a build can answer, against a disposable database or a provider sandbox.
+- Findings go to `docs/findings/` and are carried into the drafts, 05 or an ADR. Then the spike is deleted.
+- `spikes/momo-sandbox/` is active, as Phase 5 input.
 
-- **Scope:** shared (chunk 1), organization (2), the minimum of workflow (4), payments for MTN collection (6) and finance posting (7); commerce (3) only if the slice uses invoices; and the messaging record-card contract. Only these chunks pass gate 1, and only for what the slice uses. Every other chunk stays at design level.
-- **Proof:** the MVP proves G0 against the simulated provider, then G1 against the MTN sandbox. Its passing tests are the gate 2 evidence for those chunks; an independent review of that evidence is gate 3.
-- **No real customer money before G5.** That needs BoZ sandbox approval and the two-approver initiation switch (00 §8, 05 §4). Before then the MVP runs only on the simulated provider, the MTN sandbox, or a closed internal trial if the BoZ conditions allow it. Whether such a trial may move real money, and whose, is Open (§6); until it is decided, no trial moves real money.
-- **Blockers to starting:** shared 0.7 frozen (CR-1 to CR-11 pending) and a full payments draft in the form of Organization 0.4.
+**Phase 1, POS core: the first build slice.**
+- **Scope:**
+  - business accounts, branches, users and roles
+  - tills, devices and sessions
+  - the minimum product catalogue (04 §8.4)
+  - sales: completed only when fully paid, as checked by the server (V29)
+  - sales created open, then tendered; voids of open sales, with a reason (CR-V20)
+  - **cash only**: amounts received, applied and given as change are recorded separately
+  - receipts and reprints
+  - no customers, no split tenders, no non-cash tenders
+- **Chunks:**
+  - shared, organization and retail
+  - the catalogue is retail's (V4a, decided 18 Dec 2026)
+- **Entry conditions:** see "Phase 1 entry conditions" below.
+- **Money rule:** no Scanpay-initiated or Scanpay-held money before G5. Merchants may pilot the POS with cash after G1 (V26), and Scanpay never touches that money.
 
-An open decision blocks only the chunks listed against it; independent chunks keep moving.
+### Phase 1 entry conditions
 
-### G0 — Foundation (payment integrity and security)
+Phase 1 implementation starts only when conditions 1–7 are met, in this order. Conditions 3, 4 and 5 run side by side, and condition 5 must end consistent with 3 and 4; condition 8 holds for all build work. Meeting one condition never implies another. These eight conditions are the controlling checklist: a new one is added only if it is necessary for Phase 1 safety or correctness, never for a future-phase question. What each review checks, and the evidence that closes each condition, is in `docs/engineering/phase1-readiness-review-checklist.md` (Proposed).
 
-- [ ] Cargo workspace, CI (build, test, clippy, audit), reproducible container, staging environment
-- [ ] PostgreSQL schemas for the frozen chunks (shared, organization, workflow, payments, finance at minimum), one schema and producer role per domain (04)
-- [ ] Ledger module with invariants I1–I11 enforced and tested (04 §3)
+| # | Condition | Owner | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| 1 | 00 no longer conflicts with 01–06: its owner decides CR-00-01 (GD-2, the regulatory position, tender origins, the meaning of G0–G5, correction terms, the merchant pilot, GD-1), and 00 is updated | Mwapsam (product owner, owns 00) | Updated 00 version, recorded in the decision log; CR-00-01 decision table filled in (`docs/change-requests/2026-12-17-CR-00-01-pos-first.md`) | Met 17 Dec 2026: 00 v1.3 |
+| 2 | Every external document in the §6 table "Changes needed outside this repo" has an accountable owner who has accepted the change it needs. The owner is a named person; where a team owns it, the team plus one named person accountable for it. A repo, department or role title alone doesn't count | Product owner | That table filled in for every row: owner's name, date of acceptance and where it's recorded (a decision log entry, or a reply or comment that can be linked), and a target date the owner has committed to (never a date filled in for them). Owners and target dates are recorded before Phase 1 is authorised; the client repos' API alignment itself is due before the first client integration against Phase 1 endpoints, not before Phase 1 starts | Owners named and accepted 17 Dec 2026 (Mwapsam owns every row). Open: the client repos and 03 row has no target date |
+| 3 | DEC-31 decided: application roles and the permission for each Phase 1 command | Product + security | Decision log entry; the permission column of the Phase 1 endpoint list (05 §2) filled in | **Met 17 Dec 2026**: option B (Owner, Manager, Finance, Cashier, Viewer) decided by Mwapsam; 05 §2 permissions filled in. No security review yet |
+| 4 | ADR-017 accepted: database roles, table ownership and grants, so RLS applies to the running services | Engineering lead + security | ADR status Accepted, with its review | **Accepted 17 Dec 2026** (option B, A1–A7 as recommended), decided directly by Mwapsam. The engineering-lead and security review is **not done**: the evidence is incomplete until it is |
+| 5 | Shared-domain specification completed and reviewed. 04 holds a complete, internally consistent specification of the shared domain (scope in 04 §8.0: organizations, branches, users, role assignment, devices, sessions, audit, outbox, jobs, database security), meeting CR-1 to CR-11 (Baseline 2.0 §10.5). It uses DEC-31's roles and ADR-017's database roles rather than restating or contradicting them. This agrees the contract and architecture; it doesn't require every shared capability to be built before other work | Engineering lead, with security review | 04 §8.0 written; a review record naming the reviewers, including security, with the CR-1 to CR-11 check | Met for building (owner review only): Draft 0.1 written 17 Dec 2026 (04 §8.0). **Handling while solo (Mwapsam, 17 Dec 2026):** an owner review by Mwapsam, recorded as an owner review and not independent assurance, meets this condition for building; the independent review of 04 §8.0 and 05 §4 is a G1 exit criterion. **Owner review of 04 §8.0 and 05 §4 completed by Mwapsam, 17 Dec 2026** (not independent assurance; decision log). Findings R-04 to R-11 decided the same day (decision log). Preliminary findings R-01 to R-11 (three blocking) recorded for the reviewers in `docs/engineering/phase1-readiness-review-checklist.md` §4 |
+| 6 | 01–06 reviewed as one set, after conditions 1–5, so the review sees the final 00, the decided roles and the shared specification | Product, engineering, finance, security | Review record naming the reviewers and the version of each document | Open |
+| 7 | 01–06 explicitly accepted **and** Phase 1 explicitly authorised: two separate decisions, each recorded | Product owner | Two decision log entries | **Met by owner override, 17 Dec 2026** (Mwapsam), before conditions 3–6 were met. See the decision log. Conditions 3–6 and 8 stay Open and still gate the code that depends on them |
+| 8 | Build discipline for every change: TDD (failing test first) and OPEN-CODE. **Migration review is a required approval, not an activity:** a change under `migrations/` merges only with an approving review from an engineer other than its author, enforced by branch protection on `main` and a code-owner rule for `migrations/`; `apps/migrate` applies only migrations from a build of reviewed `main`, never from a branch or a local change. **Temporary solo-development rule (Mwapsam, 17 Dec 2026), in force while Scanpay has one engineer and expiring at G1 at the latest:** while no second engineer exists, a migration may merge when all of these hold:
+1. Mwapsam explicitly approves it (engineering approval).
+2. A completed self-review checklist (`docs/engineering/migration-self-review.md`) accompanies it.
+3. CI passes, including the PostgreSQL 17 tests under the real restricted roles.
+4. Ownership, RLS, grants and tenant isolation are tested wherever the migration touches them.
+5. It stays within the ADR-017 role architecture (no new roles, no grants outside it, no SUPERUSER or BYPASSRLS).
+6. It is entered in the solo-migration register (`docs/engineering/solo-migration-register.md`) for independent review.
+
+Engineering approval is not independent assurance. **Before G1** an independent PostgreSQL and security reviewer reviews every migration in the register and ADR-017, and every finding is resolved and verified before any real merchant is onboarded (G1 exit criterion). When a second engineer joins, the two-person rule applies again to every new migration. The rule expires at G1 and never becomes the permanent policy. **Decided by the product owner, 17 Dec 2026:** tests, linters and security checks are required checks that must pass; no direct pushes to `main`; AI tools never commit or push (a person does) | Engineering lead (Mwapsam while solo) | CI history; the ruleset and code-owner settings (`docs/engineering/branch-protection.md`), verified by its §4 checks; for each migration, the approving review (two-person rule) or, under the solo rule, the self-review checklist and the register entry; before G1, the independent review report | Rule applies from the first commit. **Solo rule in force** (supersedes the narrow timing waiver for `20261217000000`–`09`, which now merge under the solo rule like any other migration, with self-review, CI and a register entry). Independent review: not yet arranged; due before G1. Enforcement settings (`.github/CODEOWNERS`, ruleset) drafted, not yet applied |
+
+**Decided separately:**
+- **Each condition is its own decision.** 00's owner resolving GD-2 doesn't accept 01–06, and accepting 01–06 doesn't authorise Phase 1.
+- **DEC-31 and ADR-017 are independent.** DEC-31 sets who may do what in the product, and the server checks it on every command. ADR-017 sets which PostgreSQL roles the services use and who owns the tables. Neither waits for the other.
+
+**Not entry conditions:** these decisions block only part of Phase 1. Once conditions 1–7 are met, the work that doesn't need them starts.
+
+| Decision | What waits for it | What doesn't wait |
+| --- | --- | --- |
+| V4a (who owns the catalogue): **decided 18 Dec 2026, retail** | Nothing now | — |
+| U6 (branches) | Branch tables; until then `branch_ref` stays nullable | Everything else |
+
+Every other Open decision follows OPEN-CODE: its behaviour is either not built yet, or built with its safe default behind configuration and a test proving that default (§6).
+
+### G0 checklist: POS core foundation
+
+- [ ] Cargo workspace, CI (build, test, clippy, fmt, audit)
+- [ ] Reproducible container: base images pinned by digest, crates by `Cargo.lock`, no unpinned packages; built and smoke-run by CI's `container` job
+- [ ] Staging environment: TLS edge, PostgreSQL backups and point-in-time recovery, trace collector, on the confirmed host (ADR-008)
+- [ ] Service roles and grants (ADR-017); RLS forced; the tenant-isolation suite runs as the real roles
 - [ ] Per-domain command keys with stored refusals and error classes (05 §2, Organization 0.4 §3.8)
 - [ ] Transactional outbox and Postgres job queue
-- [ ] Provider abstraction + simulated provider scripting F1–F15 (00 §4); MTN sandbox connectivity spike only — real-provider proof belongs to G1
-- [ ] Payment state machine with guarded transitions, enquiry and escalation jobs
-- [ ] Authentication, sessions, authorization policies, rate limiting (05 §4)
-- [ ] Secret store, audit log, observability baseline, ledger-invariant alerts
+- [ ] Authentication, sessions, device registration, authorization policies, rate limiting (05 §4)
+- [ ] Secret store, audit log, observability baseline
+- [ ] Phase 1 API contract published, with contract tests in CI
+- [ ] Sale, cash and receipt rules (04 §8.4) enforced in code and database, tests written first
 - [ ] Baseline performance measurements (05 §6)
-- [ ] Database service roles, transition and posting functions (00 §5); adversarial tests as the real roles
-- [ ] Evidence and disposition records; conflicting-evidence handling (00 §2.3)
-- [ ] Payout and refund reservation functions with concurrency tests
-- [ ] Expo app skeleton consuming the generated API client
 
-## 3. G1 to G5
+## 3. Phases and gates
 
-Each gate delivers a complete, usable slice; dependencies point only backwards.
+Each phase delivers a complete, usable slice; dependencies point only backwards.
 
-| Gate | Delivers | Depends on | Key risks |
+| Phase | Delivers | Exit gate | Depends on |
 | --- | --- | --- | --- |
-| G1 Payments | Customer onboarding; business workspace, team roles and invitations; approvals; merchant onboarding, KYC review and collection eligibility with limits; conversations with payment request, payment and receipt cards; QR resolve and confirm; MTN collection end to end against its verified contract; receipts and history; notifications for critical events; merchant counter mode; ops console (KYC queue, payment search, cases, approvals); daily reconciliation; payouts per chosen settlement model | G0; MTN production access; KYC rules; mobile client decision; G1 designs (03) | MTN behaviour differs from sandbox; KYC rules late |
-| G1+ Provider expansion (sub-gates) | Airtel Money, Zamtel Kwacha and card adapters, each certified independently (05 §3); order set by sandbox scope, access, terms and testability | G1; ADR-010 integration model; ADR-011 card partner; provider agreements | Provider sandboxes differ from production; aggregator capabilities unverified |
-| G2 Connections | Contacts and business search; discovery settings; status posts, Discover and moderation (DEC-36); block and report. Text conversations and cards moved to G1 | G1 identities and payments | Abuse and spam; privacy of discovery |
-| G3 Merchant tools | Invoices with approved adjustments and allocations (issued invoices never edited); invoice PDFs; point of sale, tills and cash-up (DEC-37); reports; catalogue (scope to confirm). Team roles moved to G1 | G1 payments; G2 for invoice sharing in chat | Invoice/payment status confusion |
-| G3 ZRA track (parallel, separate approval) | Eligibility confirmation, VSDC integration design, certification plan | Legal confirmation; ZRA engagement | Certification timeline outside our control |
-| G4 Expansion | Voice notes; audio and video calls; conferences; selected partner services | G1 text messaging; ADR-009 build vs buy; cost estimate | Media cost; network quality; partner terms |
-| G5 Pilot readiness | BoZ sandbox acceptance and conditions mapped to controls; monitoring, support staffing, onboarding materials, runbooks, restore drill, penetration test, privacy controls, measurable success targets | The approved pilot scope | Support load higher than planned |
+| 1 POS core | Phase 1 scope (§2A) | **G0**: end to end on staging, all tests passing, evidence reviewed | Phase 1 entry conditions 1–7 (§2A); V4a for the product tables only |
+| 2 Retail operations | Inventory (V4b), barcode lookup, returns, controlled cash refunds (three audited steps), cash-up and variances, reports, data export. Split tenders and recorded external tenders only after V25; customers only after V24 | **G1** | G0 |
+| 3 POS reliability | Offline cash sales through the sync API (V17), duplicate protection with device-generated sale ids, provisional receipt references (V28), device management, audit trails (R9) | **G2** | G1; V17 and V28 decided before work starts |
+| 4 Industry products | In order: Restaurant (V5), Fuel (V3, V31), Transit (V2). Each its own module and lifecycle inside `retail`, sharing tills, cash movements, tenders and receipts through documented contracts (04 §8.4) | **G3**: G3a Restaurant, G3b Fuel, G3c Transit | G1; Fuel also G2 (attendants lose connectivity at the pump; offline-dependent) |
+| 5 Payment integrations | MTN, then Airtel, then Zamtel; the settlement model per provider (design notes) | **G4**: provider sandbox and simulated F1–F15 per provider. **G5**: production money | G1; V6, V7 or the provider equivalent before anything beyond sandbox |
+| Deferred | Chat and payment cards, invoicing, status posts and Discover, voice and calls | Later gates, not yet scheduled | Their own decisions (01 §2) |
+| ZRA track (parallel) | Eligibility, VSDC integration design, certification plan | Separate approval | Legal confirmation; ZRA engagement |
 
-**Pilot scope (00 GD-2):** the pilot runs within the BoZ Regulatory Sandbox, subject to acceptance (00 GD-2). Its scope — users, payment methods, limits, duration — is set by the approval. It may start after G1; it need not include every provider or later gate.
+**Merchant pilot (V26, Proposed).**
+- Real merchants may use the POS once G1 is passed. **The pilot is cash only** unless V25 has been decided.
+- **Its aim:** to prove that businesses can run on Scanpay as their POS. Success measures include daily operational use, cash-up accuracy and owners using the reports.
+- **Entry conditions:**
+  - DEC-31 roles
+  - a ZRA receipt position for the pilot merchants
+  - a **tested** restore of a merchant's data
+  - data-protection basics
+  - the tenant-isolation tests passing with the real roles (ADR-017, R8)
 
 ## 4. Clean start and legacy retirement
 
@@ -133,7 +205,7 @@ Nothing is migrated: the new system starts with an empty ledger and fresh regist
 
 ## 5. Testing strategy and gate exit criteria
 
-The financial invariants in 04 §3 are tested on every commit; a single failure blocks merge.
+Tests are written first (TDD, mandatory): red → green → refactor. Requirement IDs go on acceptance and API tests. The financial invariants in 04 §3 are tested on every commit once Phase 5 code exists. Any failing test, clippy warning or formatting error blocks merge, and no test is skipped or ignored to get a green build.
 
 ### Test layers
 
@@ -145,20 +217,57 @@ The financial invariants in 04 §3 are tested on every commit; a single failure 
 | Integration | Repositories and SQL against real PostgreSQL | Testcontainers / CI service |
 | Provider simulation | Every row of the 02 §1 failure table: timeouts, declines, missing and duplicate callbacks, forged callbacks, enquiry still pending | Fake provider with scripted scenarios |
 | MTN sandbox | Real request/response shapes | Staging, nightly |
-| Contract | API matches published OpenAPI | Schema diff in CI |
+| Contract | The server passes the published API contract (05 §2): schemas, refusal codes, idempotency, pagination, versioning | Contract tests written first, run in CI; schema diff |
+| POS API | For every endpoint: success, each refusal code, idempotent retry, same key with a different body, cross-organization denial, permission denial; from Phase 4, product denial (`product_not_enabled`) | `cargo test` against real PostgreSQL with the real roles |
 | Security | Cross-tenant access, auth bypass, rate limits, dependency audit; external pen test before pilot | Test suite + third party |
 | Load | SLO targets at agreed multiple of pilot peak | k6 or similar |
 | Chaos / recovery | Process kill mid-payment, DB failover, MTN outage | Staging drills |
-| Usability | Customers and merchants complete G1 tasks unaided | Moderated sessions |
+| Pilot operations | Merchants run daily trading and cash-up on Scanpay (V26 measures) | Pilot reports |
 | Reconciliation | Daily reconciliation produces zero unexplained breaks | Staging rehearsals |
 
 ### Gate exit criteria
 
 Every criterion names the evidence a reviewer inspects and the person who accepts it; a gate passes only when every row is accepted.
 
-**G0 Foundation — deterministic integrity proof (simulated provider only)**
+**G0 POS core (Phase 1)**
 
-Proven by the MVP (§2A) against the simulated provider; these reports are gate 2 evidence for the slice's chunks.
+| Criterion | Evidence artifact | Acceptance owner |
+| --- | --- | --- |
+| Every Phase 1 requirement proven by tests written first | Traceability rows with test names, all passing in CI and on staging | Engineering lead |
+| Cross-tenant suite passes on every endpoint, as the real roles | Test report | Security owner |
+| Sale completes only when the server finds it fully paid; cash received, applied and change recorded separately; underpayment refused | Sale-rule test report (04 §8.4) | Engineering lead + finance |
+| Voids only before tender, with a reason; completed sales never edited | Test report | Engineering lead |
+| Idempotent sale submission: same key returns the same result; same key with a different body is refused | Concurrency test report | Engineering lead |
+| Receipt numbers organization-unique, server-issued; reprints recorded as events | Test report | Engineering lead |
+| API contract published and passing | Contract test report | Engineering lead |
+| No secrets in repo or logs; old secrets rotated | Scanner report + rotation record | Security owner |
+
+**G1 Retail operations (Phase 2); pilot may start after it**
+
+| Criterion | Evidence artifact | Acceptance owner |
+| --- | --- | --- |
+| Returns, refund authorization and cash execution are separate, audited steps; refunds never exceed the refundable amount under concurrency | Concurrency test report | Finance |
+| Cash-up records expected, counted and variance; variances and refunds approved per DEC-37 (R7) | Test report | Finance + operations |
+| Reports served from read models; data export works | Test report | Product owner |
+| Split tenders and recorded external tenders enabled only if V25 decided; customers only if V24 decided | Configuration record + tests | Product owner |
+| Restore drill of a merchant's data passed | Drill record | Operations lead |
+| Independent engineering and security review of the shared-domain specification (04 §8.0) and the transaction primitives (05 §4), with the CR-1 to CR-11 check; every finding resolved and verified. Until then condition 5 rests on an owner review only | Review record naming the reviewers | Product owner, on the reviewer's record |
+| Independent PostgreSQL and security review of every migration in the solo-migration register and of ADR-017; every finding resolved and verified. Ends the solo-development rule for migrations (condition 8) | Review report; register with each finding closed | Product owner, on the reviewer's report |
+
+**G2 POS reliability (Phase 3)** and **G3 industry products (Phase 4)**
+
+| Criterion | Evidence artifact | Acceptance owner |
+| --- | --- | --- |
+| Offline sync: duplicate sale ids idempotent; conflicts handled per V17 (flag, review queue, never silently dropped) | Sync test report | Engineering lead |
+| Provisional receipt references linked to final numbers (V28) | Test report | Engineering lead |
+| Each industry module owns its tables, state machine and triggers, commands and refusal codes; it writes no other module's tables and reaches tills, cash movements, tenders and receipts only through their documented contracts; it extends no other product's lifecycle | Architecture review + E2E report | Engineering lead |
+| Product boundary: every command of a product's module refuses an organization running another product (`product_not_enabled`), tested on every Phase 4 endpoint; Retail's Phase 1–3 tests pass unchanged | Test report | Engineering lead + security owner |
+| Per product: lifecycle, refusal-code and reporting-contract tests, none depending on another product's tables | Test report | Engineering lead |
+| Fuel (G3b): the price in force is snapshotted on each transaction and a later price change never alters it; both payment paths (vehicle, kiosk) and every failure row of 02 §6.9 tested; no `recorded_external` tender unless V25 is decided | Test report | Engineering lead + finance |
+
+**G4 Payments foundation (Phase 5): deterministic integrity proof, simulated provider first**
+
+Phase 5 only. Proven against the simulated provider, then per provider sandbox. Design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`.
 
 | Criterion | Evidence artifact | Acceptance owner |
 | --- | --- | --- |
@@ -174,9 +283,9 @@ Proven by the MVP (§2A) against the simulated provider; these reports are gate 
 | Evidence is never rewritten; conflicts open cases | Replay, forgery, duplicate and conflict test report | Engineering lead |
 | Accounting model approved | Signed posting examples for every lifecycle step (00 §5) | Finance |
 
-**G1 Payments (MTN) — integration and release-candidate readiness (not authorization to transact; 00 §8)**
+**G4 MTN (Phase 5): integration readiness (not authorization to transact; 00 §8)**
 
-Proven by the MVP (§2A) against the MTN sandbox; still no real customer money before G5.
+Proven against the MTN sandbox; still no Scanpay-initiated or Scanpay-held money before G5.
 
 | Criterion | Evidence artifact | Acceptance owner |
 | --- | --- | --- |
@@ -184,67 +293,98 @@ Proven by the MVP (§2A) against the MTN sandbox; still no real customer money b
 | MTN capability matrix confirmed; F1–F15 against MTN sandbox, or documented compensating controls | Adapter certification report (05 §3) | Engineering lead |
 | Collections, payouts and refunds end to end | Staging run log with ledger and statement match | Finance |
 | Reconciliation daily with zero unexplained breaks over an agreed period | Reconciliation reports | Finance |
-| Every state has its designed screen and copy (03 §3) | Design review sign-off | Design lead |
+| Every payment state is exposed in the API contract with its status vocabulary (client screens: client repos) | Contract review | Engineering lead |
 | KYC workflow used on real test applications | Review log | Operations lead |
 | Load test meets SLOs set in G0 | Load test report | Engineering lead |
 | Usability sessions done; critical findings fixed | Findings log with fixes | Product owner |
-| First build slice passes: request from conversation, pending and timeout, verify, receipt, posting, duplicate and late answers | Baseline 2.0 tests PAY-01–PAY-16, FIN-01–FIN-03, EV-03–EV-05 in CI and on staging against the MTN sandbox | Engineering lead + finance |
+| Provider-backed tender: pending and timeout, verify, receipt, posting, duplicate and late answers | Baseline 2.0 tests PAY-01–PAY-16, FIN-01–FIN-03, EV-03–EV-05 in CI and on staging against the MTN sandbox | Engineering lead + finance |
 | Team, approvals and collection controls behave as specified | Organization ORG-01–ORG-70 and Workflow WF-01–WF-43 reports, including real-PostgreSQL concurrency tests | Engineering lead + security owner |
 | Collection fails closed with no eligibility decision or no limit policy | ORG-24, ORG-57, PAY-16 reports | Compliance owner |
 
-**G1+ each additional provider (Airtel, Zamtel, card)**
+**G4 each additional provider (Airtel, Zamtel, card), Phase 5**
 
 | Criterion | Evidence artifact | Acceptance owner |
 | --- | --- | --- |
-| Provider contract and agreement confirmed | Signed-off integration notes | Product owner |
+| Provider contract and agreement confirmed, settlement model declared (V12 for Zamtel; V18 for Airtel) | Signed-off integration notes | Product owner |
 | Adapter certification (05 §3) passed | Certification report | Engineering lead |
 | Reconciliation proven for that provider | Reconciliation reports | Finance |
 | Card data scope confirmed (cards only) | Partner attestation and scope note | Security owner |
 
-**G2 / G3 / G4**
+**Deferred areas (when scheduled)**
 
 | Criterion | Evidence artifact | Acceptance owner |
 | --- | --- | --- |
 | Domain flows in 02 §3 pass end to end | E2E test report | Engineering lead |
 | Notifications and messages never change financial state | Test report | Engineering lead |
 | Invoice status changes only from committed payment events | Test report | Finance |
-| G4 media cost estimated and approved; call quality measured in beta | Cost model + beta metrics | Product owner |
+| Media cost estimated and approved; call quality measured in beta | Cost model + beta metrics | Product owner |
 
-**G5 Pilot readiness and activation (BoZ sandbox)**
+**G5 Production money (Phase 5)**
 
 | Criterion | Evidence artifact | Acceptance owner |
 | --- | --- | --- |
-| BoZ sandbox acceptance and conditions received | BoZ approval letter | Compliance owner |
-| Each condition mapped to a control and tested | Conditions-to-controls matrix with test references | Compliance owner + engineering lead |
-| Pilot scope, size, limits and success targets agreed within the approval | Pilot plan with measurement windows, data sources and owners | Product owner |
+| Written legal confirmation of the arrangement (V6) | Legal opinion | Compliance owner |
+| Provider approval in writing (V7 for MTN; equivalents per provider) and production access | Signed approval + integration notes | Product owner |
+| Each legal or provider condition mapped to a control and tested | Conditions-to-controls matrix with test references | Compliance owner + engineering lead |
+| Held-funds controls in place if `scanpay_held` (V14) | Control test record | Finance |
+| Scope, limits and success targets agreed | Plan with measurement windows, data sources and owners | Product owner |
 | Every included feature complete and supportable end to end | Gate records for each included feature | Product owner |
 | Dashboards, alerts and on-call live in production | Runbook + alert test record | Operations lead |
 | Restore drill passed; runbooks rehearsed | Drill records | Operations lead |
 | External penetration test; high and critical findings fixed | Pen-test report + fix evidence | Security owner |
 | Support trained; dispute and complaints process tested | Training and test records | Operations lead |
 | Initiation switch turned on for the approved cohort only, after every row above is accepted | Audit-log entry with two named approvers (00 §8) | Product owner + compliance owner |
+| Termination runbook rehearsed (MTN 30 days, Zamtel 2 months) | Tabletop record | Operations lead |
 
 ### Requirements traceability (maintained at every gate)
 
-| Requirement group (01) | Flow (02) | Screen (03) | Schema (04) | Control (05) | Test | Gate |
-| --- | --- | --- | --- | --- | --- | --- |
-| PAY-01–PAY-17 | §1 | §3–4 | §3 | §2–3 | 00 §4–5 suites | G0–G1 |
-| LED-01–LED-07 | §1, §4 | §3 | §3 | §3, §6 | Invariant suites I1–I11 | G0 |
-| USR-01–USR-06 | §2 | §4 | §2 | §4 | Auth and tenant suites | G0–G1 |
-| KYC-01–KYC-06 | §2 | §4 | §2 | §4 | KYC workflow tests | G1 |
-| NOT-01–NOT-05 | §3 | §3 | §4 | §6 | Outbox and delivery tests | G1 |
-| PMT-01–PMT-05 | §1 | §4 | §3 | §3 | Adapter certification | G1, G1+ |
-| REG-01–REG-05 | §1 sandbox steps | §5 | §5 | §4 | Limit and consent tests | G5 |
-| CON, INV, MSG | §3 | §4 | §4 | §5 | Domain E2E tests | G2–G4 |
-| PAY-20–PAY-23, CNV-01–CNV-03 | §1A | §3–4 | §8 payments, messaging | §5, §7 | PAY, MSG suites | G1 |
-| TEAM, ELG | §2, §5 | §4 | Organization 0.4 | §4, §7 | ORG suites | G1 |
-| APR | §5 | §4 | Workflow 0.3 | §7 | WF suites | G1 |
-| RFD, REC | §4, §6 | §3 | §8 payments, finance | §3, §7 | PAY-30, FIN suites, T09, T14 | G1 |
-| POS, STS, SUP | §6, §7 | §4 | §8 retail, messaging, support | §7 | RET, MSG, support suites | G2–G3 |
+| Requirement group (01) | Flow (02) | API contract (05) | Schema (04) | Control (05) | Test | Gate | Evidence level |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| POS-01–POS-05, POS-06–POS-20 (Phase 1–2) | §6 | §2 | §8.4 | §2, §4 | RET suites, `pos_*` acceptance tests (named at backlog refinement, written first) | G0–G1 | Designed |
+| POS-21–POS-24 (Phase 3) | §6 | §2 | §8.4 | §2 | Sync suites | G2 | Designed |
+| POS-26 and the Phase 4 products: Restaurant, Fuel, Transit (Proposed; V1 amended 17 Dec 2026) | §6.9 | §2 | §8.4 | §2 | Per-product lifecycle, refusal-code and `product_not_enabled` suites | G3a–G3c | Designed |
+| USR, TEAM (Phase 1) | §2, §5 | §2 | §2, Organization 0.4 | §4 | Auth and tenant suites | G0 | Designed |
+| PAY-01–PAY-17, PMT-01–PMT-05, PAY-30–PAY-39 (Phase 5) | §1 | §3 | §3, §8 payments | §2–3 | 00 §4–5 suites, adapter certification | G4–G5 | Designed |
+| LED-01–LED-07 (Phase 5; V27) | §1, §4 | — | §3 | §3, §6 | Invariant suites I1–I11 | G4 | Designed |
+| USR-01–USR-06 | §2 | §2 | §2 | §4 | Auth and tenant suites | G0 | Designed |
+| KYC-01–KYC-06, ELG (Phase 5) | §2 | §2 | §2, Organization 0.4 | §4 | KYC and ORG suites | G4 | Designed |
+| NOT-01–NOT-05 | §3 | §2 | §4 | §6 | Outbox and delivery tests | When scheduled | Designed |
+| REG-01–REG-05 (Phase 5) | §1 | §2 | §5 | §4 | Limit and consent tests | G5 | Designed |
+| CON, INV, MSG, CNV, STS, SUP (deferred) | §3 | §2 | §4, §8 | §5, §7 | Domain E2E tests | Deferred | Designed |
+| APR (minimum for refunds and variances) | §5 | §2 | Workflow 0.3 | §7 | WF suites | G1 | Designed |
+| RFD, REC (provider-backed: Phase 5) | §4, §6 | §2 | §8 payments, finance | §3, §7 | PAY-30, FIN suites, T09, T14 | G4 | Designed |
 
-Acceptance criteria per individual requirement are added to this table as each gate's backlog is refined; a requirement without them cannot close its gate.
+Acceptance criteria and test names per individual requirement are added to this table as each phase's backlog is refined; a requirement without them cannot close its gate. Evidence level moves from Designed to Simulated, Sandbox or Production-approved only when the named tests pass in CI.
 
-### Minimum failure-test matrix (required before financial-path approval)
+### POS API failure matrix (Phases 1–3; tests written first)
+
+Each row runs against real PostgreSQL with the real roles.
+
+| ID | Scenario | Required behaviour |
+| --- | --- | --- |
+| P01 | Same sale submitted twice (same sale id, same body) | One sale; the second call returns the stored result |
+| P02 | Same sale id, different body | Refused (`idempotency_conflict`); the original is unchanged |
+| P03 | Client total or change doesn't match the server's computation | Refused; nothing recorded |
+| P04 | Cash underpayment in Phase 1 | Refused; nothing recorded |
+| P05 | Void after a tender | Refused (`sale_has_tender`); the sale is unchanged and audited |
+| P06 | Two refunds race on one return | Executed refunds never exceed the refundable amount |
+| P07 | Refund approved by its own requester | Refused (R7) |
+| P08 | Cash-up variance above threshold without approval | Session can't close |
+| P09 | Cross-organization read or write, including a body naming another organization | Denied; the organization comes from the session |
+| P10 | Unregistered or revoked device, closed session, or cashier without permission | Refused |
+| P11 | Offline sync replays the same sales | Idempotent; no duplicates |
+| P12 | Offline sale with a changed price, deactivated product or excessive age | Per V17: accepted and flagged, or held for review; never silently dropped |
+| P13 | Rate limit exceeded | Refused with retry guidance; no partial effect |
+| P14 | Connection lost mid-command | Outcome checked by command key; never assumed rolled back |
+| P15 | Tender and void race on one open sale (CR-V20) | Exactly one succeeds; the other is refused and stored on its command key |
+| P16 | Tender on a voided sale | Refused (`sale_not_open`); no tender, no cash movement |
+| P17 | Retry of create, tender or void with the same key | Stored result; no duplicate sale, tender or cash movement |
+| P18 | Tender after a price change | Checked against the payable amount stored at creation |
+| P19 | Till session close with open sales | Refused (`open_sales_remain`); nothing voided automatically |
+| P20 | Till session close races a new sale on that session | One order wins: the sale is created and the close refused (`open_sales_remain`), or the close succeeds and the create is refused (`session_closed`); never a sale on a closed session |
+| P21 | Concurrent completions on one till, and a completion that fails | Distinct receipt numbers; a failed completion consumes no number (04 §8.4, Locks and receipt numbers) |
+
+### Minimum failure-test matrix for payments (Phase 5; required before financial-path approval)
 
 Each row's test record states its ID, initial conditions, injected failure, expected database state, expected ledger effect, expected customer-visible state and evidence artifact. Rows involving the database, concurrency, roles or transactions run against real PostgreSQL with the real service roles.
 
@@ -275,25 +415,26 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | Product owner | Scope, gate approvals, pilot targets |
 | Engineering lead / architect | ADRs, ledger and payment design, code review |
 | Rust backend engineers | Domain modules, provider adapter, workers |
-| React Native (Expo) engineers | Customer and merchant apps |
-| Designer | 03 deliverables and usability testing |
+| Client engineers (separate repos) | Cashier and business apps consuming the API contract |
+| Designer (client repos) | Cashier UX and usability testing |
 | QA / test engineer | Provider simulation, regression, load |
 | Operations / support lead | Ops console requirements, runbooks, pilot support |
-| Legal / compliance (part-time or advisor) | Regulatory confirmation, BoZ sandbox application and conditions, KYC rules, privacy |
+| Legal / compliance (part-time or advisor) | V6 legal confirmation before Phase 5 goes beyond sandbox, ZRA, KYC rules, privacy |
 | Finance | Reconciliation sign-off, settlement model |
-| Independent architecture reviewer | Consistency and security review of each chunk before freeze; verification of evidence (gate 3) |
+| Independent architecture reviewer | Consistency and security review of each design before build; verification of evidence (gate 3) |
 
 ### Delivery risks
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
 | Rust experience on the team is limited | Slower G0 | Pairing, early spike, external review of ledger code |
-| MTN production access or terms delayed | G1 blocked | Start partner engagement in Phase 0; fake provider keeps work moving |
+| MTN production access or terms delayed | Phase 5 slips; Phases 1–4 unaffected | Provider-agnostic POS (V22); partner requests sent in Phase 0 |
 | Legacy obligations unsettled at go-live | Merchant disputes; two systems moving money | List and settle in Phase 0; disable old payment initiation before go-live |
 | Scope pressure to open later gates early | Integrity risk | Gate rule in 01 §6; flags off until exit criteria pass |
-| Regulatory requirements broader than expected | Rework | Legal check in Phase 0 |
-| BoZ sandbox acceptance delayed or conditions narrower than planned | Pilot slips or shrinks | Prepare the application in Phase 0; limits and scope are configuration |
-| Additional providers harder to access than MTN | G1+ sub-gates slip | Sub-gates independent of G2–G3; aggregator option evaluated in parallel |
+| Regulatory requirements broader than expected | Phase 5 rework | V6 requested in Phase 0; Phases 1–4 move no money |
+| Building before decisions settle (no freeze gate) | Rework, especially of forward-only migrations | OPEN-CODE, V21, second-engineer migration review |
+| Pilot merchants need ZRA Smart Invoice receipts | Pilot blocked or narrowed | ZRA position before the pilot (V26) |
+| Additional providers harder to access than MTN | Phase 5 sub-gates slip | Sub-gates independent of each other; aggregator option evaluated in parallel |
 
 ### Decision log (to maintain)
 
@@ -307,35 +448,133 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-10-21 | Architecture work starts before full UI sign-off; Android render and accessibility passes run in parallel | Product owner | Baseline 1.0 |
 | 2026-10-21 | Point of sale and status updates are in scope | Product owner | 01 §2 |
 | 2026-10-21 | PostgreSQL self-managed by Scanpay | Product owner | 05 ADR-013 |
+| 2026-12-15 | V1: POS-first, one unified platform; retail, then restaurants, fuel, transport. Replaces payments-first (supersedes the 2026-10-18 "payments first" entry) | Product owner | 01 v1.3 |
+| 2026-12-15 | V22: provider-agnostic; payments are Phase 5; no POS feature depends on a provider | Product owner | 01 v1.3 |
+| 2026-12-15 | BoZ licence and BoZ sandbox removed as product requirements (supersedes GD-2 here; 00 owner to update) | Product owner | 01 v1.3 |
+| 2026-12-15 | Freeze process removed; OPEN-CODE proposed in its place | Product owner | §2A |
+| 2026-12-15 | SM and DEC-18 decided as intended Phase 5 design (MTN `scanpay_held`, not operational before V6 + V7) | Product owner | Design notes |
+| 2026-12-17 | This repo is the backend only; TDD mandatory; SOLID and KISS always applied | Product owner | CLAUDE.md, 05 §1 |
+| 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Mwapsam (product owner) | §2A |
+| 2026-12-17 | CR-00-01 decided: C1–C6 accepted; GD-1 amended to POS first with multi-provider payments in Phase 5 (C8). Changes laid in 00 as suggestions for v1.3 | Mwapsam (product owner) | CR-00-01; 00 |
+| 2026-12-17 | Baseline R2 means one provider-backed tender per sale; recorded tenders are not limited by R2 (CR-00-01 C7) | Mwapsam (product owner) | CR-00-01 |
+| 2026-12-17 | Mwapsam owns every external document in §6 (Baseline 2.0, Shared 0.7, Organization 0.4, Workflow 0.3, the client repos and 03) and accepts the change each needs | Mwapsam (product owner) | §6 |
+| 2026-12-17 | Baseline 2.0, Organization 0.4 and Workflow 0.3 updated: freeze process replaced by OPEN-CODE; Baseline marked POS-first, with its payment slice and electronic-tender retail behaviour as Phase 5 input; Baseline R2 reads one provider-backed tender per sale | Mwapsam (product owner) | §6 |
+| 2026-12-17 | Shared draft 0.7 superseded by the repo specs; no copy of its text exists. The shared domain is to be specified in 04 and must meet CR-1 to CR-11 (Baseline 2.0 §10.5); until then the shared tables are not built | Mwapsam (product owner) | §6; 04 |
+| 2026-12-17 | 00 v1.3 accepted: CR-00-01 applied to 00 (GD-1 amended, GD-2 superseded, regulatory position, §2.10 POS tenders, cash refunds and correction terms, gate meanings, merchant pilot). Phase 1 entry condition 1 met | Mwapsam (product owner) | 00 v1.3 |
+| 2026-12-17 | Shared-domain specification Draft 0.1 written (04 §8.0), Proposed and not reviewed. ADR-018, ADR-019, D-09, D-10 and D-12 added to the open-decision register as Proposed directions, not decisions | Drafted at Mwapsam's request; no decision made | 04 §8.0; register |
+| 2026-12-17 | Condition 8 enforcement: tests, linters and security checks (dependency advisories and secret scanning) are required checks; no direct pushes to `main`; AI tools never commit or push to GitHub | Mwapsam (product owner) | §2A condition 8; `docs/engineering/branch-protection.md` |
+| 2026-12-17 | Shared-domain specification added as Phase 1 entry condition 5 (engineering lead, with security review); the later conditions renumber to 6–8. Superseding Shared 0.7 removed the old dependency but doesn't resolve it: the shared dependency stays Open until 04 §8.0 is written, meets CR-1 to CR-11 and is reviewed. Client API alignment is due before the first client integration; owners and target dates before Phase 1 is authorised | Mwapsam (product owner) | §2A; §6 |
+| 2026-12-17 | Supersession note for Shared 0.7 applied to Baseline 2.0 §10.5, Organization 0.4 §2 and Workflow 0.3: CR-1 to CR-11 apply to the shared-domain specification in 04 §8.0 | Mwapsam (product owner) | §6 |
+| 2026-12-17 | **01–06 accepted and Phase 1 authorised, as two decisions, by owner override** while entry conditions 3–6 (DEC-31, ADR-017, shared-spec review, 01–06 review) and condition 8 enforcement were still Open. The override authorises building; it does not decide those items. OPEN-CODE still applies: roles, permissions, tables, migrations and endpoints that depend on DEC-31, ADR-017, 04 §8.0 (findings R-01 to R-03) or V4a wait for them. Work starts with retail's pure domain logic (no I/O), test first. Risk accepted: rework if the reviews change the specs | Mwapsam |
+| 2026-12-17 | **ADR-017 accepted** (option B; A1 PostgreSQL 17; A2 `shared_auth` lookup functions for R-02; A3 `shared_dispatcher` and `shared_job_runner` with column-level progress updates for R-03; A4 reads under the producer role, read-only; A5 roles created outside migrations; A6 one login per binary; A7 `scanpay_ops_read` when needed) and **DEC-31 decided** (five fixed roles: Owner, Manager, Finance, Cashier, Viewer; the Phase 1 permission matrix; voids by Owner and Manager, Cashier own sales only; first Owner acts alone until a second member exists; platform admin is the only Phase 1 staff role). All as recommended in `docs/decisions/2026-12-17-ADR-017-DEC-31-options.md`. Decided directly by the product owner; the engineering-lead and security review of ADR-017 is still owed | Mwapsam | §2A conditions 3 and 4 |
+| 2026-12-17 | *(Superseded later the same day by the solo-development rule below.)* **Condition 8 timing waived for ten migrations only** (`20261217000000`–`20261217000009`, one empty schema per domain), which were written before migration review was enforced. Condition 8 is not revised and applies in full to every later migration. These ten still need an independent second-engineer review, with findings recorded, before they merge; the waiver doesn't count as that review | Mwapsam | §2A condition 8 |
+| 2026-12-17 | **No second engineer and no reviewer currently** (stated by the product owner). Until one is named: no migration can merge under condition 8, the ten schema migrations stay unmerged, and the engineering-lead and security review of ADR-017 has no one to do it. Recorded as a fact, not a decision; how to proceed is an open owner decision | Mwapsam | §2A conditions 4 and 8 |
+| 2026-12-17 | **V1 amended** (partly supersedes the 2026-12-15 V1 entry): one platform, four products (Retail, Restaurant, Fuel, Transit); one product per organization, set at onboarding, branches inherit it; each product's lifecycle is an independently bounded module inside `retail` (ten-domain rule unchanged); Phase 4 order Restaurant, Fuel, Transit; Fuel is attendant-driven with payment at the vehicle or the kiosk, forecourt integration deferred. V30 and V31 added as Open. The amended 01, 02, 04, 05 and 06 text is Proposed until the 01–06 review. This authorises no Phase 4 implementation, no migration and no change to Phase 1: `retail`'s `sale.rs` stays the Retail lifecycle only | Mwapsam (product owner) | 01 §1, §2, §3.16, §6, §9; 02 §6.9; 04 §8.4; 05 §1, §2 |
+| 2026-12-17 | **Condition 8 revised: temporary solo-development rule for migrations**, expiring at G1 at the latest. While there is one engineer, a migration merges with Mwapsam's explicit approval, a self-review checklist, green CI including real-role PostgreSQL 17 tests, tests for ownership, RLS, grants and isolation where applicable, no departure from ADR-017, and an entry in the solo-migration register. An independent PostgreSQL and security review of the register and ADR-017, with all findings resolved and verified, is a G1 exit criterion, before any real merchant. Engineering approval is not independent assurance. **Supersedes the narrow timing waiver** recorded earlier the same day; the ten schema migrations follow the solo rule | Mwapsam | §2A condition 8; §3 G1 |
+| 2026-12-17 | **Condition 5 while solo:** Mwapsam reviews 04 §8.0 and 05 §4 as an owner review, recorded as such and not as independent assurance; the shared tables may be built after it. Condition 8's solo rule does not waive condition 5. An independent engineering and security review of 04 §8.0 and 05 §4 is a G1 exit criterion | Mwapsam | §2A condition 5; §3 G1 |
+| 2026-12-17 | **Owner review of 04 §8.0 and 05 §4 completed** by Mwapsam, covering the retail locks and receipt numbers added to 04 §8.4 the same day. Recorded as an owner review, not independent assurance; condition 5 is met for building, and the shared tables may now be built. No findings beyond R-01 to R-11 were recorded. The independent review stays a G1 exit criterion | Mwapsam | §2A condition 5 |
+| 2026-12-17 | **Context-reset fix** asked for by Mwapsam: migration `20261217000013` makes every shared policy and `organization_v1` read `app.organization_id` and `app.user_id` through `nullif(…, '')`, so on a pooled connection whose context was reset a query matches nothing instead of raising `22P02` (05 TX-5). No access rule changes; `20261217000010` and `20261217000011` stay as approved. Its self-review was approved by Mwapsam the same day; it merges once CI passes on the pull request | Mwapsam | 05 TX-5 |
+| 2026-12-17 | **Sign-in endpoints started**, scoped by Mwapsam: enrollment (OTP request and verify, device key registered, session issued) and refresh rotation. Chosen the same day: a `CodeSender` port with no real sender until the SMS vendor and channel are chosen (a fixed code only in `local`), ECDSA P-256 device keys, and the 05 §4 values as Proposed (OTP 5 min, 5 attempts, 60 s cooldown, 5 per hour; access 15 min; refresh 30 days; per-address limits at the edge). Migration `20261217000014` adds the per-phone limits; its self-review was approved by Mwapsam the same day, and it merges once CI passes on the pull request | Mwapsam | 05 §4 |
+| 2026-12-18 | **`POST /v1/organizations` built**, asked for by Mwapsam: the HTTP endpoint for `create_organization` (05 §2 table). Refusal codes Proposed. The command runner now takes a handler returning a boxed `Send` future (`HandlerFuture`), since stable Rust can't require an async closure's future to be `Send` and every HTTP handler must be; handlers own their inputs. No migration | Mwapsam | 05 §2, §4 |
+| 2026-12-18 | **organization memberships built**, asked for by Mwapsam, test first: migration `20261218000000` (self-review approved by Mwapsam 18 Dec 2026; merges once CI passes on the pull request) and `activate_founding_membership`, a system command keyed by the `organization.created` event id, on a new runner `CommandTx::run_system`. Decided the same day by Mwapsam: scope (tables, view and founding command; invitations, delegable grants and `branch_scope` wait), permission codes naming DEC-31's matrix (Proposed, 05 §2), roles keyed by text code (departs from Organization 0.4 §3.5). The worker that delivers the event is not built, so a new organization still has no Owner until it is | Mwapsam | 04 §1, 05 §2, §4 |
+| 2026-12-18 | **Member command authorization built** (`CommandTx::run_member`), asked for by Mwapsam, test first. Decided by Mwapsam: a suspended member is refused `membership_inactive` (05 TX-5 governs; Organization 0.4's ORG-04 "not found" is to be updated by its owner); a session with no organization gets `403 organization_not_selected`; a permission that requires step-up is refused `step_up_required` until CR-5 exists; organization's own producer may read `member_permissions_v1` (migration `20261218000002`, self-review approved by Mwapsam 18 Dec 2026; merges once CI passes on the pull request). Sensitive commands' authorization refusals are audited without a key (R-05) | Mwapsam | 05 §4 TX-5, TX-8 |
+| 2026-12-18 | **`select_organization` built** with `POST /v1/sessions/organization`, asked for by Mwapsam, test first. Decided by Mwapsam: no idempotency key (a stored key can't replay tokens without storing them); the new session joins the caller's family with its expiry and the calling session stays live, so a retry only issues another session; a non-member and an unknown organization both get `not_permitted`. `AuthTx::enter_organization` lets the sign-in transaction read `organization.member_permissions_v1` for the chosen organization. No migration. 05 §2 corrected (it listed a key) | Mwapsam | 04 §8.0.4, 05 §2 |
+| 2026-12-18 | **Worker outbox dispatcher built**, asked for by Mwapsam, test first: the worker delivers due outbox events to in-process consumers and the first consumer, organization's `organization.created` → founding Owner, is registered, so a new organization gets its Owner. Decided the same day by Mwapsam: in-process dispatcher, one event at a time, published once every consumer has it; deduplication by the consumer's command key (`processed_events` deferred until a consumer has no command); `next_attempt_at` with Proposed backoff (1 s doubling, 10 attempts, then dead-lettered; malformed events at once). Migration `20261218000001` (self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request) | Mwapsam | 04 §8.0.6 |
+| 2026-12-18 | **Sign-in codes by SMS through Africa's Talking**, chosen by Mwapsam (owner supplied a sandbox key, and asked for an easy switch to live on deployment). Built test first: `crates/infra/sms` and the API's `SmsCodeSender`; `AFRICAS_TALKING_USERNAME` picks sandbox (`sandbox`) or a live app, so going live is configuration only; the sandbox is refused in production and Africa's Talking together with `AUTH_LOCAL_OTP_CODE`. A send succeeds only on the recipient's `statusCode` 100–102 (the sandbox returns HTTP 201 for an invalid number). Still Open: the data-protection position on sending phone numbers to Africa's Talking before real users, and whether WhatsApp is ever added (02). | Mwapsam (owner) | 05 §4, `docs/api/README.md` |
+| 2026-12-18 | **V4a decided: the product catalogue is retail's**, by Mwapsam (Engineering lead + product, acting solo). Products live in the `retail` schema next to sales, so pricing a sale line reads them in the same transaction; Restaurant menus and Fuel products are retail modules too, so all four products share one catalogue. If invoicing (commerce, deferred) needs products, retail publishes a contract view then. commerce keeps customers (V24) and invoices. Also chosen the same day, as safe defaults and not decisions: **U6** stays Open (no branch table; tills belong to the organization; `branch_ref` nullable) and **ADR-018** stays Open (a cashier signs in with their own credential; no PIN). Phase 1 continues one slice per turn, each migration approved before it is applied. First slice: **tills** (`20261218000003`, self-review approved by Mwapsam 18 Dec 2026), `create_till` and `POST`/`GET /v1/tills`, built test first; `ReadTx::begin_member` added for reads authorized like member commands. Proposed: till code 1–8 upper-case letters or digits, name 1–80 characters, the list bounded at 500 unpaged |
+| 2026-12-18 | **Device enrollment built** (Phase 1 slice 2), asked for by Mwapsam, test first. Decided by Mwapsam the same day: enrollment failures are counted in the database per HMAC of the client address (the TCP peer; `X-Forwarded-For` only from `API_TRUSTED_PROXY`, off by default); a till may have many devices, a public key binds once; the terminal proves its key by signing the code; codes are HMACs under `AUTH_HASH_KEY`. Migrations `20261218000004` (`retail.till_v1`, for shared) and `20261218000005` (devices, codes, failures, `shared.enroll_device`), self-reviews approved by Mwapsam 18 Dec 2026 (merge once CI passes on the pull request). Endpoints `POST /v1/device-enrollment-codes`, `POST`/`GET /v1/devices`, `DELETE /v1/devices/{id}`. Proposed: codes last 10 minutes; 10 failures per address per 10 minutes; the status codes. ADR-018 stays Open (no PIN) |
+| 2026-12-18 | **Till and cashier sessions built** (Phase 1 slice 3), asked for by Mwapsam, test first. Decided by Mwapsam the same day: the cashier signs in with their own token and the terminal signs a server challenge, and the session gets its own cashier token (ADR-018 stays Open: no PIN); a cashier session lasts 12 hours or until 2 idle hours (Proposed values); a count with a variance holds the till session in `counting` until variance approval exists (DEC-37 safe default); while a till session is open, an Owner or Manager may take over to count and close it (Proposed addition to R-10). Migrations `20261218000006` (retail till sessions, counts, cash movements, `till_session_v1`) and `20261218000007` (cashier sessions, `shared.cashier_by_token`, `cashier_session_v1`), self-reviews approved by Mwapsam 18 Dec 2026, merge once CI passes on the pull request. Endpoints `POST /v1/devices/{id}/challenges`, `POST /v1/cashier-sessions`, `DELETE /v1/cashier-sessions/current`, `POST /v1/tills/{id}/sessions`, `POST /v1/till-sessions/{id}/close`, `GET /v1/till-sessions/current`. POS authorization in `scanpay-tx` (`run_pos`) |
+| 2026-12-18 | **Product catalogue built** (Phase 1 slice 4), asked for by Mwapsam, test first. Decided by Mwapsam the same day: products are created, listed and updated (name, price, SKU, barcode, active flag) with the version last read, never deleted; a price is 1 to 100,000,000 ngwee (K0.01 to K1,000,000); a SKU and a barcode are each unique within the organization, inactive products included; every price change is kept with who made it; a till terminal reads the catalogue with its cashier token. Migration `20261218000008`, self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request. The name, SKU and barcode formats and the page size are Proposed. Also fixed: two OpenAPI values that broke YAML parsing (Swagger UI showed only a parser error), now caught by a test. |
+| 2026-12-18 | **Receipts and reprints built** (Phase 1 slice 6, the last of Phase 1's POS slices), asked for by Mwapsam, test first: read a receipt, record a reprint, list sales. Decided by Mwapsam the same day: reprints only at a till terminal, by whoever may read the receipt and holds `receipt.reprint`; each reprint numbered per receipt ("REPRINT 2"); receipts read as sales are (05's endpoint row corrected); the sales list returns summaries, newest first. Migration `20261218000010`, self-review approved by Mwapsam 18 Dec 2026; merges once CI passes on the pull request. Proposed: page sizes 50 and 200; `not_permitted` on a reprint the caller may not read. Phase 1's remaining work is not built by this: branches (U6), variance approval, ending cashier sessions on a membership change, and G0's end-to-end proof on staging. | Mwapsam (owner) | `docs/engineering/migration-self-review.md` (`20261218000010`) |
+| 2026-12-18 | **Cash sales built** (Phase 1 slice 5), asked for by Mwapsam, test first: create a sale open with its lines, tender it in cash (which completes it and issues its receipt number), void it while open, read it; a till session can't close with open sales (`open_sales_remain`). Decided by Mwapsam the same day: the completing tender issues the receipt number (`B01-<till code>-<sequence>`, B01 until U6); a line is a product and a quantity, its name and price snapshotted by the server; voids only at a terminal of the sale's till (an Owner or Manager may void there in an R-10 takeover; creating and tendering stay with the opener); a sale id is a UUID v7 at most 10 minutes old and 2 ahead of the server clock. Migration `20261218000009`, self-review approved by Mwapsam 18 Dec 2026; merges once CI passes on the pull request. Proposed: the line, quantity, payable and reason limits; keeping the receipt number only in `receipts`; no `pos_sale.completed` event until something consumes it (V27: no posting). |
+| 2026-12-17 | **Authentication and `CommandTx` started**, scoped by Mwapsam: the first slice is `create_organization` only (organization-scoped commands wait for organization's membership view), and `shared.command_keys` is one table with two scopes (migration `20261217000012`; its self-review was approved by Mwapsam the same day, and it merges once CI passes on the pull request). Built test first: `authenticate` (opaque access token to live session through `shared_auth`), the runner for commands before an organization exists, and `create_organization` with `organization.created` naming the founder. No HTTP endpoint until sign-in can issue tokens | Mwapsam | 05 TX-1 to TX-11 |
+| 2026-12-17 | **TX-1 refinement and the create-organization key decided** by Mwapsam after an external review: `scanpay-db` alone creates the pool and connects; the transaction crate never connects, and alone begins transactions and sets role, tenant context and timeout (the review's dependency from the transaction crate on `scanpay-db` was rejected because it breaks TX-12 item 1). `create_organization` is keyed to the signed-in user, UNIQUE (`user_id`, `command_kind`, `key`) with a request fingerprint, in one transaction with the organization, audit and outbox (05 §4). The review also confirmed that `shared_producer` cannot enumerate organizations through the `shared_auth` functions; a rate-limit test for `user_by_phone` comes with the sign-in endpoint | Mwapsam | 05 TX-1, TX-12 |
+| 2026-12-17 | **Users and sessions migration scoped** (`20261217000011`): access tokens are opaque, stored as hashes and checked in the database on every request; sign-in looks up through `shared_auth` functions, then writes as `shared_producer` with `app.user_id` set; OTP challenges only through two functions; auth tables only (`user_identifiers_v1` waits for invitations, as an exact lookup). Its self-review was approved by Mwapsam the same day, including EXECUTE on the lookup functions for `shared_producer` rather than `scanpay_app` (ADR-017 A2 refinement); it merges once CI passes on the pull request | Mwapsam | §2A condition 8 |
+| 2026-12-17 | **First shared migration scoped** (`20261217000010`): organizations, audit records, outbox and `organization_v1` only; every producer gets USAGE on `shared` (table grants limit it); contract views are handed to `<domain>_contract` through a new SET-only grant to `scanpay_owner` in `bootstrap.sql`; organization status moves only forward, with no reinstatement until it has its own command. Its self-review was approved by Mwapsam the same day; it merges once CI passes on the pull request | Mwapsam | §2A condition 8 |
+| 2026-12-17 | **R-04 to R-11 decided**, every recommended option (`docs/decisions/2026-12-17-R-04-R-11-options.md`): authorization inside the transaction (R-11); a revocation committed after a command's check doesn't stop it, bounded by the transaction timeout (R-04); an authorization refusal is audited in the same transaction, in the device's organization (R-05); enrollment codes of about 50 bits, 10-minute expiry, keyed hash, 10 failures per address per 10 minutes (R-06); `idempotency_conflict` everywhere (R-07); named tests for every CR row (R-08); handlers have no effect outside their transaction, so automatic retry is safe (R-09); one cashier per till session (R-10). Applied to 02, 04 §8.0 and 05 §4. Decided directly while solo; the independent review may reopen any item | Mwapsam | Checklist §4 |
+| 2026-12-17 | **R-01 decided: the organization is bound to the session.** `select_organization` checks an active membership and issues a user session bound to that organization; switching organization means a new check and a new session. Commands carry no organization id, and every command still rechecks membership (TX-5). Device commands take the organization from the device record | Mwapsam | 04 §8.0.3–8.0.4; 05 §2, TX-2 |
+| 2026-12-17 | **TX-12 item 1 decided: a small dedicated crate** holds `CommandTx`, `ReadTx` and `Authenticated`. Domain crates depend on it; it never depends on `crates/infra/*`; `scanpay-db` builds the handles | Mwapsam (as engineering lead) | 05 §4 TX-1, TX-12 |
+| 2026-12-17 | **V20 direction decided: an open-sale lifecycle in Phase 1.** A sale is created open, then completed by a cash tender or voided while open with a reason. The spec changes are drafted as Proposed in `docs/change-requests/2026-12-17-CR-V20-open-sale-lifecycle.md`; V20 stays Open until Mwapsam approves them, and no void or open-sale code is written before then | Mwapsam | CR-V20; register V20 |
+| 2026-12-17 | **CR-V20 approved; V20 decided:** the open-sale lifecycle (create open, tender to complete, void while open with a reason; one winner under lock; prices fixed at creation; no line editing; receipt numbers only at completion; till close refused with open sales). Edits applied to 01, 02, 04 §8.4, 05 §2, 06 and `CLAUDE.md` | Mwapsam | CR-V20 |
 
 ### Open-decision register
 
-No decision that affects financial correctness may still be open when the matching implementation is approved. By Phase 0 exit, every row has a named owner, a deadline or gate dependency, and a stated consequence if it slips. A decision may stay open only if it does not block the next stage. It closes when it links to the signed decision, the implementation that enforces it and the evidence that proves it.
+No decision that affects financial correctness may still be open when the matching implementation is approved (OPEN-CODE: build only the safe default until then). By Phase 0 exit, every row has a named owner, a deadline or gate dependency, and a stated consequence if it slips. A decision may stay open only if it does not block the next stage. It closes when it links to the signed decision, the implementation that enforces it and the evidence that proves it.
 
 | Decision | Accountable owner | Latest decision point | Status |
 | --- | --- | --- | --- |
-| Ledger accounting and settlement model | Finance + engineering | Before ledger schema is frozen | Open |
+| Ledger accounting and settlement model | Finance + engineering | Before Phase 5 ledger tables | Open |
 | Canonical state and evidence rules | Product + engineering + finance | Before financial-path implementation | Drafted in 00 v1.1 |
-| MTN Zambia API, callbacks, queries, statements | Engineering + partnerships | Phase 0 / before G1 certification | Open |
-| Direct integration vs aggregator | Product + engineering + partnerships | Phase 0 | Open |
+| MTN Zambia API, callbacks, queries, statements | Engineering + partnerships | Phase 5, before G4 (MTN sandbox) | Open |
+| Direct integration vs aggregator (DEC-27) | Product + engineering + partnerships | Phase 5, before MTN integration starts | Open |
 | Database enforcement and tenant isolation | Engineering + security | Before G0 passes | Drafted in 00 §5 |
 | Authentication and recovery policy | Product + security | Before G0 passes | Drafted in 05 §4 |
-| KYC requirements and merchant eligibility | Compliance + operations | Before G1 onboarding | Open |
+| KYC requirements and merchant eligibility | Compliance + operations | Before G1 onboarding (written for the old payments G1; whether POS-only pilot merchants need KYC is not decided: see V26) | Open |
 | Infratel hosting arrangement, backup and DR targets | Engineering + operations | Before production architecture approval | Selected; confirmation open |
-| Refund policy, fees, manual exceptions | Product + finance + operations | Before G1 | Open |
+| Refund policy, fees, manual exceptions | Product + finance + operations | Cash refunds: before Phase 2 refunds (DEC-37). Provider refunds, fees and exceptions: Phase 5, before G4 | Open |
 | Legacy obligations settlement and record retention | Finance + counsel | Phase 0 | Open |
-| BoZ conditions, limits, pilot success targets | Compliance + product | Before pilot approval | Open |
+| Legal and provider conditions, limits (Phase 5) | Compliance + product | Before G5 | Open |
 | Card partner and card-data scope | Partnerships + security | Before card sub-gate | Open |
-| G4 media build vs buy | Product + engineering | Before G4 | Open |
-| No live activation before authorization; G1/G5 meanings (00 §8) | Product + compliance + operations | Before release criteria are approved | Drafted in 00 v1.2 |
-| Statement import, reconciliation completeness, exception resolution | Finance + engineering + operations | Before G1 passes | Open |
+| Media build vs buy (voice and calls; was the old G4) | Product + engineering | Deferred with calls; no gate assigned | Open |
+| No live activation before authorization; gate meanings (00 §8) | Product + compliance + operations | Before release criteria are approved | Drafted in 00 v1.3 (gate meanings updated 17 Dec 2026) |
+| Provider statement import, reconciliation completeness, exception resolution | Finance + engineering + operations | Phase 5, before G4 passes | Open |
 | SLOs, alert thresholds, runbooks, on-call ownership | Engineering + operations | Targets in G0; proven before G1 and pilot | Open |
 | ZRA eligibility and certification path | Compliance + product | Before any compliance claim | Open |
-| Architecture decisions DEC-23–DEC-37, C1–C6, N1–N13 (full register: Baseline 2.0 §15) | Owners per Baseline §15.3; named individuals to be assigned by the product owner | Before the chunk each one blocks is frozen (§2A) | Open |
-| One vocabulary for payment states and refund vs reversal (N13) | Product + finance | Before chunk 6 freeze and G1 copy freeze | Open |
-| Closed internal trial before G5: whether it may move real money, whose (for example staff only), and under which BoZ condition | Product + compliance | Before any trial is planned | Open; until decided, no trial moves real money (proposed default) |
-| Approver for refunds in sole-Owner businesses (N1) | Product + security | Before chunk 4 freeze; blocks refunds for most pilot merchants | Open |
+| Architecture decisions DEC-23–DEC-37, C1–C6, N1–N13 (full register: Baseline 2.0 §15) | Owners per Baseline §15.3; named individuals to be assigned by the product owner | Before building the code path each one governs (OPEN-CODE) | Open |
+| One vocabulary for payment states and refund vs reversal (N13) | Product + finance | Before Phase 5 payment states; tender origins use working names until then | Open |
+| Approver for refunds in sole-Owner businesses (N1) | Product + security | Before Phase 2 refunds; until then a sole Owner can't approve their own refund (R7) | Open |
+| ZRA receipt position for pilot merchants | Compliance + product | Before the pilot (V26) | Open |
+
+### POS-first register (copied word for word into 01 §9 and summarised in CLAUDE.md)
+
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026) · V20 open-sale lifecycle (17 Dec 2026, CR-V20).
+
+**Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
+
+| ID | Decision | Owner | Blocks | Safe default until decided |
+| --- | --- | --- | --- | --- |
+| V4a | Product catalogue and prices: **retail (decided by Mwapsam 18 Dec 2026)**. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | — | Decided |
+| V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
+| V20 | Void policy. **Decided 17 Dec 2026 by Mwapsam (CR-V20):** an open-sale lifecycle. A sale is created open, completed by its tender, or voided while open with a reason; void permission per DEC-31 (Owner and Manager; a Cashier only their own sales). Reason codes: free-text reason required until a code list is needed | Product | — | — |
+| V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |
+| V23 | Sales tax: inclusive or exclusive; rates; exempt items | Product + finance | Tax lines | Prices as entered; no tax breakdown |
+| V24 | Customer records: owner and data-protection basis | Product + security | Customers (Phase 2+) | Walk-in sales only |
+| V25 | Recording non-cash tenders: who, evidence, label | Product | Recorded tenders, pilot included | Cash only |
+| V28 | Receipt numbering scope, format, offline provisional references, reprints | Product + engineering | Before Phase 3 | Server-issued, organization-unique, online only |
+| V17 | Offline sync contract and conflict resolution | Product + engineering | Phase 3 | Online only |
+| U6 | Branches | Product | Branch tables | `branch_ref` nullable |
+| DEC-31 | Roles: **decided 17 Dec 2026**: Owner, Manager (supervisor), Finance, Cashier, Viewer; fixed list; Phase 1 permissions in 05 §2; platform admin is the only Phase 1 staff role | Mwapsam | Permissions | Decided |
+| DEC-37 | Till and cash rules: rounding, variance and refund thresholds | Product | Cash-up and refunds | No rounding; supervisor approval for every refund and variance |
+| V26 | Merchant pilot: entry conditions, success measures, ZRA | Product + compliance | The pilot | No pilot |
+| V27 | Ledger scope before Phase 5 | Product + finance | Finance posting | No posting; reports from read models |
+| V21 | Migration stream until G5: resettable or forward-only | Engineering lead + security | Migration policy | Strictly forward-only |
+| ADR-018 | Device enrollment and cashier sign-in on a shared terminal (PIN or user credential), session lifetimes (Proposed; not written; direction in 04 §8.0.3) | Engineering lead + security | `devices`, `cashier_sessions` | Cashier signs in with their own user credential; no PIN |
+| ADR-019 | Audit and outbox write grants: INSERT-only, or a `SECURITY DEFINER` function under strict rules (Proposed; not written; direction in 04 §8.0.7) | Engineering lead + security | Shared audit and outbox grants | INSERT-only |
+| D-09 | Read-model ownership: a reporting schema with projections written by a designated worker role, each with a source-event contract and owner; no reporting domain (recommended) | Engineering lead | Report projections | Reports read domain contract views |
+| D-10 | Approval execution is synchronous: the owning domain verifies the approval contract, rechecks the business conditions and executes in one transaction; events only notify (recommended) | Engineering lead + product | Approval-gated commands (Phase 2 refunds and variances) | No approval-gated command is built |
+| D-12 | Receipt semantics before Phase 5: retail receipts and payment receipts kept apart; unique (not gapless) numbering unless V28 requires gapless; how voids, returns and reversals reference originals | Product + finance | Phase 5 payment receipts | Retail receipts only, unique per organization |
+| D-13 | Shared document and file store: not specified. `CLAUDE.md` lists documents in shared's scope, but 04 §8.0 Draft 0.1 doesn't cover them. Needs the documents record (`file_document_ref`), encrypted object storage (`crates/infra/storage`), hashes, access logging, retention, and tenant isolation of stored files. Users today: Phase 2 data export (if delivered as a file rather than streamed), Phase 5 KYB documents (`kyc.documents`) and statement imports (`statement_imports`), deferred messaging media. When activated, the specification must cover: organization-scoped authorization at both the metadata and the object-storage level (random object keys or encryption alone are not tenant isolation); hash verification; encryption at rest and in transit; access authorization and audit logging; retention, deletion and legal holds; malware scanning and content validation; backup and recovery; expiry of temporary access links. Recording D-13 approves no document-store architecture | Engineering lead + security | Any feature that stores a file: specify before the first one is built (earliest Phase 2 data export; otherwise Phase 5) | No stored files: no persistent file uploads, no object-storage implementation, and no temporary file store that could become infrastructure by default. File-like output (such as the Phase 2 export) is streamed in the response, never stored. Not a Phase 1 entry condition |
+| V5 | Restaurant open orders, bills and split bills (Restaurant module) | Product + engineering | Phase 4 Restaurant | — |
+| V3 | Fractional quantities (litres dispensed, Fuel module) | Product + engineering | Phase 4 Fuel | Integer quantities |
+| V2 | Where transit ticketing lives (ten-domain rule); recommended: a module inside `retail` | Engineering lead + product | Phase 4 Transit | — |
+| V30 | Changing an organization's product after onboarding: migration and historical-data strategy | Product + engineering | Product switching | Not supported; the product is fixed at onboarding |
+| V31 | Corrections to a fuel transaction after tender (wrong quantity, wrong transaction or attendant) | Product + finance | Fuel corrections | Not supported; void only before tender (V20) |
+
+**Phase 5 only** (design input: `docs/findings/2026-12-15-payment-settlement-design-notes.md`; none blocks Phases 1–4): SM and DEC-18 (decided as intended design) · V6 legal confirmation · V7 MTN written approval · V8–V16 payout, float, refund, commission, Zamtel, safeguarding, rounding, fraud · V18 Airtel · MTN refund support · DEC-34, DEC-35.
+
+**Changes needed outside this repo** (Phase 1 entry conditions 1 and 2, §2A). An owner is a named person, or a team plus one named accountable person; "Unassigned" until the product owner names them.
+
+| Document | Change needed | Accountable owner | Accepted (date; where recorded) | Target date |
+| --- | --- | --- | --- | --- |
+| 00 Product and Financial Integrity Contract | CR-00-01: GD-1, GD-2 and the BoZ framing; regulatory position; POS tender origins `cash`, `recorded_external`, `simulated`, `provider_verified` (recorded tenders never verified); meaning of G0–G5; correction terms; merchant pilot | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied: 00 v1.3 | Done |
+| Architecture Baseline 2.0 | §15 register; §16 MVP and freeze gates; R2 reads one provider-backed tender per sale (CR-00-01 C7); §10.5: a note that Shared 0.7 is superseded and CR-1 to CR-11 apply to the shared-domain specification in this repo's 04 | Mwapsam (product owner) | 2026-12-17; 06 decision log. Applied 17 Dec 2026: a top note on OPEN-CODE and POS-first, §15, §16, §19, R2. §10.5 note applied 17 Dec 2026 | Done |
+| Shared draft 0.7 | None: superseded by the repo specs on 17 Dec 2026. Its scope (identity, devices, sessions, organizations, branches, documents, audit, outbox, jobs; device registration and the sale-id trust policy) is to be specified in 04, meeting CR-1 to CR-11 | Mwapsam (product owner) | 2026-12-17; 06 decision log | Superseded 17 Dec 2026. Its replacement, the shared-domain specification in 04 §8.0, is Draft 0.1, not reviewed (Phase 1 entry condition 5); the dependency is not resolved until that is written and reviewed |
+| Organization draft 0.4 | Every "before freeze" (branches belong to the shared domain); a note that Shared 0.7 is superseded by the shared-domain specification in this repo's 04 | Mwapsam (product owner) | 2026-12-17; 06 decision log. Freeze wording applied 17 Dec 2026; supersession note applied 17 Dec 2026 | Done |
+| Workflow draft 0.3 | Every "before freeze"; a note that Shared 0.7 is superseded by the shared-domain specification in this repo's 04 | Mwapsam (product owner) | 2026-12-17; 06 decision log. Freeze wording applied 17 Dec 2026; supersession note applied 17 Dec 2026 | Done |
+| Organization draft 0.4: product setting | V1 amended 17 Dec 2026: an organization business setting `product` (`retail`, `restaurant`, `fuel`, `transit`), set at onboarding and fixed until V30, published through a narrow contract view `organization_product_v1` (04 §8.4). Needed before the first Phase 4 product, not for Phase 1 | Mwapsam (product owner) | Not yet | Before Phase 4 |
+| Architecture Baseline 2.0: V1 wording | V1 amended 17 Dec 2026: if the Baseline describes one shared sales lifecycle for every industry, it needs a note that each product owns its lifecycle as a module inside `retail` (ten domains unchanged) | Mwapsam (product owner) | Not yet | Before Phase 4 |
+| Client repos, and 03 Design Brief (in this repo, owned by the client teams) | From Phase 4, one product experience per organization (Retail, Restaurant, Fuel, Transit), with its own navigation and workflow. Cashier screens, "recorded" and "REPRINT" labels, offline queue, receipt printing, device and scanner support, aligned to the Phase 1 API contract before the first client integration against Phase 1 endpoints. In 03: the old gate references ("before G1 build freeze", "design freeze", "copy freeze", "G1 build") and the BoZ sandbox wording under "Regulatory disclosures (GD-2)" | Mwapsam (product owner) | 2026-12-17; 06 decision log | Not set: needs the owner's commitment, recorded before Phase 1 is authorised |
 
 ### Cross-references
 
-01 PRD (requirements, gates, success measures) · 02 Application Flow (scenarios to test) · 03 Design Brief (design deliverables) · 04 Backend Schema (invariants, migration mapping) · 05 TRD (stack, security, operations, ADRs).
+01 PRD (requirements, gates, success measures) · 02 Application Flow (journeys and the API calls they make) · 03 Design Brief (client UX, owned by the client repos) · 04 Backend Schema (invariants, sale and cash rules) · 05 TRD (stack, API contract, security, operations, ADRs) · `docs/findings/2026-12-15-payment-settlement-design-notes.md` (Phase 5 input).

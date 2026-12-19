@@ -1,0 +1,301 @@
+# Testing the API by hand
+
+The API contract is [openapi.yaml](openapi.yaml): every endpoint built so far, with its request, responses and refusal codes. A test fails if a mounted route is missing from it (`every_route_is_documented_in_the_openapi_document` in `apps/api/src/main.rs`). Update it in the same change as any endpoint.
+
+This page walks through the endpoints on your own machine, from sign-in to choosing an organization.
+
+## Endpoints built so far
+
+| Endpoint | What it does | Needs a token? |
+| --- | --- | --- |
+| `GET /health` | Says the API is up | No |
+| `POST /v1/auth/otp` | Sends a one-time code to a phone | No |
+| `POST /v1/auth/otp/verify` | Checks the code, registers the device's key, starts a session | No |
+| `POST /v1/sessions/refresh` | Swaps a refresh token for new tokens | No (takes the refresh token) |
+| `POST /v1/organizations` | Creates an organization; the caller becomes its Owner | Yes, plus `Idempotency-Key` |
+| `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
+| `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
+| `POST /v1/device-enrollment-codes` | Issues a 10-minute, single-use code for one till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `POST /v1/devices` | A terminal enrolls with the code and its key | No (the code is the credential) |
+| `GET /v1/devices` · `DELETE /v1/devices/{id}` | Lists or revokes devices (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
+| `POST /v1/devices/{id}/challenges` | A challenge for the terminal to sign (2 minutes) | Yes |
+| `POST /v1/cashier-sessions` | Starts a cashier session on the terminal; answers a `cashier_token` (Owner, Manager, Cashier) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `DELETE /v1/cashier-sessions/current` | Signs the cashier out | The cashier token, plus `Idempotency-Key` |
+| `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Opens a till session with a float; counts and closes it | The cashier token, plus `Idempotency-Key` |
+| `GET /v1/till-sessions/current` | The live session of the terminal's till | The cashier token |
+| `POST /v1/products` · `PATCH /v1/products/{id}` | Creates a product; changes its name, price, SKU, barcode or active flag (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
+| `GET /v1/products` | Lists the catalogue, 100 a page (`?cursor=`, `?limit=` up to 500, `?active=true`) | Yes, bound to an organization, or the cashier token |
+| `POST /v1/sales` | Creates an open sale with its lines; answers the payable amount (the till session's opener) | The cashier token; the sale id is the key, so no `Idempotency-Key` |
+| `POST /v1/sales/{id}/tenders` · `POST /v1/sales/{id}/void` | Tenders a sale in cash (completes it, issues its receipt number); voids an open sale with a reason | The cashier token, plus `Idempotency-Key` |
+| `GET /v1/sales/{id}` | A sale with its lines, tender and receipt number | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/sales` | Sale summaries, newest first, 50 a page (`?cursor=`, `?limit=` up to 200, `?till_session_id=`, `?state=`) | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/receipts/{number}` | A receipt's data, to show or print | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `POST /v1/receipts/{number}/reprints` | Records a reprint, numbered per receipt ("REPRINT 2") | The cashier token, plus `Idempotency-Key` |
+
+Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
+
+## Browse the docs
+
+With `SCANPAY_ENV=local` (or `dev`), the running API serves this contract as a Swagger UI page at **http://127.0.0.1:3000/docs**, with "Try it out" against the same API (the spec itself is at `/docs/openapi.yaml`). Click **Authorize** and paste an `access_token` for the endpoints that need one. The page loads Swagger UI from the jsDelivr CDN, so it needs internet access. Staging and production answer 404.
+
+## Use an API client instead
+
+Postman, Insomnia and Bruno can import `docs/api/openapi.yaml` and build a request for every endpoint. Set the base URL to `http://127.0.0.1:3000`. For the endpoints that need a token, paste the `access_token` as a Bearer token. The verify step still needs a device key and proof: make them with steps 1 and 3 below.
+
+## One-time setup
+
+Add these to your `.env` (never commit it):
+
+```sh
+SCANPAY_ENV=local
+# Choose ONE way to get sign-in codes (config refuses both together):
+# a) every code is this one, and nothing is sent. Refused outside local.
+AUTH_LOCAL_OTP_CODE=123456
+# b) or, instead of (a), random codes by SMS through Africa's Talking's sandbox:
+# AFRICAS_TALKING_API_KEY=<your sandbox API key>
+# AFRICAS_TALKING_USERNAME=sandbox
+# The worker's login, for running the worker (it makes founders Owner).
+WORKER_DATABASE_URL=postgres://scanpay_worker:<SCANPAY_DB_WORKER_PASSWORD>@127.0.0.1:5432/scanpay
+```
+
+`AUTH_HASH_KEY` must already be set (`openssl rand -base64 32`).
+
+**Going live** needs no code change: set `AFRICAS_TALKING_USERNAME` to your live app's username, `AFRICAS_TALKING_API_KEY` to that app's key, and optionally `AFRICAS_TALKING_SENDER_ID` to a registered sender ID. The API logs which one it uses at startup. Live messages are real and billed. Config refuses `sandbox` when `SCANPAY_ENV=production`.
+
+With option (b), the code arrives as an SMS in Africa's Talking's sandbox simulator (in your Africa's Talking account, sandbox app), not on a real phone: open the simulator with the phone number you send to `POST /v1/auth/otp`, read the code there, and use it in step 4 instead of `123456`. The text reads "123456 is your Scanpay sign-in code. It expires in 5 minutes. Never share it." If sending fails, the API answers `503 otp_not_sent` and its log says why: an HTTP status (401 is a wrong key or a key from another app), a recipient `statusCode` (403 is an invalid number, 405 is insufficient balance on a live account), or `unreachable`. Nothing reads `WORKER_DATABASE_URL` itself; the commands below pass it in as `DATABASE_URL`, as for `MIGRATOR_DATABASE_URL`.
+
+## Start everything
+
+In PowerShell, from the repo folder:
+
+1. The database: `docker compose up -d`
+2. Migrations, as the migrator (see [the database-roles runbook](../runbooks/database-roles.md)):
+   ```powershell
+   $env:DATABASE_URL = ((Select-String -Path .env -Pattern '^MIGRATOR_DATABASE_URL=').Line -split '=', 2)[1]; cargo run -p migrate; Remove-Item Env:DATABASE_URL
+   ```
+3. The API, in its own terminal: `cargo run -p api`. It listens on `API_BIND_ADDR` (default `127.0.0.1:3000`).
+4. The worker, in another terminal:
+   ```powershell
+   $env:DATABASE_URL = ((Select-String -Path .env -Pattern '^WORKER_DATABASE_URL=').Line -split '=', 2)[1]; cargo run -p worker; Remove-Item Env:DATABASE_URL
+   ```
+
+The API and the worker refuse to start until every migration is applied ("schema not current"): run step 2 again after pulling new migrations.
+
+## Walk-through (Git Bash)
+
+Use Git Bash for this part: it has `curl` and `openssl`, which the device key needs. Run the steps in one Git Bash window, because later steps reuse variables from earlier ones.
+
+```sh
+API=http://127.0.0.1:3000
+PHONE=+260971234567
+# Pulls one string field out of a JSON response: field <name> <json>
+field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+```
+
+**0. Check the API is up.**
+
+```sh
+curl -s $API/health          # ok
+```
+
+**1. Make a device key** (once; it stands in for the phone's secure keystore):
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out device.pem
+PUBLIC_KEY=$(openssl ec -in device.pem -pubout -outform DER 2>/dev/null | base64 -w0)
+```
+
+Keep `device.pem` out of the repo.
+
+**2. Ask for a code.**
+
+```sh
+R=$(curl -s -X POST $API/v1/auth/otp -H 'content-type: application/json' \
+  -d "{\"phone\":\"$PHONE\"}"); echo "$R"
+CHALLENGE=$(field challenge_id "$R")
+```
+
+Expect `202` with `{"challenge_id":"…","expires_in":300}`. A second request within 60 seconds gets `429 otp_cooldown`.
+
+**3. Sign the challenge and verify the code.** The proof is the device's signature of `scanpay-enroll-v1:<challenge_id>`:
+
+```sh
+PROOF=$(printf 'scanpay-enroll-v1:%s' "$CHALLENGE" | openssl dgst -sha256 -sign device.pem | base64 -w0)
+R=$(curl -s -X POST $API/v1/auth/otp/verify -H 'content-type: application/json' -d "{
+  \"challenge_id\":\"$CHALLENGE\", \"phone\":\"$PHONE\", \"code\":\"123456\",
+  \"device\":{\"public_key\":\"$PUBLIC_KEY\",\"proof\":\"$PROOF\"},
+  \"display_name\":\"Test Owner\"}"); echo "$R"
+TOKEN=$(field access_token "$R"); REFRESH=$(field refresh_token "$R")
+```
+
+Expect `200` with tokens and `"new_user":true` the first time. A code works once: verifying it again gets `401 otp_invalid`, so start again from step 2.
+
+**4. Create an organization.** Each new organization needs a new lower-case UUID as its key:
+
+```sh
+KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+R=$(curl -s -X POST $API/v1/organizations -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -H "idempotency-key: $KEY" \
+  -d '{"legal_name":"Kabwe Traders Ltd","trading_name":"Kabwe Mart"}'); echo "$R"
+ORG=$(field organization_id "$R")
+```
+
+Expect `201` with `{"organization_id":"…"}`. Sending the same key and body again returns the same id; the same key with a different body gets `409 idempotency_conflict`.
+
+**5. Choose the organization.** The worker makes you its Owner a moment after step 4, so it must be running:
+
+```sh
+R=$(curl -s -X POST $API/v1/sessions/organization -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -d "{\"organization_id\":\"$ORG\"}"); echo "$R"
+ORG_TOKEN=$(field access_token "$R"); ORG_REFRESH=$(field refresh_token "$R")
+```
+
+Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization. `403 not_permitted` straight after step 4 means the worker hasn't run yet: check it's running and try again.
+
+**6. Create and list tills.** Needs the migration `20261218000003` applied.
+
+```sh
+TILL_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+curl -s -X POST $API/v1/tills -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $TILL_KEY" \
+  -d '{"code":"T01","name":"Front counter"}'; echo
+curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `till_id`, then `200` with `{"tills":[…]}`. The same code again gets `409 till_code_taken`. With `TOKEN` (no organization chosen) both answer `403 organization_not_selected`.
+
+**7. Enroll a terminal.** Needs migrations `20261218000004` and `20261218000005`. Issue a code for the till from step 6, then play the terminal with a second key pair (keep `terminal.pem`):
+
+```sh
+TILL=$(curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN" | sed 's/.*"till_id":"\([^"]*\)".*/\1/')
+CODE_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+R=$(curl -s -X POST $API/v1/device-enrollment-codes -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $CODE_KEY" \
+  -d "{\"till_id\":\"$TILL\"}"); echo "$R"
+CODE=$(field code "$R")
+
+openssl ecparam -name prime256v1 -genkey -noout -out terminal.pem
+TPUB=$(openssl ec -in terminal.pem -pubout -outform DER 2>/dev/null | base64 -w0)
+TPROOF=$(printf 'scanpay-device-enroll-v1:%s' "$CODE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+curl -s -X POST $API/v1/devices -H 'content-type: application/json' \
+  -d "{\"code\":\"$CODE\",\"public_key\":\"$TPUB\",\"proof\":\"$TPROOF\"}"; echo
+curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
+
+**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 12 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
+
+```sh
+newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
+DEVICE=$(field device_id "$(curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN")")
+C=$(curl -s -X POST $API/v1/devices/$DEVICE/challenges -H "authorization: Bearer $ORG_TOKEN"); echo "$C"
+CHALLENGE=$(field challenge "$C")
+SIG=$(printf 'scanpay-cashier-session-v1:%s' "$CHALLENGE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+S=$(curl -s -X POST $API/v1/cashier-sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d "{\"device_id\":\"$DEVICE\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIG\"}"); echo "$S"
+CASHIER=$(field cashier_token "$S")
+
+O=$(curl -s -X POST $API/v1/tills/$TILL/sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","float_minor":50000}'); echo "$O"
+SESSION=$(field till_session_id "$O")
+curl -s $API/v1/till-sessions/current -H "authorization: Bearer $CASHIER"; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":49500}'; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":50000}'; echo
+curl -s -X DELETE $API/v1/cashier-sessions/current -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+```
+
+Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` with `expected_cash_minor` 50000. The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
+
+**9. Add products and read the catalogue.** Needs the migration `20261218000008` and a fresh `ORG_TOKEN`. Prices are in ngwee (1500 is K15.00):
+
+```sh
+P=$(curl -s -X POST $API/v1/products -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"name":"Soda 500ml","unit_price_minor":1500,"currency":"ZMW","sku":"soda-500","barcode":"6001234567890"}'); echo "$P"
+PRODUCT=$(field product_id "$P")
+curl -s -X PATCH $API/v1/products/$PRODUCT -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"version":1,"unit_price_minor":1200}'; echo
+curl -s "$API/v1/products?limit=100" -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `product_id`, the SKU upper-cased and `version` 1; then `200` with the new price and `version` 2; then `{"products":[…],"next_cursor":null}`. Another product with the same SKU or barcode gets `409 sku_taken` or `409 barcode_taken`. Sending `"version":1` again gets `409 version_conflict`: read the product again and send its current version. `"sku":null` clears a SKU, and `"active":false` takes a product off sale (products are never deleted). A terminal reads what it can sell with its cashier token (sign in again as in step 8): `curl -s "$API/v1/products?active=true" -H "authorization: Bearer $CASHIER"`. A Cashier's own token can read but not write (`403 not_permitted`).
+
+**10. Sell: create a sale, tender it, void another.** Needs the migration `20261218000009`, the product from step 9 (now K12.00) and a cashier signed in at the till as in step 8 (a new challenge gives a new `CASHIER`). The device makes each sale id, a UUID v7 used within 10 minutes; `newsale` makes one from the clock:
+
+```sh
+newsale() { ms=$(($(date +%s%N)/1000000)); r=$(newkey | tr -d '-'); h=$(printf '%012x' $ms)
+  printf '%s-%s-7%s-8%s-%s\n' ${h:0:8} ${h:8:4} ${r:13:3} ${r:17:3} ${r:20:12}; }
+O=$(curl -s -X POST $API/v1/tills/$TILL/sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","float_minor":10000}'); SESSION=$(field till_session_id "$O")
+SALE=$(newsale)
+curl -s -X POST $API/v1/sales -H 'content-type: application/json' -H "authorization: Bearer $CASHIER" \
+  -d "{\"sale_id\":\"$SALE\",\"lines\":[{\"product_id\":\"$PRODUCT\",\"quantity\":2}]}"; echo
+curl -s -X POST $API/v1/sales/$SALE/tenders -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","payable_minor":2400,"cash_received_minor":5000,"change_minor":2600}'; echo
+OTHER=$(newsale)
+curl -s -X POST $API/v1/sales -H 'content-type: application/json' -H "authorization: Bearer $CASHIER" \
+  -d "{\"sale_id\":\"$OTHER\",\"lines\":[{\"product_id\":\"$PRODUCT\",\"quantity\":1}]}"; echo
+curl -s -X POST $API/v1/sales/$OTHER/void -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" -d '{"reason":"customer left"}'; echo
+curl -s $API/v1/sales/$SALE -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":12400}'; echo
+```
+
+Expect `201` with the sale `open` and `payable_minor` 2400 (2 × K12, priced by the server); then `200` with it `completed`, the tender and a `receipt_number` such as `B01-T01-000001`; then the second sale `open` and `200` with it `voided` (no receipt number, ever); then the sale read back with your own token; then the session `closed`, since the expected cash is the float plus K50 received less K26 change. Closing while a sale is still open gets `409 open_sales_remain`. Sending the same sale id with other lines, or the same key with another body, gets `409 idempotency_conflict`; the same id or key and body returns the stored answer. Wrong figures get `409 total_mismatch` or `409 change_mismatch`, too little cash `422 underpaid`, and nothing is recorded. A tendered sale can't be voided (`409 sale_has_tender`).
+
+**11. Receipts, reprints and the sales list.** Needs the migration `20261218000010` and the completed sale from step 10. A reprint is recorded at the till with the cashier token, and the till needs no open session:
+
+```sh
+NUMBER=$(field receipt_number "$(curl -s $API/v1/sales/$SALE -H "authorization: Bearer $ORG_TOKEN")")
+curl -s $API/v1/receipts/$NUMBER -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s -X POST $API/v1/receipts/$NUMBER/reprints -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+curl -s -X POST $API/v1/receipts/$NUMBER/reprints -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+curl -s "$API/v1/sales?limit=50" -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s "$API/v1/sales?till_session_id=$SESSION&state=completed" -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `200` with the receipt (number, issue time, your organization's name, the till, lines, the cash tender, `reprint_count` 0 and `reprint` null); then `201` twice, with `reprint.reprint_no` 1 and then 2 and the same receipt number: no new sale and no new number. Sending the same key again returns the same reprint; the same key for another receipt gets `409 idempotency_conflict`. Then `{"sales":[…],"next_cursor":null}` with the voided and the completed sale, newest first, and then only the completed one. A Cashier reprints and reads only receipts from till sessions they opened (`403 not_permitted` on a reprint); an unknown number is `404 receipt_not_found`.
+
+**12. Refresh.**
+
+```sh
+curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \
+  -d "{\"refresh_token\":\"$ORG_REFRESH\"}"
+```
+
+Expect `200` with new tokens and the same `organization_id`. Each refresh token works once. Sending a used one again ends the whole sign-in (every session from step 3), and you must sign in again from step 2.
+
+## Seeing status codes and request ids
+
+Add `-i` to any `curl` command to see the status line and headers, including `x-request-id`. Send your own with `-H 'x-request-id: my-test-1'` to find the request in the API's logs.
+
+## When something fails
+
+| You see | Why | Fix |
+| --- | --- | --- |
+| `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API |
+| `503 otp_not_sent` | Africa's Talking refused or didn't answer | Check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
+| API exits: "AFRICAS_TALKING_USERNAME is required…" | The key is set without a username | Add `AFRICAS_TALKING_USERNAME=sandbox` (or your live username) |
+| API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
+| `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
+| `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
+| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 12), or sign in again |
+| `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |
+| API or worker exits with "schema not current" | A migration isn't applied | Run the migrate command again |
+| `permission denied for schema public` from migrate | It ran as `scanpay_app` | Use the migrate command above, which runs as `scanpay_migrator` |

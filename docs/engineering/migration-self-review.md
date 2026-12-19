@@ -1,0 +1,335 @@
+# Migration self-review checklist (solo-development rule)
+
+Used under the temporary solo-development rule for migrations (06 §2A condition 8, decided 17 Dec 2026). The rule expires at G1 at the latest. While Scanpay has one engineer, a migration merges only when:
+
+- this checklist is completed for it, in the pull request description or under "Self-reviews" below;
+- Mwapsam approves it explicitly;
+- CI is green;
+- it is entered in the [solo-migration register](solo-migration-register.md).
+
+**This checklist is engineering approval, not independent assurance.** Every migration merged under it is reviewed independently before G1.
+
+## Checklist
+
+Answer each item with evidence: a test name, a CI run, or "not applicable" with a reason.
+
+| # | Check |
+| --- | --- |
+| 1 | **One domain.** The file name is `<timestamp>_<domain>_<description>.sql` and it touches that domain's schema only. There are no cross-schema foreign keys |
+| 2 | **Runs as owner.** It refuses to run unless `current_user` is `scanpay_owner`, and every object it creates is owned by `scanpay_owner` (or `scanpay_ledger` for ledger objects) |
+| 3 | **ADR-017 only.** It creates no role, and grants nothing outside the ADR-017 layout: the producer writes its own schema; the contract role owns its views; the `shared_*` roles get only what A2 and A3 give them. It grants no SUPERUSER, BYPASSRLS, CREATEROLE or CREATEDB |
+| 4 | **RLS.** Every new tenant table has `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, and a policy keyed to `current_setting('app.organization_id', true)`. Or: not applicable (no table) |
+| 5 | **Append-only.** Append-only tables grant no UPDATE or DELETE to any runtime role. Or: not applicable |
+| 6 | **Tests first.** The failing test that demanded the migration came first. It runs against PostgreSQL 17 under the real restricted roles and covers what the migration touches: ownership, grants, RLS and a cross-organization denial |
+| 7 | **Open decisions.** Nothing in it depends on an Open decision (OPEN-CODE), or it builds only the documented safe default |
+| 8 | **Forward-only.** It doesn't edit a merged migration (V21 Open: forward-only) |
+| 9 | **Docs in step.** 04 (and 05 where relevant) describes what it creates |
+| 10 | **CI green.** `fmt, clippy, test` (including `crates/infra/db/tests`), `security: dependencies` and `security: secrets` all passed on the pull request |
+
+## Self-reviews
+
+### `20261217000000`–`20261217000009`: one empty schema per domain
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: they don't merge until CI is green there.
+
+| # | Evidence |
+| --- | --- |
+| 1 | Ten files, one per domain (`…_<domain>_schema.sql`), each creating only its own schema. No tables, so no foreign keys |
+| 2 | Each opens with the `current_user <> 'scanpay_owner'` guard. Tests: `adr017_domain_schemas_are_owned_by_scanpay_owner` and `adr017_migrations_refuse_to_run_as_any_role_but_scanpay_owner`. The limit is documented: a superuser who runs `SET ROLE scanpay_owner` first passes the guard (ADR-017, implementation status) |
+| 3 | No role is created. Each schema grants USAGE only to its own domain's producer and contract roles; `shared` also grants it to `shared_auth`, `shared_dispatcher` and `shared_job_runner` (ADR-017 A2, A3). Tests: `adr017_each_producer_uses_only_its_own_schema_and_creates_nothing` and `adr017_login_roles_alone_reach_no_domain_schema` |
+| 4 | Not applicable: no tables |
+| 5 | Not applicable: no tables |
+| 6 | The role tests were written first and failed (red) before `bootstrap.sql` and the migrations existed. All 11 pass against PostgreSQL 17 |
+| 7 | No Open decision is involved. The ten domains and ADR-017 are decided |
+| 8 | New files; nothing earlier was merged |
+| 9 | ADR-017 (implementation status), `migrations/README.md` and `docs/runbooks/database-roles.md`. 04 lists the schemas by domain already |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000010`: shared organizations, audit records, outbox and `organization_v1`
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Also changes `ops/postgres/bootstrap.sql`:** each `<domain>_contract` role is granted to `scanpay_owner` `WITH INHERIT FALSE, SET TRUE`, so a migration can hand a view to it. Existing databases must run the role script again before this migration (runbook).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000010_shared_organizations_audit_outbox.sql` creates objects in `shared` only. No foreign keys at all |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. Tables, the trigger function and the view are created by `scanpay_owner`; the view is then handed to `shared_contract`. Test: `shared_tables_are_owned_by_scanpay_owner_with_rls_forced` |
+| 3 | No role created. Grants: USAGE on `shared` to every producer (owner decision, 17 Dec 2026); `shared_producer` SELECT, INSERT and UPDATE (status, version) on `organizations`; every producer INSERT on `audit_records` and INSERT on the envelope columns of `outbox_events`; `shared_dispatcher` SELECT and UPDATE of `published_at`, `attempts`, `last_error`, `dead_lettered_at` (ADR-017 A3; `dead_lettered_at` added because dead-lettering is a delivery step, 04 §8.0.6); `shared_contract` SELECT on `organizations` and CREATE on `shared` (to own its views); SELECT on `organization_v1` to every producer. Tests: `adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing`, `adr017_owner_reaches_contract_roles_only_by_set_role`, `shr_08_producer_cannot_write_another_schema`, `dispatcher_sees_every_organization_and_updates_delivery_columns_only` |
+| 4 | All three tables have ENABLE and FORCE ROW LEVEL SECURITY with policies on `current_setting('app.organization_id', true)`. `organizations` is keyed by `id` (it is the tenant). The dispatcher's policies are `USING (true)` by design (A3). Tests: `shr_01`, `shr_02`, `shr_03`, `audit_and_outbox_take_inserts_only_for_own_producer_and_organization`, `organization_v1_shows_only_the_sessions_organization` |
+| 5 | `audit_records` and `outbox_events` grant no UPDATE or DELETE to any producer; the dispatcher may update delivery columns only. Tests: `shr_09_producer_cannot_read_update_or_delete_audit_or_outbox`, `alter_table_refused_to_every_runtime_role` |
+| 6 | The 12 tests in `crates/infra/db/tests/shared_tables.rs` and the two changed role tests were written first and failed (red) before the migration and the role-script change; all pass against PostgreSQL 17 |
+| 7 | Built only what is decided: CR-2 adds no `verification_status`; ADR-019's safe default (INSERT only); status moves forward only, with no reinstatement (owner, 17 Dec 2026). Branches (U6), devices and cashier sessions (ADR-018), users and sessions, command keys, `processed_events` and jobs are not in it |
+| 8 | A new file; no earlier migration is changed |
+| 9 | 04 §8.0 (built note), ADR-017 implementation status, the runbook, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000011`: shared users, identifiers, credentials, sessions and OTP challenges
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026**, including the A2 refinement below (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Also changes `ops/postgres/bootstrap.sql`:** `shared_auth` is granted to `scanpay_owner` `WITH INHERIT FALSE, SET TRUE`, so a migration can hand the lookup functions to it. Existing databases run the role script again before this migration (runbook).
+- **Departs from ADR-017 A2's wording, approved with this self-review:** EXECUTE on the lookup functions goes to `shared_producer`, not `scanpay_app`. Calling a function in `shared` needs USAGE on the schema, and giving that to the login role would break the tested rule that a login role alone reaches no schema. The API calls the functions after `SET ROLE shared_producer`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000011_shared_users_sessions.sql` creates objects in `shared` only. Its foreign keys stay inside `shared` (identifiers, credentials and sessions to `users`; sessions to `user_credentials`) |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. Tables and trigger functions are owned by `scanpay_owner`; the five lookup functions are handed to `shared_auth`. Tests: `auth_tables_are_owned_by_scanpay_owner_with_rls_forced`, `auth_functions_are_definer_owned_by_shared_auth_for_shared_producer_only` |
+| 3 | No role created. `shared_producer`: SELECT and INSERT on `users`, `user_identifiers`, `user_credentials`, `user_sessions`, with UPDATE on named columns only (never ids, keys, token hashes or a session's `organization_id`), and EXECUTE on the five functions. `shared_auth`: SELECT on users, identifiers and sessions; SELECT, INSERT and UPDATE (attempts, consumed_at) on `otp_challenges`; CREATE on `shared` to own its functions. No other domain gets anything. Tests: `other_domains_reach_no_identity_table_or_function`, `otp_challenges_are_reached_only_through_functions`, `adr017_owner_reaches_contract_roles_and_shared_auth_only_by_set_role` |
+| 4 | These are user tables, not tenant tables: RLS is forced on all five and keyed to `app.user_id` (own user only) for `shared_producer`; `shared_auth` reads through its definer functions only (A2). `otp_challenges` has no policy for any runtime role. Tests: `a_user_sees_and_writes_only_their_own_rows` (including no rows without a user context), `user_by_phone_finds_verified_identifiers_only` |
+| 5 | Not append-only tables, but revocation, rotation, verification and OTP consumption are final once set (`shared.set_once` trigger), a closed user stays closed, and no DELETE is granted. Test: `revocations_and_closure_are_final_and_session_organization_is_fixed` |
+| 6 | The 12 tests in `crates/infra/db/tests/auth_tables.rs` and the changed role test were written first and failed (red) before the migration and the role-script change; all pass against PostgreSQL 17 |
+| 7 | Built only what is decided: opaque access tokens, lookup-then-context and the auth-tables-only scope (owner, 17 Dec 2026); OTP rules from 05 §4 (single use, at most ten minutes, five attempts). PIN credentials (ADR-018), `user_holds` (Phase 2) and `user_identifiers_v1` (with invitations) are not in it. Token lifetimes are set by the server, not the schema |
+| 8 | A new file; no earlier migration is changed |
+| 9 | 04 §8.0 (built note and column changes), ADR-017 implementation status, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000012`: shared command keys
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Decided with it (Mwapsam, 17 Dec 2026):** one table with two scopes; `create_organization` keyed to the signed-in user (05 TX-7).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000012_shared_command_keys.sql` creates objects in `shared` only, with no foreign keys |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard; the table and its trigger function are owned by `scanpay_owner`. Test: `command_keys_is_owned_by_scanpay_owner_with_rls_forced_for_shared_only` |
+| 3 | No role created. `shared_producer` only: SELECT and INSERT, and UPDATE on `outcome`, `refusal_code`, `result` and `completed_at`; no DELETE (retention is N12). No other producer, login role or `shared_auth` gets anything. Test: the same, plus the `42501` on updating `key` in `a_key_commits_only_with_its_outcome_and_the_outcome_is_final` |
+| 4 | RLS enabled and forced. Organization keys need `app.organization_id`; user-scoped keys (organization null, `create_organization` only, by CHECK) need `app.user_id`. Both settings are read with `nullif(…, '')`, so a pooled connection whose context was reset matches nothing rather than raising. Tests: `keys_are_visible_and_writable_only_in_their_own_scope` (another user, another organization, no context), `an_organization_key_is_unique_per_organization`, `a_user_scoped_key_is_unique_per_user_and_only_for_create_organization` |
+| 5 | Not append-only, but the outcome is set once and never changes (`shared.set_once`), and a deferred constraint trigger refuses a commit that leaves a key without an outcome. Tests: `a_key_commits_only_with_its_outcome_and_the_outcome_is_final`, `an_outcome_is_either_a_result_or_a_refusal_code` |
+| 6 | The 6 tests in `crates/infra/db/tests/command_keys.rs` were written first and failed (`42P01`, the table didn't exist) before the migration; all pass against PostgreSQL 17. `CommandTx`'s 16 tests (`crates/tx/tests/command_tx.rs`) and the shared crate's 4 use it through the real roles |
+| 7 | Built only what is decided: the two scopes (owner, 17 Dec 2026), insert first and stored refusals (05 TX-7, TX-8). Retention (N12) is not decided, so nothing deletes keys. The in-progress `202` of 05 §2 rule 4 is not needed: a key never commits without an outcome |
+| 8 | A new file; no earlier migration is changed |
+| 9 | 04 §8.0.2 `command_keys` row, 05 TX-11, the shared and transaction-crate READMEs, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000013`: shared policies and `organization_v1` read the context through `nullif`
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Why (asked for by Mwapsam, 17 Dec 2026):** on a pooled connection that once ran `SET LOCAL app.*`, the setting reads as `''`, and the bare `::uuid` casts in `20261217000010` and `20261217000011` raised `22P02` instead of matching nothing. Not reachable through `scanpay-tx`, which always sets both settings, but 05 TX-5 says a missing setting never raises.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000013_shared_context_reset_guard.sql` changes objects in `shared` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. It replaces `organization_v1` as `shared_contract` (held by `scanpay_owner` with SET only, from `bootstrap.sql`), then returns to `scanpay_owner`; owner, security barrier and grants are kept. Test: `organization_v1_keeps_its_owner_barrier_and_grants_after_the_replace` (a regression guard, green from the start), plus `shared_tables.rs`'s owner test |
+| 3 | No role created and no grant changed: `ALTER POLICY` and `CREATE OR REPLACE VIEW` only |
+| 4 | The 27 objects change only how the setting is read: `organizations` (2 policies), the 20 producer insert policies on `audit_records` and `outbox_events`, `own_user` on the four user tables, and `organization_v1`. Who may see or write what is unchanged. Tests: `every_policy_and_view_reads_settings_through_nullif` (catalog check over every policy and view), `reads_after_a_reset_return_no_rows_without_an_error`, `writes_after_a_reset_are_refused_by_row_level_security` (`42501`, not `22P02`); the earlier suites (`shared_tables.rs`, `auth_tables.rs`, `command_keys.rs`, `crates/tx`, `scanpay-shared`) still pass |
+| 5 | Audit and outbox stay INSERT only; no grant changed |
+| 6 | The first three tests in `crates/infra/db/tests/context_reset.rs` were written first and failed: the catalog check listed all 27 objects, the read raised `invalid input syntax for type uuid`, and the insert failed with `22P02`. All pass against PostgreSQL 17 |
+| 7 | No Open decision involved |
+| 8 | A new migration. `20261217000010` and `20261217000011` are approved but not merged; they are left as approved rather than edited, so the approvals stay true to the files |
+| 9 | 05 TX-5, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261217000014`: OTP limits per phone (`request_otp` replaces `issue_otp`)
+
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Why (sign-in slice, scoped by Mwapsam 17 Dec 2026):** `issue_otp` from `20261217000011` had no limit, so a caller could send unlimited codes to one phone. 05 §4 Lockout values (Proposed): at most one code every 60 seconds and five per hour per phone.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261217000014_shared_otp_limits.sql` changes objects in `shared` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The index belongs to `scanpay_owner` with its table; the function is dropped and created as `shared_auth` (held by `scanpay_owner` with SET only), then the migration returns to `scanpay_owner`. Test: `auth_functions_are_definer_owned_by_shared_auth_for_shared_producer_only` (now lists `request_otp` and asserts `issue_otp` is gone) |
+| 3 | No role created. `request_otp`: EXECUTE revoked from PUBLIC and granted to `shared_producer` only, as `issue_otp` was. `SECURITY DEFINER` with `search_path = pg_catalog` and schema-qualified names |
+| 4 | Only `shared_auth`'s functions reach `otp_challenges` (unchanged). The function returns only `issued`, `cooldown` or `rate_limited`, never a row, a hash or another phone's state. Concurrent requests for one phone are serialized by a transaction-scoped advisory lock on the identifier hash; the evaluation instant is `clock_timestamp()` taken after the lock. Tests: `otp_requests_are_limited_per_phone`, `otp_challenges_are_reached_only_through_functions`, `an_otp_verifies_once_with_at_most_five_attempts` |
+| 5 | No audit or outbox change |
+| 6 | The `auth_tables.rs` changes were written first and failed (`function shared.request_otp(...) does not exist`); all 13 pass against PostgreSQL 17, and the shared crate's `sign_in` suite (11) and the API's sign-in tests use the function |
+| 7 | Values are Proposed (05 §4), to confirm with security before G0 as 05 already requires. No Open decision is coded as decided: per-address limits stay at the edge proxy (owner, 17 Dec 2026) |
+| 8 | A new migration; `20261217000011` is left unchanged so its approval stays true to the file. Dropping `issue_otp` is safe: nothing is deployed and no code calls it |
+| 9 | 05 §4, 04 §8.0, the shared README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000000`: organization memberships, transitions, roles and permissions, command keys and `member_permissions_v1`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam, 18 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Why (scoped by Mwapsam 18 Dec 2026):** a new organization has no members, so nothing can be selected or authorized. Organization Draft 0.4 §3 puts memberships in `organization`, and every other domain authorizes against its membership view (05 §4 TX-5). Decided with it: tables, view and the founding command only (invitations, delegable grants and `branch_scope` wait); one permission code per row of DEC-31's matrix (Proposed, 05 §2); roles keyed by their text code rather than a uuid (a departure from 0.4 §3.5).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000000_organization_memberships.sql` creates objects in `organization` only. No cross-schema foreign key: `organization_id` and `user_id` reference shared's rows by value. It grants USAGE on `organization` and SELECT on `member_permissions_v1` to seven other producers, as 0.4 §7 lists them plus `shared` |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. Tables, functions and triggers belong to `scanpay_owner`; the view is handed to `organization_contract` (held by `scanpay_owner` with SET only, as for `shared_contract`). Test: `member_permissions_v1_is_owned_by_the_contract_role_behind_a_barrier` |
+| 3 | No role created. `organization_producer`: SELECT and INSERT on the four tenant tables, UPDATE only on `memberships (role_code, status, version)`, `org_access_heads (aggregate_version)` and the command key's outcome columns; SELECT only on the reference data. `organization_contract`: CREATE on the schema (to own the view) and SELECT on the four tables the view reads. Readers: SELECT on the view only. Tests: `reference_data_is_read_only_at_runtime`, `identity_columns_never_change`, `member_permissions_v1_is_the_only_way_in_for_readers`, `adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing` (now expects the seven readers on `organization`) |
+| 4 | `org_access_heads`, `memberships`, `membership_transitions` and `command_keys` carry `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, with policies keyed to `nullif(current_setting('app.organization_id', true), '')::uuid`. The reference tables (`roles`, `permissions`, `role_permissions`) are platform data with no organization and no RLS; nothing at runtime can write them. Tests: `the_producer_reaches_only_its_session_organization` (cross-organization read and write), `every_organization_tenant_table_forces_row_level_security`, `member_permissions_v1_lists_live_members_of_the_session_organization`, and `context_reset.rs` (every new policy and the view use `nullif`; reads after a reset return no rows) |
+| 5 | `membership_transitions`: SELECT and INSERT only for the producer, and a trigger refuses UPDATE and DELETE even by the table owner. Nothing in the migration grants DELETE. Test: `transitions_are_append_only` |
+| 6 | `organization_tables.rs` (19 tests) and the `roles.rs` and `context_reset.rs` changes were written first and failed (relations missing; USAGE not granted); all pass against PostgreSQL 17 under the real roles. The founding command's tests (`founding_membership.rs`, 5) and the runner's (`system_command.rs`, 5) also failed first |
+| 7 | DEC-31 is decided; the codes that name its matrix are Proposed in 05 §2. U6 (branches) is Open, so there is no `branch_scope` column. Invitations wait for the CR-4 lookup; delegable grants wait for messaging. No other Open decision is used |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §1 and §8.0, 05 §2 (permission codes) and §4 (TX-1, `run_system`), the organization README, the tx README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000001`: outbox `next_attempt_at`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (decided by Mwapsam 18 Dec 2026, with the worker's outbox dispatcher):** 04 §8.0.6 asks for exponential backoff between delivery attempts, but `outbox_events` had no column for when to try next, so a failing event would use up its attempts within seconds. Backoff values are Proposed: 1 s doubling, 10 attempts, then dead-lettered.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000001_shared_outbox_next_attempt.sql` changes `shared.outbox_events` and its indexes only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The column and the two new indexes belong to `scanpay_owner` with their table |
+| 3 | No role created. One grant: UPDATE (`next_attempt_at`) to `shared_dispatcher`, beside its other delivery columns (ADR-017 A3). Producers' INSERT grant is a column list that leaves the new column out. Tests: `only_the_dispatcher_schedules_the_next_attempt` (a producer setting it is refused `42501`; a new event is due at once), `dispatcher_sees_every_organization_and_updates_delivery_columns_only` (now updates it too) |
+| 4 | Not applicable: no new table. The table's RLS and policies are unchanged |
+| 5 | The outbox stays append-only for producers (INSERT only); only delivery columns change, by the dispatcher |
+| 6 | The `shared_tables.rs` changes were written first and failed (`column "next_attempt_at" does not exist`); all 13 pass against PostgreSQL 17. `crates/tx/tests/dispatch_tx.rs` (7), `crates/domains/shared/tests/outbox_dispatch.rs` (7) and the worker's end-to-end test use the column |
+| 7 | No Open decision. The backoff values are Proposed (04 §8.0.6) |
+| 8 | A new migration. It replaces the index `outbox_events_pending` from `20261217000010` (pending meant not published and not dead-lettered) with `outbox_events_undelivered` (not published), because the dispatcher must also see dead-lettered earlier versions, which hold back later events of the same aggregate. `20261217000010` itself is unchanged |
+| 9 | 04 §8.0.6, the shared README, the tx README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000002`: organization's own producer reads `member_permissions_v1`
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (decided by Mwapsam 18 Dec 2026, with member command authorization):** `CommandTx::run_member` authorizes every member command through `organization.member_permissions_v1` (05 TX-5). `20261218000000` granted the view to the seven other readers but not to `organization_producer`, so organization's own member commands (suspend, change role…) couldn't authorize.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000002_organization_member_view_own_read.sql` changes one grant on `organization.member_permissions_v1` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The view stays owned by `organization_contract`; the grant is made after `SET ROLE organization_contract` (held by `scanpay_owner` with SET only, as in `20261217000013`), then `SET ROLE scanpay_owner` |
+| 3 | No role created. One grant: SELECT on the view to `organization_producer`, which already reads the underlying tables, so no new data becomes reachable. Tests: `organization_producer_reads_its_own_membership_view`; `member_permissions_v1_is_the_only_way_in_for_readers` (the other readers and refusals) is unchanged |
+| 4 | Not applicable: no new table; RLS unchanged. The view still filters by `app.organization_id` |
+| 5 | Not applicable: nothing append-only changes |
+| 6 | `organization_producer_reads_its_own_membership_view` and `crates/tx/tests/member_command.rs` were written first and failed (`42501 permission denied for view member_permissions_v1`); all pass against PostgreSQL 17 under the real roles |
+| 7 | No Open decision. Step-up (CR-5) isn't built: a permission that requires it is refused (`step_up_required`), proven by a test |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 05 §4 (TX-5), 04 §8.0.4, the tx and organization READMEs, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000003`: retail's command keys and tills
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 1, asked for by Mwapsam 18 Dec 2026):** tills come first in Phase 1 because device enrollment checks the till (04 §8.0.3) and every sale belongs to a till session. retail's first command needs retail's own command keys (05 TX-7).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000003_retail_tills.sql` creates `retail.command_keys`, `retail.tills` and two trigger functions in schema `retail` only. No foreign keys at all; `branch_ref` references nothing (U6) |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard; every object belongs to `scanpay_owner`. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` |
+| 3 | No role created. `retail_producer` gets SELECT and INSERT on both tables, and UPDATE on the command key's outcome columns only, as organization's. Nothing to any other role. Test: `a_till_is_never_updated_or_deleted_by_the_producer_yet` (UPDATE of code or organization, and DELETE, refused `42501`) |
+| 4 | Both tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, and a policy keyed to `nullif(current_setting('app.organization_id', true), '')`. Tests: `the_producer_reaches_only_its_session_organization` (insert into another organization refused `42501`; rows invisible across organizations), `a_retail_command_key_commits_only_with_its_final_outcome` (keys invisible across organizations) |
+| 5 | Command keys: the outcome is final once written (trigger), and a key commits only with an outcome (deferred trigger), as organization's. Tills get no UPDATE or DELETE yet |
+| 6 | `crates/infra/db/tests/retail_tables.rs` was written first and failed (6 of 6: `relation "retail.tills" does not exist`); all 6 pass against PostgreSQL 17 under the real roles. The command and endpoint tests (`crates/domains/retail/tests/tills.rs`, 6; the API's `tills` module, 8; the retail test in `crates/tx/tests/member_command.rs`) use the tables |
+| 7 | V4a is decided (retail; no product table here). U6 is Open: `branch_ref` is nullable and no branch table exists (safe default). The till code and name limits and the `retired` status value are Proposed (05 §2); nothing writes `retired` yet |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 05 §2 (the tills row), the retail and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000004`: retail's `till_v1` contract view
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 2, device enrollment, asked for by Mwapsam 18 Dec 2026):** shared checks the till before it issues an enrollment code (04 §8.0.3), and reads other domains only through contract views.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000004_retail_till_view.sql` creates `retail.till_v1` and one policy on `retail.tills`, in schema `retail` only |
+| 2 | Opens with the `current_user <> 'scanpay_owner'` guard. The view is owned by `retail_contract`, as `organization.member_permissions_v1` is by its contract role. Test: `till_v1_is_owned_by_the_contract_role_behind_a_barrier` |
+| 3 | No role created. `retail_contract` gets CREATE on its schema and SELECT on `tills` under a read policy keyed to the context; `shared_producer` gets USAGE on schema `retail` and SELECT on the view only. Tests: `till_v1_shows_shared_the_session_organizations_tills_only` (shared reading `retail.tills` directly is refused `42501`; organization and payments producers can't read the view); `adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing` (updated first: shared alone gets USAGE on retail) |
+| 4 | No new table. The view has `security_barrier` and filters by `nullif(current_setting('app.organization_id', true), '')`; another organization's till is invisible (same test) |
+| 5 | Not applicable |
+| 6 | The view tests and the role test change were written first and failed (`relation "retail.till_v1" does not exist`; shared had no USAGE on retail); all pass against PostgreSQL 17 under the real roles |
+| 7 | No Open decision |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.2 and §8.4, the retail README, 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000005`: shared's device enrollment
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 2, asked for by Mwapsam 18 Dec 2026, who made the choices below the same day):** a till terminal must be enrolled before any cashier session or sale (04 §8.0.3; POS-24). Failures counted in the database per HMAC of the client address; many devices per till, one device per public key; the key proven by signing the code; codes keyed by `AUTH_HASH_KEY`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000005_shared_devices.sql` creates `shared.devices`, `shared.device_enrollment_codes`, `shared.device_enrollment_failures`, a trigger function and `shared.enroll_device`, in schema `shared` only, plus one policy on `shared.audit_records`. No foreign keys; `till_ref` names retail's till by id only |
+| 2 | Opens with the guard. The tables and trigger function belong to `scanpay_owner`; `shared.enroll_device` is created after `SET ROLE shared_auth`, as `20261217000014` does, so it belongs to `shared_auth` (ADR-017 A2). Tests: `the_device_tables_are_owned_by_scanpay_owner_and_force_row_level_security`, `only_the_enrollment_function_reaches_failures_and_only_shared_may_call_it` (owner `shared_auth`, SECURITY DEFINER) |
+| 3 | No role created. `shared_producer`: SELECT and INSERT on codes; SELECT on devices and UPDATE of `status`, `revoked_at`, `revoked_by_user_id`, `version` only; EXECUTE on `shared.enroll_device` (not `retail_producer`, `scanpay_app` or PUBLIC). `shared_auth`, for its function only: SELECT and UPDATE (`used_at`, `device_id`) on codes, SELECT and INSERT on devices, SELECT, INSERT and DELETE on failures, INSERT on audit records limited by policy to `producer = 'shared' AND action = 'enroll_device'`. Tests: `the_producer_changes_only_a_devices_status_columns_and_never_deletes`, the function test above |
+| 4 | Codes and devices have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY, and producer policies keyed to `nullif(current_setting('app.organization_id', true), '')`. Failures hold no organization (a wrong code names none) and no address (an HMAC); RLS is forced and only `shared_auth` has a policy. `shared_auth`'s policies are `USING (true)` because a terminal holds only a code: reachable only through the definer function, as for sign-in. Tests: `shr_19_codes_and_devices_stay_in_their_organization`; the domain tests' `r08_another_organizations_till_is_not_found` and `devices_are_listed_and_revoked_once_in_their_organization` |
+| 5 | Devices: revoked is final and every change moves the version by one (trigger; test `a_revoked_device_stays_revoked`). Codes: the producer can't update or delete them; only the function marks one used. Failures older than 10 minutes are deleted by the function, per address |
+| 6 | `device_tables.rs` was written first and failed (6 of 6: the relations didn't exist); all 6 pass against PostgreSQL 17 under the real roles. `crates/domains/shared/tests/devices.rs` (8: `shr_17`, `shr_18`, `shr_20`, replay, one key per device, DEC-31, R8, revoke) and the API's `devices` module (7) exercise the function and commands |
+| 7 | ADR-018 is Open: no PIN credential, no cashier sessions here. The 10-minute expiry, the 10-failure limit and the `active`/`revoked` statuses are Proposed (R-06 values; 05 §2). The till is checked at issue only; nothing can retire a till yet |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.2–8.0.4, 05 §2 (the devices row), the shared README, `docs/api/`, `.env.example` (`API_TRUSTED_PROXY`), 06 decision log, `CLAUDE.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000006`: retail's till sessions
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** a cashier opens a till with a float and counts it at close (POS-01; 04 §8.4). A count with a variance holds the session in `counting` (DEC-37's safe default: every variance needs approval, and approval is Phase 2).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000006_retail_till_sessions.sql` creates `retail.till_sessions`, `retail.till_session_counts`, `retail.cash_movements`, a trigger function and the view `retail.till_session_v1`, in schema `retail` only. Foreign keys only within retail (sessions to tills; counts and movements to sessions), each with the organization |
+| 2 | Opens with the guard. Tables and trigger function belong to `scanpay_owner`; the view to `retail_contract`. Test: `the_session_tables_are_owned_by_scanpay_owner_and_force_row_level_security` (tables, and both views with `security_barrier` and their owners) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on the three tables; UPDATE of `till_sessions`' state, close figures, `closed_at`, `closed_by_user_id` and `version` only; no UPDATE on counts or movements, no DELETE anywhere. `retail_contract` reads `till_sessions` under a context policy, for its view; `shared_producer` reads the view only. Tests: `dec37_a_session_closes_only_with_no_variance_and_closed_is_final` (the float is never edited, `42501`), `counts_and_cash_movements_are_append_only_and_stay_in_their_organization`, `r10_each_domain_sees_the_others_sessions_only_through_its_view` |
+| 4 | Every table has `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`; the view filters the same way. Tests: the append-only test (another organization sees nothing), the view test |
+| 5 | One live session per till (partial UNIQUE on `open`, `counting`); the trigger allows open → counting, open → closed and counting → closed only, closed is final and every change moves the version by one; CHECKs keep the close figures together and refuse a closed session with a variance; a count's variance is counted − expected. Test: `pos01_a_till_has_one_live_session_and_another_after_it_closes` and the dec37 test |
+| 6 | `pos_session_tables.rs` was written first and failed (7 of 7, the relations didn't exist); all 7 pass against PostgreSQL 17 under the real roles, with `roles.rs` (16) and `context_reset.rs` (4). Commands: `crates/domains/retail/tests/till_sessions.rs` (6) and the API's `pos` module |
+| 7 | DEC-37 is Open: its safe default is enforced (no closed session with a variance; approval not built). V28 untouched (`next_receipt_seq` unused). Cash movement kinds beyond `float_in` come with sales. The states and lifetimes are Proposed |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 02 §6.1, 05 §2, the retail README, 06 decision log, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000007`: shared's cashier sessions
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** POS commands need to know which cashier is at which enrolled terminal (04 §8.0.1). The cashier signs in with their own token and the terminal signs a challenge (ADR-018 at its safe default: no PIN); the session's token is stored only as a hash; 12 hours or 2 idle hours (Proposed).
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000007_shared_cashier_sessions.sql` creates `shared.cashier_sessions`, a trigger function, the function `shared.cashier_by_token` and the view `shared.cashier_session_v1`, in schema `shared` only, plus a `shared_contract` read policy on `shared.devices`. No foreign keys; `till_ref` names retail's till by id only |
+| 2 | Opens with the guard. The table and trigger function belong to `scanpay_owner`; `shared.cashier_by_token` is created after `SET ROLE shared_auth`, so it belongs to `shared_auth` (ADR-017 A2), SECURITY DEFINER with `search_path = pg_catalog`; the view belongs to `shared_contract`. Tests: the ownership test, `cashier_by_token_finds_a_live_session_and_expires_an_idle_one` |
+| 3 | No role created. `shared_producer`: SELECT and INSERT; UPDATE of `state`, `ended_at`, `ended_reason`, `version` only; EXECUTE on the lookup; SELECT on the view. `shared_auth`, for its function: SELECT, and UPDATE of `last_seen_at` and the ending columns. `shared_contract`: SELECT on the table and on `devices` under context policies, for its view. `retail_producer`: SELECT on the view only. Tests: `a_device_has_one_active_cashier_and_an_ended_session_stays_ended` (a token is never replaced, no DELETE), the view test (retail reading the table directly is refused, `payments_producer` can't read the view), the lookup test (retail can't call it) |
+| 4 | `organization_id` on every row; ENABLE and FORCE ROW LEVEL SECURITY; the producer policy keyed to the context; `shared_auth`'s policy is `USING (true)` because a POS request holds only its token until the lookup finds its session, reachable only through the definer function, as for sign-in. The view filters both tables by the context. Tests: the one-active test (another organization sees nothing), the view test |
+| 5 | One active session per device (partial UNIQUE); `challenge_id` and `token_hash` unique (a challenge works once); the trigger keeps an ended session ended, never moves `last_seen_at` back, and moves the version only on an ending; CHECKs tie each state to its reasons. The lookup marks a session past 12 hours or idle for 2 as expired. Tests: the one-active test and the lookup test |
+| 6 | Written with `20261218000006` in `pos_session_tables.rs`, which failed first (7 of 7); all pass under the real roles. Behaviour: `crates/tx/tests/pos_command.rs` (5), `crates/domains/shared/tests/cashier_sessions.rs` (7, including `shr_26`), the API's `pos` module (4) |
+| 7 | ADR-018 is Open: no PIN, no `credential_locked` or PIN rate limit. The 12-hour and 2-hour lifetimes, the 2-minute challenge and the takeover rule are Proposed. Events `cashier_session.started`/`ended` aren't written (no consumer) |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0.3–8.0.4, 05 §2 and TX-5, 02 §6.1, the shared and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000008`: retail's product catalogue
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 4, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** sales price their lines from the catalogue (POS-10; 04 §8.4; V4a: the catalogue is retail's). Products are created, listed and updated, never deleted; a price is 1 to 100,000,000 ngwee; a SKU and a barcode are each unique within the organization, inactive products included; every price change is kept.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000008_retail_products.sql` creates `retail.products`, `retail.product_price_changes`, a trigger function and two indexes, in schema `retail` only. One foreign key, within retail: a price change to its product, with the organization |
+| 2 | Opens with the guard. Tables and trigger function belong to `scanpay_owner`. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` (its exact table list now includes both tables; it failed until they were added) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on both tables; UPDATE of `products`' name, active flag, price, SKU, barcode, `updated_at` and `version` only, so the id, organization, currency and creator never change; no UPDATE on price changes and no DELETE anywhere. Tests: `an_update_moves_the_version_on_by_one_and_keeps_identity_and_currency` (currency, organization, creator and DELETE refused, `42501`), `a_price_change_is_append_only_and_names_a_real_change_to_a_product_here` |
+| 4 | Both tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`. No contract view: no other domain reads products yet (04 §8.4: `product_catalog_v1` when one does). Tests: `pos10_a_product_is_written_by_the_producer_for_its_organization_only` (`42501` into another organization, invisible to it), the price-change test |
+| 5 | CHECKs: price 1–100,000,000; name 1–120 characters, trimmed; currency three upper-case letters; SKU `^[A-Z0-9._-]{1,64}$`; barcode `^[A-Za-z0-9]{1,64}$`; a price change changes the price. UNIQUE (organization, SKU) and (organization, barcode), NULLs never colliding. The trigger makes every update move the version by exactly one. Tests: `a_price_is_one_ngwee_to_one_million_kwacha`, `a_name_currency_sku_and_barcode_are_checked`, `a_sku_and_a_barcode_are_unique_within_an_organization_only`, the update test |
+| 6 | `catalogue_tables.rs` was written first and failed (6 of 6, the relations didn't exist); all 6 pass against PostgreSQL 17 under the real roles, with `retail_tables.rs` (8). Commands: `crates/domains/retail/tests/products.rs` (10) and the API's `products` module (9) |
+| 7 | V4a is decided (retail). The category model isn't designed, so there is no category column (04's contract has `category_ref` null in Phase 1; it comes with the model). V23 (tax) untouched: prices as entered. The name, SKU and barcode formats, the page size and the codes are Proposed |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.4, 05 §2, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000009`: retail's cash sales
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 5, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** sales are created open with their lines, completed by one cash tender, or voided while open (POS-02 to POS-06; CR-V20). Decided: the completing tender issues the receipt number (`B01-<till code>-<sequence>`; B01 until U6); a line is a product and a quantity, its name and price snapshotted by the server; voids only at a terminal of the sale's till; a sale id is a UUID v7 at most 10 minutes old and 2 ahead.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000009_retail_sales.sql` creates `retail.pos_sales`, `sale_lines`, `tenders` and `receipts`, five trigger functions, their triggers and one partial index, in schema `retail` only. It widens `cash_movements`' kind CHECK to `float_in`, `sale_in` and `change_out`, and adds a trigger to `tills`. Foreign keys stay within retail: a sale to its till session, lines to their sale and product, a tender and a receipt to their sale, a receipt to its till, all with the organization |
+| 2 | Opens with the guard. Tables and functions belong to `scanpay_owner`; every function is `SET search_path = pg_catalog` with PUBLIC's EXECUTE revoked. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` (its table list now includes the four tables; it failed until they were added) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on the four tables; UPDATE of `pos_sales`' state and its stamps (`completed_at`, `void_reason`, `voided_by_user_id`, `voided_at`, `version`) only, and of `tills.next_receipt_seq`; no other UPDATE and no DELETE. Test: `the_producer_never_edits_a_sale_its_lines_tenders_or_receipts` (nine statements, each `42501`); the till test in `retail_tables.rs` still refuses changing a till's code or organization |
+| 4 | All four tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`. A sale's key is (organization, id), so another organization's device id never collides or leaks. No contract view: no other domain reads sales yet. Test: `r8_sales_are_reached_only_in_their_own_organization` |
+| 5 | CHECKs: the sale id is a v7 UUID; payable 1 to 1,000,000,000; 1 to 200 lines; quantity 1 to 9,999; line total = quantity × price; a void reason 1 to 200 characters, trimmed; state and stamps agree; tender origin `cash` only (V25), cash conserved (received = applied + change + returned, returned 0 until Phase 2), one tender a sale; receipt number format and UNIQUE (organization, number). Triggers: at commit a sale's lines add up to its payable amount, also when a line is added later; a tender or receipt goes only on an open sale, in its currency, and by commit that sale is completed; `open → completed` needs tenders equal to payable and a receipt, `open → voided` needs no tender, nothing else ever, version + 1; a till's receipt counter never moves back. Tests: `pos02_…`, `no_line_is_added_to_a_sale_after_it_is_created`, `a_sale_id_is_a_uuid_v7_and_a_payable_amount_is_bounded`, `pos04_…`, `a_tender_or_receipt_alone_never_commits`, `v29_cash_is_conserved_and_phase_1_takes_cash_only`, `cr_v20_a_completed_or_voided_sale_never_changes_again`, `cr_v20_a_void_needs_a_reason_and_no_tender`, `v28_a_receipt_number_is_unique_within_its_organization_and_well_formed`, `a_tills_receipt_counter_only_moves_forward`, `a_tender_records_cash_in_and_change_out` |
+| 6 | `sales_tables.rs` was written first and failed (13 of 13 without the migration); all 13 pass against PostgreSQL 17 under the real roles, with `retail_tables.rs` (8). Commands: `crates/domains/retail/tests/sales.rs` (11, written first, 11 red against stubs; three rules checked by breaking them: the opener check, the own-sale void check and `open_sales_remain`) and the API's `sales` module (5) |
+| 7 | Decided 18 Dec 2026: receipt numbers at tender, product-and-quantity lines, voids at the till only, the sale-id window. Kept at safe defaults: U6 (fixed branch code B01), V28 (server-issued, unique in the organization, no gaps since the counter is taken under the till's lock and rolls back with a failed tender), V25 (cash only), V23 (no tax), V29 (one tender covering the payable amount exactly), DEC-37 (no rounding). Proposed: the line, quantity, payable and reason limits, and departing from 04 by keeping the receipt number only in `receipts` (no `pos_sales.receipt_number`). No events yet: nothing consumes `pos_sale.completed` while V27 means no posting |
+| 8 | A new migration; no merged migration is edited (the `cash_movements` CHECK is replaced by this one) |
+| 9 | 04 §8.4, 05 §2, 02 §6.1–6.3, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261218000010`: retail's receipt reprints
+
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (Phase 1 slice 6, the last; asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** a reprint is a recorded event that never creates a sale or a new number (POS-09). Decided: reprints are recorded at a till terminal with the device's till, by whoever may read the receipt and holds `receipt.reprint`; each reprint of a receipt takes the next number; receipts are read as sales are; the sales list returns summaries, newest first.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261218000010_retail_receipt_reprints.sql` adds `receipts.reprint_count`, creates `retail.receipt_reprints`, three trigger functions and their triggers, and two indexes on `pos_sales` for the sales list, in schema `retail` only. Foreign keys stay within retail: a reprint to its receipt and to the till where it was reprinted, both with the organization |
+| 2 | Opens with the guard. The table and functions belong to `scanpay_owner`; every function is `SET search_path = pg_catalog` with PUBLIC's EXECUTE revoked. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` (its table list now includes `receipt_reprints`; it failed until it was added) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on `receipt_reprints`, and UPDATE of `receipts.reprint_count` only; no other UPDATE and no DELETE. Test: `the_producer_never_edits_or_deletes_a_reprint_or_a_receipt` (five statements, each `42501`); `sales_tables.rs`' producer test still refuses changing a receipt's number |
+| 4 | `receipt_reprints` has `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `nullif(current_setting('app.organization_id', true), '')`. No contract view: no other domain reads reprints. Test: `r8_reprints_are_reached_only_in_their_own_organization` |
+| 5 | CHECKs: `reprint_count >= 0`, `reprint_no >= 1`, UNIQUE (organization, receipt, reprint number). Triggers: a receipt changes only by its count moving forward by exactly one, nothing else of it ever (even for the owner); a reprint carries its receipt's count, already moved for it; at commit, a moved count has its reprint row. Taking the number in an `UPDATE` holds the receipt's row lock, so concurrent reprints get consecutive numbers. Tests: `pos09_each_reprint_takes_its_receipts_next_number`, `a_reprint_number_is_the_receipts_count`, `the_count_never_moves_without_its_reprint`, `the_count_moves_forward_by_one_and_nothing_else_of_a_receipt_changes` |
+| 6 | `reprint_tables.rs` was written first and failed (6 of 6 without the migration); all 6 pass against PostgreSQL 17 under the real roles, with `retail_tables.rs` (8) and `sales_tables.rs` (13). Commands and reads: `crates/domains/retail/tests/receipts.rs` (6, written first, 6 red against stubs, including two reprints at once getting 1 and 2; two rules checked by breaking them: a Cashier reprints only their own till sessions' receipts, and a terminal lists only what its cashier may read) and the API's `receipts` (3) and `sales` (1 more) modules |
+| 7 | Decided 18 Dec 2026: reprints at the till only, numbered per receipt; receipts read with `sale.read` or `sale.read_own` (correcting 05's endpoint row, which listed `receipt.reprint`'s holders); the sales list as summaries. Kept at safe defaults: V28 (reprints never renumber), U6, V23 (no tax lines on the receipt). Proposed: the list's page sizes (50, at most 200); a Cashier who may not read a receipt is refused `not_permitted` on a reprint (the reprint is a command at their own organization's till) but `receipt_not_found` on a read; 04's `printed_by_membership_ref` is recorded as the user id, with the device and cashier session, like every retail table so far |
+| 8 | A new migration; no merged migration is edited (a column and a trigger are added to `receipts`) |
+| 9 | 04 §8.4, 05 §2, 02 §6.4, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |

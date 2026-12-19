@@ -4,6 +4,7 @@ members = [
     "crates/config",
     "crates/telemetry",
     "crates/types",
+    "crates/tx",
     "crates/domains/*",
     "crates/infra/*",
 ]
@@ -28,14 +29,18 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.0", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["trace", "request-id", "util"] }
+log = "0.4.34"
 tracing = "0.1.44"
+tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
 url = "2.5.8"
 uuid = { version = "1.28.0", features = ["v7", "serde"] }
 
 scanpay-config = { path = "crates/config" }
 scanpay-db = { path = "crates/infra/db" }
+scanpay-sms = { path = "crates/infra/sms" }
 scanpay-telemetry = { path = "crates/telemetry" }
+scanpay-tx = { path = "crates/tx" }
 scanpay-types = { path = "crates/types" }
 
 [workspace.lints.rust]

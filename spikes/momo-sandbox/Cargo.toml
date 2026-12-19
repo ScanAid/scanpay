@@ -1,5 +1,5 @@
 [package]
-name = "spike-postgres"
+name = "spike-momo-sandbox"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -8,7 +8,9 @@ publish = false
 [workspace]
 
 [dependencies]
-dotenvy = "0.15.7"
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres", "uuid"] }
-tokio = { version = "1.54.0", features = ["macros", "rt-multi-thread", "time"] }
+base64 = "0.22.1"
+jiff = "0.2"
+reqwest = { version = "0.13.5", features = ["blocking"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+url = "2.5.8"
 uuid = { version = "1.28.0", features = ["v4"] }

@@ -1,8 +1,22 @@
+mod bearer;
 mod config;
+mod devices;
+mod docs;
+mod error;
+mod organizations;
+mod pos;
+mod products;
+mod receipts;
+mod sales;
+mod sessions;
+mod sign_in;
+mod sms;
+mod tills;
 
 use std::{
     future::{Future, IntoFuture},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,6 +26,7 @@ use axum::{
     http::{HeaderName, Request},
     routing::get,
 };
+use scanpay_sms::AfricasTalking;
 use scanpay_telemetry::Service;
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::{ServiceBuilder, util::MapRequestLayer};
@@ -21,7 +36,13 @@ use tower_http::{
 };
 use tracing::{Level, error, info, info_span, warn};
 
-use crate::config::ApiConfig;
+use crate::{
+    config::ApiConfig,
+    devices::DevicesState,
+    pos::PosState,
+    sign_in::{OtpDelivery, SignInState},
+    sms::SmsCodeSender,
+};
 
 const SERVICE: Service = Service {
     name: "scanpay-api",
@@ -38,13 +59,13 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 /// before SIGKILL.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
-/// The HTTP router. Every request gets an `x-request-id`: the caller's own if
+/// The HTTP router: `/health` plus `routes`. Every request gets an `x-request-id`: the caller's own if
 /// it is safe to log (see [`is_loggable_request_id`]), otherwise a new UUID.
 /// It is recorded on an `http.request` span with method and path (never
 /// headers or bodies, which can carry tokens and personal data), and echoed
 /// in the response. Each request span is a trace root, so every request is
 /// its own trace.
-fn app() -> Router {
+fn app(routes: Router) -> Router {
     let trace = TraceLayer::new_for_http()
         .make_span_with(|request: &Request<_>| {
             let request_id = request
@@ -62,13 +83,16 @@ fn app() -> Router {
         })
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    Router::new().route("/health", get(health)).layer(
-        ServiceBuilder::new()
-            .layer(MapRequestLayer::new(drop_unloggable_request_id))
-            .layer(SetRequestIdLayer::new(X_REQUEST_ID, MakeRequestUuid))
-            .layer(trace)
-            .layer(PropagateRequestIdLayer::new(X_REQUEST_ID)),
-    )
+    Router::new()
+        .route("/health", get(health))
+        .merge(routes)
+        .layer(
+            ServiceBuilder::new()
+                .layer(MapRequestLayer::new(drop_unloggable_request_id))
+                .layer(SetRequestIdLayer::new(X_REQUEST_ID, MakeRequestUuid))
+                .layer(trace)
+                .layer(PropagateRequestIdLayer::new(X_REQUEST_ID)),
+        )
 }
 
 /// A caller's id goes into every log line and span of its request, so only
@@ -115,8 +139,15 @@ fn main() -> ExitCode {
 /// traffic once it can serve it; then bind and serve until shutdown.
 async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
+    let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
+    let serve_docs = config.serve_docs;
+    let trusted_proxy = config.trusted_proxy;
     scanpay_db::with_pool(config.db, async |pool| {
-        if let Err(err) = scanpay_db::check_schema(pool).await {
+        let checked = match scanpay_db::check_runtime_role(pool).await {
+            Ok(()) => scanpay_db::check_schema(pool).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = checked {
             error!(error = %err, "database startup failed");
             return ExitCode::FAILURE;
         }
@@ -129,7 +160,56 @@ async fn run(config: ApiConfig) -> ExitCode {
         };
         info!(%bind_addr, "listening");
 
-        match serve(listener, app(), shutdown_signal(), SHUTDOWN_GRACE).await {
+        let delivery = match (local_otp_code, sms) {
+            (Some(code), _) => {
+                warn!("sign-in codes are fixed (AUTH_LOCAL_OTP_CODE, local only)");
+                OtpDelivery::LocalFixed(code)
+            }
+            (None, Some(account)) => match AfricasTalking::new(account) {
+                Ok(client) if client.is_sandbox() => {
+                    warn!("sign-in codes go by SMS to Africa's Talking's sandbox simulator only");
+                    OtpDelivery::Sender(Arc::new(SmsCodeSender(client)))
+                }
+                Ok(client) => {
+                    info!("sign-in codes go by SMS through Africa's Talking (live)");
+                    OtpDelivery::Sender(Arc::new(SmsCodeSender(client)))
+                }
+                Err(err) => {
+                    error!(error = %err, "SMS client could not be built");
+                    return ExitCode::FAILURE;
+                }
+            },
+            (None, None) => {
+                warn!("no sign-in code sender: POST /v1/auth/otp answers otp_unavailable");
+                OtpDelivery::Unavailable
+            }
+        };
+        let sign_in = sign_in::routes(SignInState {
+            pool: pool.clone(),
+            key: auth_key.clone(),
+            delivery,
+        });
+        let mut routes = sign_in
+            .merge(organizations::routes(pool.clone()))
+            .merge(sessions::routes(pool.clone()))
+            .merge(tills::routes(pool.clone()))
+            .merge(products::routes(pool.clone()))
+            .merge(sales::routes(pool.clone()))
+            .merge(receipts::routes(pool.clone()))
+            .merge(devices::routes(DevicesState {
+                pool: pool.clone(),
+                key: auth_key.clone(),
+                trusted_proxy,
+            }))
+            .merge(pos::routes(PosState {
+                pool: pool.clone(),
+                key: auth_key.clone(),
+            }));
+        if serve_docs {
+            info!("API docs at http://{bind_addr}/docs (local and dev only)");
+            routes = routes.merge(docs::routes());
+        }
+        match serve(listener, app(routes), shutdown_signal(), SHUTDOWN_GRACE).await {
             Ok(()) => {
                 info!("stopped");
                 ExitCode::SUCCESS
@@ -154,12 +234,16 @@ async fn serve(
     grace: Duration,
 ) -> std::io::Result<()> {
     let (signalled, on_signal) = oneshot::channel::<()>();
-    let server = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = signalled.send(());
-        })
-        .into_future();
+    // The peer address counts enrollment failures (R-06).
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = signalled.send(());
+    })
+    .into_future();
     let deadline = async move {
         // An error means the server already finished, so the select below
         // has taken that branch; never fire in that case.
@@ -250,7 +334,9 @@ mod tests {
                 "done"
             })
         };
-        let router = Router::new().route("/held", route).merge(app());
+        let router = Router::new()
+            .route("/held", route)
+            .merge(app(Router::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -331,7 +417,7 @@ mod tests {
     }
 
     async fn response_request_id(request_ids: &[&str]) -> String {
-        let response = app()
+        let response = app(Router::new())
             .oneshot(request("/health", request_ids))
             .await
             .unwrap();
@@ -347,7 +433,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_endpoint_returns_ok() {
-        let response = app()
+        let response = app(Router::new())
             .oneshot(request("/health", &[]))
             .await
             .expect("router should respond");
@@ -400,5 +486,71 @@ mod tests {
         assert!(!is_loggable_request_id("a".repeat(129).as_bytes()));
         assert!(!is_loggable_request_id(b"a\nb"));
         assert!(!is_loggable_request_id("é".as_bytes()));
+    }
+
+    /// Swagger UI at `/docs` shows nothing but a parser error when the
+    /// document isn't valid YAML, and the route check below reads it as
+    /// text, so it would not notice.
+    #[test]
+    fn the_openapi_document_is_valid_yaml() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = std::fs::read_to_string(root.join("../../docs/api/openapi.yaml"))
+            .expect("docs/api/openapi.yaml exists");
+        let docs = yaml_rust2::YamlLoader::load_from_str(&spec)
+            .unwrap_or_else(|error| panic!("docs/api/openapi.yaml: {error}"));
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0]["openapi"].as_str().is_some());
+        assert!(docs[0]["paths"].as_hash().is_some_and(|p| !p.is_empty()));
+    }
+
+    /// The API contract (05 §2) is kept in step with the code: every route
+    /// the API mounts is documented in `docs/api/openapi.yaml`, with each of
+    /// its methods, and the document names no route the API doesn't mount.
+    #[test]
+    fn every_route_is_documented_in_the_openapi_document() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let spec = std::fs::read_to_string(root.join("../../docs/api/openapi.yaml"))
+            .expect("docs/api/openapi.yaml exists");
+        let mut mounted = Vec::new();
+        for entry in std::fs::read_dir(root.join("src")).unwrap() {
+            let source = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            // Routes in test modules (fake servers, the shutdown test) are
+            // not the API's.
+            let served = source.split("#[cfg(test)]").next().unwrap();
+            for part in served.split(".route(\"").skip(1) {
+                let (path, rest) = part.split_once('"').unwrap();
+                let method = rest
+                    .split_once('(')
+                    .map(|(m, _)| m.trim_start_matches([',', ' ', '\n', '\r']))
+                    .unwrap_or_default()
+                    .to_owned();
+                mounted.push((path.to_owned(), method));
+            }
+        }
+        assert!(!mounted.is_empty());
+
+        let documented: Vec<&str> = spec
+            .lines()
+            .filter(|line| line.starts_with("  /") && line.ends_with(':'))
+            .map(|line| line.trim().trim_end_matches(':'))
+            .collect();
+        for (path, method) in &mounted {
+            assert!(
+                documented.contains(&path.as_str()),
+                "{path} is not documented"
+            );
+            let section = spec.split(&format!("\n  {path}:")).nth(1).unwrap();
+            let section = section.split("\n  /").next().unwrap();
+            assert!(
+                section.contains(&format!("\n    {method}:")),
+                "{path} has no {method} operation"
+            );
+        }
+        for path in documented {
+            assert!(
+                mounted.iter().any(|(p, _)| p == path),
+                "{path} is documented but not mounted"
+            );
+        }
     }
 }

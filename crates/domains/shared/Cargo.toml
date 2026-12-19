@@ -4,5 +4,30 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[dependencies]
+# Access and refresh tokens are URL-safe base64 of 32 random bytes.
+base64 = "0.22.1"
+# Random OTP codes and tokens, from the operating system.
+getrandom = "0.3.4"
+# Keyed hashes of phone numbers and OTP codes (05 §4).
+hmac = "0.13.0"
+# Device keys are ECDSA P-256 (decided 17 Dec 2026): SPKI DER public keys,
+# DER signatures.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+scanpay-tx.workspace = true
+scanpay-types.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+sqlx.workspace = true
+sha2 = "0.11.1"
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+scanpay-tx = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true
