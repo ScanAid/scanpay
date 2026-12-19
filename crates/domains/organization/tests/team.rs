@@ -521,3 +521,155 @@ async fn r08_members_of_another_organization_are_out_of_reach() {
         Err(CommandError::Refused("not_permitted"))
     ));
 }
+
+/// The active Owners of `org`.
+async fn active_owners(org: OrganizationId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM organization.memberships \
+         WHERE organization_id = $1 AND status = 'active' AND role_code = 'owner'",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+/// One change of one membership by `caller`.
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Demote,
+    Suspend,
+    Remove,
+}
+
+async fn change(
+    pool: &PgPool,
+    caller: &SignedIn,
+    n: u32,
+    membership: Uuid,
+    change: Change,
+) -> Result<Completed, CommandError> {
+    match change {
+        Change::Demote => {
+            team::change_member_role(
+                pool,
+                caller,
+                key(n),
+                "req-team-04",
+                membership,
+                Role::Manager,
+            )
+            .await
+        }
+        Change::Suspend => {
+            team::change_member_status(
+                pool,
+                caller,
+                key(n),
+                "req-team-04",
+                membership,
+                StatusChange::Suspend,
+            )
+            .await
+        }
+        Change::Remove => {
+            team::change_member_status(
+                pool,
+                caller,
+                key(n),
+                "req-team-04",
+                membership,
+                StatusChange::Remove,
+            )
+            .await
+        }
+    }
+}
+
+#[tokio::test]
+async fn team_04_the_only_owner_cannot_demote_suspend_or_remove_themselves() {
+    let pool = pool().await;
+    let owner = user(100).await;
+    let org = shop(&owner).await;
+    member(org, 101, "manager").await;
+    let as_owner = bound(&pool, &owner, org).await;
+    let (own, ..) = membership_of(org, owner.user_id).await.unwrap();
+    for (n, kind) in [
+        (1001, Change::Demote),
+        (1002, Change::Suspend),
+        (1003, Change::Remove),
+    ] {
+        assert_eq!(
+            refused(change(&pool, &as_owner, n, own, kind).await),
+            "own_membership",
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        membership_of(org, owner.user_id)
+            .await
+            .map(|(_, role, status)| (role, status)),
+        Some(("owner".to_owned(), "active".to_owned()))
+    );
+    assert_eq!(active_owners(org).await, 1);
+}
+
+#[tokio::test]
+async fn team_04_a_manager_cannot_demote_suspend_or_remove_an_owner() {
+    let pool = pool().await;
+    let owner = user(102).await;
+    let org = shop(&owner).await;
+    let manager = member(org, 103, "manager").await;
+    let as_manager = bound(&pool, &manager, org).await;
+    let (owners, ..) = membership_of(org, owner.user_id).await.unwrap();
+    for (n, kind) in [
+        (1004, Change::Demote),
+        (1005, Change::Suspend),
+        (1006, Change::Remove),
+    ] {
+        assert_eq!(
+            refused(change(&pool, &as_manager, n, owners, kind).await),
+            "not_permitted",
+            "{kind:?}"
+        );
+    }
+    assert_eq!(active_owners(org).await, 1);
+}
+
+/// Two Owners demote, suspend or remove each other in the same instant.
+/// Each command checks its caller only after taking the organization's
+/// access lock, so the second sees the first's change and is refused; the
+/// commit-time check is the guard behind it. Either way one Owner remains.
+#[tokio::test]
+async fn team_04_two_owners_changing_each_other_at_once_leave_one_active_owner() {
+    let pool = testing::app_pool(&options().await, 4).await;
+    let mut n = 200;
+    for kind in [Change::Demote, Change::Suspend, Change::Remove] {
+        for _ in 0..5 {
+            let a = user(n).await;
+            let org = shop(&a).await;
+            let b = member(org, n + 1, "owner").await;
+            let (as_a, as_b) = (bound(&pool, &a, org).await, bound(&pool, &b, org).await);
+            let (a_membership, ..) = membership_of(org, a.user_id).await.unwrap();
+            let (b_membership, ..) = membership_of(org, b.user_id).await.unwrap();
+            let (by_a, by_b) = tokio::join!(
+                change(&pool, &as_a, 2000 + n, b_membership, kind),
+                change(&pool, &as_b, 2001 + n, a_membership, kind),
+            );
+            let outcomes = [by_a, by_b].map(|result| match result {
+                Ok(Completed {
+                    outcome: Outcome::Succeeded(_),
+                    ..
+                }) => "succeeded".to_owned(),
+                other => format!("refused: {}", refused(other)),
+            });
+            assert_eq!(
+                outcomes.iter().filter(|o| *o == "succeeded").count(),
+                1,
+                "{kind:?}: exactly one change goes through: {outcomes:?}"
+            );
+            assert_eq!(active_owners(org).await, 1, "{kind:?}: {outcomes:?}");
+            n += 2;
+        }
+    }
+}

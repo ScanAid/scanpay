@@ -603,3 +603,81 @@ async fn p15_a_racing_tender_and_void_have_exactly_one_winner() {
         );
     }
 }
+
+/// G0's idempotent-submission criterion under concurrency: a terminal that
+/// retries before its first request has answered gets one sale, one tender
+/// and one receipt, and both requests the same answer.
+#[tokio::test]
+async fn pos07_concurrent_submissions_of_one_sale_record_it_once() {
+    let pool = pool().await;
+    let owner = user(23).await;
+    let shop = shop(&owner).await;
+    let cashier = at_till(&pool, &owner, shop.org, shop.till).await;
+    open_till(&pool, &cashier, 0).await;
+    let rows = async |sql: &'static str, sale: Uuid| -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(sale)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap()
+    };
+
+    for _ in 0..5 {
+        let sale = Uuid::now_v7();
+        let lines = [line(shop.soda, 2)];
+        let (first, second) = tokio::join!(
+            create(&pool, &cashier, sale, &lines),
+            create(&pool, &cashier, sale, &lines),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.outcome, second.outcome);
+        assert_ne!(first.replayed, second.replayed, "one ran, one replayed");
+        assert_eq!(
+            rows("SELECT count(*) FROM retail.pos_sales WHERE id = $1", sale).await,
+            1
+        );
+
+        let key = key();
+        let (first, second) = tokio::join!(
+            tender(&pool, &cashier, key, sale, (3_000, 5_000, 2_000)),
+            tender(&pool, &cashier, key, sale, (3_000, 5_000, 2_000)),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.outcome, second.outcome);
+        assert!(matches!(first.outcome, Outcome::Succeeded(_)), "{first:?}");
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM retail.tenders WHERE sale_id = $1",
+                sale
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            rows(
+                "SELECT count(*) FROM retail.receipts WHERE sale_id = $1",
+                sale
+            )
+            .await,
+            1
+        );
+    }
+
+    // The same id with different lines at the same moment: one sale, and
+    // the other request is refused, whichever arrives first.
+    let sale = Uuid::now_v7();
+    let (few, many) = ([line(shop.soda, 1)], [line(shop.soda, 3)]);
+    let (one, two) = tokio::join!(
+        create(&pool, &cashier, sale, &few),
+        create(&pool, &cashier, sale, &many),
+    );
+    let conflicts = [&one, &two]
+        .iter()
+        .filter(|r| matches!(r, Err(CommandError::IdempotencyConflict)))
+        .count();
+    assert_eq!(conflicts, 1, "{one:?} {two:?}");
+    assert_eq!(
+        rows("SELECT count(*) FROM retail.pos_sales WHERE id = $1", sale).await,
+        1
+    );
+}

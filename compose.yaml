@@ -68,6 +68,11 @@ services:
       AFRICAS_TALKING_API_KEY: ${AFRICAS_TALKING_API_KEY:-}
       AFRICAS_TALKING_USERNAME: ${AFRICAS_TALKING_USERNAME:-}
       AFRICAS_TALKING_SENDER_ID: ${AFRICAS_TALKING_SENDER_ID:-}
+      # The proxies in front of the API (addresses or CIDR ranges, comma-separated):
+      # this network's gateway, and the edge's published ranges if a proxy on the
+      # host forwards for it. Unset: every client counts as the gateway's address,
+      # so sign-in limits (per client address) are shared by everyone.
+      API_TRUSTED_PROXIES: ${API_TRUSTED_PROXIES:-}
       RUST_LOG: ${RUST_LOG:-}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}

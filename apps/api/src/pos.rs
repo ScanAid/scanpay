@@ -38,9 +38,7 @@ use scanpay_shared::{
         cashier::{CHALLENGE_VALID_FOR, CashierChallenge},
     },
 };
-use scanpay_tx::{
-    Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
-};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -48,8 +46,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{cashier, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    limits::Limits,
 };
 
 /// A challenge and a signature, or an amount; anything larger is refused.
@@ -59,6 +59,7 @@ const BODY_LIMIT: usize = 8 * 1024;
 pub struct PosState {
     pub pool: PgPool,
     pub key: AuthKey,
+    pub limits: Limits,
 }
 
 pub fn routes(state: PosState) -> Router {
@@ -72,30 +73,6 @@ pub fn routes(state: PosState) -> Router {
         .route("/v1/till-sessions/current", get(current))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
-}
-
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-}
-
-/// A POS request's cashier, from its cashier token. A user's access token
-/// is not one, and gets 401.
-async fn cashier(pool: &PgPool, headers: &HeaderMap) -> Result<Cashier, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate_cashier(pool, &token).await {
-        Ok(Some(cashier)) => Ok(cashier),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
 }
 
 fn missing_key(headers: &HeaderMap) -> Response {
@@ -224,7 +201,7 @@ async fn challenge(
     headers: HeaderMap,
     Path(device_id): Path<Uuid>,
 ) -> Response {
-    if let Err(response) = signed_in(&state.pool, &headers).await {
+    if let Err(response) = signed_in(&state.pool, &state.limits, &headers).await {
         return *response;
     }
     let challenge = CashierChallenge::issue(&state.key, device_id, now_unix());
@@ -255,7 +232,7 @@ async fn start(
     headers: HeaderMap,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -305,7 +282,7 @@ async fn start(
 }
 
 async fn sign_out(State(state): State<PosState>, headers: HeaderMap) -> Response {
-    let cashier = match cashier(&state.pool, &headers).await {
+    let cashier = match cashier(&state.pool, &state.limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -320,7 +297,7 @@ async fn sign_out(State(state): State<PosState>, headers: HeaderMap) -> Response
 }
 
 async fn list(State(state): State<PosState>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -345,7 +322,7 @@ async fn revoke(
     headers: HeaderMap,
     id: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -376,7 +353,7 @@ async fn open(
     Path(till_id): Path<Uuid>,
     body: Result<Json<OpenBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&state.pool, &headers).await {
+    let cashier = match cashier(&state.pool, &state.limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -417,7 +394,7 @@ async fn close(
     Path(till_session_id): Path<Uuid>,
     body: Result<Json<CloseBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&state.pool, &headers).await {
+    let cashier = match cashier(&state.pool, &state.limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -454,7 +431,7 @@ async fn close(
 }
 
 async fn current(State(state): State<PosState>, headers: HeaderMap) -> Response {
-    let cashier = match cashier(&state.pool, &headers).await {
+    let cashier = match cashier(&state.pool, &state.limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -503,6 +480,7 @@ mod tests {
         let state = PosState {
             pool: testing::app_pool(&options().await, 2).await,
             key: AuthKey::new(&[7; 32]).unwrap(),
+            limits: crate::limits::Limits::unlimited(),
         };
         crate::app(routes(state))
     }

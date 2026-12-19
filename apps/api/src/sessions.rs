@@ -16,14 +16,12 @@ use axum::{
     routing::post,
 };
 use scanpay_shared::db::auth::{self, SelectRefusal};
-use scanpay_tx::authenticate;
 use scanpay_types::OrganizationId;
 use serde::Deserialize;
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::{
-    bearer::bearer,
+    caller::{Api, signed_in},
     error::{self, invalid_request, refuse, unauthenticated},
     sign_in::tokens,
 };
@@ -31,11 +29,11 @@ use crate::{
 /// One id; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 1024;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/sessions/organization", post(select))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
+        .with_state(api)
 }
 
 #[derive(Deserialize)]
@@ -45,17 +43,13 @@ struct SelectBody {
 }
 
 async fn select(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<SelectBody>, JsonRejection>,
 ) -> Response {
-    let Some(token) = bearer(&headers) else {
-        return unauthenticated(&headers);
-    };
-    let caller = match authenticate(&pool, &token).await {
-        Ok(Some(caller)) => caller,
-        Ok(None) => return unauthenticated(&headers),
-        Err(err) => return error::internal(&headers, &err, "authentication"),
+    let caller = match signed_in(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
     };
     let Ok(Json(SelectBody { organization_id })) = body else {
         return invalid_request(&headers);
@@ -124,7 +118,7 @@ mod tests {
     }
 
     fn router(pool: &PgPool) -> Router {
-        crate::app(routes(pool.clone()))
+        crate::app(routes(crate::caller::Api::for_tests(pool.clone())))
     }
 
     async fn user(n: u32) -> SeededUser {

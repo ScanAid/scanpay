@@ -14,24 +14,24 @@ use axum::{
     routing::post,
 };
 use scanpay_shared::{db, domain::NewOrganization};
-use scanpay_tx::{CommandError, Completed, Outcome, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
-use sqlx::PgPool;
 use tracing::{error, info};
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
 /// Two names; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 16 * 1024;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/organizations", post(create))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
+        .with_state(api)
 }
 
 #[derive(Deserialize)]
@@ -42,17 +42,13 @@ struct CreateBody {
 }
 
 async fn create(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Response {
-    let Some(token) = bearer(&headers) else {
-        return unauthenticated(&headers);
-    };
-    let signed_in = match authenticate(&pool, &token).await {
-        Ok(Some(signed_in)) => signed_in,
-        Ok(None) => return unauthenticated(&headers),
-        Err(err) => return error::internal(&headers, &err, "authentication"),
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
         return refuse(
@@ -169,7 +165,9 @@ mod tests {
     }
 
     async fn router() -> Router {
-        crate::app(routes(testing::app_pool(&options().await, 2).await))
+        crate::app(routes(crate::caller::Api::for_tests(
+            testing::app_pool(&options().await, 2).await,
+        )))
     }
 
     async fn user(n: u32) -> SeededUser {

@@ -1,0 +1,894 @@
+//! R8 (organization isolation), G0's cross-tenant criterion (06 §4): every
+//! operation the API documents is sent by a member of another organization,
+//! through the router the server mounts, as the real `scanpay_app` role.
+//!
+//! - An operation that names organization A's record answers B exactly as it
+//!   answers an id nobody holds: the same status and refusal code, so B learns
+//!   nothing, not even that the record exists.
+//! - A list B reads never holds A's records.
+//! - A code or id A already uses is free for B (they are unique per
+//!   organization).
+//! - Afterwards A's records are as they were.
+//!
+//! Every documented operation is either exercised here or exempt below with
+//! its reason; a new endpoint fails this suite until it gets a case.
+
+use std::{collections::BTreeSet, net::SocketAddr};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::connect_info::MockConnectInfo,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use scanpay_shared::domain::auth::AuthKey;
+use scanpay_tx::{
+    OutboxEvent,
+    testing::{self, SeededUser},
+};
+use scanpay_types::OrganizationId;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::sign_in::OtpDelivery;
+
+/// Operations with no organization's record to reach, and why.
+const EXEMPT: &[(&str, &str, &str)] = &[
+    ("get", "/health", "no data"),
+    ("get", "/docs", "the API description; local and dev only"),
+    (
+        "get",
+        "/docs/openapi.yaml",
+        "the API description; local and dev only",
+    ),
+    (
+        "post",
+        "/v1/auth/otp",
+        "before any organization; keyed by phone",
+    ),
+    (
+        "post",
+        "/v1/auth/otp/verify",
+        "before any organization; keyed by challenge",
+    ),
+    (
+        "post",
+        "/v1/sessions/refresh",
+        "the refresh token is the credential",
+    ),
+    (
+        "post",
+        "/v1/organizations",
+        "creates the caller's own organization",
+    ),
+    (
+        "post",
+        "/v1/devices",
+        "the enrollment code is the credential; the caller names no organization",
+    ),
+    (
+        "delete",
+        "/v1/cashier-sessions/current",
+        "acts only on the caller's own cashier token",
+    ),
+];
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn options() -> PgConnectOptions {
+    PREPARED
+        .get_or_init(|| testing::database("scanpay_api_isolation_test"))
+        .await
+        .clone()
+}
+
+/// The documented operations, as (`get`, `/v1/tills`) pairs.
+fn documented() -> BTreeSet<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let spec = std::fs::read_to_string(root.join("../../docs/api/openapi.yaml")).unwrap();
+    let mut operations = BTreeSet::new();
+    let mut path = None;
+    for line in spec.lines() {
+        if line.starts_with("  /") && line.ends_with(':') {
+            path = Some(line.trim().trim_end_matches(':').to_owned());
+        } else if !line.starts_with(' ') {
+            path = None;
+        } else if let Some(path) = &path
+            && let Some(method) = line.strip_prefix("    ").and_then(|l| l.strip_suffix(':'))
+            && ["get", "post", "put", "patch", "delete"].contains(&method)
+        {
+            operations.insert((method.to_owned(), path.clone()));
+        }
+    }
+    assert!(!operations.is_empty());
+    operations
+}
+
+#[test]
+fn every_exemption_names_a_documented_operation() {
+    let documented = documented();
+    for (method, path, _) in EXEMPT {
+        assert!(
+            documented.contains(&((*method).to_owned(), (*path).to_owned())),
+            "{method} {path} is exempt but not documented"
+        );
+    }
+}
+
+struct Client {
+    router: Router,
+    exercised: BTreeSet<(String, String)>,
+}
+
+struct Answer {
+    status: StatusCode,
+    body: Value,
+}
+
+impl Answer {
+    fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or_default()
+    }
+
+    fn text(&self) -> String {
+        self.body.to_string()
+    }
+}
+
+impl Client {
+    /// Sends one request. `operation`, if given, is the documented path it
+    /// exercises.
+    async fn send(
+        &mut self,
+        operation: Option<&str>,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        if let Some(operation) = operation {
+            self.exercised
+                .insert((method.to_ascii_lowercase(), operation.to_owned()));
+        }
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", bearer)
+            .header("idempotency-key", Uuid::now_v7().to_string());
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Answer { status, body }
+    }
+
+    /// A's own request, which must succeed: the response body.
+    async fn own(&mut self, method: &str, uri: &str, bearer: &str, body: Option<Value>) -> Value {
+        let answer = self.send(None, method, uri, bearer, body).await;
+        assert!(
+            answer.status.is_success(),
+            "{method} {uri}: {} {}",
+            answer.status,
+            answer.text()
+        );
+        answer.body
+    }
+
+    /// B sends `operation` naming A's record (`theirs`) and naming a record
+    /// nobody holds (`unknown`): both answers must be the same refusal.
+    async fn as_unknown(
+        &mut self,
+        method: &str,
+        operation: &str,
+        theirs: (&str, Option<Value>),
+        unknown: (&str, Option<Value>),
+        bearer: &str,
+    ) {
+        let a = self
+            .send(Some(operation), method, theirs.0, bearer, theirs.1)
+            .await;
+        let b = self.send(None, method, unknown.0, bearer, unknown.1).await;
+        assert!(
+            a.status.is_client_error(),
+            "{method} {} answered another organization {} {}",
+            theirs.0,
+            a.status,
+            a.text()
+        );
+        assert_eq!(
+            (a.status, a.code()),
+            (b.status, b.code()),
+            "{method} {operation}: A's record answered unlike an unknown one ({} / {})",
+            a.text(),
+            b.text()
+        );
+    }
+
+    /// B reads a list: it must succeed and hold none of `theirs`.
+    async fn lists_none(&mut self, operation: &str, uri: &str, bearer: &str, theirs: &[&str]) {
+        let answer = self.send(Some(operation), "GET", uri, bearer, None).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "GET {uri}: {}",
+            answer.text()
+        );
+        let text = answer.text();
+        for id in theirs {
+            assert!(
+                !text.contains(id),
+                "GET {uri} showed another organization's {id}"
+            );
+        }
+    }
+}
+
+async fn member(options: &PgConnectOptions, org: OrganizationId, n: u32, role: &str) -> SeededUser {
+    let seeded = testing::seed_user(options, n).await;
+    testing::seed_member(options, org, seeded.user_id, role, "active").await;
+    seeded
+}
+
+/// `who`'s cashier bearer at a new terminal of `till`: (bearer, device,
+/// cashier session).
+async fn at_till(
+    options: &PgConnectOptions,
+    who: &SeededUser,
+    org: OrganizationId,
+    till: Uuid,
+) -> (String, Uuid, Uuid) {
+    let device = testing::seed_device(options, org, till, Uuid::now_v7().as_bytes()).await;
+    let cashier = testing::seed_cashier_session(options, who, org, device).await;
+    (cashier.bearer, device, cashier.cashier_session_id)
+}
+
+/// A pending variance approval in `org`, as workflow records one from
+/// retail's event.
+async fn pending_approval(pool: &PgPool, org: OrganizationId, counter: Uuid) -> Uuid {
+    let (session, count) = (Uuid::now_v7(), Uuid::now_v7());
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "till_session.variance_held".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "till_session_cash_up".to_owned(),
+        aggregate_id: session,
+        aggregate_version: 1,
+        correlation_id: "req-isolation".to_owned(),
+        payload: json!({
+            "till_session_id": session,
+            "count_id": count,
+            "currency": "ZMW",
+            "variance_minor": -300,
+            "counted_by_user_id": counter,
+        }),
+        attempts: 0,
+    };
+    scanpay_workflow::consumers::till_session_variance_held(pool, &event)
+        .await
+        .unwrap();
+    superuser_scalar(
+        "SELECT id FROM workflow.approval_requests WHERE subject_ref = $1",
+        count,
+        None,
+    )
+    .await
+}
+
+/// One id read as superuser: `$1` and, if given, `$2`.
+async fn superuser_scalar(sql: &'static str, first: Uuid, second: Option<Uuid>) -> Uuid {
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options().await)
+        .await
+        .unwrap();
+    let mut query = sqlx::query_scalar(sql).bind(first);
+    if let Some(second) = second {
+        query = query.bind(second);
+    }
+    query.fetch_one(&mut conn).await.unwrap()
+}
+
+#[tokio::test]
+async fn r08_no_operation_reaches_another_organizations_records() {
+    let options = options().await;
+    let pool = testing::app_pool(&options, 4).await;
+    let routes = crate::api_routes(
+        &pool,
+        &AuthKey::new(&[7; 32]).unwrap(),
+        OtpDelivery::Unavailable,
+        crate::client::TrustedProxies::default(),
+        crate::limits::Limits::unlimited(),
+        crate::limits::SignInLimits::unlimited(),
+    );
+    let mut client = Client {
+        router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),
+        exercised: BTreeSet::new(),
+    };
+
+    // Organization A, with one of everything, made through the API.
+    let a_owner = testing::seed_user(&options, 1).await;
+    let a = testing::seed_organization(&options, a_owner.user_id, "active").await;
+    let a_bearer = testing::seed_bound_bearer(&options, &a_owner, a).await;
+    let a_cashier = member(&options, a, 2, "cashier").await;
+    let a_member = superuser_scalar(
+        "SELECT id FROM organization.memberships WHERE organization_id = $1 AND user_id = $2",
+        a.as_uuid(),
+        Some(a_cashier.user_id),
+    )
+    .await;
+    let till = client
+        .own(
+            "POST",
+            "/v1/tills",
+            &a_bearer,
+            Some(json!({"code": "T01", "name": "Front"})),
+        )
+        .await["till_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let till_id: Uuid = till.parse().unwrap();
+    let product = client
+        .own(
+            "POST",
+            "/v1/products",
+            &a_bearer,
+            Some(
+                json!({"name": "Soda", "unit_price_minor": 1500, "currency": "ZMW",
+                        "sku": "soda-500", "barcode": "6001234567890"}),
+            ),
+        )
+        .await["product_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (a_pos, device, cashier_session) = at_till(&options, &a_cashier, a, till_id).await;
+    let till_session = client
+        .own(
+            "POST",
+            &format!("/v1/tills/{till}/sessions"),
+            &a_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await["till_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let line = json!([{"product_id": product, "quantity": 1}]);
+    let open_sale = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/sales",
+            &a_pos,
+            Some(json!({"sale_id": open_sale, "lines": line})),
+        )
+        .await;
+    let sold = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/sales",
+            &a_pos,
+            Some(json!({"sale_id": sold, "lines": line})),
+        )
+        .await;
+    let receipt = client
+        .own(
+            "POST",
+            &format!("/v1/sales/{sold}/tenders"),
+            &a_pos,
+            Some(json!({"currency": "ZMW", "payable_minor": 1500,
+                        "cash_received_minor": 1500, "change_minor": 0})),
+        )
+        .await["receipt_number"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let approval = pending_approval(&pool, a, a_cashier.user_id)
+        .await
+        .to_string();
+    let invitation = client
+        .own(
+            "POST",
+            "/v1/invitations",
+            &a_bearer,
+            Some(json!({"phone": "+260970000123", "role_code": "viewer"})),
+        )
+        .await["invitation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (device, cashier_session, a_member) = (
+        device.to_string(),
+        cashier_session.to_string(),
+        a_member.to_string(),
+    );
+
+    // Organization B: an Owner, and the Owner at B's own terminal.
+    let b_owner = testing::seed_user(&options, 3).await;
+    let b = testing::seed_organization(&options, b_owner.user_id, "active").await;
+    let b_bearer = testing::seed_bound_bearer(&options, &b_owner, b).await;
+    let b_till = testing::seed_till(&options, b).await;
+    let (b_pos, _, _) = at_till(&options, &b_owner, b, b_till).await;
+    let b_product = client
+        .own(
+            "POST",
+            "/v1/products",
+            &b_bearer,
+            Some(json!({"name": "Bread", "unit_price_minor": 2000, "currency": "ZMW"})),
+        )
+        .await["product_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .own(
+            "POST",
+            &format!("/v1/tills/{b_till}/sessions"),
+            &b_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await;
+    let nobody = || Uuid::now_v7().to_string();
+    let theirs = [
+        till.as_str(),
+        &product,
+        &device,
+        &cashier_session,
+        &till_session,
+        &open_sale,
+        &sold,
+        &receipt,
+        &approval,
+        &invitation,
+        &a_member,
+    ];
+
+    // Tills.
+    client
+        .lists_none("/v1/tills", "/v1/tills", &b_bearer, &theirs)
+        .await;
+    let code_reused = client
+        .send(
+            Some("/v1/tills"),
+            "POST",
+            "/v1/tills",
+            &b_bearer,
+            Some(json!({"code": "T01", "name": "Front"})),
+        )
+        .await;
+    assert_eq!(
+        code_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        code_reused.text()
+    );
+
+    // Devices and enrollment.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/device-enrollment-codes",
+            (
+                "/v1/device-enrollment-codes",
+                Some(json!({"till_id": till})),
+            ),
+            (
+                "/v1/device-enrollment-codes",
+                Some(json!({"till_id": nobody()})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .lists_none("/v1/devices", "/v1/devices", &b_bearer, &theirs)
+        .await;
+    client
+        .as_unknown(
+            "DELETE",
+            "/v1/devices/{id}",
+            (&format!("/v1/devices/{device}"), None),
+            (&format!("/v1/devices/{}", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    // A challenge is stateless and issued for any device id (05 §4), so A's
+    // device answers as an unknown one does; using it is refused below.
+    for target in [device.clone(), nobody()] {
+        let challenge = client
+            .send(
+                Some("/v1/devices/{id}/challenges"),
+                "POST",
+                &format!("/v1/devices/{target}/challenges"),
+                &b_bearer,
+                None,
+            )
+            .await;
+        assert_eq!(
+            challenge.status,
+            StatusCode::CREATED,
+            "{}",
+            challenge.text()
+        );
+    }
+
+    // Cashier sessions.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/cashier-sessions",
+            (
+                "/v1/cashier-sessions",
+                Some(json!({"device_id": device, "challenge": "x", "signature": "eA=="})),
+            ),
+            (
+                "/v1/cashier-sessions",
+                Some(json!({"device_id": nobody(), "challenge": "x", "signature": "eA=="})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/cashier-sessions",
+            "/v1/cashier-sessions",
+            &b_bearer,
+            &theirs,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/cashier-sessions/{id}/revoke",
+            (
+                &format!("/v1/cashier-sessions/{cashier_session}/revoke"),
+                None,
+            ),
+            (&format!("/v1/cashier-sessions/{}/revoke", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+
+    // Till sessions, at B's terminal.
+    let float = json!({"currency": "ZMW", "float_minor": 0});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/tills/{id}/sessions",
+            (&format!("/v1/tills/{till}/sessions"), Some(float.clone())),
+            (&format!("/v1/tills/{}/sessions", nobody()), Some(float)),
+            &b_pos,
+        )
+        .await;
+    let count = json!({"currency": "ZMW", "counted_cash_minor": 0});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/till-sessions/{id}/close",
+            (
+                &format!("/v1/till-sessions/{till_session}/close"),
+                Some(count.clone()),
+            ),
+            (
+                &format!("/v1/till-sessions/{}/close", nobody()),
+                Some(count),
+            ),
+            &b_pos,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/till-sessions/current",
+            "/v1/till-sessions/current",
+            &b_pos,
+            &theirs,
+        )
+        .await;
+
+    // Products.
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .lists_none("/v1/products", "/v1/products", bearer, &theirs)
+            .await;
+    }
+    let sku_reused = client
+        .send(
+            Some("/v1/products"),
+            "POST",
+            "/v1/products",
+            &b_bearer,
+            Some(
+                json!({"name": "Soda", "unit_price_minor": 1500, "currency": "ZMW",
+                        "sku": "soda-500", "barcode": "6001234567890"}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        sku_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        sku_reused.text()
+    );
+    let price = json!({"version": 1, "unit_price_minor": 1});
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/products/{id}",
+            (&format!("/v1/products/{product}"), Some(price.clone())),
+            (&format!("/v1/products/{}", nobody()), Some(price)),
+            &b_bearer,
+        )
+        .await;
+
+    // Sales.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales",
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "lines": [{"product_id": product, "quantity": 1}]})),
+            ),
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "lines": [{"product_id": nobody(), "quantity": 1}]})),
+            ),
+            &b_pos,
+        )
+        .await;
+    let id_reused = client
+        .send(
+            Some("/v1/sales"),
+            "POST",
+            "/v1/sales",
+            &b_pos,
+            Some(
+                json!({"sale_id": open_sale, "lines": [{"product_id": b_product, "quantity": 1}]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        id_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        id_reused.text()
+    );
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .lists_none("/v1/sales", "/v1/sales", bearer, &[&sold, &receipt])
+            .await;
+        client
+            .as_unknown(
+                "GET",
+                "/v1/sales/{id}",
+                (&format!("/v1/sales/{sold}"), None),
+                (&format!("/v1/sales/{}", nobody()), None),
+                bearer,
+            )
+            .await;
+    }
+    let tender = json!({"currency": "ZMW", "payable_minor": 1500,
+                        "cash_received_minor": 1500, "change_minor": 0});
+    // B's own sale shares A's open sale's id, so the unknown one is new.
+    let fresh = nobody();
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales/{id}/tenders",
+            (&format!("/v1/sales/{sold}/tenders"), Some(tender.clone())),
+            (&format!("/v1/sales/{fresh}/tenders"), Some(tender)),
+            &b_pos,
+        )
+        .await;
+    let void = json!({"reason": "test"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales/{id}/void",
+            (&format!("/v1/sales/{sold}/void"), Some(void.clone())),
+            (&format!("/v1/sales/{fresh}/void"), Some(void)),
+            &b_pos,
+        )
+        .await;
+
+    // Receipts.
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .as_unknown(
+                "GET",
+                "/v1/receipts/{number}",
+                (&format!("/v1/receipts/{receipt}"), None),
+                ("/v1/receipts/B01-T99-999999", None),
+                bearer,
+            )
+            .await;
+    }
+    client
+        .as_unknown(
+            "POST",
+            "/v1/receipts/{number}/reprints",
+            (&format!("/v1/receipts/{receipt}/reprints"), None),
+            ("/v1/receipts/B01-T99-999999/reprints", None),
+            &b_pos,
+        )
+        .await;
+
+    // Approvals.
+    client
+        .lists_none("/v1/approvals", "/v1/approvals", &b_bearer, &theirs)
+        .await;
+    for decision in ["approve", "reject"] {
+        let reason = json!({"reason": "not mine"});
+        client
+            .as_unknown(
+                "POST",
+                &format!("/v1/approvals/{{id}}/{decision}"),
+                (
+                    &format!("/v1/approvals/{approval}/{decision}"),
+                    Some(reason.clone()),
+                ),
+                (
+                    &format!("/v1/approvals/{}/{decision}", nobody()),
+                    Some(reason),
+                ),
+                &b_bearer,
+            )
+            .await;
+    }
+
+    // The team.
+    client
+        .lists_none("/v1/invitations", "/v1/invitations", &b_bearer, &theirs)
+        .await;
+    client
+        .lists_none(
+            "/v1/me/invitations",
+            "/v1/me/invitations",
+            &b_bearer,
+            &theirs,
+        )
+        .await;
+    client
+        .lists_none("/v1/members", "/v1/members", &b_bearer, &theirs)
+        .await;
+    let invited = client
+        .send(
+            Some("/v1/invitations"),
+            "POST",
+            "/v1/invitations",
+            &b_bearer,
+            Some(json!({"phone": "+260970000123", "role_code": "viewer"})),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.text());
+    for action in ["revoke", "accept"] {
+        client
+            .as_unknown(
+                "POST",
+                &format!("/v1/invitations/{{id}}/{action}"),
+                (&format!("/v1/invitations/{invitation}/{action}"), None),
+                (&format!("/v1/invitations/{}/{action}", nobody()), None),
+                &b_bearer,
+            )
+            .await;
+    }
+    let role = json!({"role_code": "viewer"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/members/{id}/role",
+            (&format!("/v1/members/{a_member}/role"), Some(role.clone())),
+            (&format!("/v1/members/{}/role", nobody()), Some(role)),
+            &b_bearer,
+        )
+        .await;
+    for action in ["suspend", "reinstate", "remove"] {
+        client
+            .as_unknown(
+                "POST",
+                &format!("/v1/members/{{id}}/{action}"),
+                (&format!("/v1/members/{a_member}/{action}"), None),
+                (&format!("/v1/members/{}/{action}", nobody()), None),
+                &b_bearer,
+            )
+            .await;
+    }
+
+    // Choosing A's organization.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sessions/organization",
+            (
+                "/v1/sessions/organization",
+                Some(json!({"organization_id": a.as_uuid()})),
+            ),
+            (
+                "/v1/sessions/organization",
+                Some(json!({"organization_id": nobody()})),
+            ),
+            &b_owner.bearer,
+        )
+        .await;
+
+    // A's records are as they were.
+    let sale = client
+        .own("GET", &format!("/v1/sales/{open_sale}"), &a_bearer, None)
+        .await;
+    assert_eq!(sale["state"], "open", "{sale}");
+    let products = client
+        .own("GET", "/v1/products", &a_bearer, None)
+        .await
+        .to_string();
+    assert!(products.contains("\"unit_price_minor\":1500"), "{products}");
+    let a_receipt = client
+        .own("GET", &format!("/v1/receipts/{receipt}"), &a_bearer, None)
+        .await;
+    assert_eq!(a_receipt["reprint_count"], 0, "{a_receipt}");
+    let approvals = client
+        .own("GET", "/v1/approvals", &a_bearer, None)
+        .await
+        .to_string();
+    assert!(approvals.contains(&approval), "{approvals}");
+    let invitations = client
+        .own("GET", "/v1/invitations", &a_bearer, None)
+        .await
+        .to_string();
+    assert!(invitations.contains(&invitation), "{invitations}");
+    let members = client.own("GET", "/v1/members", &a_bearer, None).await;
+    let cashier = members["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["membership_id"] == a_member.as_str())
+        .unwrap_or_else(|| panic!("{members}"));
+    assert_eq!(
+        (&cashier["status"], &cashier["role_code"]),
+        (&json!("active"), &json!("cashier"))
+    );
+    let devices = client
+        .own("GET", "/v1/devices", &a_bearer, None)
+        .await
+        .to_string();
+    assert!(devices.contains(&device), "{devices}");
+    let sessions = client
+        .own("GET", "/v1/cashier-sessions", &a_bearer, None)
+        .await
+        .to_string();
+    assert!(sessions.contains(&cashier_session), "{sessions}");
+    let live = client
+        .own("GET", "/v1/till-sessions/current", &a_pos, None)
+        .await;
+    assert_eq!(live["till_session_id"], till_session.as_str(), "{live}");
+
+    // Every documented operation was exercised or is exempt.
+    let exempt: BTreeSet<_> = EXEMPT
+        .iter()
+        .map(|(m, p, _)| ((*m).to_owned(), (*p).to_owned()))
+        .collect();
+    let missing: Vec<_> = documented()
+        .into_iter()
+        .filter(|op| !client.exercised.contains(op) && !exempt.contains(op))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no cross-organization case for {missing:?}"
+    );
+}

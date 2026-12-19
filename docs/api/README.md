@@ -323,12 +323,27 @@ Expect `200` with new tokens and the same `organization_id`. Each refresh token 
 
 Add `-i` to any `curl` command to see the status line and headers, including `x-request-id`. Send your own with `-H 'x-request-id: my-test-1'` to find the request in the API's logs.
 
+## Behind a proxy (staging)
+
+Sign-in, verification and refresh are limited per client address, and device-enrollment failures are counted per client address. Behind proxies, the API learns the client's address from `X-Forwarded-For`, but only from proxies listed in `API_TRUSTED_PROXIES` (IP addresses or CIDR ranges, comma-separated). With none listed, every request on staging seems to come from the Docker network's gateway, so everyone shares one count.
+
+In the server's `.env`, next to `compose.yaml`:
+
+1. **Always list the Docker network's gateway**, or its subnet. Find the network with `docker network ls`, then run `docker network inspect <network> --format '{{(index .IPAM.Config 0).Subnet}}'`.
+2. **If a proxy on the host (nginx, Caddy) forwards Cloudflare's traffic to port 3000**, also list Cloudflare's published ranges (https://www.cloudflare.com/ips/), because that proxy adds the Cloudflare edge's address. nginx needs `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. If `cloudflared` connects to port 3000 itself, the gateway alone is enough.
+3. Recreate the API: `docker compose --profile staging up -d api`.
+
+For example: `API_TRUSTED_PROXIES=172.18.0.0/16, 173.245.48.0/20, 103.21.244.0/22` (and the rest of Cloudflare's list). Addresses are never logged.
+
 ## When something fails
 
 | You see | Why | Fix |
 | --- | --- | --- |
 | `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API. On staging (Docker Compose) only the variables listed under the service in `compose.yaml` reach the container: `docker compose --profile staging up -d api` after changing `.env` |
 | `503 otp_not_sent` | Africa's Talking refused or didn't answer | Check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
+| `429 rate_limited` on any request with a token | This user, terminal or organization passed its quota for the minute (120 per user, 120 per terminal, 1,200 per organization) | Wait the `Retry-After` seconds, then send it again with the same `Idempotency-Key`. Nothing was done. A restarted API starts the counts again |
+| `429 rate_limited` on sign-in or refresh | Too many requests from this client address in ten minutes (30 code requests, 60 verifications, 120 refreshes) | Wait the `Retry-After` seconds. If it happens to everyone at once behind a proxy, the API is counting every client as the proxy's address: set `API_TRUSTED_PROXIES` (below) |
+| API exits: "API_TRUSTED_PROXY is replaced by API_TRUSTED_PROXIES…" | The old single-address setting is still in `.env` | Rename it to `API_TRUSTED_PROXIES`; it now takes several addresses or CIDR ranges |
 | API exits: "AFRICAS_TALKING_USERNAME is required…" | The key is set without a username | Add `AFRICAS_TALKING_USERNAME=sandbox` (or your live username) |
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
 | `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |

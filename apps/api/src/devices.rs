@@ -10,7 +10,7 @@
 //!
 //! Codes, keys, addresses and bodies are never logged.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use axum::{
     Json, Router,
@@ -27,7 +27,7 @@ use scanpay_shared::{
         device::EnrollmentCode,
     },
 };
-use scanpay_tx::{CommandError, Completed, Outcome, SignedIn, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -35,8 +35,11 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::signed_in,
+    client::{TrustedProxies, client_address},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    limits::Limits,
 };
 
 /// A code, a public key and a signature; anything larger is refused.
@@ -46,7 +49,8 @@ const BODY_LIMIT: usize = 8 * 1024;
 pub struct DevicesState {
     pub pool: PgPool,
     pub key: AuthKey,
-    pub trusted_proxy: Option<IpAddr>,
+    pub limits: Limits,
+    pub trusted_proxies: TrustedProxies,
 }
 
 pub fn routes(state: DevicesState) -> Router {
@@ -56,39 +60,6 @@ pub fn routes(state: DevicesState) -> Router {
         .route("/v1/devices/{id}", delete(revoke))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
-}
-
-/// The client's address: the TCP peer, or, only when the peer is the
-/// trusted proxy, the last address in `X-Forwarded-For` (the one that proxy
-/// added; earlier ones are the caller's to write).
-fn client_address(
-    peer: Option<SocketAddr>,
-    headers: &HeaderMap,
-    trusted_proxy: Option<IpAddr>,
-) -> Option<IpAddr> {
-    let peer = peer?.ip();
-    if Some(peer) != trusted_proxy {
-        return Some(peer);
-    }
-    let forwarded = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .next_back()
-        .and_then(|last| last.trim().parse().ok());
-    Some(forwarded.unwrap_or(peer))
-}
-
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
 }
 
 fn missing_key(headers: &HeaderMap) -> Response {
@@ -185,7 +156,7 @@ async fn issue(
     headers: HeaderMap,
     body: Result<Json<IssueBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -262,7 +233,7 @@ async fn enroll(
     else {
         return refusal(&headers, "device_key_invalid");
     };
-    let Some(address) = client_address(Some(peer), &headers, state.trusted_proxy) else {
+    let Some(address) = client_address(Some(peer), &headers, &state.trusted_proxies) else {
         error!("enroll_device: no client address");
         return refusal(&headers, "internal_error");
     };
@@ -316,7 +287,7 @@ async fn enroll(
 }
 
 async fn list(State(state): State<DevicesState>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -335,7 +306,7 @@ async fn revoke(
     headers: HeaderMap,
     id: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&state.pool, &headers).await {
+    let signed_in = match signed_in(&state.pool, &state.limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -396,7 +367,8 @@ mod tests {
         let state = DevicesState {
             pool: testing::app_pool(&options().await, 2).await,
             key: AuthKey::new(&[7; 32]).unwrap(),
-            trusted_proxy: None,
+            limits: crate::limits::Limits::unlimited(),
+            trusted_proxies: TrustedProxies::default(),
         };
         crate::app(routes(state)).layer(MockConnectInfo(SocketAddr::from(([10, 1, 0, from], 4000))))
     }
@@ -523,33 +495,6 @@ mod tests {
             Some(terminal.body(code)),
         )
         .await
-    }
-
-    #[test]
-    fn the_client_address_is_the_peer_unless_the_peer_is_the_trusted_proxy() {
-        let peer = Some(SocketAddr::from(([10, 0, 0, 5], 1)));
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
-        let proxy: IpAddr = "10.0.0.5".parse().unwrap();
-        assert_eq!(
-            client_address(peer, &headers, None),
-            Some("10.0.0.5".parse().unwrap()),
-            "no trusted proxy: the header is ignored"
-        );
-        assert_eq!(
-            client_address(peer, &headers, Some("10.9.9.9".parse().unwrap())),
-            Some("10.0.0.5".parse().unwrap())
-        );
-        assert_eq!(
-            client_address(peer, &headers, Some(proxy)),
-            Some("5.6.7.8".parse().unwrap()),
-            "the address the proxy added"
-        );
-        assert_eq!(
-            client_address(peer, &HeaderMap::new(), Some(proxy)),
-            Some(proxy)
-        );
-        assert_eq!(client_address(None, &headers, Some(proxy)), None);
     }
 
     #[tokio::test]

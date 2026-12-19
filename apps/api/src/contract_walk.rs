@@ -1,0 +1,595 @@
+//! G0 criterion 7 (06 §4): every operation the contract documents is taken
+//! down its success path once, through the router the server mounts, as the
+//! real `scanpay_app` role. Every response is checked against
+//! `docs/api/openapi.yaml` by the test layer in `crate::app`; this walk then
+//! proves no documented operation went without a checked success. Refusals
+//! are checked the same way wherever any router test produces them.
+
+use std::{collections::BTreeSet, net::SocketAddr};
+
+use axum::{Router, body::Body, extract::connect_info::MockConnectInfo, http::Request};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt;
+use p256::{
+    ecdsa::{DerSignature, Signature, SigningKey, signature::Signer},
+    pkcs8::EncodePublicKey,
+};
+use scanpay_shared::domain::{
+    auth::{AuthKey, enrollment_message},
+    cashier::CashierChallenge,
+};
+use scanpay_tx::{OutboxEvent, testing};
+use scanpay_types::OrganizationId;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    client::TrustedProxies,
+    contract::{Covered, contract},
+    limits::{Limits, SignInLimits},
+    sign_in::OtpDelivery,
+};
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn options() -> PgConnectOptions {
+    PREPARED
+        .get_or_init(|| testing::database("scanpay_api_contract_test"))
+        .await
+        .clone()
+}
+
+struct Walk {
+    router: Router,
+    covered: BTreeSet<Covered>,
+}
+
+impl Walk {
+    /// Sends one request, which must answer `expected`: the body.
+    async fn expect(
+        &mut self,
+        expected: u16,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Value {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("idempotency-key", Uuid::now_v7().to_string());
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status.as_u16(),
+            expected,
+            "{method} {uri}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let covered = contract()
+            .check(method, uri, status.as_u16(), &headers, &bytes)
+            .unwrap_or_else(|problem| panic!("contract: {problem}"));
+        self.covered.insert(covered);
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+}
+
+fn text(body: &Value, field: &str) -> String {
+    body[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} in {body}"))
+        .to_owned()
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// A terminal's or phone's key.
+struct Key(SigningKey);
+
+impl Key {
+    fn new(seed: u8) -> Self {
+        Key(SigningKey::from_slice(&[seed; 32]).unwrap())
+    }
+
+    fn public_key(&self) -> String {
+        let spki = self.0.verifying_key().to_public_key_der().unwrap();
+        STANDARD.encode(spki.as_bytes())
+    }
+
+    fn sign(&self, message: &[u8]) -> String {
+        let signature: DerSignature = self.0.sign(message);
+        STANDARD.encode(signature.as_bytes())
+    }
+
+    /// The sign-in proof: a DER signature of the challenge's message.
+    fn sign_in_proof(&self, challenge: Uuid) -> String {
+        let signature: Signature = self.0.sign(&enrollment_message(challenge));
+        STANDARD.encode(signature.to_der().as_bytes())
+    }
+}
+
+/// A pending variance approval, as workflow records one from retail's event.
+async fn pending_approval(pool: &PgPool, org: OrganizationId, counter: Uuid) -> String {
+    let (session, count) = (Uuid::now_v7(), Uuid::now_v7());
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "till_session.variance_held".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "till_session_cash_up".to_owned(),
+        aggregate_id: session,
+        aggregate_version: 1,
+        correlation_id: "req-contract".to_owned(),
+        payload: json!({
+            "till_session_id": session,
+            "count_id": count,
+            "currency": "ZMW",
+            "variance_minor": -300,
+            "counted_by_user_id": counter,
+        }),
+        attempts: 0,
+    };
+    scanpay_workflow::consumers::till_session_variance_held(pool, &event)
+        .await
+        .unwrap();
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options().await)
+        .await
+        .unwrap();
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM workflow.approval_requests WHERE subject_ref = $1")
+            .bind(count)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    id.to_string()
+}
+
+/// Enrolls a terminal for `till` with `key`: its device id.
+async fn enroll(walk: &mut Walk, owner: &str, till: &str, key: &Key) -> String {
+    let issued = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/device-enrollment-codes",
+            Some(owner),
+            Some(json!({ "till_id": till })),
+        )
+        .await;
+    let code = text(&issued, "code");
+    let device = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/devices",
+            None,
+            Some(json!({
+                "code": code,
+                "public_key": key.public_key(),
+                "proof": key.sign(format!("scanpay-device-enroll-v1:{code}").as_bytes()),
+            })),
+        )
+        .await;
+    text(&device, "device_id")
+}
+
+/// Starts a cashier session at `device`: (cashier bearer, session id).
+async fn start_cashier(walk: &mut Walk, member: &str, device: &str, key: &Key) -> (String, String) {
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/devices/{device}/challenges"),
+            Some(member),
+            None,
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    let started = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/cashier-sessions",
+            Some(member),
+            Some(json!({
+                "device_id": device,
+                "challenge": challenge,
+                "signature": key.sign(&CashierChallenge::signed_message(&challenge)),
+            })),
+        )
+        .await;
+    (
+        bearer(&text(&started, "cashier_token")),
+        text(&started, "cashier_session_id"),
+    )
+}
+
+#[tokio::test]
+async fn g0_7_every_documented_operation_succeeds_as_documented() {
+    let options = options().await;
+    let pool = testing::app_pool(&options, 4).await;
+    let routes = crate::api_routes(
+        &pool,
+        &AuthKey::new(&[7; 32]).unwrap(),
+        OtpDelivery::LocalFixed("123456".parse().unwrap()),
+        TrustedProxies::default(),
+        Limits::unlimited(),
+        SignInLimits::unlimited(),
+    )
+    .merge(crate::docs::routes());
+    let mut walk = Walk {
+        router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 7, 0, 1], 4000)))),
+        covered: BTreeSet::new(),
+    };
+
+    walk.expect(200, "GET", "/health", None, None).await;
+    walk.expect(200, "GET", "/docs", None, None).await;
+    walk.expect(200, "GET", "/docs/openapi.yaml", None, None)
+        .await;
+
+    // Sign-in, as a phone app would: this person is invited further down.
+    let phone = "+260966000001";
+    let challenge = walk
+        .expect(
+            202,
+            "POST",
+            "/v1/auth/otp",
+            None,
+            Some(json!({ "phone": phone })),
+        )
+        .await;
+    let challenge: Uuid = text(&challenge, "challenge_id").parse().unwrap();
+    let phone_key = Key::new(41);
+    let tokens = walk
+        .expect(
+            200,
+            "POST",
+            "/v1/auth/otp/verify",
+            None,
+            Some(json!({
+                "challenge_id": challenge,
+                "phone": phone,
+                "code": "123456",
+                "device": {
+                    "public_key": phone_key.public_key(),
+                    "proof": phone_key.sign_in_proof(challenge),
+                },
+                "display_name": "Mutale Banda",
+            })),
+        )
+        .await;
+    let tokens = walk
+        .expect(
+            200,
+            "POST",
+            "/v1/sessions/refresh",
+            None,
+            Some(json!({ "refresh_token": text(&tokens, "refresh_token") })),
+        )
+        .await;
+    let invitee = bearer(&text(&tokens, "access_token"));
+    walk.expect(
+        201,
+        "POST",
+        "/v1/organizations",
+        Some(&invitee),
+        Some(json!({ "legal_name": "Mutale Stores Ltd", "trading_name": "Mutale Stores" })),
+    )
+    .await;
+
+    // The shop: an owner and a cashier (seeded), working through the API.
+    let owner = testing::seed_user(&options, 1).await;
+    let org = testing::seed_organization(&options, owner.user_id, "active").await;
+    let selected = walk
+        .expect(
+            200,
+            "POST",
+            "/v1/sessions/organization",
+            Some(&owner.bearer),
+            Some(json!({ "organization_id": org.as_uuid() })),
+        )
+        .await;
+    let owner_bearer = bearer(&text(&selected, "access_token"));
+    let owner_bearer = owner_bearer.as_str();
+    let cashier = testing::seed_user(&options, 2).await;
+    testing::seed_member(&options, org, cashier.user_id, "cashier", "active").await;
+    let cashier_member = testing::seed_bound_bearer(&options, &cashier, org).await;
+
+    let till = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/tills",
+            Some(owner_bearer),
+            Some(json!({ "code": "T01", "name": "Front counter" })),
+        )
+        .await;
+    let till = text(&till, "till_id");
+    walk.expect(200, "GET", "/v1/tills", Some(owner_bearer), None)
+        .await;
+
+    // Terminals.
+    let terminal = Key::new(42);
+    let device = enroll(&mut walk, owner_bearer, &till, &terminal).await;
+    walk.expect(200, "GET", "/v1/devices", Some(owner_bearer), None)
+        .await;
+    let (pos, _) = start_cashier(&mut walk, &cashier_member, &device, &terminal).await;
+    walk.expect(200, "GET", "/v1/cashier-sessions", Some(owner_bearer), None)
+        .await;
+
+    // The catalogue.
+    let product = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/products",
+            Some(owner_bearer),
+            Some(json!({ "name": "Soda 500ml", "unit_price_minor": 1500, "currency": "ZMW" })),
+        )
+        .await;
+    let product = text(&product, "product_id");
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/products/{product}"),
+        Some(owner_bearer),
+        Some(json!({ "version": 1, "unit_price_minor": 1200 })),
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/products?limit=100", Some(&pos), None)
+        .await;
+
+    // A till session, two sales, a receipt and its reprint.
+    let session = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/tills/{till}/sessions"),
+            Some(&pos),
+            Some(json!({ "currency": "ZMW", "float_minor": 10000 })),
+        )
+        .await;
+    let session = text(&session, "till_session_id");
+    walk.expect(200, "GET", "/v1/till-sessions/current", Some(&pos), None)
+        .await;
+    let sale = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sales",
+        Some(&pos),
+        Some(json!({ "sale_id": sale, "lines": [{ "product_id": product, "quantity": 2 }] })),
+    )
+    .await;
+    let tendered = walk
+        .expect(
+            200,
+            "POST",
+            &format!("/v1/sales/{sale}/tenders"),
+            Some(&pos),
+            Some(json!({
+                "currency": "ZMW",
+                "payable_minor": 2400,
+                "cash_received_minor": 5000,
+                "change_minor": 2600,
+            })),
+        )
+        .await;
+    let receipt = text(&tendered, "receipt_number");
+    let other = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sales",
+        Some(&pos),
+        Some(json!({ "sale_id": other, "lines": [{ "product_id": product, "quantity": 1 }] })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sales/{other}/void"),
+        Some(&pos),
+        Some(json!({ "reason": "customer left" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/sales/{sale}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/sales?limit=50", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/receipts/{receipt}"),
+        Some(&pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/receipts/{receipt}/reprints"),
+        Some(&pos),
+        None,
+    )
+    .await;
+
+    // Cash-up: K10 short is held for approval, then a recount matches.
+    walk.expect(
+        409,
+        "POST",
+        &format!("/v1/till-sessions/{session}/close"),
+        Some(&pos),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 11400 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/till-sessions/{session}/close"),
+        Some(&pos),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 12400 })),
+    )
+    .await;
+
+    // Approvals, as workflow records them from retail's events.
+    let approve = pending_approval(&pool, org, cashier.user_id).await;
+    let reject = pending_approval(&pool, org, cashier.user_id).await;
+    walk.expect(200, "GET", "/v1/approvals", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/approvals/{approve}/approve"),
+        Some(owner_bearer),
+        Some(json!({ "reason": "counted twice; K3 short" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/approvals/{reject}/reject"),
+        Some(owner_bearer),
+        Some(json!({ "reason": "count again" })),
+    )
+    .await;
+
+    // The team: one invitation revoked, one accepted by the person who
+    // signed in above, whose membership then changes.
+    let revoked = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/invitations",
+            Some(owner_bearer),
+            Some(json!({ "phone": "+260966000002", "role_code": "viewer" })),
+        )
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/invitations/{}/revoke", text(&revoked, "invitation_id")),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        "/v1/invitations",
+        Some(owner_bearer),
+        Some(json!({ "phone": phone, "role_code": "cashier" })),
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/invitations", Some(owner_bearer), None)
+        .await;
+    let mine = walk
+        .expect(200, "GET", "/v1/me/invitations", Some(&invitee), None)
+        .await;
+    let invitation = mine["invitations"][0]["invitation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an invitation in {mine}"))
+        .to_owned();
+    let accepted = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/invitations/{invitation}/accept"),
+            Some(&invitee),
+            None,
+        )
+        .await;
+    let membership = text(&accepted, "membership_id");
+    walk.expect(200, "GET", "/v1/members", Some(owner_bearer), None)
+        .await;
+    let member = format!("/v1/members/{membership}");
+    walk.expect(
+        200,
+        "POST",
+        &format!("{member}/role"),
+        Some(owner_bearer),
+        Some(json!({ "role_code": "viewer" })),
+    )
+    .await;
+    for change in ["suspend", "reinstate", "remove"] {
+        walk.expect(
+            200,
+            "POST",
+            &format!("{member}/{change}"),
+            Some(owner_bearer),
+            None,
+        )
+        .await;
+    }
+
+    // A second terminal: its cashier session revoked, then the device.
+    let spare_key = Key::new(43);
+    let spare = enroll(&mut walk, owner_bearer, &till, &spare_key).await;
+    let (_, spare_session) = start_cashier(&mut walk, &cashier_member, &spare, &spare_key).await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/cashier-sessions/{spare_session}/revoke"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "DELETE",
+        &format!("/v1/devices/{spare}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "DELETE",
+        "/v1/cashier-sessions/current",
+        Some(&pos),
+        None,
+    )
+    .await;
+
+    let missing: Vec<String> = contract()
+        .operations()
+        .filter(|&(method, template)| {
+            !walk
+                .covered
+                .iter()
+                .any(|(m, t, status)| m == method && t == template && (200..300).contains(status))
+        })
+        .map(|(method, template)| format!("{} {template}", method.to_uppercase()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no checked success response for: {missing:?}"
+    );
+}
