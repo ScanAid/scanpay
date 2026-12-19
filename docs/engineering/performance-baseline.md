@@ -151,7 +151,7 @@ Asked for by Mwapsam: find where the extra time comes from before optimising any
 
 1. **Idle, the list is as fast as any other read.** On a reused connection, with gzip asked for, `GET /v1/sales` took about 300–345 ms at every page size (1, 10, 50 and 200 sales), in line with `/health` and the receipt read. So the query and the page size do not make the server slow.
 2. **Under load, the server still answers it fast.** During a second, shorter load run (4 terminals, 24 sales each; 355 requests, none failed), a separate client sent the owner's list and a receipt read every 1.3 s. Their median time to first byte was 310 ms and 308 ms. In the same run, loadgen's own `sales.list` p50 was 506 ms again.
-3. **Uncompressed size explains loadgen's figure.** Cloudflare compresses a response only when the client asks (`Accept-Encoding`), and loadgen's HTTP client (`reqwest` without its `gzip` feature) doesn't ask. Medians on a reused connection, idle:
+3. **Uncompressed size explains loadgen's figure.** Cloudflare compresses a response only when the client asks (`Accept-Encoding`), and loadgen's HTTP client (`reqwest` without its `gzip` feature) didn't ask during Runs 1 and 2. Medians on a reused connection, idle:
 
    | Page | gzip: bytes | gzip: total | uncompressed: bytes | uncompressed: total |
    | --- | ---: | ---: | ---: | ---: |
@@ -163,7 +163,7 @@ Asked for by Mwapsam: find where the extra time comes from before optimising any
 
 **Ruled out:** the query plan (the keyset uses `pos_sales_newest (organization_id, created_at DESC, id DESC)`; the receipt-number subquery uses the unique `(organization_id, sale_id)` index), extra queries for owner permissions (the same member path serves the fast idle and under-load reads), and serialization (the server's time to first byte doesn't grow with page size). `EXPLAIN` wasn't run on staging's database: there is no access to it from here, and the timings don't call for it.
 
-**What follows:** no server change. Clients must ask for compression (05 §4, client networking requirements). loadgen should ask for gzip too, so it measures what a real client sees; until then its `sales.list` figures overstate a real client's time by about 120 ms at the default page.
+**What follows:** no server change. Clients must ask for compression (05 §4, client networking requirements). loadgen asks for gzip from 19 Dec 2026, after this investigation (test `the_client_asks_for_gzip_and_decodes_it`), so later runs measure what a real client sees. Runs 1 and 2 were measured without it: Run 2's `sales.list` figures overstate a real client's time by about 120 ms at the default page; the other operations' answers are under 400 bytes, so their figures are unaffected. A new staging run would give the corrected `sales.list` figure.
 
 ### Still to measure (deferred, 19 Dec 2026)
 
