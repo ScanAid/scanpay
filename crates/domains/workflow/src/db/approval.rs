@@ -1,10 +1,10 @@
 //! Approval requests (Workflow Draft 0.3, brought forward to Phase 1 for
-//! cash-up variances only; decided by Mwapsam 19 Dec 2026). An approval
-//! authorizes one exact thing once and never moves money (R4): a
-//! `till_variance` request names a till session and the one count it
-//! approves. retail rechecks and closes the session when it consumes
-//! `approval.decided`. DEC-37 stays at its safe default: every variance is
-//! approved.
+//! cash-up variances and to Phase 2 for cash refunds; decided by Mwapsam
+//! 19 Dec 2026). An approval authorizes one exact thing once and never moves
+//! money (R4): a `till_variance` request names a till session and the one
+//! count it approves; a `cash_refund` request names one refund. retail
+//! rechecks and acts when it consumes `approval.decided`. DEC-37 stays at
+//! its safe default: every variance and every refund is approved.
 
 use scanpay_tx::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, ReadTx,
@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::domain::Reason;
 
-/// Approving or rejecting a cash-up variance (DEC-31: Owner, Manager).
+/// Approving or rejecting a cash-up variance or a cash refund (DEC-31:
+/// Owner, Manager).
 const APPROVE: &str = "cash.approve";
 
 /// A held variance, as retail's `till_session.variance_held` v1 carries it.
@@ -158,6 +159,71 @@ pub async fn supersede_variance_approval(
     .await
 }
 
+/// A refund asked for, as retail's `cash_refund.requested` v1 carries it.
+#[derive(Debug, Clone)]
+pub struct RequestedRefund {
+    pub refund_id: Uuid,
+    pub currency: String,
+    pub amount_minor: i64,
+    pub requested_by_user_id: Uuid,
+}
+
+/// `request_refund_approval`: a system command keyed by the
+/// `cash_refund.requested` event's id. Opens one pending `cash_refund`
+/// request for the refund (POS-15; DEC-37's safe default: every refund is
+/// approved).
+pub async fn request_refund_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    refund: RequestedRefund,
+) -> Result<Completed, CommandError> {
+    let mut canonical = refund.refund_id.as_bytes().to_vec();
+    canonical.extend_from_slice(refund.currency.as_bytes());
+    canonical.extend_from_slice(&refund.amount_minor.to_be_bytes());
+    canonical.extend_from_slice(refund.requested_by_user_id.as_bytes());
+    let command = SystemCommand::new(
+        "request_refund_approval",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Workflow>| {
+            let refund = refund.clone();
+            Box::pin(async move {
+                let id = new_id();
+                tx.execute(
+                    sqlx::query(
+                        "INSERT INTO workflow.approval_requests \
+                         (id, organization_id, kind, subject_id, subject_ref, currency, \
+                          amount_minor, requested_by_user_id, status, created_at, version) \
+                         VALUES ($1, $2, 'cash_refund', $3, $3, $4, $5, $6, 'pending', \
+                                 clock_timestamp(), 1)",
+                    )
+                    .bind(id)
+                    .bind(tx.organization_id().as_uuid())
+                    .bind(refund.refund_id)
+                    .bind(&refund.currency)
+                    .bind(refund.amount_minor)
+                    .bind(refund.requested_by_user_id),
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: json!({ "approval_id": id, "status": "pending" }),
+                    audit: Audit::new("request_approval", "approval_request", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
 /// A pending approval request, as `GET /v1/approvals` lists it.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Approval {
@@ -218,9 +284,10 @@ impl Verdict {
 /// `approve_request` / `reject_request`: permission `cash.approve`,
 /// sensitive, with a reason. Stored refusals: `approval_not_found` (also
 /// another organization's), `approval_not_pending`, `self_approval` (the
-/// requester decides their own request, R7, unless they are the
-/// organization's only member, DEC-31). Publishes `approval.decided`; the
-/// decision moves no money (R4).
+/// requester decides their own request, R7; for a variance only, the
+/// organization's only member may, DEC-31; never for a cash refund, N1's
+/// safe default). Publishes `approval.decided`; the decision moves no money
+/// (R4).
 pub async fn decide_approval(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -271,6 +338,11 @@ pub async fn decide_approval(
                 if status != "pending" {
                     return Ok(Decision::Refuse {
                         code: "approval_not_pending",
+                    });
+                }
+                if requester == approver && kind == "cash_refund" {
+                    return Ok(Decision::Refuse {
+                        code: "self_approval",
                     });
                 }
                 if requester == approver {

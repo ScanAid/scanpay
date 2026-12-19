@@ -1,0 +1,244 @@
+//! Cash refund approval (POS-15; DEC-37's safe default: every refund is
+//! approved; R4, R7; N1's safe default: a sole Owner can't approve their own
+//! refund; decided by Mwapsam 19 Dec 2026) against real PostgreSQL with the
+//! real roles: workflow opens a request when it consumes retail's
+//! `cash_refund.requested`, and an Owner or Manager who isn't the requester
+//! decides it.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_workflow_refund_test`.
+
+use scanpay_tx::{
+    CommandError, Completed, OutboxEvent, Outcome, SignedIn, authenticate,
+    testing::{self, SeededUser},
+};
+use scanpay_types::{IdempotencyKey, OrganizationId};
+use scanpay_workflow::{
+    consumers,
+    db::{self, Verdict},
+    domain::Reason,
+};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn options() -> PgConnectOptions {
+    PREPARED
+        .get_or_init(|| testing::database("scanpay_workflow_refund_test"))
+        .await
+        .clone()
+}
+
+async fn superuser() -> PgConnection {
+    PgConnection::connect_with(&options().await).await.unwrap()
+}
+
+async fn pool() -> PgPool {
+    testing::app_pool(&options().await, 2).await
+}
+
+async fn user(n: u32) -> SeededUser {
+    testing::seed_user(&options().await, n).await
+}
+
+async fn member(org: OrganizationId, n: u32, role: &str) -> SeededUser {
+    let seeded = user(n).await;
+    testing::seed_member(&options().await, org, seeded.user_id, role, "active").await;
+    seeded
+}
+
+async fn bound(pool: &PgPool, user: &SeededUser, org: OrganizationId) -> SignedIn {
+    let token = testing::seed_bound_session(&options().await, user, org).await;
+    authenticate(pool, &token).await.unwrap().unwrap()
+}
+
+fn key() -> IdempotencyKey {
+    Uuid::now_v7().to_string().parse().unwrap()
+}
+
+fn reason() -> Reason {
+    Reason::parse("receipt and goods checked").unwrap()
+}
+
+fn succeeded(result: Result<Completed, CommandError>) -> Value {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Succeeded(value)) => value,
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+fn refused(result: Result<Completed, CommandError>) -> String {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Refused(code)) => code,
+        Err(CommandError::Refused(code)) => code.to_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// `cash_refund.requested` as retail publishes it.
+fn requested(org: OrganizationId, refund: Uuid, requester: Uuid) -> OutboxEvent {
+    OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "cash_refund.requested".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "cash_refund".to_owned(),
+        aggregate_id: refund,
+        aggregate_version: 1,
+        correlation_id: "req-refund".to_owned(),
+        payload: json!({
+            "refund_id": refund,
+            "return_id": Uuid::now_v7(),
+            "currency": "ZMW",
+            "amount_minor": 1_500,
+            "requested_by_user_id": requester,
+        }),
+        attempts: 0,
+    }
+}
+
+/// Delivers a refund request (twice, as a redelivery would) and returns the
+/// approval it opened.
+async fn open_request(pool: &PgPool, org: OrganizationId, requester: Uuid) -> (Uuid, Uuid) {
+    let refund = Uuid::now_v7();
+    let event = requested(org, refund, requester);
+    consumers::cash_refund_requested(pool, &event)
+        .await
+        .unwrap();
+    consumers::cash_refund_requested(pool, &event)
+        .await
+        .unwrap();
+    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+        "SELECT id, kind, status, amount_minor FROM workflow.approval_requests \
+         WHERE organization_id = $1 AND subject_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(refund)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "one request, even redelivered");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3),
+        ("cash_refund", "pending", 1_500)
+    );
+    (rows[0].0, refund)
+}
+
+#[tokio::test]
+async fn pos15_a_refund_request_opens_an_approval_another_manager_decides() {
+    let pool = pool().await;
+    let owner = user(1).await;
+    let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+    let cashier = member(org, 2, "cashier").await;
+    let manager = member(org, 3, "manager").await;
+    let (approval, refund) = open_request(&pool, org, cashier.user_id).await;
+
+    let listed = db::list_approvals(&pool, &bound(&pool, &manager, org).await)
+        .await
+        .unwrap();
+    assert!(
+        listed.iter().any(|a| a.approval_id == approval
+            && a.kind == "cash_refund"
+            && a.subject_id == refund)
+    );
+
+    let decided = succeeded(
+        db::decide_approval(
+            &pool,
+            &bound(&pool, &manager, org).await,
+            key(),
+            "req",
+            approval,
+            Verdict::Approve,
+            &reason(),
+        )
+        .await,
+    );
+    assert_eq!(decided["status"], "approved");
+    let event: (String, String) = sqlx::query_as(
+        "SELECT payload->>'kind', payload->>'subject_id' FROM shared.outbox_events \
+         WHERE organization_id = $1 AND event_type = 'approval.decided' \
+           AND aggregate_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(approval)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(event, ("cash_refund".to_owned(), refund.to_string()));
+}
+
+#[tokio::test]
+async fn r7_nobody_approves_their_own_refund_not_even_a_sole_owner() {
+    let pool = pool().await;
+    let owner = user(10).await;
+    let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+    let owner_in = bound(&pool, &owner, org).await;
+
+    // N1's safe default: the sole Owner asked, so nobody can approve it.
+    let (approval, _) = open_request(&pool, org, owner.user_id).await;
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &owner_in,
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        "self_approval"
+    );
+
+    // A manager's own request, with a second member present.
+    let manager = member(org, 11, "manager").await;
+    let (approval, _) = open_request(&pool, org, manager.user_id).await;
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &bound(&pool, &manager, org).await,
+                key(),
+                "req",
+                approval,
+                Verdict::Reject,
+                &reason(),
+            )
+            .await
+        ),
+        "self_approval"
+    );
+    succeeded(
+        db::decide_approval(
+            &pool,
+            &owner_in,
+            key(),
+            "req",
+            approval,
+            Verdict::Reject,
+            &reason(),
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_refund_request_is_dead_lettered_not_opened() {
+    let pool = pool().await;
+    let owner = user(20).await;
+    let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+    let mut event = requested(org, Uuid::now_v7(), owner.user_id);
+    event.payload["amount_minor"] = json!(0);
+    assert!(
+        consumers::cash_refund_requested(&pool, &event)
+            .await
+            .is_err()
+    );
+}

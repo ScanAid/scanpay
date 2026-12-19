@@ -50,8 +50,15 @@ pub fn consumers() -> Vec<Consumer> {
         Consumer {
             event_type: "approval.decided",
             event_version: 1,
+            // Also records cash refund decisions (Phase 2); the name is a label.
             name: "retail.close_approved_variance",
             consume: scanpay_retail::consumers::approval_decided,
+        },
+        Consumer {
+            event_type: "cash_refund.requested",
+            event_version: 1,
+            name: "workflow.request_refund_approval",
+            consume: scanpay_workflow::consumers::cash_refund_requested,
         },
     ]
 }
@@ -216,5 +223,15 @@ mod tests {
                 .collect();
             assert_eq!(matching, [name], "{kind}");
         }
+    }
+
+    #[test]
+    fn a_refund_request_reaches_workflow() {
+        let matching: Vec<&str> = consumers()
+            .iter()
+            .filter(|c| c.event_type == "cash_refund.requested" && c.event_version == 1)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(matching, ["workflow.request_refund_approval"]);
     }
 }

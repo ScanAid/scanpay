@@ -109,7 +109,7 @@ Give every business, whatever its industry, one dependable system for selling an
 | Area | Intended capability | Priority | Technical domain (Baseline 2.0) |
 | --- | --- | --- | --- |
 | Point of sale and cash | Tills, devices, sessions, sales, cash tenders, voids, receipts, reprints; then returns, cash refunds, cash-up | P0 (Phase 1–2) | `retail` |
-| Product catalogue and inventory | Products and prices (minimum contract), then stock and barcode lookup | P0 (Phase 1 catalogue; Phase 2 stock) | `retail` (V4a, decided 18 Dec 2026); stock: V4b |
+| Product catalogue and inventory | Products and prices (minimum contract), then stock and barcode lookup | P0 (Phase 1 catalogue; Phase 2 stock) | `retail` (V4a, decided 18 Dec 2026); stock: `retail` (V4b, decided 19 Dec 2026) |
 | User management | Registration, sign-in, devices, sessions, step-up, account security | P0 (Phase 1) | `shared` |
 | Business workspace, branches and team | Business accounts, branches, members, roles, permissions | P0 (Phase 1) | `organization`, `shared` |
 | Reporting and export | Sales, products, cashiers, branches; data export | P0 (Phase 2) | read models |
@@ -329,7 +329,7 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 - **POS-12** Tax lines wait for V23. Until then prices are stored as entered, with no tax breakdown.
 
 **Phase 2: retail operations**
-- **POS-13** Inventory: stock levels, adjustments and movements (V4b). Lookup by barcode.
+- **POS-13** Inventory: stock levels, adjustments and movements (retail; V4b decided 19 Dec 2026). Lookup by barcode.
 - **POS-14** A return references the original sale and the specific lines and quantities. It is authorized and audited, and **never creates a refund by itself**.
 - **POS-15** A cash refund references one authorized return and can't exceed its remaining refundable amount. This is checked under lock, and the refund carries an idempotency key. Authorization and cash payout are separately audited steps, and the requester never authorizes their own refund (R7). A refund is completed only when its payout is recorded, and the payout records a till cash movement. Until DEC-37 is decided, every refund needs supervisor approval.
 - **POS-16** Cash-up records expected cash, counted cash and the variance. Expected cash counts only cash retained (received − change − returned − refunded). A variance needs supervisor approval (DEC-37 sets the threshold; safe default: every variance).
@@ -511,7 +511,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | ID | Decision | Owner | Blocks | Safe default until decided |
 | --- | --- | --- | --- | --- |
 | V4a | Product catalogue and prices: **retail (decided by Mwapsam 18 Dec 2026)**. Minimum Phase 1 product contract defined in 04 §8.4 | Engineering lead + product | — | Decided |
-| V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | No stock |
+| V4b | Inventory and stock movements: commerce or retail | Engineering lead + product | Phase 2 stock | **Decided 19 Dec 2026 (Mwapsam): retail**, beside its products and sales, so a sale's stock movement is written in the sale's own transaction. Stock itself is not built yet |
 | V20 | Void policy. **Decided 17 Dec 2026 by Mwapsam (CR-V20):** an open-sale lifecycle. A sale is created open, completed by its tender, or voided while open with a reason; void permission per DEC-31 (Owner and Manager; a Cashier only their own sales). Reason codes: free-text reason required until a code list is needed | Product | — | — |
 | V29 | Sale completion and cash tender semantics (04 §8.4) | Product + finance | Sale completion | 04 §8.4 defaults |
 | V23 | Sales tax: inclusive or exclusive; rates; exempt items | Product + finance | Tax lines | Prices as entered; no tax breakdown |

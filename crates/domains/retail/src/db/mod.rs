@@ -3,6 +3,7 @@
 
 mod product;
 mod receipt;
+mod refund;
 mod sale;
 mod till;
 mod till_session;
@@ -11,6 +12,10 @@ pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };
 pub use receipt::{read_receipt, reprint_receipt};
+pub use refund::{
+    DecidedRefund, execute_cash_refund, read_cash_refund, read_return, record_refund_decision,
+    record_return, request_cash_refund,
+};
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, list_sales, read_sale,
     tender_sale, void_sale,

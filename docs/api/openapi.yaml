@@ -50,6 +50,8 @@ tags:
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
   - name: sales
     description: Cash sales, tenders, voids, receipts and reprints. Commands carry the cashier token; reading also takes a member's token.
+  - name: returns
+    description: Returns of completed sales and their cash refunds (Phase 2). A return moves no money; a refund is approved by another person, then paid out at the till.
 paths:
   /health:
     get:
@@ -794,7 +796,7 @@ paths:
     get:
       tags: [approvals]
       summary: The organization's pending approval requests
-      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected.
+      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund.
       operationId: listApprovals
       security: [{ bearer: [] }]
       responses:
@@ -813,7 +815,7 @@ paths:
                       required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
                       properties:
                         approval_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [till_variance] }
+                        kind: { type: string, enum: [till_variance, cash_refund] }
                         subject_id: { type: string, format: uuid }
                         subject_ref: { type: string, format: uuid }
                         currency: { type: string }
@@ -833,8 +835,9 @@ paths:
       summary: Approve a pending request
       description: >-
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
-        a reason. Never the requester's own count (`self_approval`), unless
-        they are the organization's only member. The worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. A decision moves no money.
+        a reason. Never the requester's own request (`self_approval`); for a
+        `till_variance` only, the organization's only member may approve
+        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A decision moves no money.
       operationId: approveRequest
       security: [{ bearer: [] }]
       parameters:
@@ -889,8 +892,9 @@ paths:
       summary: Reject a pending request
       description: >-
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
-        a reason. Never the requester's own count (`self_approval`), unless
-        they are the organization's only member. The till session stays in `counting`; a new count opens a new request. A decision moves no money.
+        a reason. Never the requester's own request (`self_approval`); for a
+        `till_variance` only, the organization's only member may reject
+        their own count. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money.
       operationId: rejectRequest
       security: [{ bearer: [] }]
       parameters:
@@ -2068,6 +2072,214 @@ paths:
           description: "`till_session_not_found`: no live session."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/returns:
+    post:
+      tags: [returns]
+      summary: Record a return of a completed sale's lines
+      description: |
+        POS-14. A member's token bound to the organization, with
+        `return.authorize` (Owner, Manager). Names the sale's lines and the
+        quantity of each coming back; the amount is computed by the server
+        from the sale's own prices. Returned quantities never exceed what was
+        sold, counting earlier returns (checked under lock). The return is
+        authorized as it is recorded, and it never creates a refund: that is
+        `POST /v1/cash-refunds`. No return window (the refund policy is
+        Open). Sensitive and audited.
+      operationId: recordReturn
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, lines, reason]
+              properties:
+                sale_id: { type: string, format: uuid }
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [line_no, quantity]
+                    properties:
+                      line_no: { type: integer, minimum: 1, description: The sale line; each at most once. }
+                      quantity: { type: integer, minimum: 1, maximum: 9999 }
+                reason: { type: string, minLength: 1, maxLength: 200, example: damaged, description: Trimmed; no control characters. }
+      responses:
+        "201":
+          description: Recorded and authorized. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Return" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `empty_return`, `too_many_lines`, `quantity_invalid`, `duplicate_line`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sale_not_found`, also for another organization's, or `line_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sale_not_completed`: only a completed sale can be returned (stored). `exceeds_returnable`: more would come back than was sold, counting earlier returns (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/returns/{id}:
+    get:
+      tags: [returns]
+      summary: A return and its lines
+      description: A member's token needs `sale.read` (Owner, Manager, Finance, Viewer); a till terminal's cashier token needs `refund.request`. Another organization's return is `return_not_found`.
+      operationId: readReturn
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The return.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Return" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`return_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/cash-refunds:
+    post:
+      tags: [returns]
+      summary: Ask for a cash refund against a return
+      description: |
+        POS-15. With the cashier token, `refund.request` (Owner, Manager,
+        Cashier). The refund is `requested`; refunds of one return never add
+        up to more than the return is worth (rejected ones don't count;
+        checked under lock). workflow then opens a `cash_refund` approval
+        request, which an Owner or Manager who isn't the requester approves
+        or rejects through `/v1/approvals` (R7; every refund needs approval,
+        DEC-37's safe default). Approval moves no money: an authorized refund
+        is paid out by `POST /v1/cash-refunds/{id}/execute`. Sensitive and
+        audited.
+      operationId: requestCashRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [return_id, currency, amount_minor]
+              properties:
+                return_id: { type: string, format: uuid }
+                currency: { type: string, enum: [ZMW] }
+                amount_minor: { type: integer, format: int64, minimum: 1, example: 8500 }
+      responses:
+        "201":
+          description: Requested. A retry with the same key and body returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/CashRefund" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_invalid`, `amount_negative` or `unsupported_currency` (not stored); `currency_mismatch`: not the return's currency (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`return_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`exceeds_refundable`: more than the return is worth, counting its other refunds (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/cash-refunds/{id}:
+    get:
+      tags: [returns]
+      summary: A cash refund and its state
+      description: A member's token needs `sale.read` (Owner, Manager, Finance, Viewer); a till terminal's cashier token needs `refund.request`. Another organization's refund is `refund_not_found`.
+      operationId: readCashRefund
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/CashRefund" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/cash-refunds/{id}/execute:
+    post:
+      tags: [returns]
+      summary: Pay an authorized cash refund out of the till
+      description: |
+        With the cashier token, `till.operate`, at a terminal whose till has
+        an open session that this cashier opened. Records a `refund_out` cash
+        movement in that session, once; cash-up subtracts it from expected
+        cash. Until this succeeds the refund is authorized, never paid.
+        Sensitive and audited.
+      operationId: executeCashRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paid out. A retry with the same key returns the same.
+          content: { application/json: { schema: { $ref: "#/components/schemas/CashRefund" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored when the cashier didn't open the till's session)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`refund_not_authorized`: requested, rejected or already paid out (stored). `session_closed`: the till has no open session (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
 components:
   securitySchemes:
     bearer:
@@ -2165,6 +2377,42 @@ components:
             amount_minor: { type: integer, format: int64, description: Applied to the sale. }
             cash_received_minor: { type: integer, format: int64 }
             change_minor: { type: integer, format: int64 }
+    Return:
+      type: object
+      required: [return_id, sale_id, currency, amount_minor, reason, authorized_by_user_id, authorized_at, lines]
+      properties:
+        return_id: { type: string, format: uuid }
+        sale_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        amount_minor: { type: integer, format: int64, description: The lines' quantities at the sale's prices. }
+        reason: { type: string }
+        authorized_by_user_id: { type: string, format: uuid }
+        authorized_at: { type: string, format: date-time }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [line_no, quantity, amount_minor]
+            properties:
+              line_no: { type: integer }
+              quantity: { type: integer }
+              amount_minor: { type: integer, format: int64 }
+    CashRefund:
+      type: object
+      required: [refund_id, return_id, currency, amount_minor, state, requested_by_user_id, requested_at, approval_id, decided_at, executed_by_user_id, executed_at, till_session_id]
+      properties:
+        refund_id: { type: string, format: uuid }
+        return_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        amount_minor: { type: integer, format: int64 }
+        state: { type: string, enum: [requested, authorized, rejected, executed], description: "`authorized` means approved, not paid; only `executed` means the cash left the till." }
+        requested_by_user_id: { type: string, format: uuid }
+        requested_at: { type: string, format: date-time }
+        approval_id: { type: string, format: uuid, nullable: true, description: The workflow approval request that decided it. }
+        decided_at: { type: string, format: date-time, nullable: true }
+        executed_by_user_id: { type: string, format: uuid, nullable: true }
+        executed_at: { type: string, format: date-time, nullable: true }
+        till_session_id: { type: string, format: uuid, nullable: true, description: The till session the cash was paid out of. }
     SaleSummary:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, receipt_number, created_at, completed_at, voided_at]

@@ -441,13 +441,79 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     )
     .await;
 
-    // Cash-up: K10 short is held for approval, then a recount matches.
+    // A return of one soda, its refund approved (as the worker delivers
+    // workflow's decision) and paid out of the open till session.
+    let returned = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/returns",
+            Some(owner_bearer),
+            Some(json!({
+                "sale_id": sale,
+                "lines": [{ "line_no": 1, "quantity": 1 }],
+                "reason": "damaged",
+            })),
+        )
+        .await;
+    let returned = text(&returned, "return_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/returns/{returned}"),
+        Some(&pos),
+        None,
+    )
+    .await;
+    let refund = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/cash-refunds",
+            Some(&pos),
+            Some(json!({ "return_id": returned, "currency": "ZMW", "amount_minor": 1200 })),
+        )
+        .await;
+    let refund = text(&refund, "refund_id");
+    scanpay_retail::db::record_refund_decision(
+        &pool,
+        org,
+        Uuid::now_v7(),
+        "contract-walk",
+        scanpay_retail::db::DecidedRefund {
+            approval_id: Uuid::now_v7(),
+            refund_id: refund.parse().unwrap(),
+            approved: true,
+            approver_user_id: owner.user_id,
+        },
+    )
+    .await
+    .unwrap();
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/cash-refunds/{refund}/execute"),
+        Some(&pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/cash-refunds/{refund}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+
+    // Cash-up (float K100 + sale K24 − refund K12): K10 short is held for
+    // approval, then a recount matches.
     walk.expect(
         409,
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 11400 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 10200 })),
     )
     .await;
     walk.expect(
@@ -455,7 +521,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 12400 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 11200 })),
     )
     .await;
 

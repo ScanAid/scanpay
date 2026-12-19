@@ -253,3 +253,33 @@ async fn a_till_session_closes_with_a_variance_only_with_its_approval() {
         "only a closing session takes one"
     );
 }
+
+#[tokio::test]
+async fn a_cash_refund_is_a_kind_of_approval_request() {
+    let a = org(40);
+    let mut workflow = acting_as("workflow_producer", &a).await;
+    sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'cash_refund', $1::uuid, $1::uuid, 'ZMW', 1500, \
+                 $1::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(4000))
+    .bind(&a)
+    .execute(&mut workflow)
+    .await
+    .unwrap();
+    let unknown = sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'refund', $1::uuid, $1::uuid, 'ZMW', 1500, \
+                 $1::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(4001))
+    .bind(&a)
+    .execute(&mut workflow)
+    .await;
+    assert_eq!(code(unknown).as_deref(), Some("23514"));
+}

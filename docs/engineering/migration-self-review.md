@@ -423,3 +423,57 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; `20261218000006` is not edited |
 | 9 | 04 §8.4, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261219000005`: organization's return and refund permissions
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Why:** Phase 2's returns and cash refunds (POS-14, POS-15) need two permission codes DEC-31's matrix didn't have. Decided by Mwapsam 19 Dec 2026: Owner and Manager record returns; Owner, Manager and Cashier request refunds.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000005_organization_refund_permissions.sql` inserts two rows into `organization.permissions` and five into `organization.role_permissions`, in schema `organization` only. No new object |
+| 2 | Opens with the guard; reference data only |
+| 3 | No grant changes: reference data stays read-only at runtime (`reference_data_is_read_only_at_runtime`) |
+| 4 | Not applicable: no new table |
+| 5 | `return.authorize`: owner, manager. `refund.request`: owner, manager, cashier. Test: `dec31_role_permissions_are_the_decided_matrix` (16 codes); `organization_producer_reads_its_own_membership_view` and `org_founding_the_owner_holds_every_owner_permission_in_the_contract_view` expect fourteen Owner permissions |
+| 6 | The matrix test was changed to the decided rows; all `organization_tables.rs` and `founding_membership.rs` tests pass |
+| 7 | Decided 19 Dec 2026 (Mwapsam). DEC-31's five roles are unchanged; only two codes are added |
+| 8 | A new migration; `20261218000000` is not edited |
+| 9 | 05 §2 permission table, 06 decision log, the organization README |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000006`: retail's returns and cash refunds
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Why:** POS-14 and POS-15 as three separately audited steps: a return names a completed sale's lines; a cash refund against one return is requested, decided by workflow's approval, then paid out of an open till session as a `refund_out` cash movement.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000006_retail_returns_cash_refunds.sql` creates `retail.returns`, `retail.return_lines` and `retail.cash_refunds`, six trigger functions and their triggers (two deferred constraint triggers for `adds_up`, one for `paid_out`), three indexes, and widens `cash_movements_kind_check` to allow `refund_out`; schema `retail` only. Foreign keys stay inside `retail` (returns → `pos_sales`, return lines → returns and `sale_lines`). The approval is workflow's, named by id (`approval_ref`) with no foreign key |
+| 2 | Opens with the guard. Tables and functions belong to `scanpay_owner`; each function is `SET search_path = pg_catalog` with PUBLIC's EXECUTE revoked. Test: `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` (now lists the three tables) |
+| 3 | No role created. `retail_producer`: SELECT and INSERT on all three; UPDATE of `cash_refunds` decision and payout columns only (`state`, `approval_ref`, `decided_at`, `executed_by_user_id`, `executed_at`, `till_session_id`, `version`); no DELETE. Test: `returns_and_refunds_are_never_edited_or_deleted` |
+| 4 | All three tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and an `own_organization` policy keyed to `app.organization_id`. Test: `r08_returns_and_refunds_are_reached_only_in_their_own_organization` |
+| 5 | A return is of a completed sale in its currency; returned quantities never exceed those sold, counting earlier returns, under a lock on the sale; a return's lines are priced from the sale and add up to it. Refunds of a return never exceed its amount, rejected ones excepted, under the same lock. A refund moves only requested → authorized or rejected, then authorized → executed, once, into an open till session with exactly one matching `refund_out` movement. Tests: the ten in `return_tables.rs` (`pos14_a_return_is_of_a_completed_sale_only`, `pos14_returns_never_exceed_the_quantity_sold`, `a_return_is_priced_from_its_sale_lines_and_adds_up`, `pos15_refunds_never_exceed_their_returns_value`, `pos15_a_refund_is_decided_once_then_executed_once_with_its_cash_movement`, `a_rejected_refund_is_never_paid_out`, `a_refund_is_paid_out_only_into_an_open_till_session`, …); `sales_tables.rs` now allows `refund_out` and still refuses `drop_out` |
+| 6 | `return_tables.rs` 10 of 10 pass. Commands: `crates/domains/retail/tests/refunds.rs` (7 of 7), the domain's 7 unit tests, the API's `refunds` module (3), the contract walk and the R8 isolation suite. Cash-up subtracts `refund_out` (`pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtracts_it`) |
+| 7 | Decided 19 Dec 2026 (Mwapsam): authorization through workflow approvals, no return window (refund policy stays Open), the till session's opener pays out. DEC-37's safe default: every refund needs approval. N1 safe default: a sole Owner can't approve their own refund. Not built (YAGNI): an `abandoned` state; no check that the till holds enough cash before a payout |
+| 8 | A new migration; `20261218000006` and `20261218000009` are not edited (the CHECK is replaced) |
+| 9 | 04 §8.4, 05 §2, 02 §6.5–6.6, 06, the retail README, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000007`: workflow's cash-refund approval kind
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Why:** a refund request opens a workflow approval request of kind `cash_refund`, decided through the existing `/v1/approvals`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000007_workflow_cash_refund_approvals.sql` replaces `approval_requests_kind_check` with `kind IN ('till_variance', 'cash_refund')`, in schema `workflow` only |
+| 2 | Opens with the guard; no new object |
+| 3 | No grant change |
+| 4 | Not applicable: no new table |
+| 5 | Test: `a_cash_refund_is_a_kind_of_approval_request` (accepts `cash_refund`, refuses an unknown kind with 23514) |
+| 6 | `approval_tables.rs` 5 of 5 pass; commands in `crates/domains/workflow/tests/refund_approval.rs` (3 of 3), including R7 for a sole Owner |
+| 7 | Decided 19 Dec 2026 (Mwapsam): refunds are approved through workflow. R7: never the requester's own refund, with no single-member exception |
+| 8 | A new migration; `20261219000003` is not edited |
+| 9 | 04 (workflow), 05 §2, the workflow README, `docs/api/` |
+| 10 | Pending: complete on the pull request |

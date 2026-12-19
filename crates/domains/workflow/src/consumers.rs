@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::db::approval::{self, HeldVariance};
+use crate::db::approval::{self, HeldVariance, RequestedRefund};
 
 fn uuid_field(payload: &Value, name: &str) -> Result<Uuid, ConsumeError> {
     payload
@@ -115,5 +115,40 @@ pub fn till_session_variance_cleared<'a>(
         )
         .await;
         finish(event, "supersede_variance_approval", result)
+    })
+}
+
+/// retail's `cash_refund.requested` v1: opens the refund's approval request
+/// (POS-15).
+pub fn cash_refund_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let payload = &event.payload;
+        let currency = payload
+            .get("currency")
+            .and_then(Value::as_str)
+            .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase()))
+            .ok_or(ConsumeError::Malformed)?
+            .to_owned();
+        let amount_minor = payload
+            .get("amount_minor")
+            .and_then(Value::as_i64)
+            .filter(|a| *a > 0)
+            .ok_or(ConsumeError::Malformed)?;
+        let refund = RequestedRefund {
+            refund_id: uuid_field(payload, "refund_id")?,
+            currency,
+            amount_minor,
+            requested_by_user_id: uuid_field(payload, "requested_by_user_id")?,
+        };
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let result = approval::request_refund_approval(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            refund,
+        )
+        .await;
+        finish(event, "request_refund_approval", result)
     })
 }

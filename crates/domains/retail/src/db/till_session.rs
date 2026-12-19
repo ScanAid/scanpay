@@ -18,9 +18,9 @@ use crate::domain::till_session::TillSessionState;
 /// DEC-31: Owner, Manager and Cashier operate tills.
 const OPERATE: &str = "till.operate";
 
-/// Expected cash (04 §8.4; V29): the float and cash received in, change out.
-/// `$1` is the till session.
-const EXPECTED_CASH: &str = "SELECT coalesce(sum(CASE WHEN kind = 'change_out' \
+/// Expected cash (04 §8.4; V29; POS-16): the float and cash received in,
+/// change and cash refunds out. `$1` is the till session.
+const EXPECTED_CASH: &str = "SELECT coalesce(sum(CASE WHEN kind IN ('change_out', 'refund_out') \
                                                   THEN -amount_minor \
                                                   ELSE amount_minor END), 0)::bigint \
                              FROM retail.cash_movements WHERE till_session_id = $1";
@@ -500,7 +500,7 @@ pub async fn current_till_session(
             sqlx::query_as(
                 "SELECT s.id AS till_session_id, s.till_id, s.state, s.currency::text AS currency, \
                         s.float_minor, \
-                        (SELECT coalesce(sum(CASE WHEN m.kind = 'change_out' \
+                        (SELECT coalesce(sum(CASE WHEN m.kind IN ('change_out', 'refund_out') \
                                                   THEN -m.amount_minor \
                                                   ELSE m.amount_minor END), 0)::bigint \
                          FROM retail.cash_movements m WHERE m.till_session_id = s.id) \

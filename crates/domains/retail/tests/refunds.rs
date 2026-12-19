@@ -1,0 +1,586 @@
+//! Returns and cash refunds (Phase 2; POS-14, POS-15; decided by Mwapsam
+//! 19 Dec 2026) against real PostgreSQL with the real roles: recording a
+//! return (`return.authorize`), requesting a refund at a till
+//! (`refund.request`), workflow's decision reaching retail through
+//! `approval.decided`, and paying the refund out into an open till session
+//! (`till.operate`, the session's opener), which cash-up then subtracts.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_retail_refunds_test`. Each
+//! test seeds its own users, organization, till, products and devices.
+
+use scanpay_retail::{
+    consumers,
+    db::{self, SaleLineRequest, SaleReader},
+    domain::{refund::ReturnLine, sale::ClientFigures, till_session::cash_amount},
+};
+use scanpay_tx::{
+    Cashier, CommandError, Completed, OutboxEvent, Outcome, SignedIn, authenticate,
+    authenticate_cashier,
+    testing::{self, SeededUser},
+};
+use scanpay_types::{IdempotencyKey, Money, OrganizationId};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn options() -> PgConnectOptions {
+    PREPARED
+        .get_or_init(|| testing::database("scanpay_retail_refunds_test"))
+        .await
+        .clone()
+}
+
+async fn superuser() -> PgConnection {
+    PgConnection::connect_with(&options().await).await.unwrap()
+}
+
+async fn pool() -> PgPool {
+    testing::app_pool(&options().await, 4).await
+}
+
+async fn user(n: u32) -> SeededUser {
+    testing::seed_user(&options().await, n).await
+}
+
+async fn member(org: OrganizationId, n: u32, role: &str) -> SeededUser {
+    let seeded = user(n).await;
+    testing::seed_member(&options().await, org, seeded.user_id, role, "active").await;
+    seeded
+}
+
+async fn signed_in(pool: &PgPool, who: &SeededUser, org: OrganizationId) -> SignedIn {
+    let token = testing::seed_bound_session(&options().await, who, org).await;
+    authenticate(pool, &token).await.unwrap().unwrap()
+}
+
+async fn at_till(pool: &PgPool, who: &SeededUser, org: OrganizationId, till: Uuid) -> Cashier {
+    let options = options().await;
+    let device = testing::seed_device(&options, org, till, Uuid::now_v7().as_bytes()).await;
+    let seeded = testing::seed_cashier_session(&options, who, org, device).await;
+    authenticate_cashier(pool, &seeded.token)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn key() -> IdempotencyKey {
+    Uuid::now_v7().to_string().parse().unwrap()
+}
+
+fn k(ngwee: i64) -> Money {
+    cash_amount(ngwee, "ZMW").unwrap()
+}
+
+fn succeeded(result: Result<Completed, CommandError>) -> Value {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Succeeded(value)) => value,
+        other => panic!("expected success, got {other:?}"),
+    }
+}
+
+fn refused(result: Result<Completed, CommandError>) -> String {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Refused(code)) => code,
+        Err(CommandError::Refused(code)) => code.to_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn uuid(value: &Value, field: &str) -> Uuid {
+    value[field].as_str().unwrap().parse().unwrap()
+}
+
+/// A shop: its owner signed in, a manager signed in, a cashier at the till
+/// with an open session (float K100), and one completed sale of two sodas
+/// (K15 each) and a bread (K25), K55 in all.
+struct Shop {
+    org: OrganizationId,
+    till: Uuid,
+    owner: SignedIn,
+    manager: SeededUser,
+    manager_in: SignedIn,
+    cashier_user: SeededUser,
+    cashier: Cashier,
+    session: Uuid,
+    sale: Uuid,
+}
+
+async fn shop(n: u32) -> Shop {
+    let pool = pool().await;
+    let options = options().await;
+    let owner_user = user(n).await;
+    let org = testing::seed_organization(&options, owner_user.user_id, "active").await;
+    let till = testing::seed_till(&options, org).await;
+    let manager = member(org, n + 1, "manager").await;
+    let cashier_user = member(org, n + 2, "cashier").await;
+    let cashier = at_till(&pool, &cashier_user, org, till).await;
+    let soda = product(org, "Soda", 1_500).await;
+    let bread = product(org, "Bread", 2_500).await;
+    let session = uuid(
+        &succeeded(db::open_till_session(&pool, &cashier, key(), "req", till, k(10_000)).await),
+        "till_session_id",
+    );
+    let sale = Uuid::now_v7();
+    let lines = [
+        SaleLineRequest {
+            product_id: soda,
+            quantity: 2,
+        },
+        SaleLineRequest {
+            product_id: bread,
+            quantity: 1,
+        },
+    ];
+    succeeded(db::create_sale(&pool, &cashier, "req", sale, &lines).await);
+    succeeded(
+        db::tender_sale(
+            &pool,
+            &cashier,
+            key(),
+            "req",
+            sale,
+            ClientFigures {
+                payable: k(5_500),
+                cash_received: k(5_500),
+                change: k(0),
+            },
+        )
+        .await,
+    );
+    Shop {
+        org,
+        till,
+        owner: signed_in(&pool, &owner_user, org).await,
+        manager_in: signed_in(&pool, &manager, org).await,
+        manager,
+        cashier_user,
+        cashier,
+        session,
+        sale,
+    }
+}
+
+async fn product(org: OrganizationId, name: &str, price: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+           currency, created_by_user_id, created_at, updated_at, version) \
+         VALUES ($1, $2, $3, true, $4, 'ZMW', $1, clock_timestamp(), clock_timestamp(), 1)",
+    )
+    .bind(id)
+    .bind(org.as_uuid())
+    .bind(name)
+    .bind(price)
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+    id
+}
+
+fn line(line_no: u16, quantity: u32) -> ReturnLine {
+    ReturnLine { line_no, quantity }
+}
+
+async fn record(
+    pool: &PgPool,
+    who: &SignedIn,
+    key: IdempotencyKey,
+    sale: Uuid,
+    lines: &[ReturnLine],
+) -> Result<Completed, CommandError> {
+    db::record_return(pool, who, key, "req-return", sale, lines, "Damaged").await
+}
+
+async fn request(
+    pool: &PgPool,
+    cashier: &Cashier,
+    key: IdempotencyKey,
+    ret: Uuid,
+    amount: i64,
+) -> Result<Completed, CommandError> {
+    db::request_cash_refund(pool, cashier, key, "req-refund", ret, k(amount)).await
+}
+
+/// workflow's `approval.decided` for refund `refund`, as the worker would
+/// deliver it to retail.
+async fn decided(pool: &PgPool, org: OrganizationId, refund: Uuid, status: &str, approver: Uuid) {
+    let approval = Uuid::now_v7();
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "approval.decided".to_owned(),
+        event_version: 1,
+        producer: "workflow".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "approval_request".to_owned(),
+        aggregate_id: approval,
+        aggregate_version: 2,
+        correlation_id: "req-decided".to_owned(),
+        payload: json!({
+            "approval_id": approval,
+            "kind": "cash_refund",
+            "subject_id": refund,
+            "subject_ref": refund,
+            "status": status,
+            "decided_by_user_id": approver,
+        }),
+        attempts: 0,
+    };
+    consumers::approval_decided(pool, &event).await.unwrap();
+    // A redelivery replays.
+    consumers::approval_decided(pool, &event).await.unwrap();
+}
+
+async fn refund_state(pool: &PgPool, shop: &Shop, refund: Uuid) -> String {
+    let read = db::read_cash_refund(pool, SaleReader::Member(&shop.owner), refund)
+        .await
+        .unwrap()
+        .unwrap();
+    read["state"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn pos14_a_manager_records_a_return_valued_at_the_prices_sold() {
+    let pool = pool().await;
+    let shop = shop(10).await;
+    let return_key = key();
+    let returned = succeeded(
+        record(
+            &pool,
+            &shop.manager_in,
+            return_key,
+            shop.sale,
+            &[line(1, 1), line(2, 1)],
+        )
+        .await,
+    );
+    assert_eq!(returned["sale_id"], shop.sale.to_string());
+    assert_eq!(returned["amount_minor"], 4_000, "K15 + K25");
+    assert_eq!(returned["currency"], "ZMW");
+    assert_eq!(returned["reason"], "Damaged");
+    assert_eq!(returned["lines"][0]["amount_minor"], 1_500);
+    assert_eq!(
+        returned["authorized_by_user_id"],
+        shop.manager.user_id.to_string()
+    );
+    let replay = record(
+        &pool,
+        &shop.manager_in,
+        return_key,
+        shop.sale,
+        &[line(1, 1), line(2, 1)],
+    )
+    .await
+    .unwrap();
+    assert!(replay.replayed);
+    assert!(matches!(
+        record(
+            &pool,
+            &shop.manager_in,
+            return_key,
+            shop.sale,
+            &[line(1, 2)]
+        )
+        .await,
+        Err(CommandError::IdempotencyConflict)
+    ));
+
+    // What's left: one soda, no bread.
+    assert_eq!(
+        refused(record(&pool, &shop.owner, key(), shop.sale, &[line(2, 1)]).await),
+        "exceeds_returnable"
+    );
+    assert_eq!(
+        refused(record(&pool, &shop.owner, key(), shop.sale, &[line(1, 2)]).await),
+        "exceeds_returnable"
+    );
+    succeeded(record(&pool, &shop.owner, key(), shop.sale, &[line(1, 1)]).await);
+
+    let read = db::read_return(
+        &pool,
+        SaleReader::Member(&shop.owner),
+        uuid(&returned, "return_id"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(read, returned);
+
+    let (audited, events): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+                   AND action = 'record_return'), \
+                (SELECT count(*) FROM shared.outbox_events WHERE organization_id = $1 \
+                   AND event_type = 'return.authorized')",
+    )
+    .bind(shop.org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!((audited, events), (2, 2));
+}
+
+#[tokio::test]
+async fn pos14_returns_are_refused_for_bad_lines_unknown_sales_and_open_sales() {
+    let pool = pool().await;
+    let shop = shop(20).await;
+    for (lines, code) in [
+        (vec![], "empty_return"),
+        (vec![line(1, 0)], "quantity_invalid"),
+        (vec![line(1, 1), line(1, 1)], "duplicate_line"),
+    ] {
+        assert_eq!(
+            refused(record(&pool, &shop.owner, key(), shop.sale, &lines).await),
+            code
+        );
+    }
+    assert_eq!(
+        refused(
+            db::record_return(
+                &pool,
+                &shop.owner,
+                key(),
+                "req",
+                shop.sale,
+                &[line(1, 1)],
+                " "
+            )
+            .await
+        ),
+        "reason_required"
+    );
+    assert_eq!(
+        refused(record(&pool, &shop.owner, key(), shop.sale, &[line(9, 1)]).await),
+        "line_not_found"
+    );
+    assert_eq!(
+        refused(record(&pool, &shop.owner, key(), Uuid::now_v7(), &[line(1, 1)]).await),
+        "sale_not_found"
+    );
+
+    let open_sale = Uuid::now_v7();
+    let soda: Uuid = sqlx::query_scalar(
+        "SELECT id FROM retail.products WHERE organization_id = $1 AND name = 'Soda'",
+    )
+    .bind(shop.org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    succeeded(
+        db::create_sale(
+            &pool,
+            &shop.cashier,
+            "req",
+            open_sale,
+            &[SaleLineRequest {
+                product_id: soda,
+                quantity: 1,
+            }],
+        )
+        .await,
+    );
+    assert_eq!(
+        refused(record(&pool, &shop.owner, key(), open_sale, &[line(1, 1)]).await),
+        "sale_not_completed"
+    );
+}
+
+#[tokio::test]
+async fn dec31_only_an_owner_or_manager_records_a_return_and_only_in_their_organization() {
+    let pool = pool().await;
+    let shop = shop(30).await;
+    let cashier_in = signed_in(&pool, &shop.cashier_user, shop.org).await;
+    assert_eq!(
+        refused(record(&pool, &cashier_in, key(), shop.sale, &[line(1, 1)]).await),
+        "not_permitted"
+    );
+    let other = shop_owner_elsewhere(&pool, 35).await;
+    assert_eq!(
+        refused(record(&pool, &other, key(), shop.sale, &[line(1, 1)]).await),
+        "sale_not_found",
+        "another organization's sale is unknown"
+    );
+}
+
+async fn shop_owner_elsewhere(pool: &PgPool, n: u32) -> SignedIn {
+    let options = options().await;
+    let owner = user(n).await;
+    let org = testing::seed_organization(&options, owner.user_id, "active").await;
+    signed_in(pool, &owner, org).await
+}
+
+#[tokio::test]
+async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtracts_it() {
+    let pool = pool().await;
+    let shop = shop(40).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.manager_in, key(), shop.sale, &[line(1, 2)]).await),
+        "return_id",
+    );
+
+    let refund_key = key();
+    let requested = succeeded(request(&pool, &shop.cashier, refund_key, ret, 3_000).await);
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["amount_minor"], 3_000);
+    assert_eq!(requested["return_id"], ret.to_string());
+    let refund = uuid(&requested, "refund_id");
+    assert!(
+        request(&pool, &shop.cashier, refund_key, ret, 3_000)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(
+        refused(request(&pool, &shop.cashier, key(), ret, 1).await),
+        "exceeds_refundable",
+        "the pending refund takes the whole return"
+    );
+    let event: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM shared.outbox_events WHERE organization_id = $1 \
+           AND event_type = 'cash_refund.requested' AND payload->>'refund_id' = $2",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(refund.to_string())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(event.0, 1, "workflow is asked to approve it");
+
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
+        "refund_not_authorized"
+    );
+    decided(&pool, shop.org, refund, "approved", shop.manager.user_id).await;
+    assert_eq!(refund_state(&pool, &shop, refund).await, "authorized");
+
+    let pay_key = key();
+    let paid =
+        succeeded(db::execute_cash_refund(&pool, &shop.cashier, pay_key, "req", refund).await);
+    assert_eq!(paid["state"], "executed");
+    assert_eq!(paid["till_session_id"], shop.session.to_string());
+    assert!(
+        db::execute_cash_refund(&pool, &shop.cashier, pay_key, "req", refund)
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
+        "refund_not_authorized",
+        "paid out once"
+    );
+
+    // Expected cash: float + K55 sold − K30 refunded.
+    let current = db::current_till_session(&pool, &shop.cashier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.expected_cash_minor, 10_000 + 5_500 - 3_000);
+    let closed = succeeded(
+        db::close_till_session(&pool, &shop.cashier, key(), "req", shop.session, k(12_500)).await,
+    );
+    assert_eq!(
+        closed["state"], "closed",
+        "the count matches with no variance"
+    );
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 AND target_id = $2 \
+         AND action IN ('request_cash_refund', 'record_refund_decision', 'execute_cash_refund')",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(refund)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 3, "three separately audited steps");
+}
+
+#[tokio::test]
+async fn pos15_a_rejected_refund_is_never_paid_and_frees_its_amount() {
+    let pool = pool().await;
+    let shop = shop(50).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.owner, key(), shop.sale, &[line(2, 1)]).await),
+        "return_id",
+    );
+    let refund = uuid(
+        &succeeded(request(&pool, &shop.cashier, key(), ret, 2_500).await),
+        "refund_id",
+    );
+    decided(&pool, shop.org, refund, "rejected", shop.manager.user_id).await;
+    assert_eq!(refund_state(&pool, &shop, refund).await, "rejected");
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
+        "refund_not_authorized"
+    );
+    succeeded(request(&pool, &shop.cashier, key(), ret, 2_500).await);
+}
+
+#[tokio::test]
+async fn a_refund_is_paid_out_only_by_the_opener_of_an_open_session_on_the_till() {
+    let pool = pool().await;
+    let shop = shop(60).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.owner, key(), shop.sale, &[line(1, 1)]).await),
+        "return_id",
+    );
+    let refund = uuid(
+        &succeeded(request(&pool, &shop.cashier, key(), ret, 1_500).await),
+        "refund_id",
+    );
+    decided(&pool, shop.org, refund, "approved", shop.manager.user_id).await;
+
+    let manager_at_till = at_till(&pool, &shop.manager, shop.org, shop.till).await;
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &manager_at_till, key(), "req", refund).await),
+        "not_permitted",
+        "not the session's opener"
+    );
+
+    let other_till = testing::seed_till(&options().await, shop.org).await;
+    let elsewhere = at_till(&pool, &shop.cashier_user, shop.org, other_till).await;
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &elsewhere, key(), "req", refund).await),
+        "session_closed",
+        "no open session on that till"
+    );
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", Uuid::now_v7()).await),
+        "refund_not_found"
+    );
+}
+
+#[tokio::test]
+async fn dec31_a_viewer_cannot_request_a_refund_and_refunds_stay_in_their_organization() {
+    let pool = pool().await;
+    let shop = shop(70).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.owner, key(), shop.sale, &[line(1, 1)]).await),
+        "return_id",
+    );
+    let viewer = member(shop.org, 75, "viewer").await;
+    let viewer_at_till = at_till(&pool, &viewer, shop.org, shop.till).await;
+    assert_eq!(
+        refused(request(&pool, &viewer_at_till, key(), ret, 1_500).await),
+        "not_permitted"
+    );
+
+    let options = options().await;
+    let other_owner = user(76).await;
+    let other_org = testing::seed_organization(&options, other_owner.user_id, "active").await;
+    let other_till = testing::seed_till(&options, other_org).await;
+    let other_cashier = at_till(&pool, &other_owner, other_org, other_till).await;
+    assert_eq!(
+        refused(request(&pool, &other_cashier, key(), ret, 1_500).await),
+        "return_not_found"
+    );
+    let other_in = signed_in(&pool, &other_owner, other_org).await;
+    assert!(
+        db::read_return(&pool, SaleReader::Member(&other_in), ret)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

@@ -43,6 +43,9 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261219000002` | organization: `invitations` (invite by phone, the invitee accepts) | [Approved](migration-self-review.md#20261219000002-organizations-invitations) (item 10 on the PR) | 19 Dec 2026 | PR #2, 19 Dec 2026 | Pending (due before G1) |
 | `20261219000003` | workflow: `approval_requests` and `command_keys` (cash-up variance approval) | [Approved](migration-self-review.md#20261219000003-workflows-approval-requests-and-command-keys) (item 10 on the PR) | 19 Dec 2026 | PR #2, 19 Dec 2026 | Pending (due before G1) |
 | `20261219000004` | retail: `till_sessions.variance_approval_ref`; a variance closes only with an approval | [Approved](migration-self-review.md#20261219000004-retails-variance-approval-reference) (item 10 on the PR) | 19 Dec 2026 | PR #2, 19 Dec 2026 | Pending (due before G1) |
+| `20261219000005` | organization: permissions `return.authorize` (Owner, Manager) and `refund.request` (Owner, Manager, Cashier) (Phase 2) | [Awaiting approval](migration-self-review.md#20261219000005-organizations-return-and-refund-permissions) | Not yet | Not yet | Pending (due before G1) |
+| `20261219000006` | retail: `returns`, `return_lines`, `cash_refunds`; `refund_out` cash movements (Phase 2; POS-14, POS-15) | [Awaiting approval](migration-self-review.md#20261219000006-retails-returns-and-cash-refunds) | Not yet | Not yet | Pending (due before G1) |
+| `20261219000007` | workflow: approval requests of kind `cash_refund` (Phase 2) | [Awaiting approval](migration-self-review.md#20261219000007-workflows-cash-refund-approval-kind) | Not yet | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

@@ -589,10 +589,11 @@ async fn a_tender_records_cash_in_and_change_out() {
         .bind(id(o, SESSION))
         .bind(kind)
     };
-    for kind in ["sale_in", "change_out"] {
+    // refund_out arrived with Phase 2 cash refunds (migration 20261219000006).
+    for kind in ["sale_in", "change_out", "refund_out"] {
         movement(kind).execute(&mut conn).await.expect(kind);
     }
-    for kind in ["refund_out", "drop_out"] {
+    for kind in ["drop_out"] {
         assert_eq!(
             code(movement(kind).execute(&mut conn).await).as_deref(),
             Some("23514"),

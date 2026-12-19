@@ -21,7 +21,7 @@ Run 2 is inside every target. Nothing checks these targets automatically yet: no
 | --- | --- |
 | Staging baseline | Passed |
 | Latency targets | Set provisionally |
-| Owner sales-list investigation | Open. The first explanation (no compression) was disproved by Run 3; the extra time is now located but its cause isn't proven (see the investigation) |
+| Owner sales-list investigation | Open, ready to close: Run 4, with the API compressing its answers, brought the list's p50 from 517 ms to 353 ms, in line with the other reads (see the investigation) |
 | Capacity across several organizations | Deferred: a separate performance milestone, not blocking G0 |
 | Long-duration endurance test | Deferred |
 | POS network-condition testing (real devices, mobile networks) | Deferred |
@@ -74,6 +74,36 @@ LOADGEN_BASE_URL=http://127.0.0.1:3100 LOADGEN_PHONE=+260970099001 LOADGEN_OTP_C
 ## Results
 
 Recorded runs follow. Each names its environment, because a laptop's figures say nothing about staging's.
+
+### Run 4: staging, 19 Dec 2026, API compressing its answers
+
+- **Target and client:** as Run 3, with the API's gzip compression deployed (Mwapsam, 19 Dec 2026). Loadgen asks for gzip.
+- **Sign-in:** a fresh SMS code for the "Kabwe Mart (E2E test)" Owner, read from the Africa's Talking sandbox outbox; loadgen then used the refresh token. The tills `LG01`–`LG04` and the products from Run 2 were reused.
+- **Load:** as Run 2: 4 terminals, 60 cash sales each, one cycle every 2.5 s.
+- **Outcome:** 837 measured requests in 152.4 s, none failed and none refused by a limit. Every till session's expected cash matched and every session closed at its count. Every operation is inside its provisional target.
+
+| Operation | Requests | Failed | p50 ms | p95 ms | p99 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| products.list | 24 | 0 | 323.4 | 415.5 | 415.6 | 415.6 |
+| receipt.read | 240 | 0 | 320.9 | 446.5 | 516.8 | 792.6 |
+| receipt.reprint | 24 | 0 | 327.5 | 414.7 | 612.4 | 612.4 |
+| sale.create | 240 | 0 | 348.9 | 474.6 | 591.5 | 627.5 |
+| sale.tender | 240 | 0 | 323.4 | 446.6 | 611.9 | 613.1 |
+| sales.list | 30 | 0 | 353.1 | 476.9 | 526.2 | 526.2 |
+| setup.cashier_challenge | 4 | 0 | 306.2 | 367.2 | 367.2 | 367.2 |
+| setup.cashier_session_end | 4 | 0 | 306.0 | 408.9 | 408.9 | 408.9 |
+| setup.cashier_session_start | 4 | 0 | 285.1 | 306.8 | 306.8 | 306.8 |
+| setup.device_enroll | 4 | 0 | 302.1 | 409.7 | 409.7 | 409.7 |
+| setup.device_revoke | 4 | 0 | 307.3 | 315.5 | 315.5 | 315.5 |
+| setup.enrollment_code | 4 | 0 | 297.3 | 306.7 | 306.7 | 306.7 |
+| setup.products_list | 1 | 0 | 370.9 | 370.9 | 370.9 | 370.9 |
+| setup.refresh | 1 | 0 | 935.7 | 935.7 | 935.7 | 935.7 |
+| setup.till_session_close | 4 | 0 | 312.0 | 1002.3 | 1002.3 | 1002.3 |
+| setup.till_session_current | 4 | 0 | 307.5 | 400.0 | 400.0 | 400.0 |
+| setup.till_session_open | 4 | 0 | 306.6 | 406.1 | 406.1 | 406.1 |
+| setup.tills_list | 1 | 0 | 305.6 | 305.6 | 305.6 | 305.6 |
+
+**Reading it:** `sales.list` fell to a p50 of 353 ms and a p95 of 477 ms, from 517 ms and 585 ms in Run 3, and is now within about 30 ms of the other reads, as it is locally. The other operations are within run-to-run variation of Run 3. One `setup.till_session_close` took 1,002 ms; setup steps aren't covered by the targets, and it was a single request.
 
 ### Run 3: staging, 19 Dec 2026, loadgen asking for gzip
 
@@ -197,7 +227,7 @@ Asked for by Mwapsam: find where the extra time comes from before optimising any
 
 **Ruled out so far:** the query plan (the keyset uses `pos_sales_newest (organization_id, created_at DESC, id DESC)`; the receipt-number subquery uses the unique `(organization_id, sale_id)` index), extra queries for owner permissions (the same member path serves the fast idle and under-load reads), and serialization (the server's time to first byte doesn't grow with page size). `EXPLAIN` wasn't run on staging's database: there is no access to it from here.
 
-**What follows:** still Open, and no server change has been made. To confirm or rule out the leading explanation, two measurements on the staging host are needed: time the 50-sale page against the API directly (`http://127.0.0.1:3000`, skipping Cloudflare), and record where the server is hosted relative to Cloudflare's Johannesburg edge (ADR-008). If the direct time is close to the local 27 ms, the explanation holds. **The API compresses its answers from 19 Dec 2026** (gzip, for a caller that asks; tests in `apps/api/src/main.rs` and `the_list_is_gzipped_for_a_caller_that_asks`). Answers marked `no-store`, which carry tokens, are never compressed, because of BREACH. Once that is deployed, a new staging run shows whether it closes the sales-list gap; until then the cause stays unproven. Clients must still ask for compression (05 §4), and loadgen does from 19 Dec 2026 (test `the_client_asks_for_gzip_and_decodes_it`).
+**What follows:** still Open, and no server change has been made. To confirm or rule out the leading explanation, two measurements on the staging host are needed: time the 50-sale page against the API directly (`http://127.0.0.1:3000`, skipping Cloudflare), and record where the server is hosted relative to Cloudflare's Johannesburg edge (ADR-008). If the direct time is close to the local 27 ms, the explanation holds. **The API compresses its answers from 19 Dec 2026** (gzip, for a caller that asks; tests in `apps/api/src/main.rs` and `the_list_is_gzipped_for_a_caller_that_asks`). Answers marked `no-store`, which carry tokens, are never compressed, because of BREACH. **Run 4, with that deployed, closed the gap:** the owner's list p50 fell from 517 ms to 353 ms, within about 30 ms of the other reads. That supports the leading explanation (the full answer crossing the leg from the server to Cloudflare), though the server-side timing above was still not taken. Closing the investigation is Mwapsam's decision as engineering lead. Clients must still ask for compression (05 §4), and loadgen does from 19 Dec 2026 (test `the_client_asks_for_gzip_and_decodes_it`).
 
 ### Still to measure (deferred, 19 Dec 2026)
 
