@@ -2,7 +2,7 @@
 //! dispatcher calls them; each runs one system command keyed by the event's
 //! id, so a redelivery replays.
 
-use scanpay_tx::{CommandError, ConsumeError, ConsumerFuture, OutboxEvent, Outcome};
+use scanpay_tx::{CommandError, Completed, ConsumeError, ConsumerFuture, OutboxEvent, Outcome};
 use serde_json::Value;
 use sqlx::PgPool;
 use tracing::info;
@@ -40,6 +40,40 @@ fn held(payload: &Value) -> Result<HeldVariance, ConsumeError> {
     })
 }
 
+/// Logs a system command's outcome and maps its errors for the dispatcher.
+fn finish(
+    event: &OutboxEvent,
+    command: &'static str,
+    result: Result<Completed, CommandError>,
+) -> Result<(), ConsumeError> {
+    match result {
+        Ok(completed) => {
+            let (outcome, refusal) = match &completed.outcome {
+                Outcome::Succeeded(_) => ("succeeded", None),
+                Outcome::Refused(code) => ("refused", Some(code.as_str())),
+            };
+            info!(
+                command_key = %event.event_id,
+                organization_id = %event.organization_id.map(|o| o.to_string()).unwrap_or_default(),
+                outcome,
+                refusal,
+                replayed = completed.replayed,
+                command
+            );
+            Ok(())
+        }
+        Err(CommandError::IdempotencyConflict) => Err(ConsumeError::Malformed),
+        Err(CommandError::Database(err)) => Err(ConsumeError::Retryable(
+            err.as_database_error()
+                .and_then(|e| e.code())
+                .map_or_else(|| "database".to_owned(), |c| c.into_owned()),
+        )),
+        Err(CommandError::Unauthenticated | CommandError::Refused(_)) => {
+            Err(ConsumeError::Retryable("unexpected_refusal".to_owned()))
+        }
+    }
+}
+
 /// retail's `till_session.variance_held` v1: opens the approval request for
 /// that count, superseding the session's earlier pending one.
 pub fn till_session_variance_held<'a>(
@@ -49,38 +83,37 @@ pub fn till_session_variance_held<'a>(
     Box::pin(async move {
         let held = held(&event.payload)?;
         let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
-        match approval::request_variance_approval(
+        let result = approval::request_variance_approval(
             pool,
             organization,
             event.event_id,
             &event.correlation_id,
             held,
         )
-        .await
-        {
-            Ok(completed) => {
-                let outcome = match &completed.outcome {
-                    Outcome::Succeeded(_) => "succeeded",
-                    Outcome::Refused(_) => "refused",
-                };
-                info!(
-                    command_key = %event.event_id,
-                    organization_id = %organization,
-                    outcome,
-                    replayed = completed.replayed,
-                    "request_variance_approval"
-                );
-                Ok(())
-            }
-            Err(CommandError::IdempotencyConflict) => Err(ConsumeError::Malformed),
-            Err(CommandError::Database(err)) => Err(ConsumeError::Retryable(
-                err.as_database_error()
-                    .and_then(|e| e.code())
-                    .map_or_else(|| "database".to_owned(), |c| c.into_owned()),
-            )),
-            Err(CommandError::Unauthenticated | CommandError::Refused(_)) => {
-                Err(ConsumeError::Retryable("unexpected_refusal".to_owned()))
-            }
-        }
+        .await;
+        finish(event, "request_variance_approval", result)
+    })
+}
+
+/// retail's `till_session.variance_cleared` v1: a later count of the session
+/// matched and closed it, so its pending request ends (`superseded`).
+pub fn till_session_variance_cleared<'a>(
+    pool: &'a PgPool,
+    event: &'a OutboxEvent,
+) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let session = uuid_field(&event.payload, "till_session_id")?;
+        let count = uuid_field(&event.payload, "count_id")?;
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let result = approval::supersede_variance_approval(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            session,
+            count,
+        )
+        .await;
+        finish(event, "supersede_variance_approval", result)
     })
 }

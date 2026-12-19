@@ -319,6 +319,22 @@ async fn held_events(session: Uuid) -> Vec<(Uuid, Value)> {
     .unwrap()
 }
 
+/// The variance events retail published for `session`, in its stream's
+/// order: (event type, aggregate type, aggregate id, aggregate version,
+/// payload).
+async fn variance_events(session: Uuid) -> Vec<(String, String, Uuid, i64, Value)> {
+    sqlx::query_as(
+        "SELECT event_type, aggregate_type, aggregate_id, aggregate_version, payload \
+         FROM shared.outbox_events \
+         WHERE event_type LIKE 'till_session.variance_%' \
+           AND payload->>'till_session_id' = $1::text ORDER BY aggregate_version",
+    )
+    .bind(session)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
 /// workflow's `approval.decided` v1 for a till variance.
 fn decided(
     org: OrganizationId,
@@ -386,11 +402,63 @@ async fn dec37_a_held_variance_is_published_for_approval_and_a_matching_count_is
     assert_eq!(payload["count_id"], count.to_string());
 
     succeeded(close(&pool, &at, 62, session, 20_000).await);
+    assert_eq!(held_events(session).await.len(), 1);
+    let events = variance_events(session).await;
+    assert_eq!(events.len(), 2);
+    let (kind, _, _, _, cleared) = &events[1];
     assert_eq!(
-        held_events(session).await.len(),
-        1,
-        "a matching count publishes nothing"
+        kind, "till_session.variance_cleared",
+        "a matching recount of a held session clears its variance, so its pending approval ends"
     );
+    assert_eq!(cleared["till_session_id"], session.to_string());
+    let latest: Uuid = sqlx::query_scalar(
+        "SELECT id FROM retail.till_session_counts WHERE till_session_id = $1 \
+         ORDER BY counted_at DESC, id DESC LIMIT 1",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(cleared["count_id"], latest.to_string());
+}
+
+#[tokio::test]
+async fn variance_events_follow_the_session_in_order_and_a_count_that_matches_at_once_publishes_none()
+ {
+    let pool = pool().await;
+    let owner = user(90).await;
+    let (org, till) = shop(&owner).await;
+    let cashier = member(org, 91, "cashier").await;
+    let at = at_till(&pool, &cashier, org, till, 90).await;
+
+    let session = id_of(&succeeded(open(&pool, &at, 90, till, 20_000).await));
+    succeeded(close(&pool, &at, 91, session, 19_000).await);
+    succeeded(close(&pool, &at, 92, session, 19_800).await);
+    succeeded(close(&pool, &at, 93, session, 20_000).await);
+    let events = variance_events(session).await;
+    let kinds: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "till_session.variance_held",
+            "till_session.variance_held",
+            "till_session.variance_cleared"
+        ]
+    );
+    for (_, aggregate_type, aggregate_id, _, _) in &events {
+        assert_eq!(aggregate_type, "till_session_cash_up");
+        assert_eq!(*aggregate_id, session);
+    }
+    let versions: Vec<i64> = events.iter().map(|e| e.3).collect();
+    assert_eq!(
+        versions,
+        [1, 2, 3],
+        "one stream per session, numbered by count, so the worker delivers them in order"
+    );
+
+    let straight = id_of(&succeeded(open(&pool, &at, 94, till, 5_000).await));
+    succeeded(close(&pool, &at, 95, straight, 5_000).await);
+    assert!(variance_events(straight).await.is_empty());
 }
 
 #[tokio::test]

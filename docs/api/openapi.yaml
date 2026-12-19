@@ -1918,7 +1918,8 @@ paths:
         closes (200). With a variance it is held in `counting` and the answer
         is `409 variance_needs_approval` carrying the figures; the count is
         recorded, so a retry with the same key gets the same answer. A later
-        count with no variance closes it. Every variance needs approval
+        count with no variance closes it, and the worker then ends its
+        pending approval request. Every variance needs approval
         (DEC-37 safe default): the held count goes to `GET /v1/approvals`, a
         newer count replaces the pending request, and once an Owner or
         Manager other than the counter approves the latest count the worker

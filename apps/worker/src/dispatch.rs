@@ -42,6 +42,12 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_workflow::consumers::till_session_variance_held,
         },
         Consumer {
+            event_type: "till_session.variance_cleared",
+            event_version: 1,
+            name: "workflow.supersede_variance_approval",
+            consume: scanpay_workflow::consumers::till_session_variance_cleared,
+        },
+        Consumer {
             event_type: "approval.decided",
             event_version: 1,
             name: "retail.close_approved_variance",
@@ -198,6 +204,10 @@ mod tests {
                 "workflow.request_variance_approval",
             ),
             ("approval.decided", "retail.close_approved_variance"),
+            (
+                "till_session.variance_cleared",
+                "workflow.supersede_variance_approval",
+            ),
         ] {
             let matching: Vec<&str> = consumers
                 .iter()

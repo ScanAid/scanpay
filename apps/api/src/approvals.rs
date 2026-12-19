@@ -246,19 +246,19 @@ mod tests {
     /// A pending till-variance request counted by `counter`, as workflow
     /// opens it when retail holds a variance.
     async fn pending(pool: &PgPool, org: OrganizationId, counter: Uuid) -> Uuid {
-        let count = Uuid::now_v7();
+        let (session, count) = (Uuid::now_v7(), Uuid::now_v7());
         let event = OutboxEvent {
             event_id: Uuid::now_v7(),
             event_type: "till_session.variance_held".to_owned(),
             event_version: 1,
             producer: "retail".to_owned(),
             organization_id: Some(org),
-            aggregate_type: "till_session_count".to_owned(),
-            aggregate_id: count,
+            aggregate_type: "till_session_cash_up".to_owned(),
+            aggregate_id: session,
             aggregate_version: 1,
             correlation_id: "req-held".to_owned(),
             payload: json!({
-                "till_session_id": Uuid::now_v7(),
+                "till_session_id": session,
                 "count_id": count,
                 "currency": "ZMW",
                 "variance_minor": 300,
