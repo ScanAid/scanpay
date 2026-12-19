@@ -2247,7 +2247,9 @@ paths:
         With the cashier token, `till.operate`, at a terminal whose till has
         an open session that this cashier opened. Records a `refund_out` cash
         movement in that session, once; cash-up subtracts it from expected
-        cash. Until this succeeds the refund is authorized, never paid.
+        cash. Never more than the session's expected cash: payouts from one
+        till take turns, so two can't spend the same cash. Until this
+        succeeds the refund is authorized, never paid.
         Sensitive and audited.
       operationId: executeCashRefund
       security: [{ cashier: [] }]
@@ -2277,7 +2279,7 @@ paths:
           description: "`refund_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`refund_not_authorized`: requested, rejected or already paid out (stored). `session_closed`: the till has no open session (stored). `idempotency_conflict`."
+          description: "`refund_not_authorized`: requested, rejected or already paid out (stored). `session_closed`: the till has no open session (stored). `insufficient_cash`: the session's expected cash is less than the refund; nothing is paid or recorded, and the refund stays `authorized` (stored: retry with a new key once the till holds the cash). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 components:

@@ -402,7 +402,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
    - workflow opens a `cash_refund` approval request: `GET /v1/approvals`. An Owner or Manager who isn't the requester approves or rejects it with a reason through `/v1/approvals/{id}/approve` or `/reject` (`self_approval` otherwise, even for a sole Owner: R7, N1's safe default). Every refund needs approval until DEC-37 is decided.
    - On the decision the worker marks the refund `authorized` or `rejected` (`GET /v1/cash-refunds/{id}`). Approval moves no money (R4).
 3. **Cash execution:** the cashier who opened the till's open session sends `POST /v1/cash-refunds/{id}/execute`, which records a `refund_out` cash movement in that session.
-   - Refusals: `refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `not_permitted` (not the session's opener).
+   - Refusals: `refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `not_permitted` (not the session's opener), `insufficient_cash` (the till's expected cash is less than the refund; nothing is paid, and the refund stays `authorized`).
    - Only `executed` means the cash left the till. A refund that is never paid out stays `authorized`, never reported as paid.
 
 ### 6.6 Cash-up (variance approval Phase 1; refunds Phase 2; both built 19 Dec 2026)

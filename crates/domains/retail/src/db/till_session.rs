@@ -20,7 +20,7 @@ const OPERATE: &str = "till.operate";
 
 /// Expected cash (04 §8.4; V29; POS-16): the float and cash received in,
 /// change and cash refunds out. `$1` is the till session.
-const EXPECTED_CASH: &str = "SELECT coalesce(sum(CASE WHEN kind IN ('change_out', 'refund_out') \
+pub(super) const EXPECTED_CASH: &str = "SELECT coalesce(sum(CASE WHEN kind IN ('change_out', 'refund_out') \
                                                   THEN -amount_minor \
                                                   ELSE amount_minor END), 0)::bigint \
                              FROM retail.cash_movements WHERE till_session_id = $1";

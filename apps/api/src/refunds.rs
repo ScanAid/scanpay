@@ -133,6 +133,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "this refund isn't authorized, or was already paid out",
         ),
         "session_closed" => (StatusCode::CONFLICT, "this till has no open session"),
+        "insufficient_cash" => (
+            StatusCode::CONFLICT,
+            "the till doesn't hold enough cash for this refund",
+        ),
         "idempotency_conflict" => (
             StatusCode::CONFLICT,
             "this Idempotency-Key was used for a different request",
@@ -854,6 +858,72 @@ mod tests {
         )
         .await;
         assert_eq!(code(read, StatusCode::NOT_FOUND).await, "refund_not_found");
+    }
+
+    #[tokio::test]
+    async fn pos15_a_payout_the_till_cant_cover_is_refused_insufficient_cash() {
+        let router = router().await;
+        let pool = pool().await;
+        let shop = shop(40).await;
+        // Cash up the sale's K30 and reopen the till with no float.
+        let token = shop.cashier.trim_start_matches("Bearer ").parse().unwrap();
+        let at = authenticate_cashier(&pool, &token).await.unwrap().unwrap();
+        let live = db::current_till_session(&pool, &at).await.unwrap().unwrap();
+        let k = |m| cash_amount(m, "ZMW").unwrap();
+        ok(db::close_till_session(&pool, &at, idem(), "req", live.till_session_id, k(3_000)).await);
+        ok(db::open_till_session(&pool, &at, idem(), "req", live.till_id, k(0)).await);
+
+        let returned = json_body(
+            send(
+                &router,
+                "POST",
+                "/v1/returns",
+                &shop.owner,
+                Some(&key()),
+                Some(a_return(shop.sale, 1)),
+            )
+            .await,
+        )
+        .await;
+        let ret = returned["return_id"].as_str().unwrap().to_owned();
+        let requested = json_body(
+            send(
+                &router,
+                "POST",
+                "/v1/cash-refunds",
+                &shop.cashier,
+                Some(&key()),
+                Some(a_refund(&ret, 1_500)),
+            )
+            .await,
+        )
+        .await;
+        let refund = requested["refund_id"].as_str().unwrap().to_owned();
+        approve(shop.org, &refund, shop.manager_id).await;
+
+        let short = send(
+            &router,
+            "POST",
+            &format!("/v1/cash-refunds/{refund}/execute"),
+            &shop.cashier,
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(code(short, StatusCode::CONFLICT).await, "insufficient_cash");
+        let read = json_body(
+            send(
+                &router,
+                "GET",
+                &format!("/v1/cash-refunds/{refund}"),
+                &shop.owner,
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(read["state"], "authorized", "still unpaid");
     }
 
     #[tokio::test]

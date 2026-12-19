@@ -26,10 +26,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::db::SaleReader;
+use crate::db::{SaleReader, till_session::EXPECTED_CASH};
 use crate::domain::refund::{
-    RefundState, ReturnLine, check_return_lines, refund_amount, refundable, return_reason,
-    returnable,
+    RefundState, ReturnLine, check_return_lines, payable_from, refund_amount, refundable,
+    return_reason, returnable,
 };
 use crate::domain::sale::SaleState;
 
@@ -455,8 +455,13 @@ pub async fn record_refund_decision(
 /// Stored refusals: `refund_not_found` (also another organization's),
 /// `refund_not_authorized` (requested, rejected or already paid out),
 /// `session_closed` (no open session on the device's till), `not_permitted`
-/// (someone else opened it). Records a `refund_out` cash movement of the
+/// (someone else opened it), `insufficient_cash` (the session's expected
+/// cash is less than the refund). Records a `refund_out` cash movement of the
 /// refund's amount in that session. Publishes `cash_refund.executed`.
+///
+/// The session is locked `FOR UPDATE` before its expected cash is read, so
+/// payouts from one till take turns and never spend the same cash; sales
+/// lock it `FOR SHARE` and only ever add cash.
 pub async fn execute_cash_refund(
     pool: &PgPool,
     cashier: &Cashier,
@@ -483,7 +488,7 @@ pub async fn execute_cash_refund(
                     .fetch_optional(
                         sqlx::query_as(
                             "SELECT id, opened_by_user_id FROM retail.till_sessions \
-                             WHERE till_id = $1 AND state = 'open' FOR SHARE",
+                             WHERE till_id = $1 AND state = 'open' FOR UPDATE",
                         )
                         .bind(device_till),
                     )
@@ -508,6 +513,12 @@ pub async fn execute_cash_refund(
                 };
                 if opener != user_id {
                     return refuse("not_permitted");
+                }
+                let expected: i64 = tx
+                    .fetch_scalar(sqlx::query_scalar(EXPECTED_CASH).bind(session_id))
+                    .await?;
+                if let Err(e) = payable_from(expected, amount) {
+                    return refuse(e.code());
                 }
                 tx.execute(
                     sqlx::query(
