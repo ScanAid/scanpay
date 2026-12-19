@@ -1,0 +1,916 @@
+//! The run: sign in, set up, measure, clean up, report. Every request is
+//! timed; setup and clean-up requests are reported under `setup.*`.
+//!
+//! Nothing here is unit-tested: it is exercised by running it against a
+//! real API, and the report records every failure.
+
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use p256::{
+    ecdsa::{DerSignature, SigningKey, signature::Signer},
+    elliptic_curve::Generate,
+    pkcs8::EncodePublicKey,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use crate::{
+    config::{LoadConfig, SignIn},
+    report::{RunFacts, render},
+    stats::{Sample, summarize},
+};
+
+const CURRENCY: &str = "ZMW";
+const FLOAT_MINOR: i64 = 10_000;
+const PRODUCTS: [(&str, i64); 3] = [
+    ("Load test item 1", 1_500),
+    ("Load test item 2", 2_250),
+    ("Load test item 3", 990),
+];
+/// The owner reads the sales list this often during the measured phase.
+const OWNER_READ_EVERY: Duration = Duration::from_secs(5);
+/// Refresh the owner's access token (15 minutes) well before it expires.
+const OWNER_REFRESH_EVERY: Duration = Duration::from_secs(600);
+
+/// A failed step: what the server answered, never a body or a token.
+#[derive(Debug)]
+struct Failure(String);
+
+type Step<T> = Result<T, Failure>;
+
+#[derive(Clone)]
+struct Api {
+    http: reqwest::Client,
+    base: Arc<str>,
+    samples: Arc<Mutex<Vec<Sample>>>,
+}
+
+impl Api {
+    /// Sends one request that should answer `expect`; records its time
+    /// under `op` (when given) and returns the JSON body.
+    async fn call(
+        &self,
+        op: Option<&'static str>,
+        expect: u16,
+        method: Method,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> Step<Value> {
+        let mut request = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.base))
+            .header("idempotency-key", Uuid::now_v7().to_string());
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+        let started = Instant::now();
+        let outcome = async {
+            let response = request.send().await?;
+            let status = response.status().as_u16();
+            let bytes = response.bytes().await?;
+            Ok::<_, reqwest::Error>((status, bytes))
+        }
+        .await;
+        let elapsed = started.elapsed();
+        let (ok, result) = match outcome {
+            Ok((status, bytes)) if status == expect => (
+                true,
+                Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null)),
+            ),
+            Ok((status, bytes)) => {
+                let code = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["code"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                (
+                    false,
+                    Err(Failure(format!(
+                        "{method} {} answered {status} {code}",
+                        template(path)
+                    ))),
+                )
+            }
+            Err(err) => (
+                false,
+                Err(Failure(format!(
+                    "{method} {}: {}",
+                    template(path),
+                    if err.is_timeout() {
+                        "timed out"
+                    } else {
+                        "connection failed"
+                    }
+                ))),
+            ),
+        };
+        if let Some(op) = op {
+            self.samples
+                .lock()
+                .expect("samples lock")
+                .push(Sample { op, elapsed, ok });
+        }
+        result
+    }
+}
+
+/// A path with its ids, receipt numbers and query left out, for messages.
+fn template(path: &str) -> String {
+    path.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .map(|part| {
+            if part.len() > 12 || part.contains('-') {
+                "{id}"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn text(body: &Value, field: &str) -> Step<String> {
+    body[field]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Failure(format!("the response had no {field}")))
+}
+
+fn number(body: &Value, field: &str) -> Step<i64> {
+    body[field]
+        .as_i64()
+        .ok_or_else(|| Failure(format!("the response had no {field}")))
+}
+
+struct Key(SigningKey);
+
+impl Key {
+    fn new() -> Step<Self> {
+        SigningKey::try_generate()
+            .map(Key)
+            .map_err(|_| Failure("no randomness for a key".to_owned()))
+    }
+
+    fn public_key(&self) -> String {
+        let spki = self
+            .0
+            .verifying_key()
+            .to_public_key_der()
+            .expect("a P-256 key encodes");
+        STANDARD.encode(spki.as_bytes())
+    }
+
+    fn sign(&self, message: &str) -> String {
+        let signature: DerSignature = self.0.sign(message.as_bytes());
+        STANDARD.encode(signature.as_bytes())
+    }
+}
+
+/// The owner's session: an access token bound to the organization, and
+/// where its refresh token is kept.
+struct Owner {
+    access: String,
+    refresh: String,
+    token_file: Option<PathBuf>,
+    organization: Uuid,
+}
+
+impl Owner {
+    async fn refresh(&mut self, api: &Api) -> Step<()> {
+        let tokens = api
+            .call(
+                Some("setup.refresh"),
+                200,
+                Method::POST,
+                "/v1/sessions/refresh",
+                None,
+                Some(json!({ "refresh_token": self.refresh })),
+            )
+            .await?;
+        self.refresh = text(&tokens, "refresh_token")?;
+        keep_refresh_token(self.token_file.as_deref(), &self.refresh)?;
+        self.access = text(&tokens, "access_token")?;
+        if tokens["organization_id"].is_null() {
+            self.access = select(api, &self.access, self.organization).await?;
+        }
+        Ok(())
+    }
+}
+
+fn keep_refresh_token(file: Option<&Path>, token: &str) -> Step<()> {
+    match file {
+        Some(file) => std::fs::write(file, token)
+            .map_err(|_| Failure("could not write the refresh token file".to_owned())),
+        None => Ok(()),
+    }
+}
+
+async fn select(api: &Api, access: &str, organization: Uuid) -> Step<String> {
+    let selected = api
+        .call(
+            Some("setup.select_organization"),
+            200,
+            Method::POST,
+            "/v1/sessions/organization",
+            Some(access),
+            Some(json!({ "organization_id": organization })),
+        )
+        .await?;
+    text(&selected, "access_token")
+}
+
+async fn sign_in(api: &Api, config: &LoadConfig) -> Step<Owner> {
+    let (tokens, token_file) = match &config.sign_in {
+        SignIn::FixedCode { phone, code } => {
+            let challenge = api
+                .call(
+                    Some("setup.otp_request"),
+                    202,
+                    Method::POST,
+                    "/v1/auth/otp",
+                    None,
+                    Some(json!({ "phone": phone })),
+                )
+                .await?;
+            let challenge = text(&challenge, "challenge_id")?;
+            let key = Key::new()?;
+            let tokens = api
+                .call(
+                    Some("setup.otp_verify"),
+                    200,
+                    Method::POST,
+                    "/v1/auth/otp/verify",
+                    None,
+                    Some(json!({
+                        "challenge_id": challenge,
+                        "phone": phone,
+                        "code": code,
+                        "device": {
+                            "public_key": key.public_key(),
+                            "proof": key.sign(&format!("scanpay-enroll-v1:{challenge}")),
+                        },
+                        "display_name": "Load Test",
+                    })),
+                )
+                .await?;
+            (tokens, None)
+        }
+        SignIn::RefreshTokenFile(file) => {
+            let token = std::fs::read_to_string(file)
+                .map_err(|_| Failure("could not read the refresh token file".to_owned()))?;
+            let tokens = api
+                .call(
+                    Some("setup.refresh"),
+                    200,
+                    Method::POST,
+                    "/v1/sessions/refresh",
+                    None,
+                    Some(json!({ "refresh_token": token.trim() })),
+                )
+                .await?;
+            keep_refresh_token(Some(file), &text(&tokens, "refresh_token")?)?;
+            (tokens, Some(file.clone()))
+        }
+    };
+    let access = text(&tokens, "access_token")?;
+    let refresh = text(&tokens, "refresh_token")?;
+    let organization = match config.organization {
+        Some(organization) => organization,
+        None => {
+            let created = api
+                .call(
+                    Some("setup.create_organization"),
+                    201,
+                    Method::POST,
+                    "/v1/organizations",
+                    Some(&access),
+                    Some(json!({
+                        "legal_name": "Load Test Shop Ltd",
+                        "trading_name": "Load Test Shop",
+                    })),
+                )
+                .await?;
+            let organization: Uuid = text(&created, "organization_id")?
+                .parse()
+                .map_err(|_| Failure("organization_id is not a UUID".to_owned()))?;
+            info!(%organization, "organization created; waiting for the founder's membership");
+            organization
+        }
+    };
+    // A new organization's founder becomes its Owner through the worker.
+    for _ in 0..30 {
+        match api
+            .call(
+                None,
+                200,
+                Method::POST,
+                "/v1/sessions/organization",
+                Some(&access),
+                Some(json!({ "organization_id": organization })),
+            )
+            .await
+        {
+            Ok(selected) => {
+                return Ok(Owner {
+                    access: text(&selected, "access_token")?,
+                    refresh,
+                    token_file,
+                    organization,
+                });
+            }
+            Err(_) if config.organization.is_none() => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    Err(Failure(
+        "the founder's membership never became active: is the worker running?".to_owned(),
+    ))
+}
+
+/// The three products, created if missing: (id, unit price).
+async fn products(api: &Api, owner: &str) -> Step<Vec<(String, i64)>> {
+    let mut found: Vec<Option<(String, i64)>> = vec![None; PRODUCTS.len()];
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let path = match &cursor {
+            Some(cursor) => format!("/v1/products?limit=100&active=true&cursor={cursor}"),
+            None => "/v1/products?limit=100&active=true".to_owned(),
+        };
+        let page = api
+            .call(
+                Some("setup.products_list"),
+                200,
+                Method::GET,
+                &path,
+                Some(owner),
+                None,
+            )
+            .await?;
+        for product in page["products"].as_array().into_iter().flatten() {
+            for (slot, (name, price)) in found.iter_mut().zip(PRODUCTS) {
+                if product["name"] == name
+                    && product["unit_price_minor"] == price
+                    && product["currency"] == CURRENCY
+                {
+                    *slot = Some((text(product, "product_id")?, price));
+                }
+            }
+        }
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    let mut out = Vec::new();
+    for (slot, (name, price)) in found.into_iter().zip(PRODUCTS) {
+        let product = match slot {
+            Some(product) => product,
+            None => {
+                let created = api
+                    .call(
+                        Some("setup.product_create"),
+                        201,
+                        Method::POST,
+                        "/v1/products",
+                        Some(owner),
+                        Some(json!({
+                            "name": name,
+                            "unit_price_minor": price,
+                            "currency": CURRENCY,
+                        })),
+                    )
+                    .await?;
+                (text(&created, "product_id")?, price)
+            }
+        };
+        out.push(product);
+    }
+    Ok(out)
+}
+
+/// The tills `LG01`…, created if missing: (code, till id).
+async fn tills(api: &Api, owner: &str, count: u32) -> Step<Vec<(String, String)>> {
+    let listed = api
+        .call(
+            Some("setup.tills_list"),
+            200,
+            Method::GET,
+            "/v1/tills",
+            Some(owner),
+            None,
+        )
+        .await?;
+    let mut out = Vec::new();
+    for n in 1..=count {
+        let code = format!("LG{n:02}");
+        let existing = listed["tills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|till| till["code"] == code.as_str() && till["status"] == "active");
+        let till = match existing {
+            Some(till) => text(till, "till_id")?,
+            None => {
+                let created = api
+                    .call(
+                        Some("setup.till_create"),
+                        201,
+                        Method::POST,
+                        "/v1/tills",
+                        Some(owner),
+                        Some(json!({ "code": code, "name": format!("Load test {code}") })),
+                    )
+                    .await?;
+                text(&created, "till_id")?
+            }
+        };
+        out.push((code, till));
+    }
+    Ok(out)
+}
+
+/// One simulated till: its terminal, cashier session and till session.
+struct Terminal {
+    code: String,
+    device: String,
+    pos: String,
+    till_session: String,
+    /// The till session's expected cash when the measured phase began.
+    expected_at_start: i64,
+}
+
+async fn set_up_terminal(api: &Api, owner: &str, code: String, till: String) -> Step<Terminal> {
+    let key = Key::new()?;
+    let issued = api
+        .call(
+            Some("setup.enrollment_code"),
+            201,
+            Method::POST,
+            "/v1/device-enrollment-codes",
+            Some(owner),
+            Some(json!({ "till_id": till })),
+        )
+        .await?;
+    let enrollment = text(&issued, "code")?;
+    let device = api
+        .call(
+            Some("setup.device_enroll"),
+            201,
+            Method::POST,
+            "/v1/devices",
+            None,
+            Some(json!({
+                "code": enrollment,
+                "public_key": key.public_key(),
+                "proof": key.sign(&format!("scanpay-device-enroll-v1:{enrollment}")),
+            })),
+        )
+        .await?;
+    let device = text(&device, "device_id")?;
+    let challenge = api
+        .call(
+            Some("setup.cashier_challenge"),
+            201,
+            Method::POST,
+            &format!("/v1/devices/{device}/challenges"),
+            Some(owner),
+            None,
+        )
+        .await?;
+    let challenge = text(&challenge, "challenge")?;
+    let started = api
+        .call(
+            Some("setup.cashier_session_start"),
+            201,
+            Method::POST,
+            "/v1/cashier-sessions",
+            Some(owner),
+            Some(json!({
+                "device_id": device,
+                "challenge": challenge,
+                "signature": key.sign(&format!("scanpay-cashier-session-v1:{challenge}")),
+            })),
+        )
+        .await?;
+    let pos = text(&started, "cashier_token")?;
+    // An earlier run's till session is carried on, not opened twice. The
+    // probe isn't timed: no session (404) is its usual answer.
+    let session = match api
+        .call(
+            None,
+            200,
+            Method::GET,
+            "/v1/till-sessions/current",
+            Some(&pos),
+            None,
+        )
+        .await
+    {
+        Ok(current) => current,
+        Err(_) => {
+            api.call(
+                Some("setup.till_session_open"),
+                201,
+                Method::POST,
+                &format!("/v1/tills/{till}/sessions"),
+                Some(&pos),
+                Some(json!({ "currency": CURRENCY, "float_minor": FLOAT_MINOR })),
+            )
+            .await?
+        }
+    };
+    Ok(Terminal {
+        code,
+        device,
+        pos,
+        till_session: text(&session, "till_session_id")?,
+        // A session just opened expects exactly its float.
+        expected_at_start: number(&session, "expected_cash_minor")
+            .or_else(|_| number(&session, "float_minor"))?,
+    })
+}
+
+/// One cycle's sale lines: a product or two, by the cycle number.
+fn lines(products: &[(String, i64)], n: usize) -> Vec<Value> {
+    let mut lines = vec![json!({ "product_id": products[n % 3].0, "quantity": 1 + n % 2 })];
+    if n.is_multiple_of(2) {
+        lines.push(json!({ "product_id": products[(n + 1) % 3].0, "quantity": 1 }));
+    }
+    lines
+}
+
+/// The measured cycles at one terminal: the cash taken.
+async fn cashier(
+    api: Api,
+    pos: String,
+    products: Arc<Vec<(String, i64)>>,
+    cycles: u32,
+    interval: Duration,
+    offset: Duration,
+) -> i64 {
+    tokio::time::sleep(offset).await;
+    let pos = pos.as_str();
+    let mut taken = 0;
+    for cycle in 0..cycles {
+        let due = Instant::now() + interval;
+        let sale = Uuid::now_v7();
+        let created = api
+            .call(
+                Some("sale.create"),
+                201,
+                Method::POST,
+                "/v1/sales",
+                Some(pos),
+                Some(json!({ "sale_id": sale, "lines": lines(&products, cycle as usize) })),
+            )
+            .await;
+        if let Ok(created) = created
+            && let Ok(payable) = number(&created, "payable_minor")
+        {
+            let received = (payable + 4_999) / 5_000 * 5_000;
+            let tendered = api
+                .call(
+                    Some("sale.tender"),
+                    200,
+                    Method::POST,
+                    &format!("/v1/sales/{sale}/tenders"),
+                    Some(pos),
+                    Some(json!({
+                        "currency": CURRENCY,
+                        "payable_minor": payable,
+                        "cash_received_minor": received,
+                        "change_minor": received - payable,
+                    })),
+                )
+                .await;
+            match tendered {
+                Ok(tendered) => {
+                    taken += payable;
+                    if let Ok(receipt) = text(&tendered, "receipt_number") {
+                        let path = format!("/v1/receipts/{receipt}");
+                        let _ = api
+                            .call(
+                                Some("receipt.read"),
+                                200,
+                                Method::GET,
+                                &path,
+                                Some(pos),
+                                None,
+                            )
+                            .await;
+                        if cycle % 10 == 9 {
+                            let _ = api
+                                .call(
+                                    Some("receipt.reprint"),
+                                    201,
+                                    Method::POST,
+                                    &format!("{path}/reprints"),
+                                    Some(pos),
+                                    None,
+                                )
+                                .await;
+                            let _ = api
+                                .call(
+                                    Some("products.list"),
+                                    200,
+                                    Method::GET,
+                                    "/v1/products?limit=100&active=true",
+                                    Some(pos),
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                Err(failure) => {
+                    // An open sale would stop the till session closing.
+                    warn!(failure = %failure.0, "tender failed; voiding the sale");
+                    let _ = api
+                        .call(
+                            Some("sale.void"),
+                            200,
+                            Method::POST,
+                            &format!("/v1/sales/{sale}/void"),
+                            Some(pos),
+                            Some(json!({ "reason": "load test: tender failed" })),
+                        )
+                        .await;
+                }
+            }
+        }
+        tokio::time::sleep_until(due.into()).await;
+    }
+    taken
+}
+
+/// Closes a terminal's till session at its expected cash, after checking
+/// that figure is exactly the start plus the cash taken; then ends its
+/// cashier session and revokes the device. Every step is attempted.
+async fn clean_up(api: &Api, owner: &str, terminal: &Terminal, taken: Option<i64>) -> Vec<Failure> {
+    let mut failures = Vec::new();
+    let current = api
+        .call(
+            Some("setup.till_session_current"),
+            200,
+            Method::GET,
+            "/v1/till-sessions/current",
+            Some(&terminal.pos),
+            None,
+        )
+        .await
+        .and_then(|current| number(&current, "expected_cash_minor"));
+    match current {
+        Ok(expected) => {
+            if let Some(taken) = taken
+                && expected != terminal.expected_at_start + taken
+            {
+                failures.push(Failure(format!(
+                    "{}: the server expects {expected} ngwee; the sales took {taken} from {}",
+                    terminal.code, terminal.expected_at_start
+                )));
+            }
+            if let Err(failure) = api
+                .call(
+                    Some("setup.till_session_close"),
+                    200,
+                    Method::POST,
+                    &format!("/v1/till-sessions/{}/close", terminal.till_session),
+                    Some(&terminal.pos),
+                    Some(json!({ "currency": CURRENCY, "counted_cash_minor": expected })),
+                )
+                .await
+            {
+                failures.push(failure);
+            }
+        }
+        Err(failure) => failures.push(failure),
+    }
+    if let Err(failure) = api
+        .call(
+            Some("setup.cashier_session_end"),
+            200,
+            Method::DELETE,
+            "/v1/cashier-sessions/current",
+            Some(&terminal.pos),
+            None,
+        )
+        .await
+    {
+        failures.push(failure);
+    }
+    if let Err(failure) = api
+        .call(
+            Some("setup.device_revoke"),
+            200,
+            Method::DELETE,
+            &format!("/v1/devices/{}", terminal.device),
+            Some(owner),
+            None,
+        )
+        .await
+    {
+        failures.push(failure);
+    }
+    failures
+}
+
+/// Now, UTC, as RFC 3339 to the second.
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // The civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+pub async fn run(config: LoadConfig) -> ExitCode {
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    else {
+        error!("could not build the HTTP client");
+        return ExitCode::FAILURE;
+    };
+    let api = Api {
+        http,
+        base: config.base_url.as_str().into(),
+        samples: Arc::default(),
+    };
+    let (per_terminal, per_organization) = config.planned_rates();
+    info!(
+        terminals = config.terminals,
+        cycles = config.cycles,
+        per_terminal_per_minute = per_terminal,
+        per_organization_per_minute = per_organization,
+        "setting up"
+    );
+
+    let mut owner = match sign_in(&api, &config).await {
+        Ok(owner) => owner,
+        Err(failure) => {
+            error!(failure = %failure.0, "sign-in failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    let setup = async {
+        let products = products(&api, &owner.access).await?;
+        let mut terminals = Vec::new();
+        for (code, till) in tills(&api, &owner.access, config.terminals).await? {
+            terminals.push(set_up_terminal(&api, &owner.access, code, till).await?);
+        }
+        Ok::<_, Failure>((products, terminals))
+    };
+    let (products, terminals) = match setup.await {
+        Ok(ready) => ready,
+        Err(failure) => {
+            error!(
+                failure = %failure.0,
+                "setup failed; anything it made stays (a re-run reuses the tills and till sessions)"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    info!("measuring");
+    let started_at = now_rfc3339();
+    let measured_from = Instant::now();
+    let setup_samples = api.samples.lock().expect("samples lock").len();
+    let products = Arc::new(products);
+    let stagger = config.interval / config.terminals;
+    let tasks: Vec<_> = terminals
+        .iter()
+        .enumerate()
+        .map(|(i, terminal)| {
+            tokio::spawn(cashier(
+                api.clone(),
+                terminal.pos.clone(),
+                products.clone(),
+                config.cycles,
+                config.interval,
+                stagger * i as u32,
+            ))
+        })
+        .collect();
+    let mut last_refresh = Instant::now();
+    let mut next_read = Instant::now() + OWNER_READ_EVERY;
+    while !tasks.iter().all(|task| task.is_finished()) {
+        if Instant::now() >= next_read {
+            if last_refresh.elapsed() >= OWNER_REFRESH_EVERY {
+                if let Err(failure) = owner.refresh(&api).await {
+                    warn!(failure = %failure.0, "owner refresh failed");
+                }
+                last_refresh = Instant::now();
+            }
+            let _ = api
+                .call(
+                    Some("sales.list"),
+                    200,
+                    Method::GET,
+                    "/v1/sales?limit=50",
+                    Some(&owner.access),
+                    None,
+                )
+                .await;
+            next_read += OWNER_READ_EVERY;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let elapsed = measured_from.elapsed();
+    let mut taken = Vec::new();
+    for task in tasks {
+        taken.push(task.await.ok());
+    }
+    let measured: Vec<Sample> = api.samples.lock().expect("samples lock")[setup_samples..]
+        .iter()
+        .filter(|s| !s.op.starts_with("setup."))
+        .copied()
+        .collect();
+
+    info!("cleaning up");
+    if last_refresh.elapsed() >= OWNER_REFRESH_EVERY
+        && let Err(failure) = owner.refresh(&api).await
+    {
+        warn!(failure = %failure.0, "owner refresh failed");
+    }
+    let mut failures = Vec::new();
+    for (terminal, taken) in terminals.iter().zip(taken) {
+        failures.extend(clean_up(&api, &owner.access, terminal, taken).await);
+    }
+    for failure in &failures {
+        error!(failure = %failure.0, "clean-up");
+    }
+
+    let all = api.samples.lock().expect("samples lock").clone();
+    let mut summaries = summarize(&measured);
+    summaries.extend(
+        summarize(&all)
+            .into_iter()
+            .filter(|s| s.op.starts_with("setup.")),
+    );
+    let target = config
+        .base_url
+        .split('/')
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("/");
+    let facts = RunFacts {
+        started_at,
+        target,
+        terminals: config.terminals,
+        cycles: config.cycles,
+        interval: config.interval,
+        elapsed,
+    };
+    let report = render(&facts, &summaries);
+    if let Some(dir) = config.out.parent()
+        && !dir.as_os_str().is_empty()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        error!("could not create the report's folder");
+        return ExitCode::FAILURE;
+    }
+    if std::fs::write(&config.out, report).is_err() {
+        error!("could not write the report");
+        return ExitCode::FAILURE;
+    }
+    let failed: usize = summaries.iter().map(|s| s.errors).sum();
+    info!(report = %config.out.display(), failed, "done");
+    if failed == 0 && failures.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

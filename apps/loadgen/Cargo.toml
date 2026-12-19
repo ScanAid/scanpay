@@ -1,0 +1,20 @@
+[package]
+name = "loadgen"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Measures the API's latency per endpoint class (05 §6 baseline). A tool, not a deployed binary."
+
+[dependencies]
+base64 = "0.22.1"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "getrandom", "pkcs8", "std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+scanpay-config.workspace = true
+scanpay-telemetry.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

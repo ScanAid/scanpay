@@ -31,7 +31,7 @@ Last updated 19 Dec 2026.
 | Secret store, audit log, observability baseline | Partly | Audit log built (R9); no managed secret store (staging reads `.env`); OTLP export built, no collector evidenced |
 | Phase 1 API contract published, with contract tests in CI | Implemented | See criterion 7: the contract checks run inside `cargo test`, so CI runs them |
 | Sale, cash and receipt rules enforced in code and database | Implemented | Criteria 3–6 |
-| Baseline performance measurements (05 §6) | Not started | No load test or measurements |
+| Baseline performance measurements (05 §6) | Started | Load generator `apps/loadgen` (settings, percentiles and report unit-tested); a local laptop run on 19 Dec 2026 (8 terminals, 1,646 requests, none failed; sale create p95 82 ms, tender p95 86 ms), reference only. Not yet measured on staging; no targets set (the engineering lead's decision, after the staging baseline); capacity across organizations not measured. `docs/engineering/performance-baseline.md` |
 
 ## Phase 1 traceability
 
