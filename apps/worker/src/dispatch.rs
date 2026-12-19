@@ -16,12 +16,38 @@ use tracing::error;
 
 /// Every consumer, by event type and version.
 pub fn consumers() -> Vec<Consumer> {
-    vec![Consumer {
-        event_type: "organization.created",
-        event_version: 1,
-        name: "organization.founding_membership",
-        consume: scanpay_organization::consumers::organization_created,
-    }]
+    vec![
+        Consumer {
+            event_type: "organization.created",
+            event_version: 1,
+            name: "organization.founding_membership",
+            consume: scanpay_organization::consumers::organization_created,
+        },
+        Consumer {
+            event_type: "membership.status_changed",
+            event_version: 1,
+            name: "shared.end_member_cashier_sessions",
+            consume: scanpay_shared::consumers::membership_changed,
+        },
+        Consumer {
+            event_type: "membership.role_changed",
+            event_version: 1,
+            name: "shared.end_member_cashier_sessions",
+            consume: scanpay_shared::consumers::membership_changed,
+        },
+        Consumer {
+            event_type: "till_session.variance_held",
+            event_version: 1,
+            name: "workflow.request_variance_approval",
+            consume: scanpay_workflow::consumers::till_session_variance_held,
+        },
+        Consumer {
+            event_type: "approval.decided",
+            event_version: 1,
+            name: "retail.close_approved_variance",
+            consume: scanpay_retail::consumers::approval_decided,
+        },
+    ]
 }
 
 /// How long the loop waits when nothing is due (Proposed).
@@ -148,5 +174,37 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert_eq!(matching, ["organization.founding_membership"]);
+    }
+
+    #[test]
+    fn membership_changes_reach_shareds_cashier_session_consumer() {
+        let consumers = consumers();
+        for kind in ["membership.status_changed", "membership.role_changed"] {
+            let matching: Vec<&str> = consumers
+                .iter()
+                .filter(|c| c.event_type == kind && c.event_version == 1)
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(matching, ["shared.end_member_cashier_sessions"], "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_held_variance_reaches_workflow_and_its_decision_reaches_retail() {
+        let consumers = consumers();
+        for (kind, name) in [
+            (
+                "till_session.variance_held",
+                "workflow.request_variance_approval",
+            ),
+            ("approval.decided", "retail.close_approved_variance"),
+        ] {
+            let matching: Vec<&str> = consumers
+                .iter()
+                .filter(|c| c.event_type == kind && c.event_version == 1)
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(matching, [name], "{kind}");
+        }
     }
 }

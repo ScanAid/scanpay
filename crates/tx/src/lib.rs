@@ -194,6 +194,27 @@ impl<D: Domain> ReadTx<D> {
         })
     }
 
+    /// Opens a read for the signed-in user with no organization context
+    /// (decided by Mwapsam 19 Dec 2026): only rows that a policy shows this
+    /// user are visible, such as invitations to their own verified phone.
+    /// No organization's tenant rows are reachable from it.
+    pub async fn begin_user(pool: &PgPool, signed_in: &SignedIn) -> Result<Self, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query("SELECT set_config('app.user_id', $1, true)")
+            .bind(signed_in.user_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(Self {
+            tx,
+            _domain: PhantomData,
+        })
+    }
+
     /// Opens a read for a member of the session's organization: the same
     /// transaction as `begin`, then authorized exactly as a member command is
     /// (TX-5): `organization_not_selected`, `membership_inactive`,

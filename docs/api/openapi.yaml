@@ -27,6 +27,12 @@ tags:
   - name: sign-in
   - name: sessions
   - name: organizations
+  - name: team
+    description: Invitations by phone, which the invitee accepts, and the organization's members.
+  - name: approvals
+    description: >-
+      Approving or rejecting a cash-up variance, with a reason, never on one's
+      own count. An approval moves no money; the worker closes the till session.
   - name: tills
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
@@ -305,6 +311,595 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/invitations:
+    post:
+      tags: [team]
+      summary: Invite a phone number to the organization with a role
+      description: >-
+        Permission `team.manage_staff` (Owner, Manager) to invite a Cashier
+        or Viewer, `team.manage` (Owner) for a Manager, Finance or Owner
+        (DEC-31); sensitive, so refusals are audited. An Owner or Finance
+        invitation is refused `approval_required` once the organization has
+        a second member (the second Owner's approval isn't built); the first
+        Owner acts alone until then. The person signs in with that phone and
+        accepts. Lasts 7 days (Proposed). One pending invitation per phone;
+        an expired one is replaced.
+      operationId: inviteMember
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, role_code]
+              additionalProperties: false
+              properties:
+                phone: { type: string, description: "E.164, such as +260971234567." }
+                role_code: { type: string, enum: [owner, manager, finance, cashier, viewer] }
+      responses:
+        "201":
+          description: Invited. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitation_id, role_code, expires_at]
+                properties:
+                  invitation_id: { type: string, format: uuid }
+                  role_code: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `invalid_phone` or `invalid_role`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `approval_required` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`invitation_pending` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    get:
+      tags: [team]
+      summary: The organization's pending invitations
+      description: Permission `team.manage_staff` (Owner, Manager). Newest first, at most 500, unpaged; `expired` marks those past their 7 days.
+      operationId: listInvitations
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The pending invitations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitations]
+                properties:
+                  invitations:
+                    type: array
+                    items:
+                      type: object
+                      required: [invitation_id, phone_e164, role_code, invited_by_user_id, created_at, expires_at, expired]
+                      properties:
+                        invitation_id: { type: string, format: uuid }
+                        phone_e164: { type: string }
+                        role_code: { type: string }
+                        invited_by_user_id: { type: string, format: uuid }
+                        created_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+                        expired: { type: boolean }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/invitations/{id}/revoke:
+    post:
+      tags: [team]
+      summary: Withdraw a pending invitation
+      description: The permission for the invited role, as for inviting; sensitive.
+      operationId: revokeInvitation
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitation_id, status]
+                properties:
+                  invitation_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited; stored for a Manager and a role other than Cashier or Viewer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`invitation_not_found`, also for another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`invitation_not_pending` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/invitations/{id}/accept:
+    post:
+      tags: [team]
+      summary: Accept an invitation to your own phone and join the organization
+      description: >-
+        Any signed-in user, with or without an organization selected: the
+        invitation must be addressed to their own verified phone. The
+        membership is active at once with the invited role
+        (`membership.activated`); select the organization afterwards.
+      operationId: acceptInvitation
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Joined. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, organization_id, role_code]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  organization_id: { type: string, format: uuid }
+                  role_code: { type: string }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_inactive` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`invitation_not_found`: none to your phone."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`invitation_not_pending`, `invitation_expired` or `already_member` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/me/invitations:
+    get:
+      tags: [team]
+      summary: Your pending invitations, in any organization
+      description: Any signed-in user; no organization needs to be selected. Pending and unexpired, newest first, at most 100.
+      operationId: myInvitations
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The invitations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitations]
+                properties:
+                  invitations:
+                    type: array
+                    items:
+                      type: object
+                      required: [invitation_id, organization_id, organization_name, role_code, created_at, expires_at]
+                      properties:
+                        invitation_id: { type: string, format: uuid }
+                        organization_id: { type: string, format: uuid }
+                        organization_name: { type: string }
+                        role_code: { type: string }
+                        created_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/members:
+    get:
+      tags: [team]
+      summary: The organization's live members
+      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder).
+      operationId: listMembers
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The members.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164]
+                      properties:
+                        membership_id: { type: string, format: uuid }
+                        user_id: { type: string, format: uuid }
+                        role_code: { type: string }
+                        status: { type: string, enum: [active, suspended] }
+                        founding: { type: boolean }
+                        joined_at: { type: string, format: date-time }
+                        phone_e164: { type: [string, "null"] }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/members/{id}/role:
+    post:
+      tags: [team]
+      summary: Change a member's role
+      description: >-
+        `team.manage_staff` when both roles are Cashier or Viewer,
+        `team.manage` otherwise; sensitive. Never your own membership; to
+        Owner or Finance is refused `approval_required`. A member whose new
+        role doesn't operate tills has their cashier sessions ended by the
+        worker (`membership.role_changed`); their POS requests are refused at
+        once.
+      operationId: changeMemberRole
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role_code]
+              additionalProperties: false
+              properties:
+                role_code: { type: string, enum: [owner, manager, finance, cashier, viewer] }
+      responses:
+        "200":
+          description: Changed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, role_code]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  role_code: { type: string }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key` or `invalid_role`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), or `own_membership` or `approval_required` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found`, also another organization's or an ended membership (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`role_unchanged` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/members/{id}/suspend:
+    post:
+      tags: [team]
+      summary: Suspend a member
+      description: >-
+        The permission for the member's role: `team.manage_staff` for a
+        Cashier or Viewer, `team.manage` otherwise; sensitive. Never your own
+        membership. A suspended or removed member's POS requests are refused
+        at once, and the worker ends their cashier sessions
+        (`membership.status_changed`). A removed member may be invited again.
+      operationId: suspendMember
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, status]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  status: { type: string, enum: [suspended] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) or `own_membership` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found`, also another organization's or an ended membership (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`member_not_active` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/members/{id}/reinstate:
+    post:
+      tags: [team]
+      summary: Reinstate a suspended member
+      description: >-
+        The permission for the member's role: `team.manage_staff` for a
+        Cashier or Viewer, `team.manage` otherwise; sensitive. Never your own
+        membership. A suspended or removed member's POS requests are refused
+        at once, and the worker ends their cashier sessions
+        (`membership.status_changed`). A removed member may be invited again.
+      operationId: reinstateMember
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, status]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  status: { type: string, enum: [active] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) or `own_membership` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found`, also another organization's or an ended membership (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`member_not_suspended` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/members/{id}/remove:
+    post:
+      tags: [team]
+      summary: Remove a member for good
+      description: >-
+        The permission for the member's role: `team.manage_staff` for a
+        Cashier or Viewer, `team.manage` otherwise; sensitive. Never your own
+        membership. A suspended or removed member's POS requests are refused
+        at once, and the worker ends their cashier sessions
+        (`membership.status_changed`). A removed member may be invited again.
+      operationId: removeMember
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, status]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) or `own_membership` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found`, also another organization's or an ended membership (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      summary: The organization's pending approval requests
+      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected.
+      operationId: listApprovals
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The pending requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals]
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      type: object
+                      required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
+                      properties:
+                        approval_id: { type: string, format: uuid }
+                        kind: { type: string, enum: [till_variance] }
+                        subject_id: { type: string, format: uuid }
+                        subject_ref: { type: string, format: uuid }
+                        currency: { type: string }
+                        amount_minor: { type: integer, format: int64 }
+                        requested_by_user_id: { type: string, format: uuid }
+                        created_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/approvals/{id}/approve:
+    post:
+      tags: [approvals]
+      summary: Approve a pending request
+      description: >-
+        Permission `cash.approve` (Owner, Manager); sensitive and audited, with
+        a reason. Never the requester's own count (`self_approval`), unless
+        they are the organization's only member. The worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. A decision moves no money.
+      operationId: approveRequest
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approval_id, status]
+                properties:
+                  approval_id: { type: string, format: uuid }
+                  status: { type: string, enum: [approved] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `self_approval` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`approval_not_found` (stored; also another organization's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`approval_not_pending` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/approvals/{id}/reject:
+    post:
+      tags: [approvals]
+      summary: Reject a pending request
+      description: >-
+        Permission `cash.approve` (Owner, Manager); sensitive and audited, with
+        a reason. Never the requester's own count (`self_approval`), unless
+        they are the organization's only member. The till session stays in `counting`; a new count opens a new request. A decision moves no money.
+      operationId: rejectRequest
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approval_id, status]
+                properties:
+                  approval_id: { type: string, format: uuid }
+                  status: { type: string, enum: [rejected] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `self_approval` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`approval_not_found` (stored; also another organization's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`approval_not_pending` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/tills:
     get:
@@ -1074,6 +1669,45 @@ paths:
           description: "`unauthenticated` (a cashier token is not accepted here)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/cashier-sessions:
+    get:
+      tags: [pos]
+      summary: List the organization's active cashier sessions
+      description: >-
+        Permission `till.manage` (Owner, Manager), with the member's own
+        access token. Newest first, at most 500, unpaged. `live` is false for
+        a session past its 12 hours or idle for 2 that no request has marked
+        expired yet.
+      operationId: listCashierSessions
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The active sessions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_sessions]
+                properties:
+                  cashier_sessions:
+                    type: array
+                    items:
+                      type: object
+                      required: [cashier_session_id, device_id, till_id, user_id, started_at, last_seen_at, expires_at, live]
+                      properties:
+                        cashier_session_id: { type: string, format: uuid }
+                        device_id: { type: string, format: uuid }
+                        till_id: { type: string, format: uuid }
+                        user_id: { type: string, format: uuid }
+                        started_at: { type: string, format: date-time }
+                        last_seen_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+                        live: { type: boolean }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     post:
       tags: [pos]
       summary: Start a cashier session on an enrolled terminal
@@ -1164,6 +1798,53 @@ paths:
         "403":
           description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/cashier-sessions/{id}/revoke:
+    post:
+      tags: [pos]
+      summary: End a cashier session (Owner, Manager)
+      description: >-
+        Permission `till.manage` (Owner, Manager), with the member's own
+        access token; sensitive, so refusals are audited. For example for a
+        lost terminal: the session ends `revoked` and its cashier token stops
+        working at once; the device stays enrolled (revoke the device to stop
+        it for good).
+      operationId: revokeCashierSession
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, state]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  state: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`cashier_session_not_found`, also for another organization's session (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`cashier_session_ended` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/tills/{id}/sessions:
     post:
       tags: [pos]
@@ -1237,8 +1918,11 @@ paths:
         closes (200). With a variance it is held in `counting` and the answer
         is `409 variance_needs_approval` carrying the figures; the count is
         recorded, so a retry with the same key gets the same answer. A later
-        count with no variance closes it; approving a variance comes with
-        Phase 2 (DEC-37 safe default).
+        count with no variance closes it. Every variance needs approval
+        (DEC-37 safe default): the held count goes to `GET /v1/approvals`, a
+        newer count replaces the pending request, and once an Owner or
+        Manager other than the counter approves the latest count the worker
+        closes the session with that count's figures.
       operationId: closeTillSession
       security: [{ cashier: [] }]
       parameters:
@@ -1331,7 +2015,7 @@ components:
     cashier:
       type: http
       scheme: bearer
-      description: The `cashier_token` from `POST /v1/cashier-sessions`, for POS requests. Ends after 12 hours or 2 idle hours, at sign-out, or when the device is revoked.
+      description: The `cashier_token` from `POST /v1/cashier-sessions`, for POS requests. Ends after 12 hours or 2 idle hours, at sign-out, when the device is revoked, when an Owner or Manager revokes the session, or when the cashier's membership changes.
   schemas:
     Error:
       type: object

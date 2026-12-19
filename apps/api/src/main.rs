@@ -1,3 +1,4 @@
+mod approvals;
 mod bearer;
 mod config;
 mod devices;
@@ -11,6 +12,7 @@ mod sales;
 mod sessions;
 mod sign_in;
 mod sms;
+mod team;
 mod tills;
 
 use std::{
@@ -193,6 +195,8 @@ async fn run(config: ApiConfig) -> ExitCode {
             .merge(organizations::routes(pool.clone()))
             .merge(sessions::routes(pool.clone()))
             .merge(tills::routes(pool.clone()))
+            .merge(team::routes(pool.clone()))
+            .merge(approvals::routes(pool.clone()))
             .merge(products::routes(pool.clone()))
             .merge(sales::routes(pool.clone()))
             .merge(receipts::routes(pool.clone()))

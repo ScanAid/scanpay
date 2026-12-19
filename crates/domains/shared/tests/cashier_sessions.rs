@@ -507,3 +507,229 @@ async fn a_cashier_signs_out_and_revoking_a_device_ends_its_session() {
         ("revoked".to_owned(), Some("device_revoked".to_owned()))
     );
 }
+
+async fn seeded_session(user: &SeededUser, org: OrganizationId, term: &Terminal) -> Uuid {
+    testing::seed_cashier_session(&options().await, user, org, term.device_id)
+        .await
+        .cashier_session_id
+}
+
+#[tokio::test]
+async fn an_owner_or_manager_lists_the_active_cashier_sessions_of_their_organization() {
+    let pool = pool().await;
+    let owner = user(40).await;
+    let org = shop(&owner).await;
+    let manager = member(org, 41, "manager").await;
+    let cashier = member(org, 42, "cashier").await;
+    let first = terminal(org, 40).await;
+    let second = terminal(org, 41).await;
+    let live = seeded_session(&cashier, org, &first).await;
+    let ended = seeded_session(&manager, org, &second).await;
+    let replacing = seeded_session(&cashier, org, &second).await;
+    assert_eq!(state_of(ended).await.0, "ended");
+
+    let elsewhere_owner = user(43).await;
+    let elsewhere = shop(&elsewhere_owner).await;
+    let elsewhere_term = terminal(elsewhere, 42).await;
+    let foreign = seeded_session(&elsewhere_owner, elsewhere, &elsewhere_term).await;
+
+    for who in [&owner, &manager] {
+        let caller = bound(&pool, who, org).await;
+        let sessions = cashier::list_cashier_sessions(&pool, &caller)
+            .await
+            .unwrap();
+        let mut ids: Vec<Uuid> = sessions.iter().map(|s| s.cashier_session_id).collect();
+        ids.sort();
+        let mut expected = vec![live, replacing];
+        expected.sort();
+        assert_eq!(ids, expected, "only the organization's active sessions");
+        let row = sessions
+            .iter()
+            .find(|s| s.cashier_session_id == live)
+            .unwrap();
+        assert_eq!(
+            (row.device_id, row.till_id, row.user_id, row.live),
+            (first.device_id, first.till_id, cashier.user_id, true)
+        );
+        assert!(!ids.contains(&foreign));
+    }
+    let as_cashier = bound(&pool, &cashier, org).await;
+    assert!(matches!(
+        cashier::list_cashier_sessions(&pool, &as_cashier).await,
+        Err(CommandError::Refused("not_permitted"))
+    ));
+}
+
+#[tokio::test]
+async fn a_manager_revokes_a_cashier_session_once_and_its_token_stops_working() {
+    let pool = pool().await;
+    let owner = user(44).await;
+    let org = shop(&owner).await;
+    let manager = member(org, 45, "manager").await;
+    let cashier = member(org, 46, "cashier").await;
+    let term = terminal(org, 44).await;
+    let seeded =
+        testing::seed_cashier_session(&options().await, &cashier, org, term.device_id).await;
+    let id = seeded.cashier_session_id;
+    let caller = bound(&pool, &manager, org).await;
+
+    let revoked = cashier::revoke_cashier_session(&pool, &caller, key(40), "req-revoke", id)
+        .await
+        .unwrap();
+    let Outcome::Succeeded(result) = &revoked.outcome else {
+        panic!("{:?}", revoked.outcome)
+    };
+    assert_eq!(result["state"], "revoked");
+    assert_eq!(result["cashier_session_id"], id.to_string());
+    assert!(!revoked.replayed);
+    assert_eq!(
+        state_of(id).await,
+        ("revoked".to_owned(), Some("revoked".to_owned()))
+    );
+    assert!(
+        authenticate_cashier(&pool, &seeded.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let again = cashier::revoke_cashier_session(&pool, &caller, key(40), "req-revoke", id)
+        .await
+        .unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.outcome, revoked.outcome);
+    assert!(matches!(
+        cashier::revoke_cashier_session(&pool, &caller, key(40), "req-revoke", Uuid::now_v7())
+            .await,
+        Err(CommandError::IdempotencyConflict)
+    ));
+    let twice = cashier::revoke_cashier_session(&pool, &caller, key(41), "req-revoke", id)
+        .await
+        .unwrap();
+    assert_eq!(
+        twice.outcome,
+        Outcome::Refused("cashier_session_ended".into())
+    );
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+         AND action = 'revoke_cashier_session' AND target_id = $2 AND outcome = 'succeeded'",
+    )
+    .bind(org.as_uuid())
+    .bind(id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn r08_dec31_only_an_owner_or_manager_revokes_and_only_in_their_organization() {
+    let pool = pool().await;
+    let owner = user(47).await;
+    let org = shop(&owner).await;
+    let cashier = member(org, 48, "cashier").await;
+    let term = terminal(org, 47).await;
+    let id = seeded_session(&cashier, org, &term).await;
+
+    let as_cashier = bound(&pool, &cashier, org).await;
+    assert_eq!(
+        refused_completed(
+            cashier::revoke_cashier_session(&pool, &as_cashier, key(42), "req-revoke", id).await
+        ),
+        "not_permitted"
+    );
+
+    let other_owner = user(49).await;
+    let other = shop(&other_owner).await;
+    let as_other = bound(&pool, &other_owner, other).await;
+    assert_eq!(
+        refused_completed(
+            cashier::revoke_cashier_session(&pool, &as_other, key(43), "req-revoke", id).await
+        ),
+        "cashier_session_not_found"
+    );
+    assert_eq!(state_of(id).await.0, "active");
+
+    let refusals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+         AND action = 'revoke_cashier_session' AND refusal_code = 'not_permitted'",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        refusals, 1,
+        "revoking is sensitive, so refusals are audited"
+    );
+}
+
+fn refused_completed(result: Result<scanpay_tx::Completed, CommandError>) -> String {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Refused(code)) => code,
+        Err(CommandError::Refused(code)) => code.to_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// An organization membership event as the dispatcher hands it over.
+fn membership_event(org: OrganizationId, kind: &str, user: Uuid) -> scanpay_tx::OutboxEvent {
+    scanpay_tx::OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: kind.to_owned(),
+        event_version: 1,
+        producer: "organization".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "org_access".to_owned(),
+        aggregate_id: org.as_uuid(),
+        aggregate_version: 2,
+        correlation_id: "req-membership".to_owned(),
+        payload: serde_json::json!({ "membership_id": Uuid::now_v7(), "user_id": user }),
+        attempts: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_membership_change_that_takes_tills_away_ends_the_members_cashier_sessions() {
+    let pool = pool().await;
+    let options = options().await;
+    let owner = user(50).await;
+    let org = shop(&owner).await;
+    let cashier = member(org, 51, "cashier").await;
+    let manager = member(org, 52, "manager").await;
+    let first = terminal(org, 50).await;
+    let second = terminal(org, 51).await;
+    let cashiers = seeded_session(&cashier, org, &first).await;
+    let managers = seeded_session(&manager, org, &second).await;
+
+    testing::set_member_status(&options, org, cashier.user_id, "suspended").await;
+    let suspended = membership_event(org, "membership.status_changed", cashier.user_id);
+    scanpay_shared::consumers::membership_changed(&pool, &suspended)
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(cashiers).await,
+        ("revoked".to_owned(), Some("membership_changed".to_owned()))
+    );
+    scanpay_shared::consumers::membership_changed(&pool, &suspended)
+        .await
+        .expect("a redelivery replays");
+
+    // A member who still operates tills keeps their session.
+    let still = membership_event(org, "membership.role_changed", manager.user_id);
+    scanpay_shared::consumers::membership_changed(&pool, &still)
+        .await
+        .unwrap();
+    assert_eq!(state_of(managers).await.0, "active");
+
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+         AND action = 'end_member_cashier_sessions' AND actor_kind = 'system'",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2, "one per event, not per delivery");
+}

@@ -310,9 +310,15 @@ The operations console has its own sign-in. Phase 1 has one staff role, platform
 
 ### Team changes
 
-- Role changes, suspension, reactivation and removal are done by an Owner. Promotion to Owner or Finance needs a second Owner's approval and step-up.
+- **Invitation (built 19 Dec 2026; decided by Mwapsam: invite by phone, the invitee accepts).**
+  1. An Owner, or a Manager for a Cashier or Viewer, invites a phone with a role: `POST /v1/invitations`. Refusals: `invalid_phone`, `invalid_role`, `invitation_pending` (one pending invitation per phone), `not_permitted`, `approval_required` (Owner or Finance once there is a second member).
+  2. The invitee signs in by OTP with that phone and, with no organization selected, sees their invitations: `GET /v1/me/invitations`.
+  3. They accept: `POST /v1/invitations/{id}/accept`. Only then is the membership active; they then select the organization (`POST /v1/sessions/organization`). Refusals: `invitation_not_found`, `invitation_not_pending`, `invitation_expired` (7 days, Proposed), `already_member`, `organization_inactive`.
+  4. The inviter can withdraw a pending invitation: `POST /v1/invitations/{id}/revoke`.
+- Role changes, suspension, reinstatement and removal: `POST /v1/members/{id}/role`, `/suspend`, `/reinstate`, `/remove` (built 19 Dec 2026), by an Owner, or a Manager for Cashier and Viewer members, never on one's own membership. Promotion to Owner or Finance needs a second Owner's approval and step-up; until that approval is built, it is refused `approval_required` once there is a second member.
 - The last active Owner cannot leave, be suspended, removed or demoted; the screen says another Owner is needed first.
-- A suspended or removed member's next action is refused at once.
+- A suspended or removed member's next action is refused at once. Their cashier sessions end shortly after, when the worker consumes the membership change; a role that keeps tills keeps them.
+- An Owner or Manager sees the active cashier sessions and ends one, for example for a lost terminal: `GET /v1/cashier-sessions`, `POST /v1/cashier-sessions/{id}/revoke` (built 19 Dec 2026).
 
 ### Eligibility, restrictions and limits (staff)
 
@@ -348,7 +354,7 @@ Nothing is reported as just "paid".
    One cashier per till session (R-10, decided 17 Dec 2026): signing a different cashier in on the device is refused `till_session_open` until the session is counted and closed. An Owner or Manager may sign in anyway, to count and close it (a takeover, audited; decided 18 Dec 2026, Proposed addition to R-10).
    **Built 18 Dec 2026:** the cashier signs in at the terminal with `POST /v1/devices/{id}/challenges`, signs the challenge with the terminal's key, then `POST /v1/cashier-sessions` with their own token; POS requests then carry the `cashier_token`. The device's till session: `GET /v1/till-sessions/current`.
 3. Closing the session (`POST /v1/till-sessions/{id}/close`) is refused with `open_sales_remain` while it has open sales: each is tendered or voided first. Nothing is voided automatically. **Built 18 Dec 2026.**
-   The cashier sends the counted cash. With no variance the session closes. With a variance the count is recorded and the session is held in `counting` (`409 variance_needs_approval`, with the figures) until a supervisor approves it (Phase 2; DEC-37 safe default); a recount with no variance closes it.
+   The cashier sends the counted cash. With no variance the session closes. With a variance the count is recorded and the session is held in `counting` (`409 variance_needs_approval`, with the figures) until an Owner or Manager approves it (DEC-37 safe default; built 19 Dec 2026, see 6.6); a recount with no variance closes it.
 
 ### 6.2 Cash sale (Phase 1)
 
@@ -398,11 +404,13 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
    - The refund is completed only after this step.
    - An execution that is abandoned or fails leaves the refund authorized, never reported as completed.
 
-### 6.6 Cash-up (Phase 2)
+### 6.6 Cash-up (variance approval Phase 1, built 19 Dec 2026; refunds Phase 2)
 
 1. Count the drawer: `POST /v1/till-sessions/{id}/close` with the counted cash.
 2. The server computes expected cash: float + net retained − refunds paid out. It records counted cash and the variance.
-3. **Refusal:** `variance_needs_approval`, until a supervisor approves (DEC-37; safe default: every variance).
+3. **Refusal:** `variance_needs_approval`, until an Owner or Manager approves (DEC-37; safe default: every variance). The held count becomes a pending request: `GET /v1/approvals`. A newer count replaces it.
+4. An Owner or Manager who isn't the counter approves or rejects it with a reason: `POST /v1/approvals/{id}/approve` or `/reject`. Refusals: `self_approval` (unless the organization has a single member), `approval_not_pending`, `approval_not_found`, `reason_required`.
+5. On approval the worker closes the session with the approved count, if it is still the session's latest; otherwise nothing closes and the cashier counts again. A rejection leaves the session in `counting`. Approval never moves money.
 
 ### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)
 

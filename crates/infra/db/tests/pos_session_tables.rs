@@ -551,3 +551,45 @@ async fn cashier_by_token_finds_a_live_session_and_expires_an_idle_one() {
     .unwrap();
     assert_eq!((state.as_str(), reason.as_str()), ("expired", "idle"));
 }
+
+#[tokio::test]
+async fn a_session_is_revoked_by_a_manager_or_a_membership_change_and_for_no_other_reason() {
+    let a = org(90);
+    seed_till(&a, 90).await;
+    seed_device(&a, 90, 90, "active").await;
+    seed_device(&a, 91, 90, "active").await;
+    seed_device(&a, 92, 90, "active").await;
+    let mut shared = acting_as("shared_producer", &a).await;
+    for (n, device) in [(93, 90), (94, 91), (95, 92)] {
+        start_cashier(&mut shared, &a, n, device, "0 seconds")
+            .await
+            .unwrap();
+    }
+    for (n, reason) in [(93, "revoked"), (94, "membership_changed")] {
+        sqlx::query(
+            "UPDATE shared.cashier_sessions SET state = 'revoked', ended_at = clock_timestamp(), \
+             ended_reason = $2, version = 2 WHERE id = $1::uuid",
+        )
+        .bind(id(n))
+        .bind(reason)
+        .execute(&mut shared)
+        .await
+        .unwrap();
+    }
+    let signed_out_as_revoked = sqlx::query(
+        "UPDATE shared.cashier_sessions SET state = 'revoked', ended_at = clock_timestamp(), \
+         ended_reason = 'signed_out', version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(95))
+    .execute(&mut shared)
+    .await;
+    assert_eq!(code(signed_out_as_revoked).as_deref(), Some("23514"));
+    let revoked_as_ended = sqlx::query(
+        "UPDATE shared.cashier_sessions SET state = 'ended', ended_at = clock_timestamp(), \
+         ended_reason = 'revoked', version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(95))
+    .execute(&mut shared)
+    .await;
+    assert_eq!(code(revoked_as_ended).as_deref(), Some("23514"));
+}

@@ -36,7 +36,7 @@ pub fn cash_amount(amount_minor: i64, currency: &str) -> Result<Money, CashError
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TillSessionState {
     Open,
-    /// Counted with a variance, waiting for approval (Phase 2). No sales.
+    /// Counted with a variance, waiting for its approval (workflow). No sales.
     Counting,
     Closed,
 }

@@ -325,3 +325,35 @@ async fn an_outcome_is_either_a_result_or_a_refusal_code() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_system_command_keys_without_a_user_only_in_an_organization() {
+    let org = id(0x0900);
+    let mut shared = producer("shared", None, Some(&org)).await;
+    let system = sqlx::query(
+        "INSERT INTO shared.command_keys \
+         (id, organization_id, user_id, command_kind, key, fingerprint_version, fingerprint, \
+          outcome, result, created_at, completed_at) \
+         VALUES ($1::uuid, $2::uuid, NULL, 'end_member_cashier_sessions', $3::uuid, 1, \
+                 sha256('event'::bytea), 'succeeded', '{}'::jsonb, clock_timestamp(), \
+                 clock_timestamp())",
+    )
+    .bind(id(0x0901))
+    .bind(&org)
+    .bind(id(0x0902))
+    .execute(&mut shared)
+    .await;
+    assert!(system.is_ok(), "{system:?}");
+    let nobody = sqlx::query(
+        "INSERT INTO shared.command_keys \
+         (id, organization_id, user_id, command_kind, key, fingerprint_version, fingerprint, \
+          created_at) \
+         VALUES ($1::uuid, NULL, NULL, 'create_organization', $2::uuid, 1, \
+                 sha256('x'::bytea), clock_timestamp())",
+    )
+    .bind(id(0x0903))
+    .bind(id(0x0904))
+    .execute(&mut superuser().await)
+    .await;
+    assert_eq!(code(nobody).as_deref(), Some("23514"));
+}

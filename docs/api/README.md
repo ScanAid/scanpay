@@ -32,6 +32,11 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `GET /v1/sales` | Sale summaries, newest first, 50 a page (`?cursor=`, `?limit=` up to 200, `?till_session_id=`, `?state=`) | Yes, bound to an organization (`sale.read`), or the cashier token |
 | `GET /v1/receipts/{number}` | A receipt's data, to show or print | Yes, bound to an organization (`sale.read`), or the cashier token |
 | `POST /v1/receipts/{number}/reprints` | Records a reprint, numbered per receipt ("REPRINT 2") | The cashier token, plus `Idempotency-Key` |
+| `GET /v1/cashier-sessions` · `POST /v1/cashier-sessions/{id}/revoke` | Lists the active cashier sessions; ends one, for example for a lost terminal (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
+| `GET /v1/approvals` · `POST /v1/approvals/{id}/approve` · `/reject` | Pending cash-up variances; approve or reject one with a reason, never your own count (Owner, Manager) | Yes, bound to an organization; deciding also needs `Idempotency-Key` |
+| `POST /v1/invitations` · `GET /v1/invitations` · `POST /v1/invitations/{id}/revoke` | Invites a phone with a role; lists or withdraws pending invitations (Owner; Manager for Cashier and Viewer) | Yes, bound to an organization; writes need `Idempotency-Key` |
+| `GET /v1/me/invitations` · `POST /v1/invitations/{id}/accept` | The invitee's own invitations; accepting makes them a member | Yes (no organization needed); accept needs `Idempotency-Key` |
+| `GET /v1/members` · `POST /v1/members/{id}/role` · `/suspend` · `/reinstate` · `/remove` | Lists members; changes a role; suspends, reinstates or removes one | Yes, bound to an organization; writes need `Idempotency-Key` |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -272,7 +277,40 @@ curl -s "$API/v1/sales?till_session_id=$SESSION&state=completed" -H "authorizati
 
 Expect `200` with the receipt (number, issue time, your organization's name, the till, lines, the cash tender, `reprint_count` 0 and `reprint` null); then `201` twice, with `reprint.reprint_no` 1 and then 2 and the same receipt number: no new sale and no new number. Sending the same key again returns the same reprint; the same key for another receipt gets `409 idempotency_conflict`. Then `{"sales":[…],"next_cursor":null}` with the voided and the completed sale, newest first, and then only the completed one. A Cashier reprints and reads only receipts from till sessions they opened (`403 not_permitted` on a reprint); an unknown number is `404 receipt_not_found`.
 
-**12. Refresh.**
+**12. Approve a cash-up variance.** Needs the migrations `20261219000003` and `20261219000004`, the worker running, and a till session as in step 10. Count short, then approve as an Owner or Manager. As the organization's only member you may approve your own count; with a second member, someone else must:
+
+```sh
+O=$(curl -s -X POST $API/v1/tills/$TILL/sessions -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","float_minor":10000}'); SESSION=$(field till_session_id "$O")
+curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: application/json' \
+  -H "authorization: Bearer $CASHIER" -H "idempotency-key: $(newkey)" \
+  -d '{"currency":"ZMW","counted_cash_minor":9500}'; echo
+sleep 2; A=$(curl -s $API/v1/approvals -H "authorization: Bearer $ORG_TOKEN"); echo "$A"
+APPROVAL=$(field approval_id "$A")
+curl -s -X POST $API/v1/approvals/$APPROVAL/approve -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"reason":"counted twice; K5 short"}'; echo
+sleep 2; curl -s $API/v1/till-sessions/current -H "authorization: Bearer $CASHIER"; echo
+```
+
+Expect `409 variance_needs_approval` with `variance_minor` -500; then one pending approval with `amount_minor` -500; then `200` with `status` `approved`; then no live session (`404`), because the worker closed it. Counting again before the approval replaces the request; approving the old one closes nothing. A Cashier gets `403 not_permitted`, and approving your own count with a second member present gets `403 self_approval`.
+
+**13. Invite a member.** Needs the migrations `20261219000000`–`20261219000002` and a second phone that can receive a code. As the Owner, invite it as a Cashier; then sign in with that phone (steps 2–3, giving `INVITEE`), accept, and select the organization:
+
+```sh
+I=$(curl -s -X POST $API/v1/invitations -H 'content-type: application/json' \
+  -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $(newkey)" \
+  -d '{"phone":"+260970000002","role_code":"cashier"}'); INVITATION=$(field invitation_id "$I")
+curl -s $API/v1/me/invitations -H "authorization: Bearer $INVITEE"; echo
+curl -s -X POST $API/v1/invitations/$INVITATION/accept -H "authorization: Bearer $INVITEE" \
+  -H "idempotency-key: $(newkey)"; echo
+curl -s $API/v1/members -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `201` with `invitation_id`; the invitee sees it; `201` with their `membership_id`; then two members. Suspend one with `POST /v1/members/{membership_id}/suspend` and their POS requests are refused at once; the worker then ends their cashier sessions. `GET /v1/cashier-sessions` lists live sessions, and `POST /v1/cashier-sessions/{id}/revoke` ends one.
+
+**14. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \

@@ -1,5 +1,7 @@
 //! Pure domain logic for `organization`: types, state machines, policy rules. No I/O.
 
+pub mod team;
+
 use scanpay_types::OrganizationId;
 use serde_json::Value;
 use uuid::Uuid;

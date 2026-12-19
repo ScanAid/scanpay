@@ -6,5 +6,6 @@
 //! are reached only through their commands, events and contract views,
 //! never their tables.
 
+pub mod consumers;
 pub mod db;
 pub mod domain;

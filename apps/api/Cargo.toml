@@ -9,12 +9,14 @@ axum.workspace = true
 base64 = "0.22.1"
 scanpay-config.workspace = true
 scanpay-db.workspace = true
+scanpay-organization = { path = "../../crates/domains/organization" }
 scanpay-retail = { path = "../../crates/domains/retail" }
 scanpay-shared = { path = "../../crates/domains/shared" }
 scanpay-sms.workspace = true
 scanpay-telemetry.workspace = true
 scanpay-tx.workspace = true
 scanpay-types.workspace = true
+scanpay-workflow = { path = "../../crates/domains/workflow" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

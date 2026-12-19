@@ -6,13 +6,13 @@
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_retail_till_sessions_test`.
 //! Each test seeds its own users, organization, till and devices.
 
-use scanpay_retail::{db, domain::till_session::cash_amount};
+use scanpay_retail::{consumers, db, domain::till_session::cash_amount};
 use scanpay_tx::{
-    Cashier, CommandError, Completed, Outcome, authenticate_cashier,
+    Cashier, CommandError, Completed, OutboxEvent, Outcome, authenticate_cashier,
     testing::{self, SeededUser},
 };
 use scanpay_types::{IdempotencyKey, OrganizationId};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -304,4 +304,170 @@ async fn dec31_a_viewer_neither_opens_nor_reads_a_till_session() {
         db::current_till_session(&pool, &viewing).await,
         Err(CommandError::Refused("not_permitted"))
     ));
+}
+
+/// The `till_session.variance_held` events retail published for `session`.
+async fn held_events(session: Uuid) -> Vec<(Uuid, Value)> {
+    sqlx::query_as(
+        "SELECT event_id, payload FROM shared.outbox_events \
+         WHERE event_type = 'till_session.variance_held' \
+           AND payload->>'till_session_id' = $1::text ORDER BY occurred_at, event_id",
+    )
+    .bind(session)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+/// workflow's `approval.decided` v1 for a till variance.
+fn decided(
+    org: OrganizationId,
+    session: Uuid,
+    count: Uuid,
+    status: &str,
+    approver: Uuid,
+) -> OutboxEvent {
+    let approval = Uuid::now_v7();
+    OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "approval.decided".to_owned(),
+        event_version: 1,
+        producer: "workflow".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "approval_request".to_owned(),
+        aggregate_id: approval,
+        aggregate_version: 2,
+        correlation_id: "req-decided".to_owned(),
+        payload: json!({
+            "approval_id": approval,
+            "kind": "till_variance",
+            "subject_id": session,
+            "subject_ref": count,
+            "status": status,
+            "decided_by_user_id": approver,
+        }),
+        attempts: 0,
+    }
+}
+
+async fn session_row(session: Uuid) -> (String, Option<i64>, Option<Uuid>, Option<Uuid>) {
+    sqlx::query_as(
+        "SELECT state, variance_minor, variance_approval_ref, closed_by_user_id \
+         FROM retail.till_sessions WHERE id = $1",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dec37_a_held_variance_is_published_for_approval_and_a_matching_count_is_not() {
+    let pool = pool().await;
+    let owner = user(60).await;
+    let (org, till) = shop(&owner).await;
+    let cashier = member(org, 61, "cashier").await;
+    let at = at_till(&pool, &cashier, org, till, 60).await;
+    let session = id_of(&succeeded(open(&pool, &at, 60, till, 20_000).await));
+
+    succeeded(close(&pool, &at, 61, session, 19_500).await);
+    let events = held_events(session).await;
+    assert_eq!(events.len(), 1);
+    let payload = &events[0].1;
+    assert_eq!(payload["variance_minor"], -500);
+    assert_eq!(payload["currency"], "ZMW");
+    assert_eq!(payload["counted_by_user_id"], cashier.user_id.to_string());
+    let count: Uuid =
+        sqlx::query_scalar("SELECT id FROM retail.till_session_counts WHERE till_session_id = $1")
+            .bind(session)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert_eq!(payload["count_id"], count.to_string());
+
+    succeeded(close(&pool, &at, 62, session, 20_000).await);
+    assert_eq!(
+        held_events(session).await.len(),
+        1,
+        "a matching count publishes nothing"
+    );
+}
+
+#[tokio::test]
+async fn r04_an_approved_variance_closes_the_session_with_the_count_it_approved() {
+    let pool = pool().await;
+    let owner = user(70).await;
+    let (org, till) = shop(&owner).await;
+    let manager = member(org, 71, "manager").await;
+    let cashier = member(org, 72, "cashier").await;
+    let at = at_till(&pool, &cashier, org, till, 70).await;
+    let session = id_of(&succeeded(open(&pool, &at, 70, till, 20_000).await));
+    succeeded(close(&pool, &at, 71, session, 19_000).await);
+    let count: Uuid = held_events(session).await[0].1["count_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let rejected = decided(org, session, count, "rejected", manager.user_id);
+    consumers::approval_decided(&pool, &rejected).await.unwrap();
+    assert_eq!(
+        session_row(session).await.0,
+        "counting",
+        "a rejection closes nothing"
+    );
+
+    let approved = decided(org, session, count, "approved", manager.user_id);
+    consumers::approval_decided(&pool, &approved).await.unwrap();
+    consumers::approval_decided(&pool, &approved)
+        .await
+        .expect("a redelivery replays");
+    let approval = approved.aggregate_id;
+    assert_eq!(
+        session_row(session).await,
+        (
+            "closed".to_owned(),
+            Some(-1_000),
+            Some(approval),
+            Some(manager.user_id)
+        )
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE target_id = $1 \
+         AND action = 'close_approved_variance' AND outcome = 'succeeded'",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+    // The till opens again.
+    succeeded(open(&pool, &at, 72, till, 0).await);
+}
+
+#[tokio::test]
+async fn an_approval_of_a_count_that_is_no_longer_the_latest_closes_nothing() {
+    let pool = pool().await;
+    let owner = user(80).await;
+    let (org, till) = shop(&owner).await;
+    let cashier = member(org, 81, "cashier").await;
+    let at = at_till(&pool, &cashier, org, till, 80).await;
+    let session = id_of(&succeeded(open(&pool, &at, 80, till, 20_000).await));
+    succeeded(close(&pool, &at, 81, session, 19_000).await);
+    succeeded(close(&pool, &at, 82, session, 19_800).await);
+    let events = held_events(session).await;
+    let first: Uuid = events[0].1["count_id"].as_str().unwrap().parse().unwrap();
+
+    let stale = decided(org, session, first, "approved", owner.user_id);
+    consumers::approval_decided(&pool, &stale).await.unwrap();
+    assert_eq!(session_row(session).await.0, "counting");
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT refusal_code FROM retail.command_keys WHERE key = $1 \
+         AND command_kind = 'close_approved_variance'",
+    )
+    .bind(stale.event_id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(refusal.as_deref(), Some("approval_stale"));
 }

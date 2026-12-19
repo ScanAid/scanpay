@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Cashier, Domain, SignedIn, TRANSACTION_TIMEOUT,
-    domain::{Organization, Retail, Shared},
+    domain::{Organization, Retail, Shared, Workflow},
     sealed::Sealed,
 };
 
@@ -516,8 +516,8 @@ impl CommandTx<Shared> {
     }
 }
 
-impl CommandTx<Organization> {
-    /// Runs a system command in `organization_id`: no user, no session and
+impl<D: KeyTable> CommandTx<D> {
+    /// Runs a system command in `organization_id`, as `D`'s producer: no user, no session and
     /// no authorization, because no one asked for it; an event did, and only
     /// the worker's consumer of that event calls this. Keyed by the event's
     /// id (Organization 0.4 §5.0), so a redelivery replays the stored
@@ -530,7 +530,7 @@ impl CommandTx<Organization> {
         mut handler: F,
     ) -> Result<Completed, CommandError>
     where
-        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
     {
         let mut attempt = 1;
         loop {
@@ -553,13 +553,11 @@ impl CommandTx<Organization> {
         handler: &mut F,
     ) -> Result<Completed, CommandError>
     where
-        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+        F: for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send,
     {
         // TX-2 steps 2 to 5, with no user context.
         let mut tx = pool.begin().await?;
-        sqlx::query(Organization::SET_ROLE)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
         sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
         sqlx::query("SELECT set_config('app.organization_id', $1, true)")
             .bind(organization_id.to_string())
@@ -589,6 +587,77 @@ impl CommandTx<Organization> {
         };
         let decision = handler(&mut handle).await?;
         handle.complete(decision, &command.correlation_id).await
+    }
+}
+
+impl CommandTx<Organization> {
+    /// Runs a command for a signed-in user in an organization they are not a
+    /// member of (decided by Mwapsam 19 Dec 2026): accepting an invitation.
+    /// As organization's producer, with the user and `organization_id` as
+    /// context, keyed in that organization to the user, audited as the user;
+    /// no membership check, so the handler authorizes, and it must lock and
+    /// recheck the row that names this user before writing anything.
+    /// `organization_id` must come from a row the user could see only by
+    /// policy (the invitation addressed to their own verified phone), never
+    /// from the request: review every caller for that (05 TX-5 residual
+    /// risk, as for `AuthTx`). Serialization failures and deadlocks rerun the
+    /// whole command (R-09).
+    pub async fn run_for_invitee<F>(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        organization_id: OrganizationId,
+        command: Command,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+    {
+        let mut attempt = 1;
+        loop {
+            let result =
+                Self::attempt_invitee(pool, signed_in, organization_id, &command, &mut handler)
+                    .await;
+            match result {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt_invitee<F>(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        organization_id: OrganizationId,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Organization>) -> HandlerFuture<'t> + Send,
+    {
+        let user_id = signed_in.user_id();
+        let actor = Actor::User {
+            user_id,
+            session_id: signed_in.session_id(),
+        };
+        let mut tx = pool.begin().await?;
+        sqlx::query(Organization::SET_ROLE)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query(
+            "SELECT set_config('app.organization_id', $1, true), \
+             set_config('app.user_id', $2, true)",
+        )
+        .bind(organization_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        Self::keyed(tx, organization_id, actor, None, command, handler).await
     }
 }
 
@@ -637,6 +706,21 @@ impl KeyTable for Organization {
     const SUCCEEDED: &'static str = "UPDATE organization.command_keys \
          SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
     const REFUSED: &'static str = "UPDATE organization.command_keys \
+         SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
+}
+
+impl KeyTable for Workflow {
+    const INSERT_KEY: &'static str = "INSERT INTO workflow.command_keys \
+         (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
+          fingerprint, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
+         ON CONFLICT (organization_id, command_kind, key) DO NOTHING";
+    const STORED: &'static str = "SELECT fingerprint_version, fingerprint, outcome, refusal_code, \
+         result FROM workflow.command_keys \
+         WHERE organization_id = $1 AND command_kind = $2 AND key = $3";
+    const SUCCEEDED: &'static str = "UPDATE workflow.command_keys \
+         SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
+    const REFUSED: &'static str = "UPDATE workflow.command_keys \
          SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
 }
 
