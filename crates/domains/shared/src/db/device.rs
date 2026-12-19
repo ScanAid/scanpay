@@ -206,7 +206,8 @@ pub async fn revoke_device(
         Fingerprint::new(1, device_id.as_bytes()),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("device", device_id);
     let revoker = signed_in.user_id();
     CommandTx::run_member(
         pool,

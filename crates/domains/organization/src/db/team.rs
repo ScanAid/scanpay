@@ -205,7 +205,8 @@ pub async fn revoke_invitation(
         Fingerprint::new(1, invitation_id.as_bytes()),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("invitation", invitation_id);
     let caller = signed_in.user_id();
     CommandTx::run_member(
         pool,
@@ -599,7 +600,8 @@ pub async fn change_member_role(
         Fingerprint::new(1, &canonical),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("membership", membership_id);
     let (caller, session) = (signed_in.user_id(), signed_in.session_id());
     CommandTx::run_member(
         pool,
@@ -738,7 +740,8 @@ pub async fn change_member_status(
         Fingerprint::new(1, &canonical),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("membership", membership_id);
     let (caller, session) = (signed_in.user_id(), signed_in.session_id());
     CommandTx::run_member(
         pool,

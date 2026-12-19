@@ -308,9 +308,14 @@ async fn pos14_a_manager_records_a_return_valued_at_the_prices_sold() {
     .unwrap();
     assert_eq!(read, returned);
 
-    let (audited, events): (i64, i64) = sqlx::query_as(
+    let (audited, refusals, untargeted, events): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
-                   AND action = 'record_return'), \
+                   AND action = 'record_return' AND outcome = 'succeeded'), \
+                (SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+                   AND action = 'record_return' AND outcome = 'refused'), \
+                (SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+                   AND action = 'record_return' AND outcome = 'refused' \
+                   AND target_id IS NULL), \
                 (SELECT count(*) FROM shared.outbox_events WHERE organization_id = $1 \
                    AND event_type = 'return.authorized')",
     )
@@ -319,6 +324,11 @@ async fn pos14_a_manager_records_a_return_valued_at_the_prices_sold() {
     .await
     .unwrap();
     assert_eq!((audited, events), (2, 2));
+    assert_eq!(
+        (refusals, untargeted),
+        (2, 2),
+        "both refusals are audited (05 TX-8), with no target: the return doesn't exist yet"
+    );
 }
 
 #[tokio::test]
@@ -451,6 +461,16 @@ async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtract
         refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
         "refund_not_authorized"
     );
+    assert_eq!(
+        refusal_audits(shop.org, refund).await,
+        vec![(
+            "execute_cash_refund".to_owned(),
+            "refund_not_authorized".to_owned(),
+            Some(shop.cashier.user_id()),
+            Some(shop.cashier.device_id()),
+        )],
+        "the early payout is audited against the refund (05 TX-8)"
+    );
     decided(&pool, shop.org, refund, "approved", shop.manager.user_id).await;
     assert_eq!(refund_state(&pool, &shop, refund).await, "authorized");
 
@@ -487,6 +507,7 @@ async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtract
 
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 AND target_id = $2 \
+         AND outcome = 'succeeded' \
          AND action IN ('request_cash_refund', 'record_refund_decision', 'execute_cash_refund')",
     )
     .bind(shop.org.as_uuid())
@@ -495,6 +516,29 @@ async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtract
     .await
     .unwrap();
     assert_eq!(audited, 3, "three separately audited steps");
+    assert_eq!(
+        refusal_audits(shop.org, refund).await.len(),
+        2,
+        "and both refused payouts, before approval and after the payout"
+    );
+}
+
+/// The refusal audit records that target `target`: action, refusal code,
+/// actor and device, oldest first.
+async fn refusal_audits(
+    org: OrganizationId,
+    target: Uuid,
+) -> Vec<(String, String, Option<Uuid>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT action, refusal_code, actor_ref, device_ref FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $2 AND outcome = 'refused' \
+         ORDER BY occurred_at",
+    )
+    .bind(org.as_uuid())
+    .bind(target)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -632,9 +676,25 @@ async fn pos15_a_payout_is_refused_when_the_till_holds_too_little_cash() {
     );
     let refund = authorized_refund(&pool, &shop, ret, 2_500).await;
 
+    let pay_key = key();
     assert_eq!(
-        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
+        refused(db::execute_cash_refund(&pool, &shop.cashier, pay_key, "req", refund).await),
         "insufficient_cash"
+    );
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, pay_key, "req", refund).await),
+        "insufficient_cash",
+        "the same key replays the stored refusal"
+    );
+    assert_eq!(
+        refusal_audits(shop.org, refund).await,
+        vec![(
+            "execute_cash_refund".to_owned(),
+            "insufficient_cash".to_owned(),
+            Some(shop.cashier.user_id()),
+            Some(shop.cashier.device_id()),
+        )],
+        "audited once against the refund, not again on the replay"
     );
     assert_eq!(
         refund_state(&pool, &shop, refund).await,

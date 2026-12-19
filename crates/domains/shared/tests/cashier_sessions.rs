@@ -650,6 +650,21 @@ async fn r08_dec31_only_an_owner_or_manager_revokes_and_only_in_their_organizati
         "cashier_session_not_found"
     );
     assert_eq!(state_of(id).await.0, "active");
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, id).await,
+        vec![(
+            "revoke_cashier_session".to_owned(),
+            "not_permitted".to_owned()
+        )],
+        "the authorization refusal names the session (R-05)"
+    );
+    assert_eq!(
+        testing::refusal_audits(&options().await, other, id).await,
+        vec![(
+            "revoke_cashier_session".to_owned(),
+            "cashier_session_not_found".to_owned()
+        )]
+    );
 
     let refusals: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \

@@ -196,6 +196,16 @@ async fn r7_nobody_approves_their_own_refund_not_even_a_sole_owner() {
         ),
         "self_approval"
     );
+    assert_eq!(
+        refusal_audits(org, approval).await,
+        vec![(
+            "decide_approval".to_owned(),
+            "self_approval".to_owned(),
+            Some("approval_request".to_owned()),
+            Some(owner.user_id),
+        )],
+        "the refusal is audited against the approval (05 TX-8)"
+    );
 
     // A manager's own request, with a second member present.
     let manager = member(org, 11, "manager").await;
@@ -240,5 +250,57 @@ async fn a_malformed_refund_request_is_dead_lettered_not_opened() {
         consumers::cash_refund_requested(&pool, &event)
             .await
             .is_err()
+    );
+}
+
+/// The refusal audit records that target `target`: action, refusal code,
+/// target type and actor, oldest first.
+async fn refusal_audits(
+    org: OrganizationId,
+    target: Uuid,
+) -> Vec<(String, String, Option<String>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT action, refusal_code, target_type, actor_ref FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $2 AND outcome = 'refused' \
+         ORDER BY occurred_at",
+    )
+    .bind(org.as_uuid())
+    .bind(target)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn r05_a_cashier_deciding_a_refund_is_refused_and_audited_against_the_approval() {
+    let pool = pool().await;
+    let owner = user(30).await;
+    let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+    let cashier = member(org, 31, "cashier").await;
+    let (approval, _) = open_request(&pool, org, owner.user_id).await;
+
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &bound(&pool, &cashier, org).await,
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason(),
+            )
+            .await
+        ),
+        "not_permitted"
+    );
+    assert_eq!(
+        refusal_audits(org, approval).await,
+        vec![(
+            "decide_approval".to_owned(),
+            "not_permitted".to_owned(),
+            Some("approval_request".to_owned()),
+            Some(cashier.user_id),
+        )]
     );
 }

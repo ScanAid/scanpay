@@ -374,6 +374,16 @@ async fn invitations_are_listed_and_revoked_within_the_organization() {
         refused(team::revoke_invitation(&pool, &as_owner, key(36), "req", cashier_invite).await),
         "invitation_not_pending"
     );
+    let revoke = |code: &str| ("revoke_invitation".to_owned(), code.to_owned());
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, manager_invite).await,
+        vec![revoke("not_permitted")],
+        "each refusal is audited against the invitation it named (05 TX-8)"
+    );
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, cashier_invite).await,
+        vec![revoke("invitation_not_pending")]
+    );
 }
 
 #[tokio::test]
@@ -423,6 +433,20 @@ async fn team_02_roles_change_and_members_are_suspended_reinstated_and_removed()
         ),
         "own_membership"
     );
+    let role = |code: &str| ("change_member_role".to_owned(), code.to_owned());
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, cashier_m).await,
+        vec![
+            role("not_permitted"),
+            role("approval_required"),
+            role("role_unchanged")
+        ],
+        "each refusal is audited against the membership it named (05 TX-8)"
+    );
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, manager_m).await,
+        vec![role("own_membership")]
+    );
     let role_events = events(org, "membership.role_changed").await;
     assert_eq!(role_events.len(), 1);
     assert_eq!(role_events[0]["from_role_code"], "cashier");
@@ -451,6 +475,13 @@ async fn team_02_roles_change_and_members_are_suspended_reinstated_and_removed()
         refused(status(49, owner_m, StatusChange::Suspend).await),
         "not_permitted",
         "a Manager changes only Cashier and Viewer members"
+    );
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, owner_m).await,
+        vec![(
+            "change_member_status".to_owned(),
+            "not_permitted".to_owned()
+        )]
     );
     assert_eq!(
         succeeded(status(50, cashier_m, StatusChange::Remove).await)["status"],
