@@ -584,3 +584,106 @@ async fn dec31_a_viewer_cannot_request_a_refund_and_refunds_stay_in_their_organi
             .is_none()
     );
 }
+
+/// Closes the shop's first session with its exact cash, then opens a new one
+/// at the same till with `float`: earlier sales' cash is no longer there.
+async fn new_session(pool: &PgPool, shop: &Shop, float: i64) -> Uuid {
+    succeeded(
+        db::close_till_session(pool, &shop.cashier, key(), "req", shop.session, k(15_500)).await,
+    );
+    uuid(
+        &succeeded(
+            db::open_till_session(pool, &shop.cashier, key(), "req", shop.till, k(float)).await,
+        ),
+        "till_session_id",
+    )
+}
+
+async fn refund_outs(session: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT count(*), coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_movements \
+         WHERE till_session_id = $1 AND kind = 'refund_out'",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+async fn authorized_refund(pool: &PgPool, shop: &Shop, ret: Uuid, amount: i64) -> Uuid {
+    let refund = uuid(
+        &succeeded(request(pool, &shop.cashier, key(), ret, amount).await),
+        "refund_id",
+    );
+    decided(pool, shop.org, refund, "approved", shop.manager.user_id).await;
+    refund
+}
+
+#[tokio::test]
+async fn pos15_a_payout_is_refused_when_the_till_holds_too_little_cash() {
+    let pool = pool().await;
+    let shop = shop(80).await;
+    // The bread (K25) comes back after the till was cashed up and reopened
+    // with a K10 float.
+    let session = new_session(&pool, &shop, 1_000).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.manager_in, key(), shop.sale, &[line(2, 1)]).await),
+        "return_id",
+    );
+    let refund = authorized_refund(&pool, &shop, ret, 2_500).await;
+
+    assert_eq!(
+        refused(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await),
+        "insufficient_cash"
+    );
+    assert_eq!(
+        refund_state(&pool, &shop, refund).await,
+        "authorized",
+        "a refused payout leaves the refund unpaid"
+    );
+    assert_eq!(
+        refund_outs(session).await,
+        (0, 0),
+        "and records no cash out"
+    );
+    let current = db::current_till_session(&pool, &shop.cashier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.expected_cash_minor, 1_000);
+}
+
+#[tokio::test]
+async fn pos15_concurrent_payouts_never_spend_the_same_cash_twice() {
+    let pool = pool().await;
+    let shop = shop(90).await;
+    // K20 in the till; two approved refunds of K15 each (one soda apiece).
+    let session = new_session(&pool, &shop, 2_000).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.manager_in, key(), shop.sale, &[line(1, 2)]).await),
+        "return_id",
+    );
+    let first = authorized_refund(&pool, &shop, ret, 1_500).await;
+    let second = authorized_refund(&pool, &shop, ret, 1_500).await;
+
+    let (a, b) = tokio::join!(
+        db::execute_cash_refund(&pool, &shop.cashier, key(), "req-a", first),
+        db::execute_cash_refund(&pool, &shop.cashier, key(), "req-b", second),
+    );
+    let outcomes = [a.map(|c| c.outcome), b.map(|c| c.outcome)];
+    let paid = outcomes
+        .iter()
+        .filter(|o| matches!(o, Ok(Outcome::Succeeded(_))))
+        .count();
+    let short = outcomes
+        .iter()
+        .filter(|o| matches!(o, Ok(Outcome::Refused(code)) if code.as_str() == "insufficient_cash"))
+        .count();
+    assert_eq!((paid, short), (1, 1), "{outcomes:?}");
+    assert_eq!(refund_outs(session).await, (1, 1_500), "exactly one payout");
+    let current = db::current_till_session(&pool, &shop.cashier)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.expected_cash_minor, 500, "never below zero");
+}

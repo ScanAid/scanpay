@@ -39,6 +39,8 @@ pub enum RefundRefusal {
     RefundNotRequested,
     #[error("a refund is more than zero")]
     AmountInvalid,
+    #[error("the till doesn't hold enough cash for this refund")]
+    InsufficientCash,
 }
 
 impl RefundRefusal {
@@ -58,6 +60,7 @@ impl RefundRefusal {
             Self::RefundNotAuthorized => "refund_not_authorized",
             Self::RefundNotRequested => "refund_not_requested",
             Self::AmountInvalid => "amount_invalid",
+            Self::InsufficientCash => "insufficient_cash",
         }
     }
 }
@@ -123,6 +126,17 @@ pub fn refundable(worth: i64, taken: i64, asked: i64) -> Result<(), RefundRefusa
     match taken.checked_add(asked) {
         Some(total) if asked > 0 && total <= worth => Ok(()),
         _ => Err(RefundRefusal::ExceedsRefundable),
+    }
+}
+
+/// Whether a payout of `amount` leaves the till session's expected cash
+/// (`expected`, before the payout) at zero or more. Checked under the
+/// session's lock, so concurrent payouts can't both spend the same cash.
+pub fn payable_from(expected: i64, amount: i64) -> Result<(), RefundRefusal> {
+    if expected >= amount {
+        Ok(())
+    } else {
+        Err(RefundRefusal::InsufficientCash)
     }
 }
 
@@ -290,6 +304,19 @@ mod tests {
         assert_eq!(refund_amount(0), Err(RefundRefusal::AmountInvalid));
         assert_eq!(refund_amount(-1), Err(RefundRefusal::AmountInvalid));
         assert_eq!(refund_amount(1), Ok(()));
+    }
+
+    #[test]
+    fn a_payout_never_takes_more_cash_than_the_till_holds() {
+        assert_eq!(payable_from(5_000, 5_000), Ok(()));
+        assert_eq!(payable_from(5_000, 2_400), Ok(()));
+        assert_eq!(
+            payable_from(2_399, 2_400),
+            Err(RefundRefusal::InsufficientCash)
+        );
+        assert_eq!(payable_from(0, 1), Err(RefundRefusal::InsufficientCash));
+        assert_eq!(payable_from(-100, 1), Err(RefundRefusal::InsufficientCash));
+        assert_eq!(RefundRefusal::InsufficientCash.code(), "insufficient_cash");
     }
 
     #[test]

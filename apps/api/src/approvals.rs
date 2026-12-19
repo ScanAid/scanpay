@@ -56,7 +56,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
         "self_approval" => (
             StatusCode::FORBIDDEN,
-            "someone else approves your own count",
+            "you can't approve or reject your own refund or your own count; another Owner or Manager must decide it",
         ),
         "approval_not_found" => (StatusCode::NOT_FOUND, "no such approval request here"),
         "approval_not_pending" => (StatusCode::CONFLICT, "this request is already decided"),
@@ -300,6 +300,22 @@ mod tests {
     async fn json_body(response: Response<Body>) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn r7_self_approval_says_nobody_decides_their_own_refund_or_count() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "req-approvals".parse().unwrap());
+        let response = super::refusal(&headers, "self_approval");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["code"], "self_approval",
+            "the code clients rely on is unchanged"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("your own refund"), "{message}");
+        assert!(message.contains("count"), "{message}");
     }
 
     async fn code(response: Response<Body>, status: StatusCode) -> String {
