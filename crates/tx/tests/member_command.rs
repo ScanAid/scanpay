@@ -715,3 +715,71 @@ async fn tx_08_a_refusal_audit_that_fails_keeps_neither_the_audit_nor_the_refusa
     assert_eq!(count(KEYS_IN, org.as_uuid()).await, 0, "no key kept");
     assert_eq!(count(AUDITS_IN, org.as_uuid()).await, 0, "no audit kept");
 }
+
+/// Commits, with whether the session is stepped up as the result.
+fn report_step_up<D: Domain>()
+-> impl for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send {
+    move |tx| {
+        Box::pin(async move {
+            let org = tx.organization_id().as_uuid();
+            let stepped_up = tx.stepped_up().await?;
+            Ok(Decision::Commit {
+                result: json!({ "stepped_up": stepped_up }),
+                audit: Audit::new("rename_test", "organization", org),
+                events: vec![],
+            })
+        })
+    }
+}
+
+async fn step_up(session: Uuid, user: Uuid, lasts: &str) {
+    sqlx::query(
+        "INSERT INTO shared.session_step_ups (id, user_id, session_id, stepped_up_at, expires_at) \
+         VALUES ($1, $2, $3, clock_timestamp() - interval '1 minute', \
+                 clock_timestamp() - interval '1 minute' + $4::interval)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user)
+    .bind(session)
+    .bind(lasts)
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn team_05_a_command_sees_whether_its_own_session_is_stepped_up() {
+    let pool = pool().await;
+    let owner = user(29).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let stepped = |n: u32| {
+        let pool = pool.clone();
+        let caller = caller.clone();
+        async move {
+            match CommandTx::<Organization>::run_member(
+                &pool,
+                &caller,
+                "team.manage",
+                command(n, "a"),
+                report_step_up(),
+            )
+            .await
+            .unwrap()
+            .outcome
+            {
+                Outcome::Succeeded(value) => value["stepped_up"].as_bool().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+
+    assert!(!stepped(30).await, "not stepped up");
+    // The sign-in session, not the organization session the command runs in.
+    step_up(owner.session_id, owner.user_id, "5 minutes").await;
+    assert!(!stepped(31).await, "another session's step-up");
+    step_up(caller.session_id(), owner.user_id, "30 seconds").await;
+    assert!(!stepped(32).await, "an expired step-up");
+    step_up(caller.session_id(), owner.user_id, "5 minutes").await;
+    assert!(stepped(33).await, "this session, unexpired");
+}

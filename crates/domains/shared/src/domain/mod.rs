@@ -4,6 +4,7 @@ pub mod auth;
 pub mod cashier;
 pub mod device;
 pub mod outbox;
+pub mod step_up;
 
 use serde::Serialize;
 

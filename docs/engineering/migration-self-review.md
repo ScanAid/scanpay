@@ -477,3 +477,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; `20261219000003` is not edited |
 | 9 | 04 (workflow), 05 §2, the workflow README, `docs/api/` |
 | 10 | Pending: complete on the pull request |
+
+### `20261219000008`: shared's session step-ups
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** It is not applied to dev or staging until approved. Item 10 is completed on the pull request.
+- **Why:** TEAM-05's step-up (decided by Mwapsam 19 Dec 2026: a fresh signature from the session's sign-in device key over a one-time server challenge). Promoting or inviting someone as Owner or Finance, and approving such a request, will need the caller's session stepped up. This migration only records step-ups; the approval flow comes in a later migration.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000008_shared_session_step_ups.sql` creates `shared.session_step_ups`, its index and the `shared.session_step_up_v1` contract view, and adds `UNIQUE (id, user_id)` to `shared.user_sessions` (the target of the composite foreign key); schema `shared` only. The only foreign key is to `shared.user_sessions` |
+| 2 | Opens with the guard. The table belongs to `scanpay_owner`; the view to `shared_contract`. Test: `step_ups_are_owned_by_scanpay_owner_with_rls_forced` |
+| 3 | No role created. `shared_producer`: SELECT and INSERT on the table. `shared_contract`: SELECT (it owns the view). `organization_producer` and `workflow_producer`: SELECT on the view only. Test: `organization_and_workflow_read_the_context_users_step_ups_through_the_view` (and retail is refused, 42501) |
+| 4 | A user's own row, not an organization's: a step-up belongs to a sign-in session, which belongs to no organization (as `user_sessions`). ENABLE and FORCE ROW LEVEL SECURITY; both policies are keyed to `app.user_id` with `nullif`, so a reset context matches nothing. The composite foreign key stops a user naming another user's session. Test: `a_user_steps_up_only_their_own_session_and_each_challenge_once` (another user's row 42501; another user's session 23503; nothing visible to the other user) |
+| 5 | Append-only: no UPDATE or DELETE to any runtime role (42501). A row lasts more than 0 and at most 15 minutes from its start (23514); the code writes 5 minutes (Proposed). The id is the challenge's id, so a challenge is used once (23505). Test: `a_step_up_lasts_at_most_fifteen_minutes_and_never_changes` |
+| 6 | `step_up_tables.rs` was written first and failed (no table); 4 of 4 pass. Commands: `crates/domains/shared/tests/step_up.rs` (3 of 3), 5 domain unit tests, `team_05_a_command_sees_whether_its_own_session_is_stepped_up` in `crates/tx/tests/member_command.rs`, and the API's `step_up` module (3; written alongside the handler, not before it). Workspace: 665 passed, 0 failed |
+| 7 | Step-up's form is decided (Mwapsam, 19 Dec 2026). 05 §4's "authentication factors and recovery rules" stays Open for USR-04: this builds only the device-signature step-up, no recovery. The 5-minute duration and the 2-minute challenge are Proposed |
+| 8 | A new migration; `20261217000011` is not edited (the constraint is added) |
+| 9 | **Not yet in step: a conflict to decide.** 04 §8.0 designs `step_up_results` bound to user, organization, purpose and request id and consumed once (CR-5, Baseline 2.0 §10.5). This migration binds a step-up to a session for 5 minutes, usable by any step-up-gated command in that window. 04, 05 §4 and the shared README are updated once Mwapsam decides which governs. `docs/api/openapi.yaml` already documents the two endpoints |
+| 10 | Pending: complete on the pull request |

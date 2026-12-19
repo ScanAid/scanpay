@@ -17,6 +17,7 @@ use p256::{
 use scanpay_shared::domain::{
     auth::{AuthKey, enrollment_message},
     cashier::CashierChallenge,
+    step_up::StepUpChallenge,
 };
 use scanpay_tx::{OutboxEvent, testing};
 use scanpay_types::OrganizationId;
@@ -289,6 +290,27 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let invitee = bearer(&text(&tokens, "access_token"));
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/sessions/step-up/challenges",
+            Some(&invitee),
+            None,
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    walk.expect(
+        200,
+        "POST",
+        "/v1/sessions/step-up",
+        Some(&invitee),
+        Some(json!({
+            "challenge": challenge,
+            "signature": phone_key.sign(&StepUpChallenge::signed_message(&challenge)),
+        })),
+    )
+    .await;
     walk.expect(
         201,
         "POST",

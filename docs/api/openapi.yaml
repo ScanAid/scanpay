@@ -288,6 +288,80 @@ paths:
             `organization_inactive`: the organization is suspended or closed.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sessions/step-up/challenges:
+    post:
+      tags: [sessions]
+      summary: A one-time challenge for stepping this session up
+      description: |
+        Step-up (TEAM-05; decided by Mwapsam 19 Dec 2026) is a fresh
+        signature from the session's sign-in device key, the key registered at
+        `POST /v1/auth/otp/verify`. The challenge is sealed by the server for
+        this session and lasts 2 minutes (Proposed); nothing is stored until
+        it is used. The app signs `scanpay-step-up-v1:<challenge>` with
+        ECDSA P-256 / SHA-256.
+      operationId: issueStepUpChallenge
+      security: [{ bearer: [] }]
+      responses:
+        "201":
+          description: The challenge. Never cached.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [challenge, expires_in]
+                properties:
+                  challenge: { type: string, description: "URL-safe base64, no padding." }
+                  expires_in: { type: integer, description: Seconds the challenge stays valid. }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sessions/step-up:
+    post:
+      tags: [sessions]
+      summary: Step this session up with a signed challenge
+      description: |
+        The session is stepped up for 5 minutes (Proposed), so the commands
+        that need step-up (promotion to Owner or Finance, and deciding such a
+        promotion) can run. No idempotency key: the challenge is the key. It
+        steps up once; a retry with the same challenge shows the same step-up.
+        Only the session that asked for the challenge can use it.
+      operationId: stepUp
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [challenge, signature]
+              properties:
+                challenge: { type: string }
+                signature: { type: string, description: "Standard base64 of the DER ECDSA signature of `scanpay-step-up-v1:<challenge>`." }
+      responses:
+        "200":
+          description: The step-up. Never cached.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [step_up_id, expires_in]
+                properties:
+                  step_up_id: { type: string, format: uuid }
+                  expires_in: { type: integer, description: Whole seconds left. }
+        "400":
+          description: |
+            `invalid_request` (not JSON, unknown fields, or a signature that isn't base64).
+            `challenge_invalid`: not issued to this session by this server, or the signature doesn't verify with the session's sign-in key.
+            `challenge_expired`: ask for a new one.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, also when the session's sign-in key has been revoked."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/organizations:
     post:
       tags: [organizations]

@@ -75,6 +75,16 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "/v1/cashier-sessions/current",
         "acts only on the caller's own cashier token",
     ),
+    (
+        "post",
+        "/v1/sessions/step-up/challenges",
+        "acts only on the caller's own session; names no organization",
+    ),
+    (
+        "post",
+        "/v1/sessions/step-up",
+        "acts only on the caller's own session; names no organization",
+    ),
 ];
 
 static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();

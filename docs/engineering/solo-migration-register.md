@@ -46,6 +46,7 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261219000005` | organization: permissions `return.authorize` (Owner, Manager) and `refund.request` (Owner, Manager, Cashier) (Phase 2) | [Approved](migration-self-review.md#20261219000005-organizations-return-and-refund-permissions) (item 10 on the PR) | 19 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261219000006` | retail: `returns`, `return_lines`, `cash_refunds`; `refund_out` cash movements (Phase 2; POS-14, POS-15) | [Approved](migration-self-review.md#20261219000006-retails-returns-and-cash-refunds) (item 10 on the PR) | 19 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261219000007` | workflow: approval requests of kind `cash_refund` (Phase 2) | [Approved](migration-self-review.md#20261219000007-workflows-cash-refund-approval-kind) (item 10 on the PR) | 19 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261219000008` | shared: `session_step_ups` and `session_step_up_v1` (TEAM-05 step-up) | [Drafted](migration-self-review.md#20261219000008-shareds-session-step-ups) | Awaiting | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

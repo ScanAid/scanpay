@@ -339,6 +339,24 @@ impl<D: Domain> CommandTx<D> {
         self.actor.user_id()
     }
 
+    /// Whether this command's own session has an unexpired step-up
+    /// (TEAM-05), read through shared's `session_step_up_v1`, which only
+    /// organization's and workflow's producers may read. A cashier or
+    /// system command never has one. Checked at the command's own instant,
+    /// inside its transaction.
+    pub async fn stepped_up(&mut self) -> Result<bool, sqlx::Error> {
+        let Actor::User { session_id, .. } = self.actor else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM shared.session_step_up_v1 \
+             WHERE session_id = $1 AND expires_at > clock_timestamp())",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *self.tx)
+        .await
+    }
+
     /// Runs a statement; returns the rows affected.
     pub async fn execute<'q>(
         &mut self,
