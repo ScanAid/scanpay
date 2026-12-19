@@ -536,6 +536,15 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 - Over-the-air updates are signed and restricted to UI changes; payment rules live on the server, so an app update can never change financial behaviour.
 - Release builds disable debugging and strip logs that could contain personal data.
 
+### Client networking requirements (Mwapsam as engineering lead, 19 Dec 2026; for the client repos)
+
+From the staging baseline (`docs/engineering/performance-baseline.md`): the network is most of a request's time, so clients must not add round trips.
+
+- Reuse HTTP connections with keep-alive; never open a new TLS connection per transaction (a new connection costs about 0.4 s more on staging).
+- Ask for compressed responses (`Accept-Encoding: gzip`, or `br`); an uncompressed 50-sale page takes about 120 ms longer than a compressed one.
+- Set sensible timeouts: one for connecting and one for the whole request.
+- Treat an interrupted request as an unknown outcome: retry with the same idempotency key (a sale's id is its key), never a new one, so a sale or tender is never duplicated (§2).
+
 ## 5. Real-time messaging and calling
 
 **Deferred (POS-first, 15 Dec 2026).** Messaging and calling are not scheduled. The design below is kept as input. When scheduled, text with record cards comes first; media and calls only after a cost estimate and a provider decision.
@@ -564,7 +573,7 @@ Targets are set from measurement during G0–G1, not guessed; the first job is t
 
 ### Performance approach
 
-- SLOs defined per endpoint class (payment create, payment status, history, resolve) with p95/p99 targets agreed after baseline measurement.
+- SLOs defined per endpoint class (payment create, payment status, history, resolve) with p95/p99 targets agreed after baseline measurement. **Phase 1 provisional targets** (Mwapsam as engineering lead, 19 Dec 2026, end to end at the client): create a sale, tender and read a receipt p95 ≤ 750 ms, p99 ≤ 1,200 ms; the owner's sales list p95 ≤ 900 ms, p99 ≤ 1,500 ms (`docs/engineering/performance-baseline.md`).
 - MTN latency tracked as its own metric; Scanpay's own processing time reported separately.
 - Load tests (06 §5) at an agreed multiple of expected pilot peak; capacity plan written from results.
 - Database: connection pooling, query plans reviewed for every hot query, no N+1 in list endpoints.
