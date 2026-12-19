@@ -294,7 +294,7 @@ curl -s -X POST $API/v1/approvals/$APPROVAL/approve -H 'content-type: applicatio
 sleep 2; curl -s $API/v1/till-sessions/current -H "authorization: Bearer $CASHIER"; echo
 ```
 
-Expect `409 variance_needs_approval` with `variance_minor` -500; then one pending approval with `amount_minor` -500; then `200` with `status` `approved`; then no live session (`404`), because the worker closed it. Counting again before the approval replaces the request; approving the old one closes nothing. A Cashier gets `403 not_permitted`, and approving your own count with a second member present gets `403 self_approval`.
+Expect `409 variance_needs_approval` with `variance_minor` -500; then one pending approval with `amount_minor` -500; then `200` with `status` `approved`; then no live session (`404`), because the worker closed it. Counting again before the approval replaces the request, and a matching recount closes the session and ends the request (`superseded`), so it no longer appears and approving it gets `409 approval_not_pending`. A Cashier gets `403 not_permitted`, and approving your own count with a second member present gets `403 self_approval`.
 
 **13. Invite a member.** Needs the migrations `20261219000000`–`20261219000002` and a second phone that can receive a code. As the Owner, invite it as a Cashier; then sign in with that phone (steps 2–3, giving `INVITEE`), accept, and select the organization:
 

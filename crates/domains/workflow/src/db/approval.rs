@@ -100,6 +100,64 @@ pub async fn request_variance_approval(
     .await
 }
 
+/// `supersede_variance_approval`: a system command keyed by retail's
+/// `till_session.variance_cleared` event id. A later count of the session
+/// matched and closed it, so its pending request ends `superseded` and can
+/// no longer be approved (approving it would close nothing). Stored refusal
+/// `no_pending_request` when the session has none (it was decided first, or
+/// never held).
+pub async fn supersede_variance_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    till_session_id: Uuid,
+    count_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let mut canonical = till_session_id.as_bytes().to_vec();
+    canonical.extend_from_slice(count_id.as_bytes());
+    let command = SystemCommand::new(
+        "supersede_variance_approval",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Workflow>| {
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                let ended: Option<(Uuid,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "UPDATE workflow.approval_requests SET status = 'superseded', \
+                             decided_at = clock_timestamp(), version = version + 1 \
+                             WHERE organization_id = $1 AND kind = 'till_variance' \
+                               AND subject_id = $2 AND status = 'pending' \
+                             RETURNING id",
+                        )
+                        .bind(org)
+                        .bind(till_session_id),
+                    )
+                    .await?;
+                let Some((id,)) = ended else {
+                    return Ok(Decision::Refuse {
+                        code: "no_pending_request",
+                    });
+                };
+                Ok(Decision::Commit {
+                    result: json!({ "approval_id": id, "status": "superseded" }),
+                    audit: Audit::new("supersede_approval", "approval_request", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
 /// A pending approval request, as `GET /v1/approvals` lists it.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Approval {

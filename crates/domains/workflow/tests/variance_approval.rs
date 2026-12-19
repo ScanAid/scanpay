@@ -73,8 +73,8 @@ fn held(org: OrganizationId, session: Uuid, count: Uuid, counter: Uuid) -> Outbo
         event_version: 1,
         producer: "retail".to_owned(),
         organization_id: Some(org),
-        aggregate_type: "till_session_count".to_owned(),
-        aggregate_id: count,
+        aggregate_type: "till_session_cash_up".to_owned(),
+        aggregate_id: session,
         aggregate_version: 1,
         correlation_id: "req-held".to_owned(),
         payload: json!({
@@ -95,7 +95,8 @@ async fn open_request(
     session: Uuid,
     counter: Uuid,
 ) -> (Uuid, OutboxEvent) {
-    let event = held(org, session, Uuid::now_v7(), counter);
+    let count = Uuid::now_v7();
+    let event = held(org, session, count, counter);
     consumers::till_session_variance_held(pool, &event)
         .await
         .unwrap();
@@ -104,11 +105,29 @@ async fn open_request(
          AND subject_ref = $2",
     )
     .bind(org.as_uuid())
-    .bind(event.aggregate_id)
+    .bind(count)
     .fetch_one(&mut superuser().await)
     .await
     .unwrap();
     (id, event)
+}
+
+/// `till_session.variance_cleared` as retail publishes it: a later count of
+/// the session matched.
+fn cleared(org: OrganizationId, session: Uuid) -> OutboxEvent {
+    OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "till_session.variance_cleared".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "till_session_cash_up".to_owned(),
+        aggregate_id: session,
+        aggregate_version: 2,
+        correlation_id: "req-cleared".to_owned(),
+        payload: json!({ "till_session_id": session, "count_id": Uuid::now_v7() }),
+        attempts: 0,
+    }
 }
 
 fn refused(result: Result<Completed, CommandError>) -> String {
@@ -318,4 +337,68 @@ fn a_reason_is_one_to_500_characters_without_control_characters() {
         "reason_invalid"
     );
     assert_eq!(Reason::parse("  trimmed ").unwrap().as_str(), "trimmed");
+}
+
+#[tokio::test]
+async fn dec37_a_matching_recount_ends_the_pending_request_so_it_cannot_be_approved() {
+    let pool = pool().await;
+    let owner = user(40).await;
+    let org = shop(&owner).await;
+    let manager = member(org, 41, "manager").await;
+    let cashier = member(org, 42, "cashier").await;
+    let session = Uuid::now_v7();
+    let other_session = Uuid::now_v7();
+    let (pending, _) = open_request(&pool, org, session, cashier.user_id).await;
+    let (other, _) = open_request(&pool, org, other_session, cashier.user_id).await;
+
+    let event = cleared(org, session);
+    consumers::till_session_variance_cleared(&pool, &event)
+        .await
+        .unwrap();
+    consumers::till_session_variance_cleared(&pool, &event)
+        .await
+        .expect("a redelivery replays");
+    assert_eq!(status_of(pending).await, "superseded");
+    assert_eq!(
+        status_of(other).await,
+        "pending",
+        "only that session's request ends"
+    );
+
+    let as_manager = bound(&pool, &manager, org).await;
+    let listed: Vec<Uuid> = db::list_approvals(&pool, &as_manager)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.approval_id)
+        .collect();
+    assert_eq!(listed, [other]);
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &as_manager,
+                key(40),
+                "req",
+                pending,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        "approval_not_pending"
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records WHERE target_id = $1 \
+         AND action = 'supersede_approval' AND outcome = 'succeeded'",
+    )
+    .bind(pending)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    consumers::till_session_variance_cleared(&pool, &cleared(org, Uuid::now_v7()))
+        .await
+        .expect("a session with no pending request is not an error");
 }

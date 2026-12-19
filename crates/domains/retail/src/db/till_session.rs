@@ -141,6 +141,10 @@ pub async fn open_till_session(
     .await
 }
 
+/// The event stream of one till session's counts: aggregate id the session,
+/// version the count's place in it.
+const CASH_UP: &str = "till_session_cash_up";
+
 /// `close_till_session` (04 §8.4): permission `till.operate`, and the
 /// caller opened the session or holds `till.manage` (R-10's takeover,
 /// decided 18 Dec 2026; else `not_permitted`). Locks the session, records
@@ -148,7 +152,9 @@ pub async fn open_till_session(
 /// same lock. No variance closes it; any variance holds it in `counting`
 /// (DEC-37's safe default) and publishes `till_session.variance_held` for
 /// workflow's approval; a later count may close it, and so may the
-/// approval of the latest count ([`close_approved_variance`]). Stored
+/// approval of the latest count ([`close_approved_variance`]). A later count
+/// that matches publishes `till_session.variance_cleared`, so workflow ends
+/// the pending request instead of leaving it to be approved for nothing. Stored
 /// refusals: `till_session_not_found` (also for another till's or
 /// organization's), `session_closed`, `currency_mismatch`, and
 /// `open_sales_remain` while the session has an open sale (each is tendered
@@ -273,6 +279,18 @@ pub async fn close_till_session(
                     .bind(variance),
                 )
                 .await?;
+                // The count's place in its session (1, 2, …), under the
+                // session's lock: the version of the session's cash-up
+                // stream, so the worker delivers its variance events in order.
+                let count_no: i64 = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT count(*) FROM retail.till_session_counts \
+                             WHERE till_session_id = $1",
+                        )
+                        .bind(till_session_id),
+                    )
+                    .await?;
                 match next {
                     TillSessionState::Closed => {
                         tx.execute(
@@ -316,15 +334,27 @@ pub async fn close_till_session(
                         "variance_minor": variance,
                     }),
                     audit: Audit::new(action, "till_session", till_session_id),
-                    events: if next == TillSessionState::Closed {
-                        vec![]
-                    } else {
-                        vec![Event::new(
+                    events: match (state, next) {
+                        (TillSessionState::Counting, TillSessionState::Closed) => {
+                            vec![Event::new(
+                                "till_session.variance_cleared",
+                                1,
+                                CASH_UP,
+                                till_session_id,
+                                count_no,
+                                json!({
+                                    "till_session_id": till_session_id,
+                                    "count_id": count_id,
+                                }),
+                            )]
+                        }
+                        (_, TillSessionState::Closed) => vec![],
+                        _ => vec![Event::new(
                             "till_session.variance_held",
                             1,
-                            "till_session_count",
-                            count_id,
-                            1,
+                            CASH_UP,
+                            till_session_id,
+                            count_no,
                             json!({
                                 "till_session_id": till_session_id,
                                 "count_id": count_id,
@@ -332,7 +362,7 @@ pub async fn close_till_session(
                                 "variance_minor": variance,
                                 "counted_by_user_id": user_id,
                             }),
-                        )]
+                        )],
                     },
                 })
             })
