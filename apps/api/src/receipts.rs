@@ -18,23 +18,22 @@ use axum::{
 };
 use scanpay_retail::db::{self, SaleReader};
 use scanpay_tx::{CommandError, Completed, Outcome};
-use sqlx::PgPool;
 use tracing::info;
 
 use crate::{
     bearer::idempotency_key,
+    caller::{Api, Reader, cashier, reader},
     error::{self, refuse, request_id, unauthenticated},
-    sales::{Reader, cashier, reader},
 };
 
 /// Longer than any receipt number (`receipts.number`); refused unread.
 const NUMBER_MAX: usize = 40;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/receipts/{number}", get(read))
         .route("/v1/receipts/{number}/reprints", post(reprint))
-        .with_state(pool)
+        .with_state(api)
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -68,11 +67,11 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
 }
 
 async fn read(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     Path(number): Path<String>,
 ) -> Response {
-    let reader = match reader(&pool, &headers).await {
+    let reader = match reader(&pool, &limits, &headers).await {
         Ok(reader) => reader,
         Err(response) => return *response,
     };
@@ -99,12 +98,12 @@ async fn read(
 }
 
 async fn reprint(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     Path(number): Path<String>,
 ) -> Response {
     const COMMAND_KEY: &str = "reprint_receipt";
-    let cashier = match cashier(&pool, &headers).await {
+    let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -150,6 +149,8 @@ async fn reprint(
 
 #[cfg(test)]
 mod tests {
+    use sqlx::PgPool;
+
     use axum::{
         Router,
         body::Body,
@@ -187,7 +188,7 @@ mod tests {
     }
 
     async fn router() -> Router {
-        crate::app(routes(pool().await))
+        crate::app(routes(crate::caller::Api::for_tests(pool().await)))
     }
 
     async fn user(n: u32) -> SeededUser {

@@ -23,17 +23,15 @@ use scanpay_retail::{
     db::{self, ProductReader},
     domain::product::{NewProduct, ProductChange, ProductError},
 };
-use scanpay_tx::{
-    Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
-};
+use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, Reader, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -44,12 +42,12 @@ const BODY_LIMIT: usize = 4 * 1024;
 const PAGE_DEFAULT: u16 = 100;
 const PAGE_MAX: u16 = 500;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/products", get(list).post(create))
         .route("/v1/products/{id}", patch(update))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
+        .with_state(api)
 }
 
 #[derive(Deserialize)]
@@ -89,40 +87,7 @@ struct ListQuery {
     active: Option<bool>,
 }
 
-/// Boxed: a `Response` is large, and this is only the refusal path.
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-}
-
 /// A member's token, or else a till terminal's cashier token.
-enum Reader {
-    Member(SignedIn),
-    Terminal(Cashier),
-}
-
-async fn reader(pool: &PgPool, headers: &HeaderMap) -> Result<Reader, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => return Ok(Reader::Member(signed_in)),
-        Ok(None) => {}
-        Err(err) => return Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-    match authenticate_cashier(pool, &token).await {
-        Ok(Some(cashier)) => Ok(Reader::Terminal(cashier)),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-}
-
 /// Every refusal of these endpoints, with its status and message.
 fn refusal(headers: &HeaderMap, code: &str) -> Response {
     let (status, message) = match code {
@@ -238,11 +203,11 @@ fn organization_of(signed_in: &SignedIn) -> String {
 }
 
 async fn create(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -274,12 +239,12 @@ async fn create(
 }
 
 async fn update(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -320,11 +285,11 @@ async fn update(
 }
 
 async fn list(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
-    let reader = match reader(&pool, &headers).await {
+    let reader = match reader(&pool, &limits, &headers).await {
         Ok(reader) => reader,
         Err(response) => return *response,
     };
@@ -382,7 +347,9 @@ mod tests {
     }
 
     async fn router() -> Router {
-        crate::app(routes(testing::app_pool(&options().await, 2).await))
+        crate::app(routes(crate::caller::Api::for_tests(
+            testing::app_pool(&options().await, 2).await,
+        )))
     }
 
     async fn user(n: u32) -> SeededUser {

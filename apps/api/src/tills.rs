@@ -16,25 +16,25 @@ use axum::{
     routing::get,
 };
 use scanpay_retail::{db, domain::till::NewTill};
-use scanpay_tx::{CommandError, Completed, Outcome, SignedIn, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::PgPool;
 use tracing::{error, info};
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
 /// A code and a name; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 4 * 1024;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/tills", get(list).post(create))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
+        .with_state(api)
 }
 
 #[derive(Deserialize)]
@@ -42,18 +42,6 @@ pub fn routes(pool: PgPool) -> Router {
 struct CreateBody {
     code: String,
     name: String,
-}
-
-/// Boxed: a `Response` is large, and this is only the refusal path.
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
 }
 
 /// The member-authorization refusals (05 TX-5), all 403.
@@ -69,11 +57,11 @@ fn not_allowed(headers: &HeaderMap, code: &'static str) -> Response {
 }
 
 async fn create(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -170,8 +158,8 @@ async fn create(
     }
 }
 
-async fn list(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -217,7 +205,9 @@ mod tests {
     }
 
     async fn router() -> Router {
-        crate::app(routes(testing::app_pool(&options().await, 2).await))
+        crate::app(routes(crate::caller::Api::for_tests(
+            testing::app_pool(&options().await, 2).await,
+        )))
     }
 
     async fn user(n: u32) -> SeededUser {

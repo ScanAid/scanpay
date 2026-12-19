@@ -1,9 +1,12 @@
 mod approvals;
 mod bearer;
+mod caller;
+mod client;
 mod config;
 mod devices;
 mod docs;
 mod error;
+mod limits;
 mod organizations;
 mod pos;
 mod products;
@@ -39,8 +42,11 @@ use tower_http::{
 use tracing::{Level, error, info, info_span, warn};
 
 use crate::{
+    caller::Api,
+    client::TrustedProxies,
     config::ApiConfig,
     devices::DevicesState,
+    limits::{Limits, SignInLimits},
     pos::PosState,
     sign_in::{OtpDelivery, SignInState},
     sms::SmsCodeSender,
@@ -143,29 +149,39 @@ fn api_routes(
     pool: &sqlx::PgPool,
     key: &scanpay_shared::domain::auth::AuthKey,
     delivery: OtpDelivery,
-    trusted_proxy: Option<std::net::IpAddr>,
+    trusted_proxies: TrustedProxies,
+    limits: Limits,
+    sign_in_limits: SignInLimits,
 ) -> Router {
+    let api = Api {
+        pool: pool.clone(),
+        limits: limits.clone(),
+    };
     sign_in::routes(SignInState {
         pool: pool.clone(),
         key: key.clone(),
         delivery,
+        limits: sign_in_limits,
+        trusted_proxies: trusted_proxies.clone(),
     })
-    .merge(organizations::routes(pool.clone()))
-    .merge(sessions::routes(pool.clone()))
-    .merge(tills::routes(pool.clone()))
-    .merge(team::routes(pool.clone()))
-    .merge(approvals::routes(pool.clone()))
-    .merge(products::routes(pool.clone()))
-    .merge(sales::routes(pool.clone()))
-    .merge(receipts::routes(pool.clone()))
+    .merge(organizations::routes(api.clone()))
+    .merge(sessions::routes(api.clone()))
+    .merge(tills::routes(api.clone()))
+    .merge(team::routes(api.clone()))
+    .merge(approvals::routes(api.clone()))
+    .merge(products::routes(api.clone()))
+    .merge(sales::routes(api.clone()))
+    .merge(receipts::routes(api))
     .merge(devices::routes(DevicesState {
         pool: pool.clone(),
         key: key.clone(),
-        trusted_proxy,
+        limits: limits.clone(),
+        trusted_proxies,
     }))
     .merge(pos::routes(PosState {
         pool: pool.clone(),
         key: key.clone(),
+        limits,
     }))
 }
 
@@ -175,7 +191,7 @@ async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
     let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
     let serve_docs = config.serve_docs;
-    let trusted_proxy = config.trusted_proxy;
+    let trusted_proxies = config.trusted_proxies;
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -218,7 +234,14 @@ async fn run(config: ApiConfig) -> ExitCode {
                 OtpDelivery::Unavailable
             }
         };
-        let mut routes = api_routes(pool, &auth_key, delivery, trusted_proxy);
+        let mut routes = api_routes(
+            pool,
+            &auth_key,
+            delivery,
+            trusted_proxies,
+            Limits::default(),
+            SignInLimits::default(),
+        );
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");
             routes = routes.merge(docs::routes());
@@ -572,3 +595,7 @@ mod tests {
 /// R8's cross-organization suite over the whole router.
 #[cfg(test)]
 mod isolation;
+
+/// Request limits through the whole router.
+#[cfg(test)]
+mod limited;

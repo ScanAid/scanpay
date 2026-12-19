@@ -312,7 +312,9 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &pool,
         &AuthKey::new(&[7; 32]).unwrap(),
         OtpDelivery::Unavailable,
-        None,
+        crate::client::TrustedProxies::default(),
+        crate::limits::Limits::unlimited(),
+        crate::limits::SignInLimits::unlimited(),
     );
     let mut client = Client {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),

@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use scanpay_tx::{CommandError, Completed, Outcome, SignedIn, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use scanpay_workflow::{
     db::{self, Verdict},
     domain::Reason,
@@ -27,32 +27,23 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    limits::Limits,
 };
 
 /// A reason of at most 500 characters; anything larger is refused before
 /// parsing.
 const BODY_LIMIT: usize = 4096;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/approvals", get(list))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/reject", post(reject))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
-}
-
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
+        .with_state(api)
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -81,8 +72,8 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
     refuse(headers, status, code, message)
 }
 
-async fn list(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -103,32 +94,33 @@ struct DecisionBody {
 }
 
 async fn approve(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
 ) -> Response {
-    decide(&pool, &headers, id, body, Verdict::Approve).await
+    decide(&pool, &limits, &headers, id, body, Verdict::Approve).await
 }
 
 async fn reject(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
 ) -> Response {
-    decide(&pool, &headers, id, body, Verdict::Reject).await
+    decide(&pool, &limits, &headers, id, body, Verdict::Reject).await
 }
 
 async fn decide(
     pool: &PgPool,
+    limits: &Limits,
     headers: &HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
     verdict: Verdict,
 ) -> Response {
     const COMMAND: &str = "decide_approval";
-    let signed_in = match signed_in(pool, headers).await {
+    let signed_in = match signed_in(pool, limits, headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -321,7 +313,7 @@ mod tests {
     async fn dec37_r07_an_owner_or_manager_approves_or_rejects_a_variance_once() {
         let options = options().await;
         let pool = testing::app_pool(&options, 2).await;
-        let router = crate::app(routes(pool.clone()));
+        let router = crate::app(routes(crate::caller::Api::for_tests(pool.clone())));
         let owner = user(1).await;
         let org = testing::seed_organization(&options, owner.user_id, "active").await;
         let manager = member(org, 2, "manager").await;
@@ -482,7 +474,7 @@ mod tests {
     async fn r08_another_organizations_approval_is_not_found() {
         let options = options().await;
         let pool = testing::app_pool(&options, 2).await;
-        let router = crate::app(routes(pool.clone()));
+        let router = crate::app(routes(crate::caller::Api::for_tests(pool.clone())));
         let owner = user(10).await;
         let org = testing::seed_organization(&options, owner.user_id, "active").await;
         let cashier = member(org, 11, "cashier").await;

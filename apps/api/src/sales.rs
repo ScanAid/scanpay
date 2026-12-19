@@ -32,16 +32,14 @@ use scanpay_retail::{
         till_session::cash_amount,
     },
 };
-use scanpay_tx::{
-    Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
-};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -51,14 +49,14 @@ const BODY_LIMIT: usize = 32 * 1024;
 const PAGE_DEFAULT: u16 = 50;
 const PAGE_MAX: u16 = 200;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/sales", get(list).post(create))
         .route("/v1/sales/{id}", get(read))
         .route("/v1/sales/{id}/tenders", post(tender))
         .route("/v1/sales/{id}/void", post(void))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
+        .with_state(api)
 }
 
 #[derive(Deserialize)]
@@ -97,42 +95,6 @@ struct ListQuery {
     limit: Option<u16>,
     till_session_id: Option<Uuid>,
     state: Option<String>,
-}
-
-/// A POS request's cashier, from its cashier token. A user's access token
-/// is not one, and gets 401. Boxed: a `Response` is large, and this is only
-/// the refusal path.
-pub(crate) async fn cashier(pool: &PgPool, headers: &HeaderMap) -> Result<Cashier, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate_cashier(pool, &token).await {
-        Ok(Some(cashier)) => Ok(cashier),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-}
-
-/// A member's token, or else a till terminal's cashier token.
-pub(crate) enum Reader {
-    Member(SignedIn),
-    Terminal(Cashier),
-}
-
-pub(crate) async fn reader(pool: &PgPool, headers: &HeaderMap) -> Result<Reader, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => return Ok(Reader::Member(signed_in)),
-        Ok(None) => {}
-        Err(err) => return Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
-    match authenticate_cashier(pool, &token).await {
-        Ok(Some(cashier)) => Ok(Reader::Terminal(cashier)),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -259,11 +221,11 @@ fn command_response(
 }
 
 async fn create(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &headers).await {
+    let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -290,12 +252,12 @@ async fn create(
 }
 
 async fn tender(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     Path(sale_id): Path<Uuid>,
     body: Result<Json<TenderBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &headers).await {
+    let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -326,12 +288,12 @@ async fn tender(
 }
 
 async fn void(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     Path(sale_id): Path<Uuid>,
     body: Result<Json<VoidBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &headers).await {
+    let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
         Err(response) => return *response,
     };
@@ -354,11 +316,11 @@ async fn void(
 }
 
 async fn list(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
-    let reader = match reader(&pool, &headers).await {
+    let reader = match reader(&pool, &limits, &headers).await {
         Ok(reader) => reader,
         Err(response) => return *response,
     };
@@ -401,11 +363,11 @@ async fn list(
 }
 
 async fn read(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    let reader = match reader(&pool, &headers).await {
+    let reader = match reader(&pool, &limits, &headers).await {
         Ok(reader) => reader,
         Err(response) => return *response,
     };
@@ -433,6 +395,9 @@ async fn read(
 
 #[cfg(test)]
 mod tests {
+    use scanpay_tx::authenticate_cashier;
+    use sqlx::PgPool;
+
     use axum::{
         Router,
         body::Body,
@@ -469,8 +434,9 @@ mod tests {
         let pos = PosState {
             pool: pool.clone(),
             key: AuthKey::new(&[7; 32]).unwrap(),
+            limits: crate::limits::Limits::unlimited(),
         };
-        crate::app(routes(pool).merge(pos::routes(pos)))
+        crate::app(routes(crate::caller::Api::for_tests(pool)).merge(pos::routes(pos)))
     }
 
     async fn user(n: u32) -> SeededUser {

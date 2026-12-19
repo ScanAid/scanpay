@@ -10,12 +10,15 @@
 //! never logged. No idempotency key: a code works once, so a retried verify
 //! is refused `otp_invalid` and the client starts again; a retried refresh
 //! is reuse, which revokes the family (05 §4).
+//!
+//! Every request is first counted against its client address and step
+//! (`crate::limits::SignInLimits`), before its body is read.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -31,7 +34,11 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::error::{self, invalid_request, refuse, unauthenticated};
+use crate::{
+    client::{TrustedProxies, client_address},
+    error::{self, invalid_request, refuse, unauthenticated},
+    limits::{SignInLimits, SignInStep},
+};
 
 /// Sign-in bodies are small; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 16 * 1024;
@@ -64,6 +71,22 @@ pub struct SignInState {
     pub pool: PgPool,
     pub key: AuthKey,
     pub delivery: OtpDelivery,
+    pub limits: SignInLimits,
+    pub trusted_proxies: TrustedProxies,
+}
+
+impl SignInState {
+    /// Counts this request against its client's address.
+    fn admit(
+        &self,
+        headers: &HeaderMap,
+        step: SignInStep,
+        peer: SocketAddr,
+    ) -> Result<(), Box<Response>> {
+        let address =
+            client_address(Some(peer), headers, &self.trusted_proxies).unwrap_or_else(|| peer.ip());
+        self.limits.admit(headers, step, address)
+    }
 }
 
 pub fn routes(state: SignInState) -> Router {
@@ -82,9 +105,13 @@ struct OtpBody {
 
 async fn request_otp(
     State(state): State<SignInState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<OtpBody>, JsonRejection>,
 ) -> Response {
+    if let Err(response) = state.admit(&headers, SignInStep::RequestCode, peer) {
+        return *response;
+    }
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
@@ -165,9 +192,13 @@ struct DeviceBody {
 
 async fn verify_otp(
     State(state): State<SignInState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<VerifyBody>, JsonRejection>,
 ) -> Response {
+    if let Err(response) = state.admit(&headers, SignInStep::VerifyCode, peer) {
+        return *response;
+    }
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
@@ -208,9 +239,13 @@ struct RefreshBody {
 
 async fn refresh(
     State(state): State<SignInState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<RefreshBody>, JsonRejection>,
 ) -> Response {
+    if let Err(response) = state.admit(&headers, SignInStep::Refresh, peer) {
+        return *response;
+    }
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
@@ -366,9 +401,13 @@ mod tests {
             pool: pool.clone(),
             key: AuthKey::new(&[5; 32]).unwrap(),
             delivery: delivery(sent.clone()),
+            limits: SignInLimits::unlimited(),
+            trusted_proxies: TrustedProxies::default(),
         };
         Api {
-            router: crate::app(routes(state)),
+            router: crate::app(routes(state)).layer(axum::extract::connect_info::MockConnectInfo(
+                SocketAddr::from(([10, 6, 0, 1], 4000)),
+            )),
             pool,
             sent,
         }

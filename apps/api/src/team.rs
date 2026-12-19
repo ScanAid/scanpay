@@ -24,7 +24,7 @@ use scanpay_organization::{
     db::team::{self, StatusChange},
     domain::team::Role,
 };
-use scanpay_tx::{CommandError, Completed, Outcome, SignedIn, authenticate};
+use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
 use scanpay_types::PhoneE164;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,14 +33,16 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    bearer::{bearer, idempotency_key},
+    bearer::idempotency_key,
+    caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    limits::Limits,
 };
 
 /// A phone and a role; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 1024;
 
-pub fn routes(pool: PgPool) -> Router {
+pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/invitations", get(list_invitations).post(invite))
         .route("/v1/invitations/{id}/revoke", post(revoke_invitation))
@@ -52,18 +54,7 @@ pub fn routes(pool: PgPool) -> Router {
         .route("/v1/members/{id}/reinstate", post(reinstate))
         .route("/v1/members/{id}/remove", post(remove))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(pool)
-}
-
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
-    let Some(token) = bearer(headers) else {
-        return Err(Box::new(unauthenticated(headers)));
-    };
-    match authenticate(pool, &token).await {
-        Ok(Some(signed_in)) => Ok(signed_in),
-        Ok(None) => Err(Box::new(unauthenticated(headers))),
-        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
-    }
+        .with_state(api)
 }
 
 fn missing_key(headers: &HeaderMap) -> Response {
@@ -190,11 +181,11 @@ struct InviteBody {
 }
 
 async fn invite(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     body: Result<Json<InviteBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -221,8 +212,8 @@ async fn invite(
     command_response(&headers, "invite_member", result, StatusCode::CREATED)
 }
 
-async fn list_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+async fn list_invitations(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -230,8 +221,8 @@ async fn list_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Res
     read_response(&headers, "list_invitations", "invitations", result)
 }
 
-async fn my_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+async fn my_invitations(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -239,8 +230,8 @@ async fn my_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Respo
     read_response(&headers, "my_invitations", "invitations", result)
 }
 
-async fn list_members(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &headers).await {
+async fn list_members(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
@@ -251,11 +242,12 @@ async fn list_members(State(pool): State<PgPool>, headers: HeaderMap) -> Respons
 /// The caller, the key and the path id, or the response that refuses them.
 async fn keyed(
     pool: &PgPool,
+    limits: &Limits,
     headers: &HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     not_found: &'static str,
 ) -> Result<(SignedIn, scanpay_types::IdempotencyKey, Uuid), Box<Response>> {
-    let signed_in = signed_in(pool, headers).await?;
+    let signed_in = signed_in(pool, limits, headers).await?;
     let Some(key) = idempotency_key(headers) else {
         return Err(Box::new(missing_key(headers)));
     };
@@ -266,27 +258,29 @@ async fn keyed(
 }
 
 async fn revoke_invitation(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    let (signed_in, key, id) = match keyed(&pool, &headers, id, "invitation_not_found").await {
-        Ok(parts) => parts,
-        Err(response) => return *response,
-    };
+    let (signed_in, key, id) =
+        match keyed(&pool, &limits, &headers, id, "invitation_not_found").await {
+            Ok(parts) => parts,
+            Err(response) => return *response,
+        };
     let result = team::revoke_invitation(&pool, &signed_in, key, request_id(&headers), id).await;
     command_response(&headers, "revoke_invitation", result, StatusCode::OK)
 }
 
 async fn accept(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    let (signed_in, key, id) = match keyed(&pool, &headers, id, "invitation_not_found").await {
-        Ok(parts) => parts,
-        Err(response) => return *response,
-    };
+    let (signed_in, key, id) =
+        match keyed(&pool, &limits, &headers, id, "invitation_not_found").await {
+            Ok(parts) => parts,
+            Err(response) => return *response,
+        };
     let result = team::accept_invitation(&pool, &signed_in, key, request_id(&headers), id).await;
     command_response(&headers, "accept_invitation", result, StatusCode::CREATED)
 }
@@ -298,12 +292,12 @@ struct RoleBody {
 }
 
 async fn change_role(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<RoleBody>, JsonRejection>,
 ) -> Response {
-    let (signed_in, key, id) = match keyed(&pool, &headers, id, "member_not_found").await {
+    let (signed_in, key, id) = match keyed(&pool, &limits, &headers, id, "member_not_found").await {
         Ok(parts) => parts,
         Err(response) => return *response,
     };
@@ -321,11 +315,12 @@ async fn change_role(
 
 async fn status_change(
     pool: &PgPool,
+    limits: &Limits,
     headers: &HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     change: StatusChange,
 ) -> Response {
-    let (signed_in, key, id) = match keyed(pool, headers, id, "member_not_found").await {
+    let (signed_in, key, id) = match keyed(pool, limits, headers, id, "member_not_found").await {
         Ok(parts) => parts,
         Err(response) => return *response,
     };
@@ -335,27 +330,27 @@ async fn status_change(
 }
 
 async fn suspend(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    status_change(&pool, &headers, id, StatusChange::Suspend).await
+    status_change(&pool, &limits, &headers, id, StatusChange::Suspend).await
 }
 
 async fn reinstate(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    status_change(&pool, &headers, id, StatusChange::Reinstate).await
+    status_change(&pool, &limits, &headers, id, StatusChange::Reinstate).await
 }
 
 async fn remove(
-    State(pool): State<PgPool>,
+    State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Response {
-    status_change(&pool, &headers, id, StatusChange::Remove).await
+    status_change(&pool, &limits, &headers, id, StatusChange::Remove).await
 }
 
 #[cfg(test)]
@@ -385,7 +380,9 @@ mod tests {
     }
 
     async fn router() -> Router {
-        crate::app(routes(testing::app_pool(&options().await, 2).await))
+        crate::app(routes(crate::caller::Api::for_tests(
+            testing::app_pool(&options().await, 2).await,
+        )))
     }
 
     async fn user(n: u32) -> SeededUser {

@@ -17,6 +17,11 @@ info:
     branch on `code` only; messages may change. Every response carries an
     `x-request-id` header; send your own (1 to 128 characters from
     `[A-Za-z0-9._-]`) to correlate a request with the server's logs.
+
+    Every request with a bearer or cashier token counts against limits per
+    user, per terminal and per organization (05 §4); past one it gets
+    `429 rate_limited` with a `Retry-After`, and nothing is done. Sign-in
+    and refresh, which carry no token, are counted per client address.
 servers:
   - url: http://127.0.0.1:3000
     description: Local (API_BIND_ADDR)
@@ -123,9 +128,13 @@ paths:
           description: "`invalid_request` (not JSON, or no `phone`) or `invalid_phone`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
-          description: "`otp_cooldown` (Retry-After: 60) or `rate_limited` (Retry-After: 3600)."
+          description: |
+            `otp_cooldown` (Retry-After: 60), or `rate_limited`: five codes to
+            this phone in the last hour (Retry-After: 3600), or too many code
+            requests from this client address in ten minutes (Retry-After: the
+            rest of the window). Nothing is sent or stored.
           headers:
-            Retry-After: { schema: { type: integer } }
+            Retry-After: { schema: { type: integer, minimum: 1 } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "503":
           description: "`otp_unavailable` (no code sender) or `otp_not_sent` (sending failed)."
@@ -188,7 +197,12 @@ paths:
           description: "`account_unavailable`: the number belongs to a held or closed user."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
-          description: "`otp_locked`: five wrong codes on this challenge; request a new one."
+          description: |
+            `otp_locked`: five wrong codes on this challenge; request a new one.
+            `rate_limited` (with Retry-After): too many verifications from this
+            client address in ten minutes; nothing was checked.
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sessions/refresh:
     post:
@@ -219,6 +233,11 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`: unknown, spent, expired or revoked; one answer for all."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`rate_limited`: too many refreshes from this client address in ten minutes. The refresh token was not used and still works."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sessions/organization:
     post:
@@ -262,6 +281,7 @@ paths:
             `membership_inactive`: the membership is suspended.
             `organization_inactive`: the organization is suspended or closed.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/organizations:
     post:
       tags: [organizations]
@@ -312,6 +332,7 @@ paths:
         "409":
           description: "`idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/invitations:
     post:
       tags: [team]
@@ -367,6 +388,7 @@ paths:
         "409":
           description: "`invitation_pending` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     get:
       tags: [team]
       summary: The organization's pending invitations
@@ -401,6 +423,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/invitations/{id}/revoke:
     post:
       tags: [team]
@@ -443,6 +466,7 @@ paths:
         "409":
           description: "`invitation_not_pending` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/invitations/{id}/accept:
     post:
       tags: [team]
@@ -490,6 +514,7 @@ paths:
         "409":
           description: "`invitation_not_pending`, `invitation_expired` or `already_member` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/me/invitations:
     get:
       tags: [team]
@@ -521,6 +546,7 @@ paths:
         "401":
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members:
     get:
       tags: [team]
@@ -556,6 +582,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/role:
     post:
       tags: [team]
@@ -614,6 +641,7 @@ paths:
         "409":
           description: "`role_unchanged` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/suspend:
     post:
       tags: [team]
@@ -661,6 +689,7 @@ paths:
         "409":
           description: "`member_not_active` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/reinstate:
     post:
       tags: [team]
@@ -708,6 +737,7 @@ paths:
         "409":
           description: "`member_not_suspended` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/remove:
     post:
       tags: [team]
@@ -755,6 +785,7 @@ paths:
         "409":
           description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/approvals:
     get:
       tags: [approvals]
@@ -791,6 +822,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/approvals/{id}/approve:
     post:
       tags: [approvals]
@@ -846,6 +878,7 @@ paths:
         "409":
           description: "`approval_not_pending` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/approvals/{id}/reject:
     post:
       tags: [approvals]
@@ -901,6 +934,7 @@ paths:
         "409":
           description: "`approval_not_pending` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/tills:
     get:
       tags: [tills]
@@ -927,6 +961,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [tills]
       summary: Create a till in the session organization
@@ -969,6 +1004,7 @@ paths:
         "409":
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
     get:
       tags: [catalogue]
@@ -1022,6 +1058,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound` or `device_revoked`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [catalogue]
       summary: Create a product in the session organization
@@ -1069,6 +1106,7 @@ paths:
         "409":
           description: "`sku_taken` or `barcode_taken` (stored: a retry gets the same answer), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products/{id}:
     patch:
       tags: [catalogue]
@@ -1127,6 +1165,7 @@ paths:
         "409":
           description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales:
     get:
       tags: [sales]
@@ -1187,6 +1226,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [sales]
       summary: Create an open sale with its lines
@@ -1244,6 +1284,7 @@ paths:
         "409":
           description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}:
     get:
       tags: [sales]
@@ -1274,6 +1315,7 @@ paths:
         "404":
           description: "`sale_not_found`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}/tenders:
     post:
       tags: [sales]
@@ -1336,6 +1378,7 @@ paths:
         "422":
           description: "`underpaid`: less cash than the payable amount (stored; nothing recorded; the sale stays open for a new tender with a new key)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}/void:
     post:
       tags: [sales]
@@ -1388,6 +1431,7 @@ paths:
         "409":
           description: "`sale_has_tender`: a tendered sale can't be voided; returns come in Phase 2 (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/receipts/{number}:
     get:
       tags: [sales]
@@ -1419,6 +1463,7 @@ paths:
         "404":
           description: "`receipt_not_found`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/receipts/{number}/reprints:
     post:
       tags: [sales]
@@ -1466,6 +1511,7 @@ paths:
         "409":
           description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/device-enrollment-codes:
     post:
       tags: [devices]
@@ -1521,6 +1567,7 @@ paths:
         "409":
           description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/devices:
     post:
       tags: [devices]
@@ -1595,6 +1642,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/devices/{id}:
     delete:
       tags: [devices]
@@ -1637,6 +1685,7 @@ paths:
         "409":
           description: "`already_revoked` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/devices/{id}/challenges:
     post:
       tags: [pos]
@@ -1668,6 +1717,7 @@ paths:
         "401":
           description: "`unauthenticated` (a cashier token is not accepted here)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/cashier-sessions:
     get:
       tags: [pos]
@@ -1708,6 +1758,7 @@ paths:
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [pos]
       summary: Start a cashier session on an enrolled terminal
@@ -1766,6 +1817,7 @@ paths:
         "409":
           description: "`challenge_used` or `till_session_open` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/cashier-sessions/current:
     delete:
       tags: [pos]
@@ -1798,6 +1850,7 @@ paths:
         "403":
           description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/cashier-sessions/{id}/revoke:
     post:
       tags: [pos]
@@ -1845,6 +1898,7 @@ paths:
         "409":
           description: "`cashier_session_ended` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/tills/{id}/sessions:
     post:
       tags: [pos]
@@ -1905,6 +1959,7 @@ paths:
         "409":
           description: "`session_already_open` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/till-sessions/{id}/close:
     post:
       tags: [pos]
@@ -1974,6 +2029,7 @@ paths:
                   - allOf:
                       - { $ref: "#/components/schemas/Error" }
                       - { $ref: "#/components/schemas/TillCount" }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/till-sessions/current:
     get:
       tags: [pos]
@@ -2007,6 +2063,7 @@ paths:
         "404":
           description: "`till_session_not_found`: no live session."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
 components:
   securitySchemes:
     bearer:
@@ -2017,6 +2074,17 @@ components:
       type: http
       scheme: bearer
       description: The `cashier_token` from `POST /v1/cashier-sessions`, for POS requests. Ends after 12 hours or 2 idle hours, at sign-out, when the device is revoked, when an Owner or Manager revokes the session, or when the cashier's membership changes.
+  responses:
+    RateLimited:
+      description: |
+        `rate_limited`: this user, this terminal or this organization has made
+        too many requests this minute (05 §4). Nothing was done; send it again
+        after `Retry-After` seconds, with the same Idempotency-Key.
+      headers:
+        Retry-After:
+          description: Whole seconds until the limit admits a request again; at least 1.
+          schema: { type: integer, minimum: 1 }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
     Error:
       type: object

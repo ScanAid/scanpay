@@ -5,6 +5,8 @@ use scanpay_config::{ConfigError, DbConfig, Deployment, Env, optional};
 use scanpay_shared::domain::auth::{AuthKey, OtpCode};
 use scanpay_sms::{Account, ApiKey};
 
+use crate::client::TrustedProxies;
+
 const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000);
 
 #[derive(Debug)]
@@ -25,11 +27,11 @@ pub struct ApiConfig {
     /// Serve the API contract at `/docs`: only when `SCANPAY_ENV` is
     /// `local` or `dev`.
     pub serve_docs: bool,
-    /// `API_TRUSTED_PROXY`: the address of the proxy in front of the API.
-    /// Only a request from it may name the client in `X-Forwarded-For`; off
-    /// by default, so callers can't choose the address that enrollment
-    /// failures are counted against (decided 18 Dec 2026).
-    pub trusted_proxy: Option<IpAddr>,
+    /// `API_TRUSTED_PROXIES`: the proxies in front of the API, as addresses
+    /// or CIDR ranges. Only they may name the client in `X-Forwarded-For`;
+    /// none by default, so callers can't choose the address that sign-in and
+    /// enrollment failures are counted against (`crate::client`).
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl ApiConfig {
@@ -51,19 +53,26 @@ impl ApiConfig {
         let auth_key = errors.absorb(auth_key(env));
         let local_otp_code = errors.absorb(local_otp_code(env));
         let sms = errors.absorb(sms_account(env));
-        let trusted_proxy = errors.absorb(trusted_proxy(env));
+        let trusted_proxies = errors.absorb(trusted_proxies(env));
         if let (Some(Some(_)), Some(Some(_))) = (&local_otp_code, &sms) {
             errors.push("set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY");
             return Err(errors);
         }
-        match (db, bind_addr, auth_key, local_otp_code, sms, trusted_proxy) {
+        match (
+            db,
+            bind_addr,
+            auth_key,
+            local_otp_code,
+            sms,
+            trusted_proxies,
+        ) {
             (
                 Some(db),
                 Some(bind_addr),
                 Some(auth_key),
                 Some(local_otp_code),
                 Some(sms),
-                Some(trusted_proxy),
+                Some(trusted_proxies),
             ) => Ok(Self {
                 db,
                 bind_addr,
@@ -71,7 +80,7 @@ impl ApiConfig {
                 local_otp_code,
                 sms,
                 serve_docs: serve_docs(env),
-                trusted_proxy,
+                trusted_proxies,
             }),
             _ => Err(errors),
         }
@@ -104,14 +113,16 @@ fn local_otp_code(env: &impl Env) -> Result<Option<OtpCode>, ConfigError> {
         .map_err(|_| ConfigError::new("AUTH_LOCAL_OTP_CODE must be six digits"))
 }
 
-fn trusted_proxy(env: &impl Env) -> Result<Option<IpAddr>, ConfigError> {
-    env.var("API_TRUSTED_PROXY")?
-        .map(|raw| {
-            raw.trim()
-                .parse()
-                .map_err(|_| ConfigError::new("API_TRUSTED_PROXY must be an IP address"))
-        })
-        .transpose()
+fn trusted_proxies(env: &impl Env) -> Result<TrustedProxies, ConfigError> {
+    if env.var("API_TRUSTED_PROXY")?.is_some() {
+        return Err(ConfigError::new(
+            "API_TRUSTED_PROXY is replaced by API_TRUSTED_PROXIES (addresses or CIDR ranges, comma-separated)",
+        ));
+    }
+    match env.var("API_TRUSTED_PROXIES")? {
+        None => Ok(TrustedProxies::default()),
+        Some(raw) => TrustedProxies::parse(&raw).map_err(|err| ConfigError::new(err.to_string())),
+    }
 }
 
 /// An unreadable `SCANPAY_ENV` is reported by `DbConfig`; here it serves
@@ -255,12 +266,30 @@ mod tests {
     }
 
     #[test]
-    fn a_trusted_proxy_is_off_unless_named_and_must_be_an_ip_address() {
-        assert_eq!(ApiConfig::from_env(&env(&[])).unwrap().trusted_proxy, None);
-        let config = ApiConfig::from_env(&env(&[("API_TRUSTED_PROXY", " 10.0.0.5 ")])).unwrap();
-        assert_eq!(config.trusted_proxy, Some("10.0.0.5".parse().unwrap()));
-        let err = ApiConfig::from_env(&env(&[("API_TRUSTED_PROXY", "proxy.local")])).unwrap_err();
-        assert!(err.to_string().contains("API_TRUSTED_PROXY"), "{err}");
+    fn trusted_proxies_are_off_unless_named_and_must_be_addresses_or_ranges() {
+        let none = ApiConfig::from_env(&env(&[])).unwrap();
+        assert_eq!(none.trusted_proxies, TrustedProxies::default());
+        let config = ApiConfig::from_env(&env(&[(
+            "API_TRUSTED_PROXIES",
+            " 172.16.0.0/12, 10.0.0.5 ",
+        )]))
+        .unwrap();
+        assert_eq!(
+            config.trusted_proxies,
+            TrustedProxies::parse("172.16.0.0/12,10.0.0.5").unwrap()
+        );
+        let err = ApiConfig::from_env(&env(&[("API_TRUSTED_PROXIES", "proxy.local")])).unwrap_err();
+        assert!(err.to_string().contains("API_TRUSTED_PROXIES"), "{err}");
+    }
+
+    #[test]
+    fn the_old_single_proxy_setting_is_refused() {
+        let err = ApiConfig::from_env(&env(&[("API_TRUSTED_PROXY", "10.0.0.5")])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("API_TRUSTED_PROXY is replaced by API_TRUSTED_PROXIES"),
+            "{err}"
+        );
     }
 
     const SECRET: &str = "atsk_secret_value";
