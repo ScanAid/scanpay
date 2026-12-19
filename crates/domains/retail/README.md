@@ -14,6 +14,8 @@
 
 **Receipts and reprints built (18 Dec 2026, Phase 1 slice 6, test first):** migration `20261218000010` (`receipt_reprints` and `receipts.reprint_count`, plus the sales-list indexes; self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request); `src/db/receipt.rs` with `read_receipt` and `reprint_receipt`, and `list_sales` in `src/db/sale.rs`; endpoints `GET /v1/receipts/{number}`, `POST /v1/receipts/{number}/reprints` and `GET /v1/sales`. Decided by Mwapsam 18 Dec 2026: reprints only at a till terminal (the device's till is recorded; no open till session needed), by whoever may read the receipt and holds `receipt.reprint`; each reprint numbered per receipt; receipts read as sales are; the list is summaries, newest first. Tests: `crates/infra/db/tests/reprint_tables.rs`, `tests/receipts.rs`, the API's `receipts` and `sales` modules.
 
+**Variance approval (19 Dec 2026, test first):** migration `20261219000004` (`till_sessions.variance_approval_ref`, self-review approved by Mwapsam 19 Dec 2026, merges once CI passes on the pull request). A count with a variance publishes `till_session.variance_held`; `consumers::approval_decided` runs `close_approved_variance` for an approved `till_variance`, closing the session with that count's figures only while it is counting and the count is its latest (else stored `approval_stale`). Tests: `tests/till_sessions.rs` (9).
+
 **Specification:** 04 §8.4
 
 **Owns:** Tills, till sessions, the product catalogue, sales, tenders, returns.

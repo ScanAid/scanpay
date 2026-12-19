@@ -1,0 +1,774 @@
+//! The team endpoints (USR, TEAM; DEC-31; decided by Mwapsam 19 Dec 2026:
+//! invite by phone, the invitee accepts), with the member's own access
+//! token:
+//! - `POST /v1/invitations`: invite a phone with a role.
+//! - `GET /v1/invitations`: the organization's pending invitations.
+//! - `POST /v1/invitations/{id}/revoke`: withdraw one.
+//! - `GET /v1/me/invitations`: invitations to the caller's own verified
+//!   phone, in any organization (no organization needs to be selected).
+//! - `POST /v1/invitations/{id}/accept`: join the organization.
+//! - `GET /v1/members`: the organization's live members.
+//! - `POST /v1/members/{id}/role`: change a member's role.
+//! - `POST /v1/members/{id}/suspend`, `/reinstate`, `/remove`.
+//!
+//! Phones, tokens and bodies are never logged.
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection, rejection::PathRejection},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use scanpay_organization::{
+    db::team::{self, StatusChange},
+    domain::team::Role,
+};
+use scanpay_tx::{CommandError, Completed, Outcome, SignedIn, authenticate};
+use scanpay_types::PhoneE164;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tracing::info;
+use uuid::Uuid;
+
+use crate::{
+    bearer::{bearer, idempotency_key},
+    error::{self, invalid_request, refuse, request_id, unauthenticated},
+};
+
+/// A phone and a role; anything larger is refused before parsing.
+const BODY_LIMIT: usize = 1024;
+
+pub fn routes(pool: PgPool) -> Router {
+    Router::new()
+        .route("/v1/invitations", get(list_invitations).post(invite))
+        .route("/v1/invitations/{id}/revoke", post(revoke_invitation))
+        .route("/v1/invitations/{id}/accept", post(accept))
+        .route("/v1/me/invitations", get(my_invitations))
+        .route("/v1/members", get(list_members))
+        .route("/v1/members/{id}/role", post(change_role))
+        .route("/v1/members/{id}/suspend", post(suspend))
+        .route("/v1/members/{id}/reinstate", post(reinstate))
+        .route("/v1/members/{id}/remove", post(remove))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(pool)
+}
+
+async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<SignedIn, Box<Response>> {
+    let Some(token) = bearer(headers) else {
+        return Err(Box::new(unauthenticated(headers)));
+    };
+    match authenticate(pool, &token).await {
+        Ok(Some(signed_in)) => Ok(signed_in),
+        Ok(None) => Err(Box::new(unauthenticated(headers))),
+        Err(err) => Err(Box::new(error::internal(headers, &err, "authentication"))),
+    }
+}
+
+fn missing_key(headers: &HeaderMap) -> Response {
+    refuse(
+        headers,
+        StatusCode::BAD_REQUEST,
+        "invalid_idempotency_key",
+        "send an Idempotency-Key header: a lower-case UUID",
+    )
+}
+
+/// Every refusal of these endpoints, with its status and message.
+fn refusal(headers: &HeaderMap, code: &str) -> Response {
+    let (status, message) = match code {
+        "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
+        "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
+        "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
+        "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "approval_required" => (
+            StatusCode::FORBIDDEN,
+            "an Owner or Finance member needs a second Owner's approval, which isn't available yet",
+        ),
+        "own_membership" => (
+            StatusCode::FORBIDDEN,
+            "you can't change your own membership",
+        ),
+        "invitation_not_found" => (StatusCode::NOT_FOUND, "no such invitation for you"),
+        "member_not_found" => (StatusCode::NOT_FOUND, "no such member here"),
+        "invitation_pending" => (
+            StatusCode::CONFLICT,
+            "this phone already has a pending invitation here",
+        ),
+        "invitation_not_pending" => (StatusCode::CONFLICT, "this invitation has already ended"),
+        "invitation_expired" => (StatusCode::CONFLICT, "this invitation has expired"),
+        "already_member" => (StatusCode::CONFLICT, "you are already a member here"),
+        "role_unchanged" => (StatusCode::CONFLICT, "the member already has this role"),
+        "member_not_active" => (StatusCode::CONFLICT, "the member is not active"),
+        "member_not_suspended" => (StatusCode::CONFLICT, "the member is not suspended"),
+        "idempotency_conflict" => (
+            StatusCode::CONFLICT,
+            "this Idempotency-Key was used for a different request",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "something went wrong; try again",
+        ),
+    };
+    refuse(headers, status, code, message)
+}
+
+/// A command's result as a response, logged by command and outcome only.
+fn command_response(
+    headers: &HeaderMap,
+    command_key: &'static str,
+    result: Result<Completed, CommandError>,
+    status: StatusCode,
+) -> Response {
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(command_key, outcome = "succeeded", replayed);
+            (status, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            info!(command_key, refusal = code.as_str());
+            refusal(headers, &code)
+        }
+        Err(CommandError::Refused(code)) => {
+            info!(command_key, refusal = code);
+            refusal(headers, code)
+        }
+        Err(CommandError::IdempotencyConflict) => {
+            info!(command_key, refusal = "idempotency_conflict");
+            refusal(headers, "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(headers),
+        Err(CommandError::Database(err)) => error::internal(headers, &err, command_key),
+    }
+}
+
+/// A read's result as a response.
+fn read_response<T: serde::Serialize>(
+    headers: &HeaderMap,
+    what: &'static str,
+    field: &'static str,
+    result: Result<Vec<T>, CommandError>,
+) -> Response {
+    match result {
+        Ok(rows) => {
+            let mut body = serde_json::Map::new();
+            body.insert(field.to_owned(), json!(rows));
+            (StatusCode::OK, Json(Value::Object(body))).into_response()
+        }
+        Err(CommandError::Refused(code)) => refusal(headers, code),
+        Err(CommandError::Database(err)) => error::internal(headers, &err, what),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(headers)
+        }
+    }
+}
+
+fn parse_role(headers: &HeaderMap, code: &str) -> Result<Role, Box<Response>> {
+    Role::parse(code).map_err(|_| {
+        Box::new(refuse(
+            headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_role",
+            "the role is one of owner, manager, finance, cashier, viewer",
+        ))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteBody {
+    phone: String,
+    role_code: String,
+}
+
+async fn invite(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    body: Result<Json<InviteBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let Ok(phone) = PhoneE164::parse(&body.phone) else {
+        return refuse(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_phone",
+            "the phone is an E.164 number, such as +260971234567",
+        );
+    };
+    let role = match parse_role(&headers, &body.role_code) {
+        Ok(role) => role,
+        Err(response) => return *response,
+    };
+    let result =
+        team::invite_member(&pool, &signed_in, key, request_id(&headers), &phone, role).await;
+    command_response(&headers, "invite_member", result, StatusCode::CREATED)
+}
+
+async fn list_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let result = team::list_invitations(&pool, &signed_in).await;
+    read_response(&headers, "list_invitations", "invitations", result)
+}
+
+async fn my_invitations(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let result = team::my_invitations(&pool, &signed_in).await;
+    read_response(&headers, "my_invitations", "invitations", result)
+}
+
+async fn list_members(State(pool): State<PgPool>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let result = team::list_members(&pool, &signed_in).await;
+    read_response(&headers, "list_members", "members", result)
+}
+
+/// The caller, the key and the path id, or the response that refuses them.
+async fn keyed(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    not_found: &'static str,
+) -> Result<(SignedIn, scanpay_types::IdempotencyKey, Uuid), Box<Response>> {
+    let signed_in = signed_in(pool, headers).await?;
+    let Some(key) = idempotency_key(headers) else {
+        return Err(Box::new(missing_key(headers)));
+    };
+    let Ok(Path(id)) = id else {
+        return Err(Box::new(refusal(headers, not_found)));
+    };
+    Ok((signed_in, key, id))
+}
+
+async fn revoke_invitation(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let (signed_in, key, id) = match keyed(&pool, &headers, id, "invitation_not_found").await {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let result = team::revoke_invitation(&pool, &signed_in, key, request_id(&headers), id).await;
+    command_response(&headers, "revoke_invitation", result, StatusCode::OK)
+}
+
+async fn accept(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let (signed_in, key, id) = match keyed(&pool, &headers, id, "invitation_not_found").await {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let result = team::accept_invitation(&pool, &signed_in, key, request_id(&headers), id).await;
+    command_response(&headers, "accept_invitation", result, StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleBody {
+    role_code: String,
+}
+
+async fn change_role(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<RoleBody>, JsonRejection>,
+) -> Response {
+    let (signed_in, key, id) = match keyed(&pool, &headers, id, "member_not_found").await {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let role = match parse_role(&headers, &body.role_code) {
+        Ok(role) => role,
+        Err(response) => return *response,
+    };
+    let result =
+        team::change_member_role(&pool, &signed_in, key, request_id(&headers), id, role).await;
+    command_response(&headers, "change_member_role", result, StatusCode::OK)
+}
+
+async fn status_change(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    change: StatusChange,
+) -> Response {
+    let (signed_in, key, id) = match keyed(pool, headers, id, "member_not_found").await {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let result =
+        team::change_member_status(pool, &signed_in, key, request_id(headers), id, change).await;
+    command_response(headers, "change_member_status", result, StatusCode::OK)
+}
+
+async fn suspend(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    status_change(&pool, &headers, id, StatusChange::Suspend).await
+}
+
+async fn reinstate(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    status_change(&pool, &headers, id, StatusChange::Reinstate).await
+}
+
+async fn remove(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    status_change(&pool, &headers, id, StatusChange::Remove).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, Response, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use scanpay_tx::testing::{self, SeededUser};
+    use scanpay_types::OrganizationId;
+    use serde_json::{Value, json};
+    use sqlx::postgres::PgConnectOptions;
+    use tokio::sync::OnceCell;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+    async fn options() -> PgConnectOptions {
+        PREPARED
+            .get_or_init(|| testing::database("scanpay_api_team_test"))
+            .await
+            .clone()
+    }
+
+    async fn router() -> Router {
+        crate::app(routes(testing::app_pool(&options().await, 2).await))
+    }
+
+    async fn user(n: u32) -> SeededUser {
+        testing::seed_user(&options().await, n).await
+    }
+
+    async fn shop(owner: &SeededUser) -> OrganizationId {
+        testing::seed_organization(&options().await, owner.user_id, "active").await
+    }
+
+    async fn member(org: OrganizationId, n: u32, role: &str) -> SeededUser {
+        let seeded = user(n).await;
+        testing::seed_member(&options().await, org, seeded.user_id, role, "active").await;
+        seeded
+    }
+
+    async fn bound(user: &SeededUser, org: OrganizationId) -> String {
+        testing::seed_bound_bearer(&options().await, user, org).await
+    }
+
+    fn key(n: u32) -> String {
+        format!("0193b3a0-0000-7000-8000-{n:012}")
+    }
+
+    fn phone(n: u32) -> String {
+        format!("+2609700{n:05}")
+    }
+
+    async fn send(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> Response<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-request-id", "req-team")
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn json_body(response: Response<Body>) -> Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn refusal(response: Response<Body>, status: StatusCode) -> String {
+        assert_eq!(response.status(), status);
+        let body = json_body(response).await;
+        assert_eq!(body["request_id"], "req-team", "{body}");
+        body["code"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn team_01_an_invitation_is_sent_accepted_and_the_member_managed() {
+        let router = router().await;
+        let owner = user(1).await;
+        let org = shop(&owner).await;
+        let as_owner = bound(&owner, org).await;
+        let invitee = user(2).await;
+
+        let invite = |n, body| {
+            let (router, as_owner) = (router.clone(), as_owner.clone());
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    "/v1/invitations",
+                    Some(&as_owner),
+                    Some(&key(n)),
+                    Some(body),
+                )
+                .await
+            }
+        };
+        let created = invite(1, json!({ "phone": phone(2), "role_code": "cashier" })).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let invitation = json_body(created).await["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let replay = invite(1, json!({ "phone": phone(2), "role_code": "cashier" })).await;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(
+            refusal(
+                invite(1, json!({ "phone": phone(3), "role_code": "cashier" })).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        assert_eq!(
+            refusal(
+                invite(2, json!({ "phone": "0971", "role_code": "cashier" })).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_phone"
+        );
+        assert_eq!(
+            refusal(
+                invite(3, json!({ "phone": phone(4), "role_code": "admin" })).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_role"
+        );
+        assert_eq!(
+            refusal(
+                invite(4, json!({ "phone": phone(2), "role_code": "viewer" })).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "invitation_pending"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    "/v1/invitations",
+                    Some(&as_owner),
+                    None,
+                    Some(json!({ "phone": phone(5), "role_code": "viewer" }))
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+
+        let listed = json_body(
+            send(
+                &router,
+                "GET",
+                "/v1/invitations",
+                Some(&as_owner),
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(listed["invitations"][0]["phone_e164"], phone(2));
+
+        // The invitee, signed in with no organization selected.
+        let mine = send(
+            &router,
+            "GET",
+            "/v1/me/invitations",
+            Some(&invitee.bearer),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(mine.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(mine).await["invitations"][0]["invitation_id"],
+            invitation
+        );
+        let accept_uri = format!("/v1/invitations/{invitation}/accept");
+        let accepted = send(
+            &router,
+            "POST",
+            &accept_uri,
+            Some(&invitee.bearer),
+            Some(&key(5)),
+            None,
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::CREATED);
+        let membership = json_body(accepted).await["membership_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let stranger = user(6).await;
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &accept_uri,
+                    Some(&stranger.bearer),
+                    Some(&key(6)),
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "invitation_not_found"
+        );
+
+        let members =
+            json_body(send(&router, "GET", "/v1/members", Some(&as_owner), None, None).await).await;
+        assert_eq!(members["members"].as_array().unwrap().len(), 2);
+
+        let role_uri = format!("/v1/members/{membership}/role");
+        let changed = send(
+            &router,
+            "POST",
+            &role_uri,
+            Some(&as_owner),
+            Some(&key(7)),
+            Some(json!({ "role_code": "viewer" })),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(json_body(changed).await["role_code"], "viewer");
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &role_uri,
+                    Some(&as_owner),
+                    Some(&key(8)),
+                    Some(json!({ "role_code": "owner" }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "approval_required"
+        );
+        for (n, action, status) in [
+            (9, "suspend", "suspended"),
+            (10, "reinstate", "active"),
+            (11, "remove", "revoked"),
+        ] {
+            let uri = format!("/v1/members/{membership}/{action}");
+            let done = send(&router, "POST", &uri, Some(&as_owner), Some(&key(n)), None).await;
+            assert_eq!(done.status(), StatusCode::OK, "{action}");
+            assert_eq!(json_body(done).await["status"], status);
+        }
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/members/{membership}/suspend"),
+                    Some(&as_owner),
+                    Some(&key(12)),
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "member_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn r08_dec31_team_endpoints_keep_to_the_role_and_the_organization() {
+        let router = router().await;
+        let owner = user(20).await;
+        let org = shop(&owner).await;
+        let cashier = member(org, 21, "cashier").await;
+        let as_cashier = bound(&cashier, org).await;
+        let other_owner = user(22).await;
+        let other = shop(&other_owner).await;
+        let as_other = bound(&other_owner, other).await;
+
+        for (method, uri) in [("GET", "/v1/members"), ("GET", "/v1/invitations")] {
+            assert_eq!(
+                refusal(
+                    send(&router, method, uri, Some(&as_cashier), None, None).await,
+                    StatusCode::FORBIDDEN
+                )
+                .await,
+                "not_permitted",
+                "{uri}"
+            );
+            assert_eq!(
+                refusal(
+                    send(&router, method, uri, None, None, None).await,
+                    StatusCode::UNAUTHORIZED
+                )
+                .await,
+                "unauthenticated"
+            );
+        }
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    "/v1/invitations",
+                    Some(&as_cashier),
+                    Some(&key(20)),
+                    Some(json!({ "phone": phone(23), "role_code": "viewer" }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    "/v1/invitations",
+                    Some(&owner.bearer),
+                    Some(&key(21)),
+                    Some(json!({ "phone": phone(23), "role_code": "viewer" }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "organization_not_selected"
+        );
+
+        let members = json_body(
+            send(
+                &router,
+                "GET",
+                "/v1/members",
+                Some(&bound(&owner, org).await),
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        let cashier_membership = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["user_id"] == cashier.user_id.to_string())
+            .unwrap()["membership_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/members/{cashier_membership}/remove"),
+                    Some(&as_other),
+                    Some(&key(22)),
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "member_not_found"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/members/{cashier_membership}/suspend"),
+                    Some(&as_cashier),
+                    Some(&key(23)),
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+    }
+}

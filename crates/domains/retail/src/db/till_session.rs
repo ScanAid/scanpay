@@ -4,10 +4,10 @@
 //! inside each transaction.
 
 use scanpay_tx::{
-    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    domain::Retail,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
+    ReadTx, SystemCommand, domain::Retail,
 };
-use scanpay_types::{IdempotencyKey, Money, new_id};
+use scanpay_types::{IdempotencyKey, Money, OrganizationId, new_id};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -146,7 +146,9 @@ pub async fn open_till_session(
 /// decided 18 Dec 2026; else `not_permitted`). Locks the session, records
 /// the count, and computes expected cash from the cash movements under the
 /// same lock. No variance closes it; any variance holds it in `counting`
-/// (DEC-37's safe default), and a later count may close it. Stored
+/// (DEC-37's safe default) and publishes `till_session.variance_held` for
+/// workflow's approval; a later count may close it, and so may the
+/// approval of the latest count ([`close_approved_variance`]). Stored
 /// refusals: `till_session_not_found` (also for another till's or
 /// organization's), `session_closed`, `currency_mismatch`, and
 /// `open_sales_remain` while the session has an open sale (each is tendered
@@ -252,6 +254,7 @@ pub async fn close_till_session(
                     sqlx::Error::Protocol("a closed session was checked above".into())
                 })?;
 
+                let count_id = new_id();
                 tx.execute(
                     sqlx::query(
                         "INSERT INTO retail.till_session_counts \
@@ -260,7 +263,7 @@ pub async fn close_till_session(
                       variance_minor, counted_at) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp())",
                     )
-                    .bind(new_id())
+                    .bind(count_id)
                     .bind(tx.organization_id().as_uuid())
                     .bind(till_session_id)
                     .bind(user_id)
@@ -313,6 +316,127 @@ pub async fn close_till_session(
                         "variance_minor": variance,
                     }),
                     audit: Audit::new(action, "till_session", till_session_id),
+                    events: if next == TillSessionState::Closed {
+                        vec![]
+                    } else {
+                        vec![Event::new(
+                            "till_session.variance_held",
+                            1,
+                            "till_session_count",
+                            count_id,
+                            1,
+                            json!({
+                                "till_session_id": till_session_id,
+                                "count_id": count_id,
+                                "currency": counted.currency().as_str(),
+                                "variance_minor": variance,
+                                "counted_by_user_id": user_id,
+                            }),
+                        )]
+                    },
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// An approved till variance, as workflow's `approval.decided` v1 carries it.
+#[derive(Debug, Clone, Copy)]
+pub struct ApprovedVariance {
+    pub approval_id: Uuid,
+    pub till_session_id: Uuid,
+    pub count_id: Uuid,
+    pub approver_user_id: Uuid,
+}
+
+/// `close_approved_variance`: a system command keyed by the
+/// `approval.decided` event's id (DEC-37; R4: the approval authorizes this
+/// one close, and retail rechecks it). Closes the session with the approved
+/// count's figures, `variance_approval_ref` set to the approval and closed by
+/// the approver, only while the session is counting and that count is still
+/// its latest. Stored refusal: `approval_stale` (the session closed, or was
+/// counted again, since).
+pub async fn close_approved_variance(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    approved: ApprovedVariance,
+) -> Result<Completed, CommandError> {
+    let mut canonical = approved.approval_id.as_bytes().to_vec();
+    canonical.extend_from_slice(approved.till_session_id.as_bytes());
+    canonical.extend_from_slice(approved.count_id.as_bytes());
+    canonical.extend_from_slice(approved.approver_user_id.as_bytes());
+    let command = SystemCommand::new(
+        "close_approved_variance",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Retail>| {
+            Box::pin(async move {
+                let session = approved.till_session_id;
+                let state: Option<(String,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT state FROM retail.till_sessions WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(session),
+                    )
+                    .await?;
+                if state.as_ref().map(|(s,)| s.as_str()) != Some("counting") {
+                    return Ok(Decision::Refuse {
+                        code: "approval_stale",
+                    });
+                }
+                let latest: Option<(Uuid, i64, i64, i64)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT id, expected_cash_minor, counted_cash_minor, variance_minor \
+                             FROM retail.till_session_counts WHERE till_session_id = $1 \
+                             ORDER BY counted_at DESC, id DESC LIMIT 1",
+                        )
+                        .bind(session),
+                    )
+                    .await?;
+                let Some((count, expected, counted, variance)) = latest else {
+                    return Ok(Decision::Refuse {
+                        code: "approval_stale",
+                    });
+                };
+                if count != approved.count_id {
+                    return Ok(Decision::Refuse {
+                        code: "approval_stale",
+                    });
+                }
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.till_sessions SET state = 'closed', \
+                         expected_cash_minor = $2, counted_cash_minor = $3, variance_minor = $4, \
+                         variance_approval_ref = $5, closed_at = clock_timestamp(), \
+                         closed_by_user_id = $6, version = version + 1 WHERE id = $1",
+                    )
+                    .bind(session)
+                    .bind(expected)
+                    .bind(counted)
+                    .bind(variance)
+                    .bind(approved.approval_id)
+                    .bind(approved.approver_user_id),
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: json!({
+                        "till_session_id": session,
+                        "state": "closed",
+                        "variance_minor": variance,
+                        "variance_approval_ref": approved.approval_id,
+                    }),
+                    audit: Audit::new("close_approved_variance", "till_session", session),
                     events: vec![],
                 })
             })

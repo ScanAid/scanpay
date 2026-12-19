@@ -38,6 +38,11 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261218000008` | retail: `products` and `product_price_changes` (Phase 1 slice 4; V4a decided) | [Approved](migration-self-review.md#20261218000008-retails-product-catalogue) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
 | `20261218000009` | retail: `pos_sales`, `sale_lines`, `tenders`, `receipts`, sale cash movements (Phase 1 slice 5; CR-V20) | [Approved](migration-self-review.md#20261218000009-retails-cash-sales) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
 | `20261218000010` | retail: `receipt_reprints`, `receipts.reprint_count`, the sales-list indexes (Phase 1 slice 6; POS-09) | [Approved](migration-self-review.md#20261218000010-retails-receipt-reprints) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
+| `20261219000000` | shared: cashier sessions revoked by a manager or a membership change; system command keys without a user | [Approved](migration-self-review.md#20261219000000-shareds-cashier-session-revocation-and-keyless-system-commands) (item 10 on the PR) | 19 Dec 2026 | No | Pending (due before G1) |
+| `20261219000001` | shared: the `user_identifiers_v1` contract view (the caller's own verified phones) | [Approved](migration-self-review.md#20261219000001-shareds-user_identifiers_v1-contract-view) (item 10 on the PR) | 19 Dec 2026 | No | Pending (due before G1) |
+| `20261219000002` | organization: `invitations` (invite by phone, the invitee accepts) | [Approved](migration-self-review.md#20261219000002-organizations-invitations) (item 10 on the PR) | 19 Dec 2026 | No | Pending (due before G1) |
+| `20261219000003` | workflow: `approval_requests` and `command_keys` (cash-up variance approval) | [Approved](migration-self-review.md#20261219000003-workflows-approval-requests-and-command-keys) (item 10 on the PR) | 19 Dec 2026 | No | Pending (due before G1) |
+| `20261219000004` | retail: `till_sessions.variance_approval_ref`; a variance closes only with an approval | [Approved](migration-self-review.md#20261219000004-retails-variance-approval-reference) (item 10 on the PR) | 19 Dec 2026 | No | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

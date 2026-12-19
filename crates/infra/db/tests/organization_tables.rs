@@ -656,6 +656,7 @@ async fn every_organization_tenant_table_forces_row_level_security() {
         tables.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
         [
             "command_keys",
+            "invitations",
             "membership_transitions",
             "memberships",
             "org_access_heads"

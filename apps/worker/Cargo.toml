@@ -8,7 +8,9 @@ publish = false
 scanpay-config.workspace = true
 scanpay-db.workspace = true
 scanpay-organization = { path = "../../crates/domains/organization" }
+scanpay-retail = { path = "../../crates/domains/retail" }
 scanpay-shared = { path = "../../crates/domains/shared" }
+scanpay-workflow = { path = "../../crates/domains/workflow" }
 scanpay-telemetry.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

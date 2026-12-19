@@ -4,5 +4,8 @@
 **/target/
 .git/
 spikes/
-docs/
+# docs/ is left out except the API contract, which the api binary embeds
+# (apps/api/src/docs.rs). Anything else a crate embeds must be let in here too.
+docs/*
+!docs/api/
 coverage/

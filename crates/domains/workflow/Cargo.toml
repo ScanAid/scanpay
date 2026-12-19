@@ -4,5 +4,19 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[dependencies]
+scanpay-tx.workspace = true
+scanpay-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+scanpay-tx = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true

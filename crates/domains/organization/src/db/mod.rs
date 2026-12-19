@@ -1,6 +1,8 @@
 //! Database access for `organization`. Reads and writes only the `organization` schema,
 //! always through a `scanpay-tx` handle.
 
+pub mod team;
+
 use scanpay_tx::{
     Audit, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, SystemCommand,
     domain::Organization,

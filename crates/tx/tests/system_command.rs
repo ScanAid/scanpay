@@ -112,24 +112,25 @@ async fn a_system_command_runs_as_organization_producer_with_no_user() {
     let pool = pool().await;
     let seen = Arc::new(std::sync::Mutex::new(None));
     let seen_in = Arc::clone(&seen);
-    let completed = CommandTx::run_system(&pool, org(1), command(1, "a"), move |tx| {
-        let seen = Arc::clone(&seen_in);
-        Box::pin(async move {
-            let role: String = tx
-                .fetch_scalar(sqlx::query_scalar("SELECT current_user::text"))
-                .await?;
-            let context: String = tx
-                .fetch_scalar(sqlx::query_scalar(
-                    "SELECT current_setting('app.organization_id', true) || '|' || \
+    let completed =
+        CommandTx::<Organization>::run_system(&pool, org(1), command(1, "a"), move |tx| {
+            let seen = Arc::clone(&seen_in);
+            Box::pin(async move {
+                let role: String = tx
+                    .fetch_scalar(sqlx::query_scalar("SELECT current_user::text"))
+                    .await?;
+                let context: String = tx
+                    .fetch_scalar(sqlx::query_scalar(
+                        "SELECT current_setting('app.organization_id', true) || '|' || \
                      coalesce(current_setting('app.user_id', true), '')",
-                ))
-                .await?;
-            *seen.lock().unwrap() = Some((role, context, tx.user_id()));
-            Ok(Decision::Refuse { code: "test_only" })
+                    ))
+                    .await?;
+                *seen.lock().unwrap() = Some((role, context, tx.user_id()));
+                Ok(Decision::Refuse { code: "test_only" })
+            })
         })
-    })
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     assert_eq!(completed.outcome, Outcome::Refused("test_only".into()));
     let (role, context, user) = seen.lock().unwrap().clone().unwrap();
     assert_eq!(role, "organization_producer");

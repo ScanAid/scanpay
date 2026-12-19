@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, Outcome,
-    SignedIn, domain::Shared,
+    ReadTx, SignedIn, SystemCommand, domain::Shared,
 };
-use scanpay_types::{IdempotencyKey, new_id};
+use scanpay_types::{IdempotencyKey, OrganizationId, new_id};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,6 +22,9 @@ use crate::domain::{
 
 /// DEC-31: Owner, Manager and Cashier operate tills.
 const OPERATE: &str = "till.operate";
+
+/// DEC-31: Owner and Manager manage tills and their sessions.
+const MANAGE: &str = "till.manage";
 
 /// A started session: the command's stored outcome and, for a success, the
 /// token, derived again from the server key (it is never stored).
@@ -272,6 +275,174 @@ pub async fn end_cashier_session(
                 Ok(Decision::Commit {
                     result: json!({ "cashier_session_id": id, "state": "ended" }),
                     audit: Audit::new("end_cashier_session", "cashier_session", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// One active cashier session, as an Owner or Manager lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+pub struct CashierSession {
+    pub cashier_session_id: Uuid,
+    pub device_id: Uuid,
+    pub till_id: Uuid,
+    pub user_id: Uuid,
+    pub started_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub live: bool,
+}
+
+/// The session organization's active cashier sessions, newest first
+/// (permission `till.manage`; decided by Mwapsam 19 Dec 2026). `live` is
+/// false for one past its 12 hours or idle for 2 that no request has marked
+/// expired yet. Bounded at 500 rows and unpaged, like devices.
+pub async fn list_cashier_sessions(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+) -> Result<Vec<CashierSession>, CommandError> {
+    let mut tx = ReadTx::<Shared>::begin_member(pool, signed_in, Some(MANAGE)).await?;
+    let sessions = tx
+        .fetch_all(sqlx::query_as(
+            "SELECT id AS cashier_session_id, device_id, till_ref AS till_id, user_id, \
+                    to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                        AS started_at, \
+                    to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                        AS last_seen_at, \
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                        AS expires_at, \
+                    (clock_timestamp() < expires_at \
+                     AND clock_timestamp() < last_seen_at + interval '2 hours') AS live \
+             FROM shared.cashier_sessions WHERE state = 'active' \
+             ORDER BY started_at DESC, id LIMIT 500",
+        ))
+        .await?;
+    tx.finish().await?;
+    Ok(sessions)
+}
+
+/// `revoke_cashier_session` (04 §8.0.4; decided by Mwapsam 19 Dec 2026): an
+/// Owner or Manager ends a cashier session in their organization, for
+/// example for a lost terminal. Permission `till.manage`, sensitive.
+/// Stored refusals: `cashier_session_not_found` (also another
+/// organization's), `cashier_session_ended` (already ended). The session ends
+/// `revoked`, reason `revoked`; the device stays enrolled.
+pub async fn revoke_cashier_session(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    cashier_session_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let id = cashier_session_id;
+    let command = Command::new(
+        "revoke_cashier_session",
+        key,
+        Fingerprint::new(1, id.as_bytes()),
+        correlation_id,
+    )
+    .sensitive();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        MANAGE,
+        command,
+        |tx: &mut CommandTx<Shared>| {
+            Box::pin(async move {
+                let state: Option<(String,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT state FROM shared.cashier_sessions WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(id),
+                    )
+                    .await?;
+                match state.as_ref().map(|(s,)| s.as_str()) {
+                    None => {
+                        return Ok(Decision::Refuse {
+                            code: "cashier_session_not_found",
+                        });
+                    }
+                    Some("active") => {}
+                    Some(_) => {
+                        return Ok(Decision::Refuse {
+                            code: "cashier_session_ended",
+                        });
+                    }
+                }
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE shared.cashier_sessions SET state = 'revoked', \
+                         ended_reason = 'revoked', ended_at = clock_timestamp(), \
+                         version = version + 1 WHERE id = $1",
+                    )
+                    .bind(id),
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: json!({ "cashier_session_id": id, "state": "revoked" }),
+                    audit: Audit::new("revoke_cashier_session", "cashier_session", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// `end_member_cashier_sessions`: a system command, run when shared consumes
+/// one of organization's membership events, keyed by that event's id. Ends
+/// `user`'s active cashier sessions in the organization (`revoked`, reason
+/// `membership_changed`) unless they are an active member holding
+/// `till.operate`; ending none is a success too.
+pub async fn end_sessions_without_till_access(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    user_id: Uuid,
+    correlation_id: &str,
+) -> Result<Completed, CommandError> {
+    let command = SystemCommand::new(
+        "end_member_cashier_sessions",
+        event_id,
+        Fingerprint::new(1, user_id.as_bytes()),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Shared>| {
+            Box::pin(async move {
+                let operates: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                             WHERE user_id = $1 AND permission_code = 'till.operate' \
+                               AND membership_status = 'active')",
+                        )
+                        .bind(user_id),
+                    )
+                    .await?;
+                let ended = if operates {
+                    0
+                } else {
+                    tx.execute(
+                        sqlx::query(
+                            "UPDATE shared.cashier_sessions SET state = 'revoked', \
+                             ended_reason = 'membership_changed', ended_at = clock_timestamp(), \
+                             version = version + 1 WHERE user_id = $1 AND state = 'active'",
+                        )
+                        .bind(user_id),
+                    )
+                    .await?
+                };
+                Ok(Decision::Commit {
+                    result: json!({ "user_id": user_id, "ended": ended }),
+                    audit: Audit::new("end_member_cashier_sessions", "user", user_id),
                     events: vec![],
                 })
             })

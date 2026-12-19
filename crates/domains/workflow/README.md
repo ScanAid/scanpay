@@ -1,6 +1,8 @@
 # workflow (chunk 4)
 
-**Status:** Phase 2 minimum (supervisor approvals for refunds and cash-up variances, R7). No tables yet.
+**Status:** cash-up variance approval brought into Phase 1 (decided by Mwapsam 19 Dec 2026); refund approvals and the rest of Workflow Draft 0.3 in Phase 2.
+
+**Built (19 Dec 2026, test first):** migration `20261219000003` (`approval_requests` and `command_keys`, self-review approved by Mwapsam 19 Dec 2026, merges once CI passes on the pull request); `domain::Reason` and `db::approval` with `request_variance_approval` (a system command run by `consumers::till_session_variance_held` for retail's `till_session.variance_held` v1, superseding the session's pending request), `list_approvals` and `decide_approval` (`cash.approve`, sensitive, with a reason; `self_approval` unless the organization has a single member; publishes `approval.decided`). Tests: `crates/infra/db/tests/approval_tables.rs` (4), `tests/variance_approval.rs` (5), the API's `approvals` module (2). Not built: expiry, withdrawal, step-up, thresholds (DEC-23, DEC-37), other kinds.
 
 **Specification:** Workflow Draft 0.3 (Claude Docs)
 

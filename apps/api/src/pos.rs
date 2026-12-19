@@ -6,6 +6,10 @@
 //! - `POST /v1/devices/{id}/challenges`: a challenge for the terminal to sign.
 //! - `POST /v1/cashier-sessions`: start a cashier session on the terminal;
 //!   answers a cashier token.
+//! - `GET /v1/cashier-sessions`: the organization's active cashier sessions
+//!   (Owner, Manager).
+//! - `POST /v1/cashier-sessions/{id}/revoke`: an Owner or Manager ends one,
+//!   for example for a lost terminal.
 //!
 //! With the cashier token (POS requests):
 //! - `DELETE /v1/cashier-sessions/current`: sign out.
@@ -60,7 +64,8 @@ pub struct PosState {
 pub fn routes(state: PosState) -> Router {
     Router::new()
         .route("/v1/devices/{id}/challenges", post(challenge))
-        .route("/v1/cashier-sessions", post(start))
+        .route("/v1/cashier-sessions", get(list).post(start))
+        .route("/v1/cashier-sessions/{id}/revoke", post(revoke))
         .route("/v1/cashier-sessions/current", delete(sign_out))
         .route("/v1/tills/{id}/sessions", post(open))
         .route("/v1/till-sessions/{id}/close", post(close))
@@ -136,6 +141,11 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "another cashier's till session is open; it must be counted and closed first",
         ),
         "till_not_found" => (StatusCode::NOT_FOUND, "no such till for this device"),
+        "cashier_session_not_found" => (StatusCode::NOT_FOUND, "no such cashier session"),
+        "cashier_session_ended" => (
+            StatusCode::CONFLICT,
+            "this cashier session has already ended",
+        ),
         "till_session_not_found" => (
             StatusCode::NOT_FOUND,
             "no such till session for this device",
@@ -305,6 +315,50 @@ async fn sign_out(State(state): State<PosState>, headers: HeaderMap) -> Response
     let ended =
         cashier::end_cashier_session(&state.pool, &cashier, key, request_id(&headers)).await;
     command_response(&headers, "end_cashier_session", ended, |result| {
+        (StatusCode::OK, Json(result)).into_response()
+    })
+}
+
+async fn list(State(state): State<PosState>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&state.pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    match cashier::list_cashier_sessions(&state.pool, &signed_in).await {
+        Ok(sessions) => (
+            StatusCode::OK,
+            Json(json!({ "cashier_sessions": sessions })),
+        )
+            .into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => {
+            error::internal(&headers, &err, "list_cashier_sessions")
+        }
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+async fn revoke(
+    State(state): State<PosState>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&state.pool, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, "cashier_session_not_found");
+    };
+    let revoked =
+        cashier::revoke_cashier_session(&state.pool, &signed_in, key, request_id(&headers), id)
+            .await;
+    command_response(&headers, "revoke_cashier_session", revoked, |result| {
         (StatusCode::OK, Json(result)).into_response()
     })
 }
@@ -942,5 +996,185 @@ mod tests {
             refusal(other_till, StatusCode::NOT_FOUND).await,
             "till_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn owners_and_managers_list_and_revoke_cashier_sessions_in_their_organization() {
+        let router = router().await;
+        let owner = user(60).await;
+        let shop = shop(&owner, 60).await;
+        let manager = member(shop.org, 61, "manager").await;
+        let cashier = member(shop.org, 62, "cashier").await;
+        let options = options().await;
+        let seeded = testing::seed_cashier_session(&options, &cashier, shop.org, shop.device).await;
+        let as_manager = bound(&manager, shop.org).await;
+        let as_cashier = bound(&cashier, shop.org).await;
+
+        let listed = send(
+            &router,
+            "GET",
+            "/v1/cashier-sessions",
+            Some(&as_manager),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = json_body(listed).await;
+        let sessions = body["cashier_sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{body}");
+        assert_eq!(
+            sessions[0]["cashier_session_id"],
+            seeded.cashier_session_id.to_string()
+        );
+        assert_eq!(sessions[0]["user_id"], cashier.user_id.to_string());
+        assert_eq!(sessions[0]["live"], true);
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/cashier-sessions",
+                    Some(&as_cashier),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                send(&router, "GET", "/v1/cashier-sessions", None, None, None).await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "unauthenticated"
+        );
+
+        let uri = format!("/v1/cashier-sessions/{}/revoke", seeded.cashier_session_id);
+        assert_eq!(
+            refusal(
+                send(&router, "POST", &uri, Some(&as_manager), None, None).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_cashier),
+                    Some(&key(60)),
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        let other_owner = user(63).await;
+        let other = shop_of(&other_owner).await;
+        assert_eq!(
+            refusal(
+                send(&router, "POST", &uri, Some(&other), Some(&key(61)), None).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "cashier_session_not_found"
+        );
+        let revoked = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&as_manager),
+            Some(&key(62)),
+            None,
+        )
+        .await;
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert_eq!(json_body(revoked).await["state"], "revoked");
+        let replay = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&as_manager),
+            Some(&key(62)),
+            None,
+        )
+        .await;
+        assert_eq!(replay.status(), StatusCode::OK);
+        let other_uri = format!("/v1/cashier-sessions/{}/revoke", Uuid::now_v7());
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &other_uri,
+                    Some(&as_manager),
+                    Some(&key(62)),
+                    None
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_manager),
+                    Some(&key(63)),
+                    None
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "cashier_session_ended"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "DELETE",
+                    "/v1/cashier-sessions/current",
+                    Some(&seeded.bearer),
+                    Some(&key(64)),
+                    None
+                )
+                .await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "unauthenticated",
+            "a revoked session's token no longer works"
+        );
+        let after = send(
+            &router,
+            "GET",
+            "/v1/cashier-sessions",
+            Some(&as_manager),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(json_body(after).await["cashier_sessions"], json!([]));
+    }
+
+    /// The bearer of a new organization's owner, for cross-organization checks.
+    async fn shop_of(owner: &SeededUser) -> String {
+        let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+        bound(owner, org).await
     }
 }

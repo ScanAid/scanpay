@@ -333,3 +333,93 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no merged migration is edited (a column and a trigger are added to `receipts`) |
 | 9 | 04 §8.4, 05 §2, 02 §6.4, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
 | 10 | Pending: complete on the pull request |
+
+### `20261219000000`: shared's cashier-session revocation and keyless system commands
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why (asked for by Mwapsam 19 Dec 2026, "complete all remaining phase 1 items"; choices decided the same day):** an Owner or Manager ends a cashier session (for example, a lost terminal), and a membership change that takes tills away ends the member's sessions. shared's system command for the second case is keyed by organization's event, with no user.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000000_shared_cashier_session_revocation.sql` changes two CHECKs on `shared.cashier_sessions` and one column and one CHECK on `shared.command_keys`, in schema `shared` only. No foreign keys |
+| 2 | Opens with the guard. No new object; the changed tables stay `scanpay_owner`'s. Tests: `crates/infra/db/tests/roles.rs` and `pos_session_tables.rs`' ownership test, unchanged and passing |
+| 3 | No role and no grant: `shared_producer` already updates `state`, `ended_reason` and `ended_at` |
+| 4 | Not applicable: no new table. The existing policies are unchanged |
+| 5 | Not applicable |
+| 6 | Written first and failing: `a_session_is_revoked_by_a_manager_or_a_membership_change_and_for_no_other_reason` (`pos_session_tables.rs`, now 8 of 8) and `a_system_command_keys_without_a_user_only_in_an_organization` (`command_keys.rs`, now 7 of 7). Commands: `crates/domains/shared/tests/cashier_sessions.rs` (11 of 11, four new), the API's `pos` module and the worker's consumer list |
+| 7 | Decided 19 Dec 2026: list and revoke with `till.manage`, sensitive; membership changes end sessions. Recorded deviation: the option said "the same transaction"; it is built through organization's events and a shared consumer, because writing shared's table from organization's transaction would need a definer function (no ADR). POS commands are refused at once regardless, because `run_pos` checks the membership in every transaction |
+| 8 | A new migration; no merged migration is edited |
+| 9 | 04 §8.0, 05 §2, 06 decision log, the shared README, `CLAUDE.md`, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000001`: shared's `user_identifiers_v1` contract view
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** an invitee finds and accepts invitations to their own verified phone (decided 19 Dec 2026: invite by phone, the invitee accepts). organization reads the phone through a shared contract view (CR-4), never shared's table.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000001_shared_user_identifiers_view.sql` creates `shared.user_identifiers_v1` and a `contract_read` policy on `shared.user_identifiers`, in schema `shared` only |
+| 2 | Opens with the guard; the view is owned by `shared_contract` (ADR-017: the contract role owns its views) |
+| 3 | `shared_contract`: SELECT on `user_identifiers`, through a policy limited to the context user's verified rows. `organization_producer`: SELECT on the view only |
+| 4 | The view is `security_barrier` and filters on `app.user_id` and `verified_at`; the policy repeats the filter. Test: `shr_22_user_identifiers_v1_shows_the_context_user_only_their_verified_phone` |
+| 5 | Not applicable: a view, no writes |
+| 6 | `invitation_tables.rs` was written first and failed; 4 of 4 pass under the real roles |
+| 7 | No Open decision. Personal data: the view shows a user only their own verified phones |
+| 8 | A new migration |
+| 9 | 04 §8.0, the shared README |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000002`: organization's invitations
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** the team (USR, TEAM; DEC-31; decided 19 Dec 2026): an Owner, or a Manager for a Cashier or Viewer, invites a phone with a role; the membership is active only once the invitee signs in and accepts.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000002_organization_invitations.sql` creates `organization.invitations`, a transition function and trigger, and two indexes, in schema `organization` only. No foreign keys out of the schema; `membership_id` names organization's own membership |
+| 2 | Opens with the guard. Table and function belong to `scanpay_owner`; the function is `SET search_path = pg_catalog` with PUBLIC's EXECUTE revoked. Test: `organization_tables.rs`' RLS table list now includes `invitations` (20 of 20) |
+| 3 | No role created. `organization_producer`: SELECT and INSERT, and UPDATE of the ending columns only; no DELETE |
+| 4 | `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY. Policies: `own_organization` (keyed to `app.organization_id`) and `invitee_read`, SELECT only: a pending invitation to one of the context user's verified phones, or one that user accepted (so an accept replays). Test: `an_invitee_sees_only_pending_invitations_to_their_verified_phone` |
+| 5 | An invitation ends once (accepted, revoked or expired) and only its ending columns change. Tests: `an_invitation_ends_once_as_accepted_revoked_or_expired_and_nothing_else_changes`, `one_pending_invitation_per_phone_and_organization_and_no_deletes` |
+| 6 | `invitation_tables.rs` written first and failing; commands in `crates/domains/organization/tests/team.rs` (6 of 6, one rule checked by breaking it) and the API's `team` module (2) |
+| 7 | Decided 19 Dec 2026. Proposed: invitations last 7 days; an Owner or Finance invitation, or a change to those roles, is refused `approval_required` once the organization has a second member (a second Owner's approval isn't built; DEC-31) |
+| 8 | A new migration |
+| 9 | 04 §1 and the organization section, 05 §2, 02, 06 decision log, the organization README, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000003`: workflow's approval requests and command keys
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** a till session with a cash variance stayed in `counting` and blocked its till. Decided by Mwapsam 19 Dec 2026: a minimal workflow approval now, for cash-up variances only; DEC-37 stays at "every variance is approved".
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000003_workflow_approvals.sql` creates `workflow.approval_requests` and `workflow.command_keys`, three trigger functions and their triggers, and two indexes, in schema `workflow` only. No foreign keys: the subject is retail's session, named by id |
+| 2 | Opens with the guard. Tables and functions belong to `scanpay_owner`; each function is `SET search_path = pg_catalog` with PUBLIC's EXECUTE revoked. Test: `the_workflow_tables_are_owned_by_scanpay_owner_and_force_row_level_security` |
+| 3 | No role created. `workflow_producer`: SELECT and INSERT on both tables, UPDATE of the decision columns and of the command key's outcome columns only; no DELETE |
+| 4 | Both tables have `organization_id`, ENABLE and FORCE ROW LEVEL SECURITY and a producer policy keyed to `app.organization_id`. Test: `r08_workflow_sees_only_its_session_organization_and_never_deletes` |
+| 5 | A request is decided once (approved, rejected or superseded), with a reason when decided by a person; nothing else changes. One pending request per subject; one request per count. Test: `one_pending_approval_per_subject_decided_once_with_a_reason` |
+| 6 | `approval_tables.rs` written first and failing; 4 of 4 pass. Commands: `crates/domains/workflow/tests/variance_approval.rs` (5 of 5), the API's `approvals` module (2), the worker's consumer list |
+| 7 | Decided 19 Dec 2026. DEC-37 kept at its safe default (every variance). R7: never the requester's own count, except while the organization has a single member (DEC-31's single-Owner case). Proposed: list page of 500 |
+| 8 | A new migration |
+| 9 | 04 (workflow), 05 §2, 02, 06 (workflow brought into Phase 1 for variances), the workflow README, `docs/api/` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000004`: retail's variance approval reference
+
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** retail closes a session with a variance only on workflow's approval of its latest count, and records which approval.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000004_retail_variance_approval.sql` adds `till_sessions.variance_approval_ref` and replaces one CHECK with two, in schema `retail` only. No foreign key: the approval is workflow's, named by id |
+| 2 | Opens with the guard; no new object |
+| 3 | `retail_producer`: UPDATE of `variance_approval_ref` added; nothing else |
+| 4 | Not applicable: no new table |
+| 5 | A closed session's variance equals counted less expected, and is zero unless an approval is recorded. Test: `a_till_session_closes_with_a_variance_only_with_its_approval` |
+| 6 | Written first (in `approval_tables.rs`); commands in `crates/domains/retail/tests/till_sessions.rs` (9 of 9, three new) |
+| 7 | DEC-37's safe default; R4 (the approval authorizes the close, retail rechecks it) |
+| 8 | A new migration; `20261218000006` is not edited |
+| 9 | 04 §8.4, the retail README |
+| 10 | Pending: complete on the pull request |
