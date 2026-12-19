@@ -376,6 +376,17 @@ async fn devices_are_listed_and_revoked_once_in_their_organization() {
         .await
         .unwrap();
     assert_eq!(twice.outcome, Outcome::Refused("already_revoked".into()));
+    let revoke = |code: &str| vec![("revoke_device".to_owned(), code.to_owned())];
+    assert_eq!(
+        testing::refusal_audits(&options().await, org, device_id).await,
+        revoke("already_revoked"),
+        "each refusal is audited against the device it named (05 TX-8)"
+    );
+    assert_eq!(
+        testing::refusal_audits(&options().await, other_org, device_id).await,
+        revoke("device_not_found"),
+        "in the caller's organization, naming the id they sent"
+    );
     let devices = device::list_devices(&pool, &caller).await.unwrap();
     assert_eq!(devices[0].status, "revoked");
     assert!(devices[0].revoked_at.is_some());

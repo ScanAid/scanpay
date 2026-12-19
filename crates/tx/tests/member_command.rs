@@ -475,3 +475,243 @@ async fn retail_commands_by_members_keep_their_key_in_retail() {
     .unwrap();
     assert_eq!(actor, owner.user_id);
 }
+
+/// Decides to refuse with `code`; counts each run.
+fn refuse<D: Domain>(
+    runs: Arc<AtomicU32>,
+    code: &'static str,
+) -> impl for<'t> FnMut(&'t mut CommandTx<D>) -> HandlerFuture<'t> + Send {
+    move |_tx| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(Decision::Refuse { code }) })
+    }
+}
+
+type AuditRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+);
+
+/// Every audit record in `org`: action, outcome, refusal code, target type,
+/// target id, actor, session and producer, oldest first.
+async fn audits(org: OrganizationId) -> Vec<AuditRow> {
+    sqlx::query_as(
+        "SELECT action, outcome, refusal_code, target_type, target_id, actor_ref, session_ref, \
+                producer \
+         FROM shared.audit_records WHERE organization_id = $1 ORDER BY occurred_at",
+    )
+    .bind(org.as_uuid())
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn r05_an_authorization_refusal_names_the_target_when_the_command_knows_it() {
+    let pool = pool().await;
+    let owner = user(21).await;
+    let viewer = user(22).await;
+    let org = organization(&owner, "active").await;
+    testing::seed_member(&options().await, org, viewer.user_id, "viewer", "active").await;
+    let caller = bound(&pool, &viewer, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+    let target = Uuid::now_v7();
+
+    let refused = run(
+        &pool,
+        &caller,
+        "team.manage",
+        command(21, "a").sensitive().target("membership", target),
+        &runs,
+    )
+    .await;
+    assert_eq!(refused_with(refused), "not_permitted");
+    let rows = audits(org).await;
+    assert_eq!(rows.len(), 1);
+    let (action, outcome, code, target_type, target_id, ..) = &rows[0];
+    assert_eq!(
+        (action.as_str(), outcome.as_str()),
+        ("rename_test", "refused")
+    );
+    assert_eq!(code.as_deref(), Some("not_permitted"));
+    assert_eq!(
+        (target_type.as_deref(), *target_id),
+        (Some("membership"), Some(target))
+    );
+}
+
+#[tokio::test]
+async fn tx_08_a_sensitive_commands_business_refusal_is_audited_beside_its_stored_key() {
+    let pool = pool().await;
+    let owner = user(23).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+    let target = Uuid::now_v7();
+
+    let done = CommandTx::<Organization>::run_member(
+        &pool,
+        &caller,
+        "team.manage",
+        command(23, "a").sensitive().target("membership", target),
+        refuse(runs.clone(), "test_refused"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.outcome, Outcome::Refused("test_refused".into()));
+
+    let (outcome, code): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT outcome, refusal_code FROM organization.command_keys WHERE organization_id = $1",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (outcome.as_deref(), code.as_deref()),
+        (Some("refused"), Some("test_refused")),
+        "the key keeps the refusal"
+    );
+    assert_eq!(
+        audits(org).await,
+        vec![(
+            "rename_test".to_owned(),
+            "refused".to_owned(),
+            Some("test_refused".to_owned()),
+            Some("membership".to_owned()),
+            Some(target),
+            Some(owner.user_id),
+            Some(caller.session_id()),
+            "organization".to_owned(),
+        )],
+        "and the audit has the refusal, the target, the actor and the producer"
+    );
+}
+
+#[tokio::test]
+async fn tx_08_a_business_refusal_with_no_known_target_is_audited_without_one() {
+    let pool = pool().await;
+    let owner = user(24).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+
+    CommandTx::<Organization>::run_member(
+        &pool,
+        &caller,
+        "team.manage",
+        command(24, "a").sensitive(),
+        refuse(runs.clone(), "test_refused"),
+    )
+    .await
+    .unwrap();
+    let rows = audits(org).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].3.as_deref(), rows[0].4), (None, None));
+}
+
+#[tokio::test]
+async fn tx_08_replaying_a_refused_sensitive_command_writes_no_second_audit() {
+    let pool = pool().await;
+    let owner = user(25).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+
+    for _ in 0..2 {
+        CommandTx::<Organization>::run_member(
+            &pool,
+            &caller,
+            "team.manage",
+            command(25, "a").sensitive(),
+            refuse(runs.clone(), "test_refused"),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the replay runs nothing");
+    assert_eq!(audits(org).await.len(), 1, "one audit for one command");
+
+    // A different command (a new key) is audited on its own.
+    CommandTx::<Organization>::run_member(
+        &pool,
+        &caller,
+        "team.manage",
+        command(26, "a").sensitive(),
+        refuse(runs.clone(), "test_refused"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(audits(org).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_business_refusal_of_a_command_that_isnt_sensitive_is_not_audited() {
+    let pool = pool().await;
+    let owner = user(27).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+
+    let done = CommandTx::<Organization>::run_member(
+        &pool,
+        &caller,
+        "team.manage",
+        command(27, "a"),
+        refuse(runs.clone(), "test_refused"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.outcome, Outcome::Refused("test_refused".into()));
+    assert!(audits(org).await.is_empty());
+}
+
+#[tokio::test]
+async fn tx_08_a_refusal_audit_that_fails_keeps_neither_the_audit_nor_the_refusal() {
+    let pool = pool().await;
+    let owner = user(28).await;
+    let org = organization(&owner, "active").await;
+    let caller = bound(&pool, &owner, org).await;
+    let runs = Arc::new(AtomicU32::new(0));
+    // A trigger that fails only this test's action, so the audit insert
+    // fails after the refusal has been written to the key.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION shared.fail_audit_test() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.action = 'audit_fails_test' THEN RAISE EXCEPTION 'audit refused by test'; END IF; \
+           RETURN NEW; END $$; \
+         DROP TRIGGER IF EXISTS fail_audit_test ON shared.audit_records; \
+         CREATE TRIGGER fail_audit_test BEFORE INSERT ON shared.audit_records \
+           FOR EACH ROW EXECUTE FUNCTION shared.fail_audit_test();",
+    )
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+
+    let failed = CommandTx::<Organization>::run_member(
+        &pool,
+        &caller,
+        "team.manage",
+        Command::new(
+            "audit_fails_test",
+            key(28),
+            Fingerprint::new(1, b"a"),
+            "req-member",
+        )
+        .sensitive(),
+        refuse(runs.clone(), "test_refused"),
+    )
+    .await;
+    assert!(
+        matches!(failed, Err(CommandError::Database(_))),
+        "the caller gets an error, never a refusal that wasn't audited: {failed:?}"
+    );
+    assert_eq!(count(KEYS_IN, org.as_uuid()).await, 0, "no key kept");
+    assert_eq!(count(AUDITS_IN, org.as_uuid()).await, 0, "no audit kept");
+}

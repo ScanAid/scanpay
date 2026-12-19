@@ -475,7 +475,8 @@ pub async fn execute_cash_refund(
         Fingerprint::new(1, refund_id.as_bytes()),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("cash_refund", refund_id);
     let (device_till, user_id) = (cashier.till_id(), cashier.user_id());
     CommandTx::run_pos(
         pool,

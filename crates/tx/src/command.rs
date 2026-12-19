@@ -16,7 +16,7 @@ use scanpay_types::{IdempotencyKey, OrganizationId, new_id};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{
-    FromRow, PgPool, Postgres, Transaction,
+    FromRow, PgConnection, PgPool, Postgres, Transaction,
     postgres::{PgArguments, PgRow},
     query::{Query, QueryAs, QueryScalar},
 };
@@ -61,6 +61,7 @@ pub struct Command {
     fingerprint: Fingerprint,
     correlation_id: String,
     sensitive: bool,
+    target: Option<(&'static str, Uuid)>,
 }
 
 impl Command {
@@ -76,15 +77,66 @@ impl Command {
             fingerprint,
             correlation_id: correlation_id.to_owned(),
             sensitive: false,
+            target: None,
         }
     }
 
-    /// Marks the command sensitive (R9): an authorization refusal is then
-    /// audited too, in its own committed transaction with no key (R-05).
+    /// Marks the command sensitive (R9): its refusals are then audited too.
+    /// An authorization refusal in its own committed transaction with no key
+    /// (R-05); a business refusal beside its stored key, in the same
+    /// transaction (05 TX-8).
     pub fn sensitive(mut self) -> Self {
         self.sensitive = true;
         self
     }
+
+    /// The existing record the command acts on, as its success audit names
+    /// it, when the request names it by id: a refusal's audit record names
+    /// it too. Leave it unset when the request names no existing record,
+    /// rather than guess one.
+    pub fn target(mut self, target_type: &'static str, target_id: Uuid) -> Self {
+        self.target = Some((target_type, target_id));
+        self
+    }
+}
+
+/// Writes the refusal audit record of a sensitive command (R9; R-05 and 05
+/// TX-8): the command kind as the action, its target if it names one, the
+/// refusal code and the actor. Nothing for a command that isn't sensitive.
+async fn audit_refusal(
+    conn: &mut PgConnection,
+    organization_id: OrganizationId,
+    producer: &'static str,
+    actor: Actor,
+    command: &Command,
+    code: &str,
+) -> Result<(), sqlx::Error> {
+    if !command.sensitive {
+        return Ok(());
+    }
+    let (target_type, target_id) = command.target.unzip();
+    sqlx::query(
+        "INSERT INTO shared.audit_records \
+         (id, organization_id, producer, actor_kind, actor_ref, session_ref, device_ref, \
+          action, target_type, target_id, outcome, refusal_code, correlation_id, occurred_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'refused', $11, $12, \
+                 clock_timestamp())",
+    )
+    .bind(new_id())
+    .bind(organization_id.as_uuid())
+    .bind(producer)
+    .bind(actor.kind())
+    .bind(actor.user_id())
+    .bind(actor.session_id())
+    .bind(actor.device_id())
+    .bind(command.kind)
+    .bind(target_type)
+    .bind(target_id)
+    .bind(code)
+    .bind(&command.correlation_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// A command no user sent: an event triggered it (Organization 0.4 §5.0).
@@ -512,7 +564,9 @@ impl CommandTx<Shared> {
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
-        handle.complete(decision, &command.correlation_id).await
+        handle
+            .complete(decision, &command.correlation_id, Some(command))
+            .await
     }
 }
 
@@ -586,7 +640,10 @@ impl<D: KeyTable> CommandTx<D> {
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
-        handle.complete(decision, &command.correlation_id).await
+        // A system command is never sensitive: no one asked for it.
+        handle
+            .complete(decision, &command.correlation_id, None)
+            .await
     }
 }
 
@@ -994,25 +1051,7 @@ impl<D: KeyTable> CommandTx<D> {
         if let Some(code) = refusal {
             if command.sensitive {
                 // R-05: the refusal is audited and nothing else is kept.
-                sqlx::query(
-                    "INSERT INTO shared.audit_records \
-                     (id, organization_id, producer, actor_kind, actor_ref, session_ref, \
-                      device_ref, action, outcome, refusal_code, correlation_id, occurred_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'refused', $9, $10, \
-                             clock_timestamp())",
-                )
-                .bind(new_id())
-                .bind(organization_id.as_uuid())
-                .bind(D::NAME)
-                .bind(actor.kind())
-                .bind(actor.user_id())
-                .bind(actor.session_id())
-                .bind(actor.device_id())
-                .bind(command.kind)
-                .bind(code)
-                .bind(&command.correlation_id)
-                .execute(&mut *tx)
-                .await?;
+                audit_refusal(&mut tx, organization_id, D::NAME, actor, command, code).await?;
                 tx.commit().await?;
             }
             return Err(CommandError::Refused(code));
@@ -1040,7 +1079,9 @@ impl<D: KeyTable> CommandTx<D> {
             _domain: PhantomData,
         };
         let decision = handler(&mut handle).await?;
-        handle.complete(decision, &command.correlation_id).await
+        handle
+            .complete(decision, &command.correlation_id, Some(command))
+            .await
     }
 
     /// Inserts the key, then the savepoint, and returns the key's id; for a
@@ -1075,10 +1116,16 @@ impl<D: KeyTable> CommandTx<D> {
         Ok(Ok(key_id))
     }
 
+    /// TX-2 steps 10 to 12. `command` is the user's command, whose business
+    /// refusal is audited if it is sensitive; `None` for a system command.
+    /// The refusal audit is written after the rollback to the savepoint and
+    /// in the same transaction as the stored refusal, so both are kept or
+    /// neither is (05 TX-8).
     async fn complete(
         mut self,
         decision: Decision,
         correlation_id: &str,
+        command: Option<&Command>,
     ) -> Result<Completed, CommandError> {
         let outcome = match decision {
             Decision::Commit {
@@ -1106,6 +1153,17 @@ impl<D: KeyTable> CommandTx<D> {
                     .bind(code)
                     .execute(&mut *self.tx)
                     .await?;
+                if let Some(command) = command {
+                    audit_refusal(
+                        &mut self.tx,
+                        self.organization_id,
+                        D::NAME,
+                        self.actor,
+                        command,
+                        code,
+                    )
+                    .await?;
+                }
                 Outcome::Refused(code.to_owned())
             }
         };

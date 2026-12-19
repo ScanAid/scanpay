@@ -439,6 +439,12 @@ async fn cr_v20_an_open_sale_is_voided_with_a_reason_and_never_gets_a_receipt() 
         "sale_not_open"
     );
     assert_eq!(
+        testing::refusal_audits(&options().await, shop.org, sale).await,
+        vec![("void_sale".to_owned(), "sale_not_open".to_owned())],
+        "audited against the sale it named (05 TX-8); a missing reason is refused before \
+         any command runs"
+    );
+    assert_eq!(
         refused(tender(&pool, &cashier, key(), sale, (1_500, 1_500, 0)).await),
         "sale_not_open"
     );

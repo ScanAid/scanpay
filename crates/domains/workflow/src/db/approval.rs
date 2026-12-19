@@ -308,7 +308,8 @@ pub async fn decide_approval(
         ),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("approval_request", approval_id);
     let approver = signed_in.user_id();
     let reason = reason.as_str().to_owned();
     CommandTx::run_member(

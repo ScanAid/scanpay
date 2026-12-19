@@ -384,6 +384,28 @@ pub async fn set_member_status(
     tx.commit().await.unwrap();
 }
 
+/// The refusal audit records in `organization_id` that name `target`, as
+/// (action, refusal code), oldest first; read as superuser.
+pub async fn refusal_audits(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    target: Uuid,
+) -> Vec<(String, String)> {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    let rows = sqlx::query_as(
+        "SELECT action, refusal_code FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $2 AND outcome = 'refused' \
+         ORDER BY occurred_at",
+    )
+    .bind(organization_id.as_uuid())
+    .bind(target)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows
+}
+
 /// Seeds an active till in `organization_id`, as superuser, with a code of
 /// its own.
 pub async fn seed_till(options: &PgConnectOptions, organization_id: OrganizationId) -> Uuid {

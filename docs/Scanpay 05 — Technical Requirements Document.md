@@ -476,6 +476,13 @@ This applies the existing rule (§2 "Idempotency") inside the transaction:
 
 A constraint failure that a domain maps to a refusal (for example a unique receipt number) is handled as a business refusal only if it happens after the savepoint. Otherwise it's an infrastructure error.
 
+**Refusal audit records (built 19 Dec 2026, defect 6 of the refund staging run; approved by Mwapsam).** For a sensitive command, both kinds of refusal are audited by the transaction crate, never by domain code:
+- **The record:** `outcome = 'refused'`, the refusal code, the producer, the actor (kind, user, session, and device for a POS command) and the time.
+- **The action is the command kind**, which can differ from the action its success audit uses: a refused `decide_approval` is recorded as `decide_approval`, an accepted one as `approve_request` or `reject_request`.
+- **The target is the record the request names by id**, typed as that command's success audit types it, when the command declares one (`Command::target`). It is what the caller sent, which may not exist (a `*_not_found` refusal) or may belong to another organization: the record is still in the caller's organization, and it reveals nothing the caller didn't send. A command whose request names no existing record (creating one, or `record_return`, which names a sale but creates a return) is audited with no target rather than a guessed one. Declared now: `execute_cash_refund`, `decide_approval`, `void_sale`, `revoke_invitation`, `change_member_role`, `change_member_status`, `revoke_cashier_session`, `revoke_device`.
+- **A business refusal's audit** is written after the rollback to the savepoint, in the same transaction as the stored refusal: both are kept or neither is, and a failed audit insert is an infrastructure error, so the caller never gets a refusal that wasn't audited. A replay of the same key returns the stored refusal and writes no second record.
+- **Business refusals of commands that aren't sensitive** are stored on the command key only, as before. System commands are never sensitive.
+
 #### TX-9 Audit and outbox
 
 - **Atomic:** the audit record and the outbox rows are inserted in the command's own transaction, after the business change and before commit. If either insert fails, the whole transaction rolls back, so no business change commits without them and no event survives a rollback (`shr_07`).

@@ -64,30 +64,29 @@ WHERE a.target_id IN (r.id, r.approval_ref)
 ORDER BY a.occurred_at;
 ```
 
-It should show, at least:
-- `request_cash_refund` by the Cashier (`is_requester`);
-- `approve_request` on the `approval_request` by the Owner, an `actor_ref` that is neither requester nor executor;
-- `record_refund_decision` by the system;
-- `execute_cash_refund` by the Cashier (`is_executor`);
-- the refused payout attempts (`refund_not_authorized` by the Cashier, `not_permitted` by the Owner).
+**Result (run by Mwapsam on the staging host, 19 Dec 2026, after the retest):** 5 rows.
 
-The rows that should be there:
-- `record_return` (the Owner);
-- `request_cash_refund` (the Cashier);
-- the approval decision on the `approval_request` (the Owner);
-- `record_refund_decision` (system);
-- `execute_cash_refund` (the Cashier);
-- refused attempts by the people above.
+| occurred_at (UTC) | producer | action | target_type | actor | outcome | is_requester | is_executor |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 17:17:04.226 | retail | `request_cash_refund` | cash_refund | user `01a28da2-634d…` (Cashier) | succeeded | t | t |
+| 17:17:05.181 | workflow | `request_approval` | approval_request | system | succeeded | | |
+| 17:17:39.773 | workflow | `approve_request` | approval_request | user `01a28da2-57d0…` (Owner) | succeeded | f | f |
+| 17:17:40.278 | retail | `record_refund_decision` | cash_refund | system | succeeded | | |
+| 17:17:58.795 | retail | `execute_cash_refund` | cash_refund | user `01a28da2-634d…` (Cashier) | succeeded | t | t |
 
-These rows are covered by tests (`crates/domains/retail/tests/refunds.rs`), but on staging they are **not yet confirmed**.
+What it shows:
+- **Attribution confirmed.** The one refund traces to its requester, its approver and the cashier who paid it out. The Cashier requested it and also paid it out, as the opener of the till session, so both flags are true on both rows: R7 forbids only the requester deciding. The approver is a different person, the Owner.
+- **`record_return`** isn't listed because it targets the return, not the refund or the approval; the query doesn't ask for it.
+- **No refused attempt is listed**, although this run made several against this refund (an early payout refused `refund_not_authorized`, the Owner at the other terminal refused `not_permitted`, two more payouts refused `refund_not_authorized`). That is defect 6.
 
 ## Defects and gaps
 
-1. **No insufficient-cash check on payout: a release blocker (Mwapsam). Fixed in the working copy on 19 Dec 2026, not yet deployed or retested on staging.** The payout now locks the till session `FOR UPDATE` and is refused `409 insufficient_cash` when the session's expected cash is below the refund. Nothing is paid or recorded, and the refund stays `authorized`. Tests: `pos15_a_payout_is_refused_when_the_till_holds_too_little_cash`, `pos15_concurrent_payouts_never_spend_the_same_cash_twice` (two payouts at once: exactly one succeeds), the API's `pos15_a_payout_the_till_cant_cover_is_refused_insufficient_cash`, and a domain unit test. No negative-cash case was forced on staging.
-2. **Wrong wording in the `self_approval` message for refunds. Fixed in the working copy.** It now reads "you can't approve or reject your own refund or your own count; another Owner or Manager must decide it". The `self_approval` code is unchanged.
+1. **No insufficient-cash check on payout: a release blocker (Mwapsam). Fixed (commit baebbaf) and retested on staging on 19 Dec 2026; see "Retest after the fixes". Closing it is Mwapsam's decision.** The payout now locks the till session `FOR UPDATE` and is refused `409 insufficient_cash` when the session's expected cash is below the refund. Nothing is paid or recorded, and the refund stays `authorized`. Tests: `pos15_a_payout_is_refused_when_the_till_holds_too_little_cash`, `pos15_concurrent_payouts_never_spend_the_same_cash_twice` (two payouts at once: exactly one succeeds), the API's `pos15_a_payout_the_till_cant_cover_is_refused_insufficient_cash`, and a domain unit test. No negative-cash case was forced on staging.
+2. **Wrong wording in the `self_approval` message for refunds. Fixed (commit baebbaf) and seen on staging.** It now reads "you can't approve or reject your own refund or your own count; another Owner or Manager must decide it". The `self_approval` code is unchanged.
 3. **One request is left pending.** The Owner's own K12 refund (`refund2`, made for the self-approval check) stays `requested` with its approval pending, because only another Owner or Manager can decide it and the organization has none. It's kept as an unresolved test record: once a second approver exists, it is decided through the normal audited workflow, never deleted or rewritten (Mwapsam).
-4. **Audit attribution: outstanding.** The query above has to be run on the host and its result recorded here.
+4. **Audit attribution: confirmed on staging and closed by Mwapsam (19 Dec 2026)** (see "Who did what").
 5. **Manager-role authorization not proven on staging.** The Owner did the Manager steps. Tests cover the Manager role (`crates/domains/retail/tests/refunds.rs`), but this run doesn't.
+6. **Business refusals of sensitive commands weren't audited: a gap against 05, found from the audit query. Fix approved by Mwapsam and built test first in the working copy (19 Dec 2026), not yet reviewed, committed or deployed; the rules are in 05 §4 TX-8, "Refusal audit records".** 05 §4 (TX-2 step 11 and the error table) says a business refusal of a sensitive command writes a refusal audit record. `crates/tx/src/command.rs` doesn't: on `Decision::Refuse` it rolls back to the savepoint and stores the refusal on the command key only. So `refund_not_authorized`, `insufficient_cash`, `self_approval` and every other business refusal of a sensitive command are kept in the domain's `command_keys`, not in `shared.audit_records`. Authorization refusals (`not_permitted`) of sensitive commands *are* audited (R-05), but without a target, so the query above can't find them. This applies to every sensitive command, not only refunds; it predates this slice.
 
 ## Cleanup
 
@@ -97,3 +96,26 @@ Done on the server, not only by deleting local copies:
 - both people's sign-ins ended, by reusing a spent refresh token, which ends the whole sign-in. Afterwards, the access tokens, both refresh tokens and the cashier token all answered `401`.
 
 The local keys and tokens were then deleted.
+
+## Retest after the fixes (19 Dec 2026, 17:42–17:46 UTC)
+
+Run against commit baebbaf, deployed by Mwapsam, after the smoke suite passed 20 of 20. Same organization and till (T09), same two phones (codes read from the sandbox outbox), two newly enrolled terminals. No real money, no customer data; no negative-cash state was forced: the server refused it.
+
+| Step | Result |
+| --- | --- |
+| Session S2 opened on a K0 float; sale 2 × K12; closed counting K24 | Closed, variance 0 |
+| Session S3 opened on a K5 float | Expected cash 500 |
+| Owner records a return of both units (K24); Cashier requests a K24 refund; Owner approves | Refund `01a28f67-a55c-71fb-88a0-7d39cf1e15d8` `authorized` |
+| **The opener pays out K24 with K5 in the till** | **`409 insufficient_cash`**, "the till doesn't hold enough cash for this refund" |
+| Same key again | Same stored refusal |
+| After the refusal | Refund still `authorized`; expected cash still 500 (no `refund_out` recorded) |
+| Sale 2 × K12 in S3 | Expected cash 2900 |
+| The refused key again | Still the stored `insufficient_cash` (a stored refusal is final for its key) |
+| New key | `200`, paid; expected cash 500 |
+| Another new key | `409 refund_not_authorized` (already paid) |
+| Owner approves their own pending K12 refund (defect 3's record) | `403 self_approval`, with the new wording; the request stays pending, unchanged |
+| S3 closed counting K5 | Closed, variance 0 |
+
+Not covered on staging: concurrent payouts (the database test covers them; a race over the internet would prove little).
+
+Cleanup on the server: both terminals revoked, which ended both cashier sessions; both sign-ins ended by refresh reuse. Afterwards every access, organization and cashier token answered `401`. The local keys and tokens were deleted.

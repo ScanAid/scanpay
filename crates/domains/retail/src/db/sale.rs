@@ -514,7 +514,8 @@ pub async fn void_sale(
         Fingerprint::new(1, format!("{sale_id}\n{reason}").as_bytes()),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("pos_sale", sale_id);
     let (device_till, user_id) = (cashier.till_id(), cashier.user_id());
     CommandTx::run_pos(
         pool,

@@ -344,7 +344,8 @@ pub async fn revoke_cashier_session(
         Fingerprint::new(1, id.as_bytes()),
         correlation_id,
     )
-    .sensitive();
+    .sensitive()
+    .target("cashier_session", id);
     CommandTx::run_member(
         pool,
         signed_in,
