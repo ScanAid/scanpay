@@ -335,6 +335,16 @@ In the server's `.env`, next to `compose.yaml`:
 
 For example: `API_TRUSTED_PROXIES=172.18.0.0/16, 173.245.48.0/20, 103.21.244.0/22` (and the rest of Cloudflare's list). Addresses are never logged.
 
+## Smoke-test a deployment
+
+After each staging deploy, run the smoke suite: from GitHub, Actions → **Staging smoke** → Run workflow, or from Git Bash:
+
+```bash
+bash ops/smoke/smoke.sh https://scanpayzambia.com
+```
+
+It makes 20 checks: `/health`, the request-id rules, no docs outside local and dev, every list refusing a caller without a token, and input refused at the edge. It changes nothing, sends no SMS and never signs in, so the signed-in journeys above still need a run by hand. CI runs the same suite against the container stack on every pull request.
+
 ## When something fails
 
 | You see | Why | Fix |

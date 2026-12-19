@@ -1,0 +1,33 @@
+name: Staging smoke
+
+# Run by hand after each staging deploy: Actions → Staging smoke → Run workflow.
+# The suite changes nothing on the target and sends no SMS (ops/smoke/smoke.sh).
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: Base URL of the deployment to check
+        required: true
+        default: https://scanpayzambia.com
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke suite
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -o pipefail
+          bash ops/smoke/smoke.sh "$BASE_URL" 2>&1 | tee smoke-report.txt
+      - name: Keep the smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-report
+          path: smoke-report.txt
