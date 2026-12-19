@@ -7,7 +7,11 @@ info:
     The contract between the Scanpay backend and its client apps (05 §2).
     A test fails if a route the API mounts is missing from this file, or if
     this file names a route the API doesn't mount
-    (`every_route_is_documented_in_the_openapi_document`).
+    (`every_route_is_documented_in_the_openapi_document`). In the tests, every
+    response from a documented operation is checked against this file: its
+    status, its body's schema and its refusal code (`apps/api/src/contract.rs`),
+    and every operation is taken down its success path once
+    (`g0_7_every_documented_operation_succeeds_as_documented`).
 
     Import this file into Postman, Insomnia or Bruno, or open it in any
     OpenAPI viewer. For a step-by-step local walk-through, see
@@ -1151,7 +1155,7 @@ paths:
           description: The product as it now is. A retry with the same key and body returns the same.
           content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request` (also a malformed id), `nothing_to_change`, `version_invalid`, or a field's code as for creating."
+          description: "`invalid_idempotency_key`, `invalid_request` (also a malformed id), `nothing_to_change`, `version_invalid`, `product_name_required`, `product_name_too_long`, `name_has_control_character`, `price_invalid`, `sku_invalid` or `barcode_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`. Checked first."
@@ -2024,7 +2028,7 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                   - { $ref: "#/components/schemas/Error" }
                   - allOf:
                       - { $ref: "#/components/schemas/Error" }
@@ -2180,7 +2184,7 @@ components:
       properties:
         receipt_number: { type: string, example: B01-T03-000123 }
         issued_at: { type: string, format: date-time }
-        organization_name: { type: string, description: The trading name, else the legal name. }
+        organization_name: { type: string, description: "The trading name, else the legal name." }
         till:
           type: object
           description: The till that issued it.

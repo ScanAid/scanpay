@@ -91,7 +91,7 @@ fn app(routes: Router) -> Router {
         })
         .on_response(DefaultOnResponse::new().level(Level::INFO));
 
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health))
         .merge(routes)
         .layer(
@@ -100,7 +100,12 @@ fn app(routes: Router) -> Router {
                 .layer(SetRequestIdLayer::new(X_REQUEST_ID, MakeRequestUuid))
                 .layer(trace)
                 .layer(PropagateRequestIdLayer::new(X_REQUEST_ID)),
-        )
+        );
+    // In tests, every response to a documented operation is checked against
+    // the published contract (G0 criterion 7).
+    #[cfg(test)]
+    let router = router.layer(axum::middleware::from_fn(contract::layer));
+    router
 }
 
 /// A caller's id goes into every log line and span of its request, so only
@@ -599,3 +604,11 @@ mod isolation;
 /// Request limits through the whole router.
 #[cfg(test)]
 mod limited;
+
+/// The published API contract as a test oracle (G0 criterion 7).
+#[cfg(test)]
+mod contract;
+
+/// Every documented operation, down its success path.
+#[cfg(test)]
+mod contract_walk;

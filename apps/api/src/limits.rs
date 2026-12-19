@@ -255,8 +255,8 @@ pub struct SignInQuotas {
 }
 
 impl SignInQuotas {
-    /// Proposed (19 Dec 2026), awaiting Mwapsam's decision.
-    pub const PROPOSED: SignInQuotas = SignInQuotas {
+    /// Accepted by Mwapsam (owner), 19 Dec 2026.
+    pub const ACCEPTED: SignInQuotas = SignInQuotas {
         request_code: 30,
         verify_code: 60,
         refresh: 120,
@@ -276,7 +276,7 @@ struct SignInInner {
 
 impl Default for SignInLimits {
     fn default() -> Self {
-        SignInLimits::new(SignInQuotas::PROPOSED)
+        SignInLimits::new(SignInQuotas::ACCEPTED)
     }
 }
 
@@ -583,9 +583,9 @@ mod tests {
     }
 
     #[test]
-    fn the_proposed_sign_in_quotas_are_30_60_and_120_in_ten_minutes() {
+    fn the_accepted_sign_in_quotas_are_30_60_and_120_in_ten_minutes() {
         assert_eq!(
-            SignInQuotas::PROPOSED,
+            SignInQuotas::ACCEPTED,
             SignInQuotas {
                 request_code: 30,
                 verify_code: 60,
