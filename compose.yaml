@@ -63,6 +63,11 @@ services:
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
       API_BIND_ADDR: 0.0.0.0:3000
       AUTH_HASH_KEY: ${AUTH_HASH_KEY:-}
+      # Sign-in codes by SMS through Africa's Talking. Unset or empty: POST /v1/auth/otp
+      # answers 503 otp_unavailable. Username `sandbox` is refused in production.
+      AFRICAS_TALKING_API_KEY: ${AFRICAS_TALKING_API_KEY:-}
+      AFRICAS_TALKING_USERNAME: ${AFRICAS_TALKING_USERNAME:-}
+      AFRICAS_TALKING_SENDER_ID: ${AFRICAS_TALKING_SENDER_ID:-}
       RUST_LOG: ${RUST_LOG:-}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
