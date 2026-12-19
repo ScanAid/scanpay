@@ -384,6 +384,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 
 1. Record a reprint: `POST /v1/receipts/{number}/reprints`.
 2. The server records who, when and which till, and returns the receipt data flagged as a reprint, with the original reference. No new sale and no new number.
+3. **Built 18 Dec 2026** (decided by Mwapsam the same day): only with the cashier token, so the till is the device's; the till needs no open session. An Owner or Manager reprints any receipt of the organization, a Cashier only receipts from till sessions they opened (`not_permitted`). Each reprint of a receipt takes its next number, returned as `reprint.reprint_no` (print "REPRINT 2"); a retry with the same Idempotency-Key returns the same reprint. `GET /v1/receipts/{number}` reads the receipt without recording anything, and `GET /v1/sales` lists sale summaries, newest first.
 
 ### 6.5 Return and cash refund (Phase 2): three separately audited steps
 

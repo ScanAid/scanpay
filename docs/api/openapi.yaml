@@ -34,7 +34,7 @@ tags:
   - name: pos
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
   - name: sales
-    description: Cash sales, tenders, voids and receipt numbers. Commands carry the cashier token; reading also takes a member's token.
+    description: Cash sales, tenders, voids, receipts and reprints. Commands carry the cashier token; reading also takes a member's token.
 paths:
   /health:
     get:
@@ -533,6 +533,65 @@ paths:
           description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sales:
+    get:
+      tags: [sales]
+      summary: List sale summaries, newest first, a page at a time
+      description: |
+        A member's token bound to the organization needs `sale.read` (Owner,
+        Manager, Finance, Viewer). A till terminal's cashier token lists
+        every sale with `sale.read`, and with `sale.read_own` (Cashier) only
+        the sales of till sessions its cashier opened. Newest first, by
+        created time then id; pass `next_cursor` back as `cursor` until it is
+        `null`. An unknown cursor returns an empty page. Each row is a
+        summary; read the lines and tender with `GET /v1/sales/{id}`.
+      operationId: listSales
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page (a sale id).
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Sales per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: till_session_id
+          in: query
+          required: false
+          description: Only this till session's sales.
+          schema: { type: string, format: uuid }
+        - name: state
+          in: query
+          required: false
+          schema: { type: string, enum: [open, completed, voided] }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sales, next_cursor]
+                properties:
+                  sales:
+                    type: array
+                    items: { $ref: "#/components/schemas/SaleSummary" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id` or `state`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     post:
       tags: [sales]
       summary: Create an open sale with its lines
@@ -733,6 +792,84 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`sale_has_tender`: a tendered sale can't be voided; returns come in Phase 2 (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/receipts/{number}:
+    get:
+      tags: [sales]
+      summary: A receipt's data, to show or print
+      description: |
+        Read as its sale is: a member's token with `sale.read` (Owner,
+        Manager, Finance, Viewer), or a till terminal's cashier token with
+        `sale.read`, or `sale.read_own` (Cashier) for receipts of till
+        sessions its cashier opened. A receipt the reader may not see, or
+        another organization's, is `receipt_not_found`. `reprint` is null:
+        this is not a reprint, and records nothing.
+      operationId: readReceipt
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+      responses:
+        "200":
+          description: The receipt.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Receipt" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked` or `not_permitted` (a member's token without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  /v1/receipts/{number}/reprints:
+    post:
+      tags: [sales]
+      summary: Record a reprint and get the receipt marked as one
+      description: |
+        Permission `receipt.reprint` (Owner, Manager, Cashier), with the
+        cashier token: a reprint records the device's till. The caller must
+        also be able to read the receipt: any of the organization's with
+        `sale.read` (Owner, Manager), or with `sale.read_own` (Cashier) one
+        from a till session they opened; otherwise `not_permitted`. The till
+        needs no open session. Each reprint of a receipt takes its next
+        number (1, 2, 3...), returned in `reprint.reprint_no` so the printout
+        can say "REPRINT 2". It never creates a sale or a new receipt number.
+        No body. Same Idempotency-Key and receipt returns the same reprint;
+        another receipt with that key is `idempotency_conflict`. Audited,
+        refusals included.
+      operationId: reprintReceipt
+      security: [{ cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each reprint.
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Recorded. A retry with the same key returns the same reprint.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Receipt" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/device-enrollment-codes:
     post:
@@ -1271,6 +1408,68 @@ components:
             amount_minor: { type: integer, format: int64, description: Applied to the sale. }
             cash_received_minor: { type: integer, format: int64 }
             change_minor: { type: integer, format: int64 }
+    SaleSummary:
+      type: object
+      required: [sale_id, till_session_id, state, currency, payable_minor, receipt_number, created_at, completed_at, voided_at]
+      properties:
+        sale_id: { type: string, format: uuid }
+        till_session_id: { type: string, format: uuid }
+        state: { type: string, enum: [open, completed, voided] }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500 }
+        receipt_number: { type: string, nullable: true, example: B01-T03-000123 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time, nullable: true }
+        voided_at: { type: string, format: date-time, nullable: true }
+    Receipt:
+      type: object
+      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, lines, tender, reprint_count, reprint]
+      properties:
+        receipt_number: { type: string, example: B01-T03-000123 }
+        issued_at: { type: string, format: date-time }
+        organization_name: { type: string, description: The trading name, else the legal name. }
+        till:
+          type: object
+          description: The till that issued it.
+          required: [till_id, code, name]
+          properties:
+            till_id: { type: string, format: uuid }
+            code: { type: string, example: T03 }
+            name: { type: string }
+        sale_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, example: 8500 }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [line_no, product_id, product_name, quantity, unit_price_minor, line_total_minor]
+            properties:
+              line_no: { type: integer }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer, format: int64 }
+              line_total_minor: { type: integer, format: int64 }
+        tender:
+          type: object
+          required: [origin, amount_minor, cash_received_minor, change_minor]
+          properties:
+            origin: { type: string, enum: [cash] }
+            amount_minor: { type: integer, format: int64 }
+            cash_received_minor: { type: integer, format: int64 }
+            change_minor: { type: integer, format: int64 }
+        reprint_count: { type: integer, description: How many reprints have been recorded. }
+        reprint:
+          type: object
+          nullable: true
+          description: Null when reading; the reprint just recorded, from a reprint.
+          required: [reprint_no, printed_at, till_id, till_code]
+          properties:
+            reprint_no: { type: integer, example: 2, description: "Print \"REPRINT 2\"." }
+            printed_at: { type: string, format: date-time }
+            till_id: { type: string, format: uuid, description: The till where it was reprinted. }
+            till_code: { type: string, example: T03 }
     Till:
       type: object
       required: [till_id, code, name, status]

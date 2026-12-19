@@ -258,6 +258,17 @@ pub enum SaleState {
     Voided,
 }
 
+impl SaleState {
+    /// The state as `pos_sales.state` stores it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Completed => "completed",
+            Self::Voided => "voided",
+        }
+    }
+}
+
 /// Voids an open sale with no tender (V20, CR-V20). The reason is free text
 /// until a code list is needed; it must not be blank.
 pub fn void(state: SaleState, has_tender: bool, reason: &str) -> Result<SaleState, SaleRefusal> {
@@ -278,6 +289,13 @@ mod tests {
 
     fn k(ngwee: i64) -> Money {
         Money::new(ngwee, Currency::Zmw)
+    }
+
+    #[test]
+    fn sale_states_have_their_stored_names() {
+        assert_eq!(SaleState::Open.as_str(), "open");
+        assert_eq!(SaleState::Completed.as_str(), "completed");
+        assert_eq!(SaleState::Voided.as_str(), "voided");
     }
 
     fn line(quantity: u32, unit_price: i64) -> SaleLine {

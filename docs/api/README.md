@@ -29,6 +29,9 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sales` | Creates an open sale with its lines; answers the payable amount (the till session's opener) | The cashier token; the sale id is the key, so no `Idempotency-Key` |
 | `POST /v1/sales/{id}/tenders` · `POST /v1/sales/{id}/void` | Tenders a sale in cash (completes it, issues its receipt number); voids an open sale with a reason | The cashier token, plus `Idempotency-Key` |
 | `GET /v1/sales/{id}` | A sale with its lines, tender and receipt number | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/sales` | Sale summaries, newest first, 50 a page (`?cursor=`, `?limit=` up to 200, `?till_session_id=`, `?state=`) | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/receipts/{number}` | A receipt's data, to show or print | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `POST /v1/receipts/{number}/reprints` | Records a reprint, numbered per receipt ("REPRINT 2") | The cashier token, plus `Idempotency-Key` |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 
@@ -182,7 +185,7 @@ curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
 
 Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
 
-**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 11 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
+**8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 12 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
 
 ```sh
 newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
@@ -254,7 +257,22 @@ curl -s -X POST $API/v1/till-sessions/$SESSION/close -H 'content-type: applicati
 
 Expect `201` with the sale `open` and `payable_minor` 2400 (2 × K12, priced by the server); then `200` with it `completed`, the tender and a `receipt_number` such as `B01-T01-000001`; then the second sale `open` and `200` with it `voided` (no receipt number, ever); then the sale read back with your own token; then the session `closed`, since the expected cash is the float plus K50 received less K26 change. Closing while a sale is still open gets `409 open_sales_remain`. Sending the same sale id with other lines, or the same key with another body, gets `409 idempotency_conflict`; the same id or key and body returns the stored answer. Wrong figures get `409 total_mismatch` or `409 change_mismatch`, too little cash `422 underpaid`, and nothing is recorded. A tendered sale can't be voided (`409 sale_has_tender`).
 
-**11. Refresh.**
+**11. Receipts, reprints and the sales list.** Needs the migration `20261218000010` and the completed sale from step 10. A reprint is recorded at the till with the cashier token, and the till needs no open session:
+
+```sh
+NUMBER=$(field receipt_number "$(curl -s $API/v1/sales/$SALE -H "authorization: Bearer $ORG_TOKEN")")
+curl -s $API/v1/receipts/$NUMBER -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s -X POST $API/v1/receipts/$NUMBER/reprints -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+curl -s -X POST $API/v1/receipts/$NUMBER/reprints -H "authorization: Bearer $CASHIER" \
+  -H "idempotency-key: $(newkey)"; echo
+curl -s "$API/v1/sales?limit=50" -H "authorization: Bearer $ORG_TOKEN"; echo
+curl -s "$API/v1/sales?till_session_id=$SESSION&state=completed" -H "authorization: Bearer $ORG_TOKEN"; echo
+```
+
+Expect `200` with the receipt (number, issue time, your organization's name, the till, lines, the cash tender, `reprint_count` 0 and `reprint` null); then `201` twice, with `reprint.reprint_no` 1 and then 2 and the same receipt number: no new sale and no new number. Sending the same key again returns the same reprint; the same key for another receipt gets `409 idempotency_conflict`. Then `{"sales":[…],"next_cursor":null}` with the voided and the completed sale, newest first, and then only the completed one. A Cashier reprints and reads only receipts from till sessions they opened (`403 not_permitted` on a reprint); an unknown number is `404 receipt_not_found`.
+
+**12. Refresh.**
 
 ```sh
 curl -s -X POST $API/v1/sessions/refresh -H 'content-type: application/json' \
@@ -277,7 +295,7 @@ Add `-i` to any `curl` command to see the status line and headers, including `x-
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
 | `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
 | `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
-| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 11), or sign in again |
+| `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 12), or sign in again |
 | `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |
 | API or worker exits with "schema not current" | A migration isn't applied | Run the migrate command again |
 | `permission denied for schema public` from migrate | It ran as `scanpay_app` | Use the migrate command above, which runs as `scanpay_migrator` |

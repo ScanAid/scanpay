@@ -8,6 +8,7 @@
 //! - `POST /v1/sales/{id}/void`: void it while open, with a reason.
 //!
 //! With the cashier token or a member's own token:
+//! - `GET /v1/sales`: sale summaries, newest first, paged by cursor.
 //! - `GET /v1/sales/{id}`: the sale, its lines, tender and receipt number.
 //!
 //! Every check runs inside the transaction; the organization comes from the
@@ -17,16 +18,19 @@
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use scanpay_retail::{
-    db::{self, SaleLineRequest, SaleReader},
-    domain::{sale::ClientFigures, till_session::cash_amount},
+    db::{self, SaleLineRequest, SaleQuery, SaleReader},
+    domain::{
+        sale::{ClientFigures, SaleState},
+        till_session::cash_amount,
+    },
 };
 use scanpay_tx::{
     Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
@@ -43,10 +47,13 @@ use crate::{
 
 /// 200 lines with their ids; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 32 * 1024;
+/// The sales list's page sizes (Proposed, 18 Dec 2026).
+const PAGE_DEFAULT: u16 = 50;
+const PAGE_MAX: u16 = 200;
 
 pub fn routes(pool: PgPool) -> Router {
     Router::new()
-        .route("/v1/sales", post(create))
+        .route("/v1/sales", get(list).post(create))
         .route("/v1/sales/{id}", get(read))
         .route("/v1/sales/{id}/tenders", post(tender))
         .route("/v1/sales/{id}/void", post(void))
@@ -83,10 +90,19 @@ struct VoidBody {
     reason: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+    till_session_id: Option<Uuid>,
+    state: Option<String>,
+}
+
 /// A POS request's cashier, from its cashier token. A user's access token
 /// is not one, and gets 401. Boxed: a `Response` is large, and this is only
 /// the refusal path.
-async fn cashier(pool: &PgPool, headers: &HeaderMap) -> Result<Cashier, Box<Response>> {
+pub(crate) async fn cashier(pool: &PgPool, headers: &HeaderMap) -> Result<Cashier, Box<Response>> {
     let Some(token) = bearer(headers) else {
         return Err(Box::new(unauthenticated(headers)));
     };
@@ -98,12 +114,12 @@ async fn cashier(pool: &PgPool, headers: &HeaderMap) -> Result<Cashier, Box<Resp
 }
 
 /// A member's token, or else a till terminal's cashier token.
-enum Reader {
+pub(crate) enum Reader {
     Member(SignedIn),
     Terminal(Cashier),
 }
 
-async fn reader(pool: &PgPool, headers: &HeaderMap) -> Result<Reader, Box<Response>> {
+pub(crate) async fn reader(pool: &PgPool, headers: &HeaderMap) -> Result<Reader, Box<Response>> {
     let Some(token) = bearer(headers) else {
         return Err(Box::new(unauthenticated(headers)));
     };
@@ -335,6 +351,53 @@ async fn void(
     )
     .await;
     command_response(&headers, "void_sale", sale_id, voided, StatusCode::OK)
+}
+
+async fn list(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let reader = match reader(&pool, &headers).await {
+        Ok(reader) => reader,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    let state = match query.state.as_deref() {
+        None => None,
+        Some("open") => Some(SaleState::Open),
+        Some("completed") => Some(SaleState::Completed),
+        Some("voided") => Some(SaleState::Voided),
+        Some(_) => return invalid_request(&headers),
+    };
+    let query = SaleQuery {
+        after: query.cursor,
+        limit,
+        till_session_id: query.till_session_id,
+        state,
+    };
+    let page = match &reader {
+        Reader::Member(signed_in) => {
+            db::list_sales(&pool, SaleReader::Member(signed_in), query).await
+        }
+        Reader::Terminal(cashier) => {
+            db::list_sales(&pool, SaleReader::Terminal(cashier), query).await
+        }
+    };
+    match page {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_sales"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
 }
 
 async fn read(
@@ -904,6 +967,119 @@ mod tests {
         );
         assert_eq!(
             get("Bearer nonsense".to_owned()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sales_list_pages_filters_and_keeps_to_the_reader() {
+        let router = router().await;
+        let owner = user(13).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 14, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        let session = open_till(&cashier).await;
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        succeeded_sale(&router, &cashier, one_soda(&shop, first, 1)).await;
+        let ok = tender_sale(&router, &cashier, &key(), first, (1_500, 1_500, 0)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        succeeded_sale(&router, &cashier, one_soda(&shop, second, 1)).await;
+        let list = |bearer: String, query: &'static str| {
+            let router = router.clone();
+            async move {
+                send(
+                    &router,
+                    "GET",
+                    &format!("/v1/sales{query}"),
+                    Some(&bearer),
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+        let ids = |page: &Value| -> Vec<String> {
+            page["sales"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["sale_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let owner_token = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let response = list(owner_token.clone(), "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let all = json_body(response).await;
+        assert_eq!(ids(&all), [second.to_string(), first.to_string()]);
+        assert_eq!(all["next_cursor"], Value::Null);
+        assert_eq!(all["sales"][1]["state"], "completed");
+        assert!(all["sales"][1]["receipt_number"].is_string());
+
+        let page = json_body(list(owner_token.clone(), "?limit=1").await).await;
+        assert_eq!(ids(&page), [second.to_string()]);
+        assert_eq!(page["next_cursor"], second.to_string());
+        let rest = send(
+            &router,
+            "GET",
+            &format!("/v1/sales?limit=1&cursor={second}"),
+            Some(&owner_token),
+            None,
+            None,
+        )
+        .await;
+        let rest = json_body(rest).await;
+        assert_eq!(ids(&rest), [first.to_string()]);
+        assert_eq!(rest["next_cursor"], Value::Null);
+
+        let open = json_body(list(owner_token.clone(), "?state=open").await).await;
+        assert_eq!(ids(&open), [second.to_string()]);
+        let by_session = send(
+            &router,
+            "GET",
+            &format!("/v1/sales?till_session_id={session}&state=completed"),
+            Some(&owner_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(ids(&json_body(by_session).await), [first.to_string()]);
+
+        for query in [
+            "?limit=0",
+            "?limit=201",
+            "?limit=x",
+            "?cursor=nope",
+            "?state=paid",
+            "?till_session_id=nope",
+            "?other=1",
+        ] {
+            assert_eq!(
+                refusal(
+                    list(owner_token.clone(), query).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request",
+                "{query}"
+            );
+        }
+
+        let at_terminal = json_body(list(cashier.clone(), "").await).await;
+        assert_eq!(at_terminal["sales"].as_array().unwrap().len(), 2);
+        let cashier_token =
+            testing::seed_bound_bearer(&options().await, &cashier_user, shop.org).await;
+        assert_eq!(
+            refusal(list(cashier_token, "").await, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let owner_b = user(15).await;
+        let b = self::shop(&owner_b).await;
+        let owner_b_token = testing::seed_bound_bearer(&options().await, &owner_b, b.org).await;
+        let theirs = json_body(list(owner_b_token, "").await).await;
+        assert_eq!(theirs["sales"], json!([]));
+        assert_eq!(
+            list("Bearer nonsense".to_owned(), "").await.status(),
             StatusCode::UNAUTHORIZED
         );
     }

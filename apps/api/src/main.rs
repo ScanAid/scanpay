@@ -6,6 +6,7 @@ mod error;
 mod organizations;
 mod pos;
 mod products;
+mod receipts;
 mod sales;
 mod sessions;
 mod sign_in;
@@ -194,6 +195,7 @@ async fn run(config: ApiConfig) -> ExitCode {
             .merge(tills::routes(pool.clone()))
             .merge(products::routes(pool.clone()))
             .merge(sales::routes(pool.clone()))
+            .merge(receipts::routes(pool.clone()))
             .merge(devices::routes(DevicesState {
                 pool: pool.clone(),
                 key: auth_key.clone(),

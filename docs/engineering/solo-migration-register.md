@@ -37,6 +37,7 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261218000007` | shared: `cashier_sessions`, `shared.cashier_by_token` and `cashier_session_v1` (Phase 1 slice 3; ADR-018 safe default) | [Approved](migration-self-review.md#20261218000007-shareds-cashier-sessions) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
 | `20261218000008` | retail: `products` and `product_price_changes` (Phase 1 slice 4; V4a decided) | [Approved](migration-self-review.md#20261218000008-retails-product-catalogue) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
 | `20261218000009` | retail: `pos_sales`, `sale_lines`, `tenders`, `receipts`, sale cash movements (Phase 1 slice 5; CR-V20) | [Approved](migration-self-review.md#20261218000009-retails-cash-sales) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
+| `20261218000010` | retail: `receipt_reprints`, `receipts.reprint_count`, the sales-list indexes (Phase 1 slice 6; POS-09) | [Approved](migration-self-review.md#20261218000010-retails-receipt-reprints) (item 10 on the PR) | 18 Dec 2026 | No | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

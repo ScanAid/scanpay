@@ -622,3 +622,119 @@ pub async fn read_sale(
         .transpose()
         .map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))
 }
+
+/// What [`list_sales`] reads: a page of at most `limit` sales after the sale
+/// `after` (newest first), optionally of one till session or in one state.
+#[derive(Debug, Clone, Copy)]
+pub struct SaleQuery {
+    pub after: Option<Uuid>,
+    pub limit: u16,
+    pub till_session_id: Option<Uuid>,
+    pub state: Option<SaleState>,
+}
+
+/// One page of sale summaries.
+#[derive(Debug, serde::Serialize)]
+pub struct SalePage {
+    pub sales: Vec<Value>,
+    /// The last sale's id when more follow; pass it as `after`.
+    pub next_cursor: Option<Uuid>,
+}
+
+/// Sale summaries, newest first (created time, then id), after the sale
+/// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit.
+/// An unknown cursor matches nothing. RLS keeps it to the session
+/// organization.
+macro_rules! sale_summaries {
+    () => {
+        "SELECT s.id, json_build_object( \
+           'sale_id', s.id, \
+           'till_session_id', s.till_session_id, \
+           'state', s.state, \
+           'currency', s.currency, \
+           'payable_minor', s.payable_minor, \
+           'receipt_number', (SELECT r.number FROM retail.receipts r \
+                              WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
+           'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+           'completed_at', to_char(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+           'voided_at', to_char(s.voided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+         )::text \
+         FROM retail.pos_sales s \
+         WHERE ($1::uuid IS NULL \
+                OR (s.created_at, s.id) < (SELECT c.created_at, c.id FROM retail.pos_sales c \
+                                           WHERE c.id = $1)) \
+           AND ($2::uuid IS NULL OR s.till_session_id = $2) \
+           AND ($3::text IS NULL OR s.state = $3)"
+    };
+}
+
+/// `list_sales` (05 §2): one page of sale summaries, newest first; lines
+/// come from [`read_sale`]. A member needs `sale.read` (`not_permitted`); a
+/// terminal lists every sale with `sale.read` and, with `sale.read_own`, the
+/// sales of till sessions its cashier opened. The caller bounds `limit`.
+pub async fn list_sales(
+    pool: &PgPool,
+    reader: SaleReader<'_>,
+    query: SaleQuery,
+) -> Result<SalePage, CommandError> {
+    let fetch = i64::from(query.limit) + 1;
+    let state = query.state.map(SaleState::as_str);
+    let rows: Vec<(Uuid, String)> = match reader {
+        SaleReader::Member(signed_in) => {
+            let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
+            let rows = tx
+                .fetch_all(
+                    sqlx::query_as(concat!(
+                        sale_summaries!(),
+                        " ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
+                    ))
+                    .bind(query.after)
+                    .bind(query.till_session_id)
+                    .bind(state)
+                    .bind(fetch),
+                )
+                .await?;
+            tx.finish().await?;
+            rows
+        }
+        SaleReader::Terminal(cashier) => {
+            let mut tx = ReadTx::<Retail>::begin_pos(pool, cashier, None).await?;
+            let rows = tx
+                .fetch_all(
+                    sqlx::query_as(concat!(
+                        sale_summaries!(),
+                        " AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 p \
+                           WHERE p.user_id = $5 AND p.membership_status = 'active' \
+                             AND (p.permission_code = 'sale.read' \
+                                  OR (p.permission_code = 'sale.read_own' \
+                                      AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
+                                                  WHERE ts.id = s.till_session_id \
+                                                    AND ts.opened_by_user_id = $5)))) \
+                         ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
+                    ))
+                    .bind(query.after)
+                    .bind(query.till_session_id)
+                    .bind(state)
+                    .bind(fetch)
+                    .bind(cashier.user_id()),
+                )
+                .await?;
+            tx.finish().await?;
+            rows
+        }
+    };
+    let more = rows.len() > usize::from(query.limit);
+    let mut sales = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for (id, text) in rows.into_iter().take(usize::from(query.limit)) {
+        sales.push(
+            serde_json::from_str(&text)
+                .map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))?,
+        );
+        last = Some(id);
+    }
+    Ok(SalePage {
+        sales,
+        next_cursor: if more { last } else { None },
+    })
+}
