@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 14] = [
+const MATRIX: [(&str, &[&str]); 16] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -181,6 +181,9 @@ const MATRIX: [(&str, &[&str]); 14] = [
         &["owner", "manager", "finance", "cashier", "viewer"],
     ),
     ("cash.approve", &["owner", "manager"]),
+    // Phase 2 returns and cash refunds (decided by Mwapsam 19 Dec 2026).
+    ("return.authorize", &["owner", "manager"]),
+    ("refund.request", &["owner", "manager", "cashier"]),
 ];
 
 #[tokio::test]
@@ -620,7 +623,7 @@ async fn organization_producer_reads_its_own_membership_view() {
         .fetch_one(&mut conn)
         .await
         .unwrap();
-    assert_eq!(rows, 12, "the Owner's twelve permissions");
+    assert_eq!(rows, 14, "the Owner's fourteen permissions");
 }
 
 #[tokio::test]

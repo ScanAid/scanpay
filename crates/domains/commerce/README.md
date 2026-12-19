@@ -6,7 +6,7 @@
 
 **Owns:** Customers and contacts, products and prices, invoices, adjustments and allocations.
 
-**Open decisions and what they block (OPEN-CODE):** V4b blocks stock (Phase 2); V24 blocks customer records (walk-in sales only until then). Deferred invoicing: DEC-25, 26, 17; C4; N9.
+**Open decisions and what they block (OPEN-CODE):** V4b is decided (19 Dec 2026): stock is retail's, not commerce's. V24 blocks customer records (walk-in sales only until then). Deferred invoicing: DEC-25, 26, 17; C4; N9.
 
 ## Rules
 

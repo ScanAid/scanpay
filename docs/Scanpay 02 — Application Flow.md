@@ -392,24 +392,25 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 2. The server records who, when and which till, and returns the receipt data flagged as a reprint, with the original reference. No new sale and no new number.
 3. **Built 18 Dec 2026** (decided by Mwapsam the same day): only with the cashier token, so the till is the device's; the till needs no open session. An Owner or Manager reprints any receipt of the organization, a Cashier only receipts from till sessions they opened (`not_permitted`). Each reprint of a receipt takes its next number, returned as `reprint.reprint_no` (print "REPRINT 2"); a retry with the same Idempotency-Key returns the same reprint. `GET /v1/receipts/{number}` reads the receipt without recording anything, and `GET /v1/sales` lists sale summaries, newest first.
 
-### 6.5 Return and cash refund (Phase 2): three separately audited steps
+### 6.5 Return and cash refund (Phase 2, built 19 Dec 2026): three separately audited steps
 
-1. **Return authorization:** `POST /v1/returns` names the original sale and the specific lines and quantities.
-   - Refusal: `exceeds_sold_quantity`, checked under lock.
-   - A return never creates a refund by itself.
-2. **Refund authorization:** `POST /v1/cash-refunds` (with a key), then `POST /v1/cash-refunds/{id}/authorize`.
-   - Refusals: `exceeds_refundable` (checked under lock), and `self_approval` (R7).
-   - Until DEC-37 is decided, every refund needs supervisor approval.
-3. **Cash execution:** `POST /v1/cash-refunds/{id}/execute` records the till cash movement out.
-   - The refund is completed only after this step.
-   - An execution that is abandoned or fails leaves the refund authorized, never reported as completed.
+1. **Return authorization:** an Owner or Manager (`return.authorize`, a member's token) sends `POST /v1/returns` with the completed sale, its line numbers and the quantity of each coming back, and a reason. The server prices it from the sale.
+   - Refusals: `sale_not_found`, `line_not_found`, `sale_not_completed`, `exceeds_returnable` (more than sold, counting earlier returns; checked under lock), and the request-shape codes (`empty_return`, `quantity_invalid`, `duplicate_line`, `reason_required`…).
+   - The return is authorized as it is recorded. It never creates a refund by itself. There is no return window (the refund policy is Open).
+2. **Refund authorization:** at a till, an Owner, Manager or Cashier (`refund.request`) sends `POST /v1/cash-refunds` with the return and the amount. The refund is `requested`.
+   - Refusals: `return_not_found`, `currency_mismatch`, `amount_invalid`, `exceeds_refundable` (more than the return is worth, counting its other refunds; checked under lock).
+   - workflow opens a `cash_refund` approval request: `GET /v1/approvals`. An Owner or Manager who isn't the requester approves or rejects it with a reason through `/v1/approvals/{id}/approve` or `/reject` (`self_approval` otherwise, even for a sole Owner: R7, N1's safe default). Every refund needs approval until DEC-37 is decided.
+   - On the decision the worker marks the refund `authorized` or `rejected` (`GET /v1/cash-refunds/{id}`). Approval moves no money (R4).
+3. **Cash execution:** the cashier who opened the till's open session sends `POST /v1/cash-refunds/{id}/execute`, which records a `refund_out` cash movement in that session.
+   - Refusals: `refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `not_permitted` (not the session's opener).
+   - Only `executed` means the cash left the till. A refund that is never paid out stays `authorized`, never reported as paid.
 
-### 6.6 Cash-up (variance approval Phase 1, built 19 Dec 2026; refunds Phase 2)
+### 6.6 Cash-up (variance approval Phase 1; refunds Phase 2; both built 19 Dec 2026)
 
 1. Count the drawer: `POST /v1/till-sessions/{id}/close` with the counted cash.
 2. The server computes expected cash: float + net retained − refunds paid out. It records counted cash and the variance.
 3. **Refusal:** `variance_needs_approval`, until an Owner or Manager approves (DEC-37; safe default: every variance). The held count becomes a pending request: `GET /v1/approvals`. A newer count replaces it.
-4. An Owner or Manager who isn't the counter approves or rejects it with a reason: `POST /v1/approvals/{id}/approve` or `/reject`. Refusals: `self_approval` (unless the organization has a single member), `approval_not_pending`, `approval_not_found`, `reason_required`.
+4. An Owner or Manager who isn't the counter approves or rejects it with a reason: `POST /v1/approvals/{id}/approve` or `/reject`. Refusals: `self_approval` (for a variance, unless the organization has a single member), `approval_not_pending`, `approval_not_found`, `reason_required`.
 5. On approval the worker closes the session with the approved count, if it is still the session's latest; otherwise nothing closes and the cashier counts again. A rejection leaves the session in `counting`. Approval never moves money.
 
 ### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)

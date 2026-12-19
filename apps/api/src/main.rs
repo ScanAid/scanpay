@@ -11,6 +11,7 @@ mod organizations;
 mod pos;
 mod products;
 mod receipts;
+mod refunds;
 mod sales;
 mod sessions;
 mod sign_in;
@@ -198,7 +199,8 @@ fn api_routes(
     .merge(approvals::routes(api.clone()))
     .merge(products::routes(api.clone()))
     .merge(sales::routes(api.clone()))
-    .merge(receipts::routes(api))
+    .merge(receipts::routes(api.clone()))
+    .merge(refunds::routes(api))
     .merge(devices::routes(DevicesState {
         pool: pool.clone(),
         key: key.clone(),

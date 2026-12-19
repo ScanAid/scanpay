@@ -401,6 +401,31 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    let returned = client
+        .own(
+            "POST",
+            "/v1/returns",
+            &a_bearer,
+            Some(
+                json!({"sale_id": sold, "lines": [{"line_no": 1, "quantity": 1}],
+                        "reason": "damaged"}),
+            ),
+        )
+        .await["return_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refund = client
+        .own(
+            "POST",
+            "/v1/cash-refunds",
+            &a_pos,
+            Some(json!({"return_id": returned, "currency": "ZMW", "amount_minor": 1500})),
+        )
+        .await["refund_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let approval = pending_approval(&pool, a, a_cashier.user_id)
         .await
         .to_string();
@@ -456,6 +481,8 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &open_sale,
         &sold,
         &receipt,
+        &returned,
+        &refund,
         &approval,
         &invitation,
         &a_member,
@@ -726,6 +753,57 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/receipts/{number}/reprints",
             (&format!("/v1/receipts/{receipt}/reprints"), None),
             ("/v1/receipts/B01-T99-999999/reprints", None),
+            &b_pos,
+        )
+        .await;
+
+    // Returns and cash refunds.
+    let a_return = |sale: &str| json!({"sale_id": sale, "lines": [{"line_no": 1, "quantity": 1}], "reason": "test"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/returns",
+            ("/v1/returns", Some(a_return(&sold))),
+            ("/v1/returns", Some(a_return(&nobody()))),
+            &b_bearer,
+        )
+        .await;
+    let a_refund = |ret: &str| json!({"return_id": ret, "currency": "ZMW", "amount_minor": 100});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/cash-refunds",
+            ("/v1/cash-refunds", Some(a_refund(&returned))),
+            ("/v1/cash-refunds", Some(a_refund(&nobody()))),
+            &b_pos,
+        )
+        .await;
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .as_unknown(
+                "GET",
+                "/v1/returns/{id}",
+                (&format!("/v1/returns/{returned}"), None),
+                (&format!("/v1/returns/{}", nobody()), None),
+                bearer,
+            )
+            .await;
+        client
+            .as_unknown(
+                "GET",
+                "/v1/cash-refunds/{id}",
+                (&format!("/v1/cash-refunds/{refund}"), None),
+                (&format!("/v1/cash-refunds/{}", nobody()), None),
+                bearer,
+            )
+            .await;
+    }
+    client
+        .as_unknown(
+            "POST",
+            "/v1/cash-refunds/{id}/execute",
+            (&format!("/v1/cash-refunds/{refund}/execute"), None),
+            (&format!("/v1/cash-refunds/{}/execute", nobody()), None),
             &b_pos,
         )
         .await;
