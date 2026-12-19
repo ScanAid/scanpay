@@ -426,7 +426,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261219000005`: organization's return and refund permissions
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why:** Phase 2's returns and cash refunds (POS-14, POS-15) need two permission codes DEC-31's matrix didn't have. Decided by Mwapsam 19 Dec 2026: Owner and Manager record returns; Owner, Manager and Cashier request refunds.
 
 | # | Evidence |
@@ -444,7 +444,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261219000006`: retail's returns and cash refunds
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why:** POS-14 and POS-15 as three separately audited steps: a return names a completed sale's lines; a cash refund against one return is requested, decided by workflow's approval, then paid out of an open till session as a `refund_out` cash movement.
 
 | # | Evidence |
@@ -462,7 +462,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261219000007`: workflow's cash-refund approval kind
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why:** a refund request opens a workflow approval request of kind `cash_refund`, decided through the existing `/v1/approvals`.
 
 | # | Evidence |
