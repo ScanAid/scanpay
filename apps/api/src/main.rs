@@ -137,6 +137,38 @@ fn main() -> ExitCode {
     scanpay_telemetry::run(telemetry, run(config))
 }
 
+/// Every route the API serves, except `/health` (added by [`app`]) and the
+/// docs (local and dev only).
+fn api_routes(
+    pool: &sqlx::PgPool,
+    key: &scanpay_shared::domain::auth::AuthKey,
+    delivery: OtpDelivery,
+    trusted_proxy: Option<std::net::IpAddr>,
+) -> Router {
+    sign_in::routes(SignInState {
+        pool: pool.clone(),
+        key: key.clone(),
+        delivery,
+    })
+    .merge(organizations::routes(pool.clone()))
+    .merge(sessions::routes(pool.clone()))
+    .merge(tills::routes(pool.clone()))
+    .merge(team::routes(pool.clone()))
+    .merge(approvals::routes(pool.clone()))
+    .merge(products::routes(pool.clone()))
+    .merge(sales::routes(pool.clone()))
+    .merge(receipts::routes(pool.clone()))
+    .merge(devices::routes(DevicesState {
+        pool: pool.clone(),
+        key: key.clone(),
+        trusted_proxy,
+    }))
+    .merge(pos::routes(PosState {
+        pool: pool.clone(),
+        key: key.clone(),
+    }))
+}
+
 /// Database first (connect, role, schema), so the server only accepts
 /// traffic once it can serve it; then bind and serve until shutdown.
 async fn run(config: ApiConfig) -> ExitCode {
@@ -186,29 +218,7 @@ async fn run(config: ApiConfig) -> ExitCode {
                 OtpDelivery::Unavailable
             }
         };
-        let sign_in = sign_in::routes(SignInState {
-            pool: pool.clone(),
-            key: auth_key.clone(),
-            delivery,
-        });
-        let mut routes = sign_in
-            .merge(organizations::routes(pool.clone()))
-            .merge(sessions::routes(pool.clone()))
-            .merge(tills::routes(pool.clone()))
-            .merge(team::routes(pool.clone()))
-            .merge(approvals::routes(pool.clone()))
-            .merge(products::routes(pool.clone()))
-            .merge(sales::routes(pool.clone()))
-            .merge(receipts::routes(pool.clone()))
-            .merge(devices::routes(DevicesState {
-                pool: pool.clone(),
-                key: auth_key.clone(),
-                trusted_proxy,
-            }))
-            .merge(pos::routes(PosState {
-                pool: pool.clone(),
-                key: auth_key.clone(),
-            }));
+        let mut routes = api_routes(pool, &auth_key, delivery, trusted_proxy);
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");
             routes = routes.merge(docs::routes());
@@ -558,3 +568,7 @@ mod tests {
         }
     }
 }
+
+/// R8's cross-organization suite over the whole router.
+#[cfg(test)]
+mod isolation;
