@@ -28,7 +28,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    http::{HeaderName, Request},
+    http::{Extensions, HeaderMap, HeaderName, Request, StatusCode, Version, header},
     routing::get,
 };
 use scanpay_sms::AfricasTalking;
@@ -36,6 +36,10 @@ use scanpay_telemetry::Service;
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::{ServiceBuilder, util::MapRequestLayer};
 use tower_http::{
+    compression::{
+        CompressionLayer,
+        predicate::{DefaultPredicate, Predicate},
+    },
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::{DefaultOnResponse, TraceLayer},
 };
@@ -105,7 +109,25 @@ fn app(routes: Router) -> Router {
     // the published contract (G0 criterion 7).
     #[cfg(test)]
     let router = router.layer(axum::middleware::from_fn(contract::layer));
-    router
+    // Outermost, so the contract check above sees the plain answer.
+    router.layer(compression())
+}
+
+/// gzip for a caller that asks (`Accept-Encoding`), so a large answer such as
+/// a sales page crosses every hop compressed, not only the last one. Small
+/// answers aren't worth it (tower-http's default predicate skips them), and a
+/// `no-store` answer, which carries a token or other secret, is never
+/// compressed: a secret compressed beside text the caller chose can leak
+/// through the answer's size (BREACH).
+fn compression() -> CompressionLayer<impl Predicate> {
+    let not_secret = |_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+        headers
+            .get(header::CACHE_CONTROL)
+            .is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"no-store"))
+    };
+    CompressionLayer::new()
+        .gzip(true)
+        .compress_when(DefaultPredicate::new().and(not_secret))
 }
 
 /// A caller's id goes into every log line and span of its request, so only
@@ -448,6 +470,79 @@ mod tests {
             matches!(finished, Ok(Ok(Ok(())))),
             "server did not stop at the deadline"
         );
+    }
+
+    /// A JSON answer big enough to be worth compressing, like a sales page.
+    fn big_json() -> String {
+        format!(
+            "[{}]",
+            vec![r#"{"sale_id":"0192","state":"completed"}"#; 100].join(",")
+        )
+    }
+
+    /// A router with a large answer at `/big` and the same answer marked
+    /// `no-store` at `/secret`, as token responses are.
+    fn compressible() -> Router {
+        Router::new()
+            .route(
+                "/big",
+                get(|| async { ([("content-type", "application/json")], big_json()) }),
+            )
+            .route(
+                "/secret",
+                get(|| async {
+                    (
+                        [
+                            ("content-type", "application/json"),
+                            ("cache-control", "no-store"),
+                        ],
+                        big_json(),
+                    )
+                }),
+            )
+    }
+
+    async fn get_with(uri: &str, accept_encoding: Option<&str>) -> axum::response::Response {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(value) = accept_encoding {
+            builder = builder.header("accept-encoding", value);
+        }
+        app(compressible())
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_large_answer_is_gzipped_when_the_client_asks() {
+        let response = get_with("/big", Some("gzip")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.len() < big_json().len() / 4, "{} bytes", bytes.len());
+        let mut plain = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut plain)
+            .unwrap();
+        assert_eq!(plain, big_json());
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_not_compressed_when_the_client_does_not_ask() {
+        let response = get_with("/big", None).await;
+        assert!(response.headers().get("content-encoding").is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes, big_json().as_bytes());
+    }
+
+    /// Compressing a secret next to text a caller chose can leak the secret
+    /// through the answer's size (BREACH), so no-store answers, which carry
+    /// tokens, are sent as they are.
+    #[tokio::test]
+    async fn a_no_store_answer_is_never_compressed() {
+        let response = get_with("/secret", Some("gzip")).await;
+        assert!(response.headers().get("content-encoding").is_none());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes, big_json().as_bytes());
     }
 
     fn request(uri: &str, request_ids: &[&str]) -> Request<Body> {

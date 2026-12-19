@@ -21,7 +21,7 @@ Run 2 is inside every target. Nothing checks these targets automatically yet: no
 | --- | --- |
 | Staging baseline | Passed |
 | Latency targets | Set provisionally |
-| Owner sales-list investigation | Open; cause found the same day (see Run 2), closing it is the engineering lead's call |
+| Owner sales-list investigation | Open. The first explanation (no compression) was disproved by Run 3; the extra time is now located but its cause isn't proven (see the investigation) |
 | Capacity across several organizations | Deferred: a separate performance milestone, not blocking G0 |
 | Long-duration endurance test | Deferred |
 | POS network-condition testing (real devices, mobile networks) | Deferred |
@@ -75,6 +75,36 @@ LOADGEN_BASE_URL=http://127.0.0.1:3100 LOADGEN_PHONE=+260970099001 LOADGEN_OTP_C
 
 Recorded runs follow. Each names its environment, because a laptop's figures say nothing about staging's.
 
+### Run 3: staging, 19 Dec 2026, loadgen asking for gzip
+
+- **Target and client:** as Run 2, with loadgen rebuilt so it asks for gzip (commit b9c6150). Cloudflare answered from Johannesburg.
+- **Sign-in:** a fresh SMS code for the "Kabwe Mart (E2E test)" Owner, read from the Africa's Talking sandbox outbox; loadgen then used the refresh token. The tills `LG01`–`LG04` and the products from Run 2 were reused.
+- **Load:** as Run 2: 4 terminals, 60 cash sales each, one cycle every 2.5 s.
+- **Outcome:** 837 measured requests in 152.5 s, none failed and none refused by a limit. Every till session's expected cash matched and every session closed at its count. Every operation is inside its provisional target.
+
+| Operation | Requests | Failed | p50 ms | p95 ms | p99 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| products.list | 24 | 0 | 318.3 | 633.9 | 781.7 | 781.7 |
+| receipt.read | 240 | 0 | 321.7 | 418.4 | 631.1 | 1164.4 |
+| receipt.reprint | 24 | 0 | 318.6 | 528.9 | 969.5 | 969.5 |
+| sale.create | 240 | 0 | 341.5 | 439.0 | 622.7 | 784.6 |
+| sale.tender | 240 | 0 | 319.0 | 416.3 | 847.8 | 1007.8 |
+| sales.list | 30 | 0 | 516.8 | 585.4 | 672.2 | 672.2 |
+| setup.cashier_challenge | 4 | 0 | 318.0 | 419.2 | 419.2 | 419.2 |
+| setup.cashier_session_end | 4 | 0 | 328.4 | 408.3 | 408.3 | 408.3 |
+| setup.cashier_session_start | 4 | 0 | 316.0 | 408.9 | 408.9 | 408.9 |
+| setup.device_enroll | 4 | 0 | 288.8 | 416.1 | 416.1 | 416.1 |
+| setup.device_revoke | 4 | 0 | 312.2 | 416.9 | 416.9 | 416.9 |
+| setup.enrollment_code | 4 | 0 | 306.8 | 390.7 | 390.7 | 390.7 |
+| setup.products_list | 1 | 0 | 413.3 | 413.3 | 413.3 | 413.3 |
+| setup.refresh | 1 | 0 | 1031.1 | 1031.1 | 1031.1 | 1031.1 |
+| setup.till_session_close | 4 | 0 | 342.1 | 398.1 | 398.1 | 398.1 |
+| setup.till_session_current | 4 | 0 | 348.5 | 439.0 | 439.0 | 439.0 |
+| setup.till_session_open | 4 | 0 | 303.7 | 367.5 | 367.5 | 367.5 |
+| setup.tills_list | 1 | 0 | 318.9 | 318.9 | 318.9 | 318.9 |
+
+**Reading it:** the other operations are within about 10–25 ms of Run 2 at p50, which is within run-to-run variation. `sales.list` didn't improve with gzip (p50 517 ms, against 475 ms in Run 2), so the explanation recorded after Run 2 was wrong; see the corrected investigation below. The p99 and max of sales, tenders and receipt reads are higher than in Run 2, from a handful of slow requests; they're still inside the p99 target of 1,200 ms.
+
 ### Run 2: staging, 19 Dec 2026
 
 - **Target:** https://scanpayzambia.com, the staging API (Docker Compose `--profile staging`) behind Cloudflare, after the deploy with the request limits.
@@ -110,7 +140,7 @@ Recorded runs follow. Each names its environment, because a laptop's figures say
 
 - **The network is most of every figure.** Right after the run, `GET /health`, which does no database work, took 268–361 ms on a reused connection in 8 of 9 requests (median 293 ms; one took 672 ms). So roughly 290 ms of each figure is the round trip through Cloudflare to the server, and the rest, the server's share plus jitter, is 13–25 ms at p50 for sales, tenders, receipts and the product list. The floor is not split further: where the server is hosted (ADR-008) and the path from Cloudflare to it aren't recorded here.
 - **A new connection costs more:** about 0.2 s to connect and 0.2 s more for TLS, so a terminal that reconnects for each request would see roughly 0.4 s more. loadgen reuses connections, as a client should.
-- **`sales.list` stands out:** about 180 ms above the floor at p50, against 13–25 ms for the other requests; locally its p50 was 27 ms. **Cause, found the same day: response size, because loadgen doesn't ask for compression, not the server.** See "Owner sales-list investigation" below.
+- **`sales.list` stands out:** about 180 ms above the floor at p50, against 13–25 ms for the other requests; locally its p50 was 27 ms. The explanation first recorded here (loadgen not asking for compression) was disproved by Run 3; see "Owner sales-list investigation" below.
 - **`setup.refresh` (929 ms)** is one request, and it includes opening the connection.
 
 ### Run 1: local laptop, 19 Dec 2026 (reference only)
@@ -151,7 +181,7 @@ Asked for by Mwapsam: find where the extra time comes from before optimising any
 
 1. **Idle, the list is as fast as any other read.** On a reused connection, with gzip asked for, `GET /v1/sales` took about 300–345 ms at every page size (1, 10, 50 and 200 sales), in line with `/health` and the receipt read. So the query and the page size do not make the server slow.
 2. **Under load, the server still answers it fast.** During a second, shorter load run (4 terminals, 24 sales each; 355 requests, none failed), a separate client sent the owner's list and a receipt read every 1.3 s. Their median time to first byte was 310 ms and 308 ms. In the same run, loadgen's own `sales.list` p50 was 506 ms again.
-3. **Uncompressed size explains loadgen's figure.** Cloudflare compresses a response only when the client asks (`Accept-Encoding`), and loadgen's HTTP client (`reqwest` without its `gzip` feature) didn't ask during Runs 1 and 2. Medians on a reused connection, idle:
+3. **Uncompressed size seemed to explain loadgen's figure (disproved by Run 3, finding 4).** Cloudflare compresses a response only when the client asks (`Accept-Encoding`), and loadgen's HTTP client (`reqwest` without its `gzip` feature) didn't ask during Runs 1 and 2. Medians on a reused connection, idle:
 
    | Page | gzip: bytes | gzip: total | uncompressed: bytes | uncompressed: total |
    | --- | ---: | ---: | ---: | ---: |
@@ -161,9 +191,13 @@ Asked for by Mwapsam: find where the extra time comes from before optimising any
 
    A 15 KB uncompressed page needs more round trips to arrive than a 1.6 KB one; the other reads' answers are under 400 bytes either way.
 
-**Ruled out:** the query plan (the keyset uses `pos_sales_newest (organization_id, created_at DESC, id DESC)`; the receipt-number subquery uses the unique `(organization_id, sale_id)` index), extra queries for owner permissions (the same member path serves the fast idle and under-load reads), and serialization (the server's time to first byte doesn't grow with page size). `EXPLAIN` wasn't run on staging's database: there is no access to it from here, and the timings don't call for it.
+4. **Run 3 disproved finding 3.** With loadgen asking for gzip, its `sales.list` p50 was 517 ms, no better than Run 2. Measured again right after Run 3 with curl, idle, on a reused HTTP/1.1 connection and asking for gzip (12 requests each, two rounds), time to first byte was in line with the other reads: about 300–410 ms for the 50-sale page, the 1-sale page and the filtered pages alike. The extra time comes **after** the first byte: the 50-sale page (1.5 KB compressed, 14.7 KB from the server) took about 510 ms to finish against 310–360 ms to first byte, while pages with small answers (1 sale; `state=voided`, which was empty) finished at their first byte. The 200-sale page varied from 335 ms to 716 ms between rounds. In the first, noisier round, the unfiltered 50-sale page also had a later first byte (528 ms) than the same page filtered by `state=completed` (277 ms); the second round didn't repeat that, so it isn't treated as a finding.
 
-**What follows:** no server change. Clients must ask for compression (05 §4, client networking requirements). loadgen asks for gzip from 19 Dec 2026, after this investigation (test `the_client_asks_for_gzip_and_decodes_it`), so later runs measure what a real client sees. Runs 1 and 2 were measured without it: Run 2's `sales.list` figures overstate a real client's time by about 120 ms at the default page; the other operations' answers are under 400 bytes, so their figures are unaffected. A new staging run would give the corrected `sales.list` figure.
+**Leading explanation, not proven:** the API doesn't compress its answers (there's no compression layer in `apps/api`). Cloudflare compresses at its edge, so the leg from the server to Cloudflare still carries the full 14.7 KB. If that leg is long, or its connection has gone quiet and TCP has to ramp up again, a bigger answer needs extra round trips on it, which shows up as time after the first byte. That fits the pattern above, but it hasn't been measured on the server's side, because there's no access to the staging host from here.
+
+**Ruled out so far:** the query plan (the keyset uses `pos_sales_newest (organization_id, created_at DESC, id DESC)`; the receipt-number subquery uses the unique `(organization_id, sale_id)` index), extra queries for owner permissions (the same member path serves the fast idle and under-load reads), and serialization (the server's time to first byte doesn't grow with page size). `EXPLAIN` wasn't run on staging's database: there is no access to it from here.
+
+**What follows:** still Open, and no server change has been made. To confirm or rule out the leading explanation, two measurements on the staging host are needed: time the 50-sale page against the API directly (`http://127.0.0.1:3000`, skipping Cloudflare), and record where the server is hosted relative to Cloudflare's Johannesburg edge (ADR-008). If the direct time is close to the local 27 ms, the explanation holds. **The API compresses its answers from 19 Dec 2026** (gzip, for a caller that asks; tests in `apps/api/src/main.rs` and `the_list_is_gzipped_for_a_caller_that_asks`). Answers marked `no-store`, which carry tokens, are never compressed, because of BREACH. Once that is deployed, a new staging run shows whether it closes the sales-list gap; until then the cause stays unproven. Clients must still ask for compression (05 §4), and loadgen does from 19 Dec 2026 (test `the_client_asks_for_gzip_and_decodes_it`).
 
 ### Still to measure (deferred, 19 Dec 2026)
 
