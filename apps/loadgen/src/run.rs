@@ -756,11 +756,17 @@ fn now_rfc3339() -> String {
     )
 }
 
-pub async fn run(config: LoadConfig) -> ExitCode {
-    let Ok(http) = reqwest::Client::builder()
+/// The HTTP client every request uses. It asks for gzip, as a real client
+/// must (05 §4), so a large answer such as a sales page is measured at the
+/// size a till would receive.
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-    else {
+}
+
+pub async fn run(config: LoadConfig) -> ExitCode {
+    let Ok(http) = http_client() else {
         error!("could not build the HTTP client");
         return ExitCode::FAILURE;
     };
@@ -912,5 +918,60 @@ pub async fn run(config: LoadConfig) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_client;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// `{"ok":true}`, gzip-compressed.
+    const GZIPPED: [u8; 31] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 202, 207, 86, 178, 42, 41, 42, 77, 173, 5, 0,
+        144, 95, 212, 167, 11, 0, 0, 0,
+    ];
+
+    #[tokio::test]
+    async fn the_client_asks_for_gzip_and_decodes_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the request ended before its headers did");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                GZIPPED.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&GZIPPED).await.unwrap();
+            String::from_utf8(request).unwrap().to_ascii_lowercase()
+        });
+
+        let answer = http_client()
+            .unwrap()
+            .get(format!("http://{address}/v1/sales"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+
+        assert!(
+            request
+                .lines()
+                .any(|line| line.starts_with("accept-encoding:") && line.contains("gzip")),
+            "the request asked for no gzip:\n{request}"
+        );
+        assert_eq!(answer, r#"{"ok":true}"#);
     }
 }
