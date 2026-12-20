@@ -13,10 +13,10 @@ use sqlx::{
 };
 use std::path::Path;
 
-use scanpay_types::OrganizationId;
+use scanpay_types::{IdempotencyKey, OrganizationId};
 use uuid::Uuid;
 
-use crate::AccessToken;
+use crate::{AccessToken, SignedIn};
 
 const BOOTSTRAP: &str = include_str!("../../../ops/postgres/bootstrap.sql");
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
@@ -294,6 +294,39 @@ async fn add_member(
         .unwrap();
     }
     tx.commit().await.unwrap();
+}
+
+/// A step-up result for `caller`'s command `action` with idempotency key
+/// `key`, valid for 2 minutes, as `POST /v1/sessions/step-up` records one
+/// (TEAM-05, CR-5), as superuser. `caller` must be bound to an organization.
+pub async fn seed_step_up(
+    options: &PgConnectOptions,
+    caller: &SignedIn,
+    action: &str,
+    key: IdempotencyKey,
+) {
+    let organization = caller
+        .organization()
+        .expect("a step-up is for a bound session")
+        .organization_id()
+        .as_uuid();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO shared.step_up_results \
+         (id, user_id, session_id, organization_id, action, request_key, completed_at, \
+          expires_at) \
+         SELECT $1, $2, $3, $4, $5, $6, at, at + interval '2 minutes' \
+         FROM (SELECT clock_timestamp() AS at) AS instant",
+    )
+    .bind(Uuid::now_v7())
+    .bind(caller.user_id())
+    .bind(caller.session_id())
+    .bind(organization)
+    .bind(action.to_owned())
+    .bind(key.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
 }
 
 /// Issues `user` another session, bound to `organization_id`, as

@@ -10,6 +10,12 @@
 //! - `GET /v1/members`: the organization's live members.
 //! - `POST /v1/members/{id}/role`: change a member's role.
 //! - `POST /v1/members/{id}/suspend`, `/reinstate`, `/remove`.
+//! - `GET /v1/role-change-requests`: pending TEAM-05 requests.
+//! - `POST /v1/role-change-requests/{id}/withdraw`: the requester withdraws
+//!   one.
+//!
+//! An Owner or Finance change that waits for another Owner's approval
+//! answers 202 (TEAM-05).
 //!
 //! Phones, tokens and bodies are never logged.
 
@@ -53,6 +59,8 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/members/{id}/suspend", post(suspend))
         .route("/v1/members/{id}/reinstate", post(reinstate))
         .route("/v1/members/{id}/remove", post(remove))
+        .route("/v1/role-change-requests", get(list_role_change_requests))
+        .route("/v1/role-change-requests/{id}/withdraw", post(withdraw))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -74,9 +82,14 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
-        "approval_required" => (
-            StatusCode::FORBIDDEN,
-            "an Owner or Finance member needs a second Owner's approval, which isn't available yet",
+        "request_not_found" => (StatusCode::NOT_FOUND, "no such role-change request here"),
+        "role_change_pending" => (
+            StatusCode::CONFLICT,
+            "a role change for this member or phone already waits for approval",
+        ),
+        "request_not_pending" => (
+            StatusCode::CONFLICT,
+            "this role-change request has already ended",
         ),
         "own_membership" => (
             StatusCode::FORBIDDEN,
@@ -119,6 +132,11 @@ fn command_response(
             replayed,
         }) => {
             info!(command_key, outcome = "succeeded", replayed);
+            let status = if result["status"] == "pending_approval" {
+                StatusCode::ACCEPTED
+            } else {
+                status
+            };
             (status, Json(result)).into_response()
         }
         Ok(Completed {
@@ -311,6 +329,32 @@ async fn change_role(
     let result =
         team::change_member_role(&pool, &signed_in, key, request_id(&headers), id, role).await;
     command_response(&headers, "change_member_role", result, StatusCode::OK)
+}
+
+async fn list_role_change_requests(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let result = team::list_role_change_requests(&pool, &signed_in).await;
+    read_response(&headers, "list_role_change_requests", "requests", result)
+}
+
+async fn withdraw(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let (signed_in, key, id) = match keyed(&pool, &limits, &headers, id, "request_not_found").await
+    {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let result = team::withdraw_role_change(&pool, &signed_in, key, request_id(&headers), id).await;
+    command_response(&headers, "withdraw_role_change", result, StatusCode::OK)
 }
 
 async fn status_change(
@@ -621,7 +665,8 @@ mod tests {
                 StatusCode::FORBIDDEN
             )
             .await,
-            "approval_required"
+            "step_up_required",
+            "a sole Owner promotes to Owner only with step-up (TEAM-05)"
         );
         for (n, action, status) in [
             (9, "suspend", "suspended"),
@@ -648,6 +693,147 @@ mod tests {
             )
             .await,
             "member_not_found"
+        );
+    }
+
+    /// A step-up result for the holder of `bearer`'s command `action` with
+    /// key `key(n)`, as `POST /v1/sessions/step-up` records one.
+    async fn stepped_up(bearer: &str, action: &str, n: u32) {
+        let pool = testing::app_pool(&options().await, 1).await;
+        let token: scanpay_tx::AccessToken =
+            bearer.strip_prefix("Bearer ").unwrap().parse().unwrap();
+        let caller = scanpay_tx::authenticate(&pool, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        testing::seed_step_up(&options().await, &caller, action, key(n).parse().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn team_05_with_two_owners_a_promotion_waits_for_another_owner_and_can_be_withdrawn() {
+        let router = router().await;
+        let a = user(30).await;
+        let org = shop(&a).await;
+        let b = member(org, 31, "owner").await;
+        let manager = member(org, 32, "manager").await;
+        let (as_a, as_b) = (bound(&a, org).await, bound(&b, org).await);
+        let as_manager = bound(&manager, org).await;
+        let members =
+            json_body(send(&router, "GET", "/v1/members", Some(&as_a), None, None).await).await;
+        let manager_m = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["user_id"] == manager.user_id.to_string())
+            .unwrap()["membership_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let role_uri = format!("/v1/members/{manager_m}/role");
+        let promote = |n| {
+            let (router, as_a, role_uri) = (router.clone(), as_a.clone(), role_uri.clone());
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    &role_uri,
+                    Some(&as_a),
+                    Some(&key(n)),
+                    Some(json!({ "role_code": "finance" })),
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            refusal(promote(40).await, StatusCode::FORBIDDEN).await,
+            "step_up_required"
+        );
+        stepped_up(&as_a, "change_member_role", 41).await;
+        let pending = promote(41).await;
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        let pending = json_body(pending).await;
+        assert_eq!(pending["status"], "pending_approval");
+        let request_id = pending["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(promote(41).await.status(), StatusCode::ACCEPTED, "a replay");
+        stepped_up(&as_a, "change_member_role", 42).await;
+        assert_eq!(
+            refusal(promote(42).await, StatusCode::CONFLICT).await,
+            "role_change_pending"
+        );
+
+        let listed = send(
+            &router,
+            "GET",
+            "/v1/role-change-requests",
+            Some(&as_b),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = json_body(listed).await;
+        assert_eq!(listed["requests"][0]["request_id"], request_id);
+        assert_eq!(listed["requests"][0]["to_role_code"], "finance");
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/role-change-requests",
+                    Some(&as_manager),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+
+        let withdraw_uri = format!("/v1/role-change-requests/{request_id}/withdraw");
+        let withdraw = |bearer: String, n| {
+            let (router, uri) = (router.clone(), withdraw_uri.clone());
+            async move { send(&router, "POST", &uri, Some(&bearer), Some(&key(n)), None).await }
+        };
+        assert_eq!(
+            refusal(withdraw(as_b.clone(), 43).await, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let withdrawn = withdraw(as_a.clone(), 44).await;
+        assert_eq!(withdrawn.status(), StatusCode::OK);
+        assert_eq!(json_body(withdrawn).await["status"], "withdrawn");
+        assert_eq!(
+            refusal(withdraw(as_a.clone(), 45).await, StatusCode::CONFLICT).await,
+            "request_not_pending"
+        );
+
+        let elsewhere = user(33).await;
+        let as_elsewhere = bound(&elsewhere, shop(&elsewhere).await).await;
+        assert_eq!(
+            refusal(
+                withdraw(as_elsewhere.clone(), 46).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "request_not_found",
+            "R8: another organization's request"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    "/v1/role-change-requests/not-a-uuid/withdraw",
+                    Some(&as_a),
+                    Some(&key(47)),
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "request_not_found"
         );
     }
 

@@ -22,6 +22,9 @@ use crate::domain::Reason;
 /// Owner, Manager).
 const APPROVE: &str = "cash.approve";
 
+/// Deciding a role-change request (TEAM-05: Owner only).
+const TEAM_APPROVE: &str = "team.approve";
+
 /// A held variance, as retail's `till_session.variance_held` v1 carries it.
 #[derive(Debug, Clone)]
 pub struct HeldVariance {
@@ -224,39 +227,170 @@ pub async fn request_refund_approval(
     .await
 }
 
-/// A pending approval request, as `GET /v1/approvals` lists it.
+/// A role change asked for, as organization's `role_change.requested` v1
+/// carries it. `subject_user_id` is the member it changes (none for an
+/// invitation).
+#[derive(Debug, Clone, Copy)]
+pub struct RequestedRoleChange {
+    pub request_id: Uuid,
+    pub requested_by_user_id: Uuid,
+    pub subject_user_id: Option<Uuid>,
+}
+
+/// `request_role_change_approval`: a system command keyed by the
+/// `role_change.requested` event's id. Opens one pending
+/// `member_role_change` request, with no amount, for an independent Owner
+/// (TEAM-05).
+pub async fn request_role_change_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    requested: RequestedRoleChange,
+) -> Result<Completed, CommandError> {
+    let mut canonical = requested.request_id.as_bytes().to_vec();
+    canonical.extend_from_slice(requested.requested_by_user_id.as_bytes());
+    if let Some(subject) = requested.subject_user_id {
+        canonical.extend_from_slice(subject.as_bytes());
+    }
+    let command = SystemCommand::new(
+        "request_role_change_approval",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Workflow>| {
+            Box::pin(async move {
+                let id = new_id();
+                tx.execute(
+                    sqlx::query(
+                        "INSERT INTO workflow.approval_requests \
+                         (id, organization_id, kind, subject_id, subject_ref, \
+                          subject_user_id, requested_by_user_id, status, created_at, version) \
+                         VALUES ($1, $2, 'member_role_change', $3, $3, $4, $5, 'pending', \
+                                 clock_timestamp(), 1)",
+                    )
+                    .bind(id)
+                    .bind(tx.organization_id().as_uuid())
+                    .bind(requested.request_id)
+                    .bind(requested.subject_user_id)
+                    .bind(requested.requested_by_user_id),
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: json!({ "approval_id": id, "status": "pending" }),
+                    audit: Audit::new("request_approval", "approval_request", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// `supersede_role_change_approval`: a system command keyed by
+/// organization's `role_change.withdrawn` event id. The request's pending
+/// approval ends `superseded`. Stored refusal `no_pending_request` when it
+/// has none (it was decided first).
+pub async fn supersede_role_change_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    request_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let command = SystemCommand::new(
+        "supersede_role_change_approval",
+        event_id,
+        Fingerprint::new(1, request_id.as_bytes()),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Workflow>| {
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                let ended: Option<(Uuid,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "UPDATE workflow.approval_requests SET status = 'superseded', \
+                             decided_at = clock_timestamp(), version = version + 1 \
+                             WHERE organization_id = $1 AND kind = 'member_role_change' \
+                               AND subject_id = $2 AND status = 'pending' \
+                             RETURNING id",
+                        )
+                        .bind(org)
+                        .bind(request_id),
+                    )
+                    .await?;
+                let Some((id,)) = ended else {
+                    return Ok(Decision::Refuse {
+                        code: "no_pending_request",
+                    });
+                };
+                Ok(Decision::Commit {
+                    result: json!({ "approval_id": id, "status": "superseded" }),
+                    audit: Audit::new("supersede_approval", "approval_request", id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// A pending approval request, as `GET /v1/approvals` lists it. A
+/// `member_role_change` request has no amount.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Approval {
     pub approval_id: Uuid,
     pub kind: String,
     pub subject_id: Uuid,
     pub subject_ref: Uuid,
-    pub currency: String,
-    pub amount_minor: i64,
+    pub currency: Option<String>,
+    pub amount_minor: Option<i64>,
     pub requested_by_user_id: Uuid,
     pub created_at: String,
 }
 
 /// The organization's pending requests, newest first, at most 500.
-/// Permission `cash.approve`.
+/// Permission `cash.approve`; `member_role_change` requests only for a
+/// caller who also holds `team.approve`.
 pub async fn list_approvals(
     pool: &PgPool,
     signed_in: &SignedIn,
 ) -> Result<Vec<Approval>, CommandError> {
     let mut tx = ReadTx::<Workflow>::begin_member(pool, signed_in, Some(APPROVE)).await?;
     let pending = tx
-        .fetch_all(sqlx::query_as(
+        .fetch_all(
+            sqlx::query_as(
             "SELECT id AS approval_id, kind, subject_id, subject_ref, currency::text AS currency, \
                     amount_minor, requested_by_user_id, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                         AS created_at \
              FROM workflow.approval_requests WHERE status = 'pending' \
+               AND (kind <> 'member_role_change' OR EXISTS ( \
+                   SELECT 1 FROM organization.member_permissions_v1 \
+                   WHERE user_id = $1 AND permission_code = 'team.approve' \
+                     AND membership_status = 'active')) \
              ORDER BY created_at DESC, id LIMIT 500",
-        ))
+            )
+            .bind(signed_in.user_id()),
+        )
         .await?;
     tx.finish().await?;
     Ok(pending)
 }
+
+/// A request as `decide_approval` locks it: status, kind, subject id and
+/// ref, requester, subject user and version.
+type Pending = (String, String, Uuid, Uuid, Uuid, Option<Uuid>, i32);
 
 /// What an approver decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,17 +454,18 @@ pub async fn decide_approval(
         move |tx: &mut CommandTx<Workflow>| {
             let reason = reason.clone();
             Box::pin(async move {
-                let request: Option<(String, String, Uuid, Uuid, Uuid, i32)> = tx
+                let request: Option<Pending> = tx
                     .fetch_optional(
                         sqlx::query_as(
                             "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
-                                    version \
+                                    subject_user_id, version \
                              FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
                         )
                         .bind(approval_id),
                     )
                     .await?;
-                let Some((status, kind, subject_id, subject_ref, requester, version)) = request
+                let Some((status, kind, subject_id, subject_ref, requester, subject_user, version)) =
+                    request
                 else {
                     return Ok(Decision::Refuse {
                         code: "approval_not_found",
@@ -340,6 +475,34 @@ pub async fn decide_approval(
                     return Ok(Decision::Refuse {
                         code: "approval_not_pending",
                     });
+                }
+                if kind == "member_role_change" {
+                    let owner: bool = tx
+                        .fetch_scalar(
+                            sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                                 WHERE user_id = $1 AND permission_code = $2 \
+                                   AND membership_status = 'active')",
+                            )
+                            .bind(approver)
+                            .bind(TEAM_APPROVE),
+                        )
+                        .await?;
+                    if !owner {
+                        return Ok(Decision::Refuse {
+                            code: "not_permitted",
+                        });
+                    }
+                    if requester == approver || subject_user == Some(approver) {
+                        return Ok(Decision::Refuse {
+                            code: "self_approval",
+                        });
+                    }
+                    if verdict == Verdict::Approve && !tx.consume_step_up().await? {
+                        return Ok(Decision::Refuse {
+                            code: "step_up_required",
+                        });
+                    }
                 }
                 if requester == approver && kind == "cash_refund" {
                     return Ok(Decision::Refuse {

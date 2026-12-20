@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 16] = [
+const MATRIX: [(&str, &[&str]); 17] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -184,6 +184,9 @@ const MATRIX: [(&str, &[&str]); 16] = [
     // Phase 2 returns and cash refunds (decided by Mwapsam 19 Dec 2026).
     ("return.authorize", &["owner", "manager"]),
     ("refund.request", &["owner", "manager", "cashier"]),
+    // TEAM-05: deciding a role change needs an independent Owner (Mwapsam,
+    // 19 Dec 2026).
+    ("team.approve", &["owner"]),
 ];
 
 #[tokio::test]
@@ -623,7 +626,11 @@ async fn organization_producer_reads_its_own_membership_view() {
         .fetch_one(&mut conn)
         .await
         .unwrap();
-    assert_eq!(rows, 14, "the Owner's fourteen permissions");
+    let owners = MATRIX
+        .iter()
+        .filter(|(_, roles)| roles.contains(&"owner"))
+        .count() as i64;
+    assert_eq!(rows, owners, "the Owner's permissions");
 }
 
 #[tokio::test]
@@ -662,7 +669,8 @@ async fn every_organization_tenant_table_forces_row_level_security() {
             "invitations",
             "membership_transitions",
             "memberships",
-            "org_access_heads"
+            "org_access_heads",
+            "role_change_requests"
         ]
     );
     assert!(tables.iter().all(|t| t.1 && t.2), "{tables:?}");
@@ -719,4 +727,279 @@ async fn an_organization_command_key_commits_only_with_its_final_outcome() {
         .execute(sqlx::query(insert).bind(id(29)).bind(&o).bind(id(28)))
         .await;
     assert_eq!(code(duplicate).as_deref(), Some("23505"));
+}
+
+/// A pending request `n` in `org`: a role change of `membership` from
+/// `from` to `to`, or (no membership) an invitation of `phone` as `to`.
+async fn role_change_request(
+    conn: &mut PgConnection,
+    org: &str,
+    n: u32,
+    membership: Option<&str>,
+    from: Option<&str>,
+    phone: Option<&str>,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    let kind = if phone.is_some() {
+        "invitation"
+    } else {
+        "role_change"
+    };
+    sqlx::query(
+        "INSERT INTO organization.role_change_requests \
+         (id, organization_id, kind, membership_id, from_role_code, phone_e164, to_role_code, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5, $6, $7, $8::uuid, 'pending', \
+                 clock_timestamp(), 1)",
+    )
+    .bind(id(n))
+    .bind(org)
+    .bind(kind)
+    .bind(membership)
+    .bind(from)
+    .bind(phone)
+    .bind(to)
+    .bind(user(n))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn team_05_one_pending_role_change_request_per_member_or_phone() {
+    let o = org(60);
+    let mut conn = producer(&o).await;
+    activate(&mut conn, &o, &membership(60), &user(60), "owner", true)
+        .await
+        .unwrap();
+    activate(&mut conn, &o, &membership(61), &user(61), "manager", false)
+        .await
+        .unwrap();
+    let m = membership(61);
+    role_change_request(&mut conn, &o, 600, Some(&m), Some("manager"), None, "owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(
+            role_change_request(
+                &mut conn,
+                &o,
+                601,
+                Some(&m),
+                Some("manager"),
+                None,
+                "finance"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("23505"),
+        "one pending request per member"
+    );
+    role_change_request(
+        &mut conn,
+        &o,
+        602,
+        None,
+        None,
+        Some("+260971000060"),
+        "finance",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            role_change_request(
+                &mut conn,
+                &o,
+                603,
+                None,
+                None,
+                Some("+260971000060"),
+                "owner"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("23505"),
+        "one pending invitation request per phone"
+    );
+    for (n, membership, from, phone, why) in [
+        (
+            604,
+            None,
+            Some("manager"),
+            None,
+            "a role change names its member",
+        ),
+        (
+            605,
+            Some(m.as_str()),
+            None,
+            None,
+            "and the role it changes from",
+        ),
+        (
+            606,
+            Some(m.as_str()),
+            Some("manager"),
+            Some("+260971000061"),
+            "never a phone",
+        ),
+        (
+            607,
+            None,
+            Some("manager"),
+            Some("+260971000062"),
+            "an invitation names no role to change from",
+        ),
+    ] {
+        assert_eq!(
+            code(role_change_request(&mut conn, &o, n, membership, from, phone, "owner").await)
+                .as_deref(),
+            Some("23514"),
+            "{why}"
+        );
+    }
+    assert_eq!(
+        code(
+            role_change_request(&mut conn, &o, 608, None, None, Some("not a phone"), "owner").await
+        )
+        .as_deref(),
+        Some("23514"),
+        "a phone in E.164"
+    );
+}
+
+#[tokio::test]
+async fn team_05_a_role_change_request_ends_once_and_is_never_edited_or_deleted() {
+    let o = org(61);
+    let mut conn = producer(&o).await;
+    activate(&mut conn, &o, &membership(62), &user(62), "owner", true)
+        .await
+        .unwrap();
+    activate(&mut conn, &o, &membership(63), &user(63), "finance", false)
+        .await
+        .unwrap();
+    let m = membership(63);
+    role_change_request(
+        &mut conn,
+        &o,
+        610,
+        Some(&m),
+        Some("finance"),
+        None,
+        "viewer",
+    )
+    .await
+    .unwrap();
+    let end =
+        |status: &'static str, approval: Option<u32>, lapse: Option<&'static str>, version: i32| {
+            sqlx::query(
+                "UPDATE organization.role_change_requests SET status = $2, \
+             ended_at = clock_timestamp(), approval_ref = $3::uuid, lapse_reason = $4, \
+             version = $5 WHERE id = $1::uuid",
+            )
+            .bind(id(610))
+            .bind(status)
+            .bind(approval.map(id))
+            .bind(lapse)
+            .bind(version)
+        };
+    assert_eq!(
+        code(conn.execute(end("applied", None, None, 2)).await).as_deref(),
+        Some("23514"),
+        "applied names its approval"
+    );
+    assert_eq!(
+        code(conn.execute(end("lapsed", Some(611), None, 2)).await).as_deref(),
+        Some("23514"),
+        "a lapse says why"
+    );
+    assert_eq!(
+        code(conn.execute(end("applied", Some(611), None, 3)).await).as_deref(),
+        Some("23514"),
+        "the version moves by one"
+    );
+    conn.execute(end("applied", Some(611), None, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        code(conn.execute(end("rejected", Some(611), None, 3)).await).as_deref(),
+        Some("23514"),
+        "it ends once"
+    );
+    for statement in [
+        "UPDATE organization.role_change_requests SET to_role_code = 'owner'",
+        "DELETE FROM organization.role_change_requests",
+    ] {
+        assert_eq!(
+            code(conn.execute(sqlx::raw_sql(statement)).await).as_deref(),
+            Some("42501"),
+            "{statement}"
+        );
+    }
+    // Withdrawn by the requester before any decision: no approval.
+    role_change_request(
+        &mut conn,
+        &o,
+        612,
+        Some(&m),
+        Some("finance"),
+        None,
+        "manager",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE organization.role_change_requests SET status = 'withdrawn', \
+         ended_at = clock_timestamp(), version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(612))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn r08_role_change_requests_are_reached_only_in_their_own_organization() {
+    let (a, b) = (org(62), org(63));
+    let mut conn = producer(&a).await;
+    activate(&mut conn, &a, &membership(64), &user(64), "owner", true)
+        .await
+        .unwrap();
+    role_change_request(
+        &mut conn,
+        &a,
+        620,
+        None,
+        None,
+        Some("+260971000064"),
+        "owner",
+    )
+    .await
+    .unwrap();
+    let mut other = producer(&b).await;
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM organization.role_change_requests")
+        .fetch_one(&mut other)
+        .await
+        .unwrap();
+    assert_eq!(seen, 0);
+    assert_eq!(
+        code(
+            role_change_request(
+                &mut other,
+                &a,
+                621,
+                None,
+                None,
+                Some("+260971000065"),
+                "owner"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("42501"),
+        "never into another organization"
+    );
 }

@@ -55,6 +55,24 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_retail::consumers::approval_decided,
         },
         Consumer {
+            event_type: "approval.decided",
+            event_version: 1,
+            name: "organization.apply_role_change",
+            consume: scanpay_organization::consumers::approval_decided,
+        },
+        Consumer {
+            event_type: "role_change.requested",
+            event_version: 1,
+            name: "workflow.request_role_change_approval",
+            consume: scanpay_workflow::consumers::role_change_requested,
+        },
+        Consumer {
+            event_type: "role_change.withdrawn",
+            event_version: 1,
+            name: "workflow.supersede_role_change_approval",
+            consume: scanpay_workflow::consumers::role_change_withdrawn,
+        },
+        Consumer {
             event_type: "cash_refund.requested",
             event_version: 1,
             name: "workflow.request_refund_approval",
@@ -221,7 +239,36 @@ mod tests {
                 .filter(|c| c.event_type == kind && c.event_version == 1)
                 .map(|c| c.name)
                 .collect();
-            assert_eq!(matching, [name], "{kind}");
+            assert!(matching.contains(&name), "{kind}: {matching:?}");
+        }
+    }
+
+    #[test]
+    fn a_role_change_request_reaches_workflow_and_its_decision_reaches_organization() {
+        let consumers = consumers();
+        for (kind, expected) in [
+            (
+                "role_change.requested",
+                &["workflow.request_role_change_approval"][..],
+            ),
+            (
+                "role_change.withdrawn",
+                &["workflow.supersede_role_change_approval"][..],
+            ),
+            (
+                "approval.decided",
+                &[
+                    "retail.close_approved_variance",
+                    "organization.apply_role_change",
+                ][..],
+            ),
+        ] {
+            let matching: Vec<&str> = consumers
+                .iter()
+                .filter(|c| c.event_type == kind && c.event_version == 1)
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(matching, expected, "{kind}");
         }
     }
 

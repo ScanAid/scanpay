@@ -283,3 +283,94 @@ async fn a_cash_refund_is_a_kind_of_approval_request() {
     .await;
     assert_eq!(code(unknown).as_deref(), Some("23514"));
 }
+
+/// A `member_role_change` approval `n` in `org` with the given amount
+/// columns and subject user.
+async fn role_change_request(
+    conn: &mut PgConnection,
+    org: &str,
+    n: u32,
+    money: Option<(&str, i64)>,
+    subject_user: Option<u32>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          subject_user_id, requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'member_role_change', $1::uuid, $1::uuid, $3, $4, \
+                 $5::uuid, $6::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(n))
+    .bind(org)
+    .bind(money.map(|m| m.0))
+    .bind(money.map(|m| m.1))
+    .bind(subject_user.map(id))
+    .bind(id(9_999))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn team_05_a_member_role_change_is_a_kind_of_approval_request_with_no_amount() {
+    let a = org(50);
+    let mut workflow = acting_as("workflow_producer", &a).await;
+    role_change_request(&mut workflow, &a, 5000, None, Some(5100))
+        .await
+        .unwrap();
+    role_change_request(&mut workflow, &a, 5001, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(role_change_request(&mut workflow, &a, 5002, Some(("ZMW", 100)), None).await)
+            .as_deref(),
+        Some("23514"),
+        "a role change carries no amount"
+    );
+    let no_amount_refund = sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, requested_by_user_id, status, \
+          created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'cash_refund', $1::uuid, $1::uuid, $1::uuid, 'pending', \
+                 clock_timestamp(), 1)",
+    )
+    .bind(id(5003))
+    .bind(&a)
+    .execute(&mut workflow)
+    .await;
+    assert_eq!(
+        code(no_amount_refund).as_deref(),
+        Some("23514"),
+        "a refund has one"
+    );
+    let subject_on_refund = sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          subject_user_id, requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'cash_refund', $1::uuid, $1::uuid, 'ZMW', 100, \
+                 $1::uuid, $1::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(5004))
+    .bind(&a)
+    .execute(&mut workflow)
+    .await;
+    assert_eq!(
+        code(subject_on_refund).as_deref(),
+        Some("23514"),
+        "only a role change names a subject user"
+    );
+    let moved = sqlx::query(
+        "UPDATE workflow.approval_requests SET status = 'approved', \
+         decided_by_user_id = $2::uuid, decided_at = clock_timestamp(), reason = 'ok', \
+         subject_user_id = $2::uuid, version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(5000))
+    .bind(id(900))
+    .execute(&mut workflow)
+    .await;
+    assert_eq!(
+        code(moved).as_deref(),
+        Some("42501"),
+        "no runtime role may change the subject user"
+    );
+}
