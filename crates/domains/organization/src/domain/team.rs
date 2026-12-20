@@ -48,11 +48,34 @@ impl Role {
         }
     }
 
-    /// Owner and Finance need a second Owner's approval (DEC-31), which
-    /// isn't built: refused `approval_required`, except that the first Owner
-    /// acts alone until a second member exists.
-    pub fn needs_second_owner(self) -> bool {
+    /// Owner and Finance: a change to or from them is guarded (TEAM-05).
+    pub fn is_guarded(self) -> bool {
         matches!(self, Self::Owner | Self::Finance)
+    }
+}
+
+/// What a guarded change needs (01 TEAM-05, decided by Mwapsam 19 Dec 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Neither role is Owner or Finance: the change is made as it stands.
+    Direct,
+    /// The organization's sole active Owner acts alone, with an
+    /// action-bound step-up.
+    SoleOwnerStepUp,
+    /// Two or more active Owners: an independent Owner's approval, with
+    /// step-up by the requester (and, to approve, by the approver).
+    OwnerApproval,
+}
+
+/// The gate for changing a member from `from` (none for an invitation) to
+/// `to`, while the organization has `active_owners` active Owners.
+pub fn gate(from: Option<Role>, to: Role, active_owners: i64) -> Gate {
+    if !to.is_guarded() && !from.is_some_and(Role::is_guarded) {
+        Gate::Direct
+    } else if active_owners >= 2 {
+        Gate::OwnerApproval
+    } else {
+        Gate::SoleOwnerStepUp
     }
 }
 
@@ -87,8 +110,43 @@ mod tests {
     }
 
     #[test]
-    fn owner_and_finance_need_a_second_owner() {
-        let needing: Vec<Role> = ALL.into_iter().filter(|r| r.needs_second_owner()).collect();
-        assert_eq!(needing, [Role::Owner, Role::Finance]);
+    fn owner_and_finance_are_guarded() {
+        let guarded: Vec<Role> = ALL.into_iter().filter(|r| r.is_guarded()).collect();
+        assert_eq!(guarded, [Role::Owner, Role::Finance]);
+    }
+
+    #[test]
+    fn team_05_a_change_to_or_from_owner_or_finance_needs_an_independent_owner() {
+        for (from, to) in [
+            (Some(Role::Manager), Role::Owner),
+            (Some(Role::Cashier), Role::Finance),
+            (Some(Role::Owner), Role::Manager),
+            (Some(Role::Finance), Role::Viewer),
+            (Some(Role::Owner), Role::Finance),
+            (None, Role::Owner),
+            (None, Role::Finance),
+        ] {
+            assert_eq!(gate(from, to, 2), Gate::OwnerApproval, "{from:?} to {to:?}");
+            assert_eq!(gate(from, to, 3), Gate::OwnerApproval, "{from:?} to {to:?}");
+            assert_eq!(
+                gate(from, to, 1),
+                Gate::SoleOwnerStepUp,
+                "{from:?} to {to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_changes_are_made_directly_however_many_owners() {
+        for (from, to) in [
+            (Some(Role::Manager), Role::Cashier),
+            (Some(Role::Cashier), Role::Viewer),
+            (None, Role::Manager),
+            (None, Role::Cashier),
+        ] {
+            for owners in [1, 2, 5] {
+                assert_eq!(gate(from, to, owners), Gate::Direct, "{from:?} to {to:?}");
+            }
+        }
     }
 }

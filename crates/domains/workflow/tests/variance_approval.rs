@@ -172,7 +172,7 @@ async fn a_held_variance_opens_one_request_and_a_newer_count_supersedes_it() {
     assert_eq!(pending[0].approval_id, first);
     assert_eq!(pending[0].kind, "till_variance");
     assert_eq!(pending[0].subject_id, session);
-    assert_eq!(pending[0].amount_minor, -500);
+    assert_eq!(pending[0].amount_minor, Some(-500));
     assert_eq!(pending[0].requested_by_user_id, cashier.user_id);
 
     let (second, _) = open_request(&pool, org, session, cashier.user_id).await;

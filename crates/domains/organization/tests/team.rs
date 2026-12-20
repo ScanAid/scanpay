@@ -219,7 +219,13 @@ async fn dec31_who_may_invite_which_role() {
     let org = shop(&owner).await;
     let as_owner = bound(&pool, &owner, org).await;
 
-    // The first Owner acts alone until a second member exists (DEC-31).
+    // A sole Owner invites as Finance alone, with its step-up (TEAM-05;
+    // tests/role_change.rs has the rest).
+    assert_eq!(
+        refused(invite(&pool, &as_owner, 9, 11, Role::Finance).await),
+        "step_up_required"
+    );
+    testing::seed_step_up(&options().await, &as_owner, "invite_member", key(10)).await;
     succeeded(invite(&pool, &as_owner, 10, 11, Role::Finance).await);
     let manager = member(org, 12, "manager").await;
     let cashier = member(org, 13, "cashier").await;
@@ -228,8 +234,8 @@ async fn dec31_who_may_invite_which_role() {
 
     assert_eq!(
         refused(invite(&pool, &as_owner, 11, 14, Role::Owner).await),
-        "approval_required",
-        "an Owner or Finance invitation needs a second Owner's approval once others exist"
+        "step_up_required",
+        "an Owner or Finance invitation needs the caller's step-up"
     );
     succeeded(invite(&pool, &as_owner, 12, 15, Role::Manager).await);
     succeeded(invite(&pool, &as_manager, 13, 16, Role::Viewer).await);
@@ -417,7 +423,7 @@ async fn team_02_roles_change_and_members_are_suspended_reinstated_and_removed()
             team::change_member_role(&pool, &as_owner, key(42), "req", cashier_m, Role::Owner)
                 .await
         ),
-        "approval_required"
+        "step_up_required"
     );
     assert_eq!(
         refused(
@@ -438,7 +444,7 @@ async fn team_02_roles_change_and_members_are_suspended_reinstated_and_removed()
         testing::refusal_audits(&options().await, org, cashier_m).await,
         vec![
             role("not_permitted"),
-            role("approval_required"),
+            role("step_up_required"),
             role("role_unchanged")
         ],
         "each refusal is audited against the membership it named (05 TX-8)"
@@ -667,7 +673,9 @@ async fn team_04_a_manager_cannot_demote_suspend_or_remove_an_owner() {
     assert_eq!(active_owners(org).await, 1);
 }
 
-/// Two Owners demote, suspend or remove each other in the same instant.
+/// Two Owners suspend or remove each other in the same instant. (Demoting
+/// another Owner of two opens a role-change request instead: TEAM-05,
+/// tests/role_change.rs.)
 /// Each command checks its caller only after taking the organization's
 /// access lock, so the second sees the first's change and is refused; the
 /// commit-time check is the guard behind it. Either way one Owner remains.
@@ -675,7 +683,7 @@ async fn team_04_a_manager_cannot_demote_suspend_or_remove_an_owner() {
 async fn team_04_two_owners_changing_each_other_at_once_leave_one_active_owner() {
     let pool = testing::app_pool(&options().await, 4).await;
     let mut n = 200;
-    for kind in [Change::Demote, Change::Suspend, Change::Remove] {
+    for kind in [Change::Suspend, Change::Remove] {
         for _ in 0..5 {
             let a = user(n).await;
             let org = shop(&a).await;

@@ -59,7 +59,7 @@ Last updated 19 Dec 2026.
 | TEAM-02 server-side authorization | `dec31_*`, `r10_dec31_and_r08_refusals_reach_the_client_with_their_codes` | Locally tested; staging |
 | TEAM-03 invitations for the invited phone, expiring | `team_01_*`, `an_invitation_is_for_its_phone_only_and_only_until_it_expires` | Locally tested; staging |
 | TEAM-04 at least one active Owner | `team_04_the_only_owner_cannot_demote_suspend_or_remove_themselves`, `team_04_a_manager_cannot_demote_suspend_or_remove_an_owner`, `team_04_two_owners_changing_each_other_at_once_leave_one_active_owner` (organization's `tests/team.rs`, 19 Dec 2026; added as evidence for existing code); `org07_the_last_active_owner_cannot_be_suspended` for the commit-time check. Shown 19 Dec 2026: with the access-head lock removed, the concurrent test fails on the commit-time check, so both guards are exercised | Locally tested |
-| TEAM-05 Owner or Finance needs another Owner's approval | `approval_required` once there is a second member (`team_02_*`); the approving flow isn't built | Safe default only |
+| TEAM-05 Owner or Finance needs another Owner's approval | Built 20 Dec 2026, test first: step-up bound to one command (`step_up_tables.rs`, `member_command.rs`), the request, approval, recheck and withdrawal (`organization/tests/role_change.rs` 6, `workflow/tests/role_change_approval.rs` 3, API `team_05_*`, contract walk, isolation). Migrations `20261219000009`–`0010` self-reviews approved by Mwapsam 20 Dec 2026; not run on staging | Built; awaiting CI on the pull request and a staging run |
 | TEAM-07 branches | U6 Open | Not built |
 
 Tests named here were not all written before their code: `pos07_*` and the isolation suite were added on 19 Dec 2026 as evidence for code that already passed them.

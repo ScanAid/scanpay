@@ -480,7 +480,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261219000008`: shared's step-up results
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below, revised the same day to Mwapsam's decision that step-up follows 04 §8.0 and CR-5 (bound to one command, consumed once). **Awaiting Mwapsam's approval.** Not applied to dev or staging until approved. Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below, revised the same day to Mwapsam's decision that step-up follows 04 §8.0 and CR-5 (bound to one command, consumed once). **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
 - **Why:** TEAM-05's step-up: a fresh signature from the session's sign-in device key over a one-time server challenge, bound to the user, session, organization, command kind and that command's idempotency key, and consumed by that command once. The approval flow comes in a later migration.
 
 | # | Evidence |
@@ -494,4 +494,40 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 19 Dec 2026): device-signature step-up, bound to one command and its idempotency key, consumed once, 2 minutes. 05 §4's "authentication factors and recovery rules" stays Open for USR-04: no recovery is built. Other step-up uses (USR-06, payouts; DEC-29/30) stay Open |
 | 8 | A new migration; `20261217000011` is not edited (the constraint and policy are added) |
 | 9 | 04 §8.0 (`step_up_results`, `complete_step_up`, the function in place of `step_up_results_v1`, CR-5, DEC-29/30), 05 §2, §4 and §5, 01 TEAM-05, 02 §6, the shared README, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000009`: organization's role-change requests
+
+- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is completed on the pull request.
+- **Why:** TEAM-05's approval flow (decided by Mwapsam 19 Dec 2026): with two or more active Owners, changing another Owner's role and any change to or from Finance, invitations as Owner or Finance included, waits for an independent Owner's approval; a sole Owner acts alone with step-up and writes no request.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000009_organization_role_change_requests.sql` adds the permission `team.approve` (Owner only) to the reference data and creates `organization.role_change_requests`, its three partial indexes and its transition trigger. Schema `organization` only; the only foreign keys are to `organization.memberships` and `organization.roles` |
+| 2 | Opens with the guard. The table and trigger function belong to `scanpay_owner`; the function has `search_path = pg_catalog` and PUBLIC's EXECUTE revoked. Test: the RLS table list in `organization_tables.rs` |
+| 3 | No role created. `organization_producer`: SELECT, INSERT, and UPDATE of `status`, `ended_at`, `approval_ref`, `lapse_reason` and `version` only. No other role reads it; workflow learns of a request only from `role_change.requested` |
+| 4 | `organization_id` on every row; ENABLE and FORCE ROW LEVEL SECURITY; policy `own_organization` through `nullif`, so a reset context matches nothing; the composite foreign key `(membership_id, organization_id)` stops a request naming another organization's member. Test: `r08_role_change_requests_are_reached_only_in_their_own_organization` |
+| 5 | Never deleted; a pending request ends once (`applied`, `rejected`, `lapsed` with a reason, or `withdrawn`), moving its version by one, and nothing but its ending changes (23514). Its shape follows its kind; a decided ending names its approval. One pending request per member and per phone (23505). Tests: `team_05_one_pending_role_change_request_per_member_or_phone`, `team_05_a_role_change_request_ends_once_and_is_never_edited_or_deleted`; the MATRIX in `organization_tables.rs` now has `team.approve` for Owner only (the Owner's permission count is derived from it) |
+| 6 | The table tests were written first and failed (no table), then passed (organization tables 23 of 23). `crates/domains/organization/tests/role_change.rs` (6) was written before `apply_role_change`, `withdraw_role_change` and `list_role_change_requests` and failed to compile, then passed 6 of 6 after one fix to the test itself (an outbox column name). The domain `gate()` tests failed on a `todo!()` stub first. The existing team tests were updated for the new rule (`approval_required` is gone: `step_up_required` or a pending request instead), and the two-Owner concurrency test now covers suspend and remove only, since demoting another of two Owners opens a request. API: the TEAM-05 endpoint test failed on the contract (undocumented `step_up_required`) before the handlers and OpenAPI changed; API 150 of 150 |
+| 7 | Decided (Mwapsam, 19 Dec 2026): independent Owner approval with two or more Owners; the sole-Owner exception with step-up; promotions and invitations as Owner or Finance, demoting another Owner and changes off Finance. Not settled here and flagged: suspending or removing an Owner stays direct (no approval); 05 §5's "independent ops approval" for ownership changes is a G1 conflict for Mwapsam; pending requests have no expiry |
+| 8 | A new migration; `20261218000000` and `20261219000002` are not edited |
+| 9 | 01 TEAM-05, 02 §6, 04 §8.1, 05 §2 and §5, the organization README, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
+
+### `20261219000010`: workflow's member role-change approvals
+
+- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is completed on the pull request.
+- **Why:** the approval half of TEAM-05: workflow opens a `member_role_change` request when it consumes `role_change.requested`, and an Owner who is neither the requester nor the member it changes decides it (`team.approve`), approving only with their action-bound step-up.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261219000010_workflow_member_role_change_approvals.sql` widens `approval_requests`' kind check to `member_role_change`, drops NOT NULL from `currency` and `amount_minor`, adds `subject_user_id`, and replaces `approval_requests_transition()` so the subject user never changes either. Schema `workflow` only; no foreign key |
+| 2 | Opens with the guard. The replaced function keeps its owner (`scanpay_owner`), `search_path = pg_catalog` and revoked PUBLIC EXECUTE |
+| 3 | No role and no grant changed: `workflow_producer`'s existing grants cover the new column (it never updates it: 42501 by column grant). Its EXECUTE on `shared.consume_step_up` came with `20261219000008` |
+| 4 | RLS unchanged (forced, keyed to `app.organization_id`) |
+| 5 | A money kind still must carry both currency and amount, and `member_role_change` neither (23514); only `member_role_change` may name a subject user (23514); the subject user never changes. Test: `team_05_a_member_role_change_is_a_kind_of_approval_request_with_no_amount` (approval tables 6 of 6) |
+| 6 | The table test was written first and failed, then passed. `crates/domains/workflow/tests/role_change_approval.rs` (3) was written before the workflow code, but a stalled build meant it was **not seen to fail** before the code was written; it then passed 3 of 3. The worker's routing test was written **after** the consumers were registered. `variance_approval.rs` changed for the optional amount |
+| 7 | Decided as for `20261219000009` |
+| 8 | A new migration; `20261219000003` and `20261219000007` are not edited (the function is replaced whole) |
+| 9 | 04 §8.2, 05 §2, the workflow README, `docs/api/openapi.yaml` (`/v1/approvals`) |
 | 10 | Pending: complete on the pull request |

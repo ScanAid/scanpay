@@ -450,6 +450,34 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    // TEAM-05: with a second Owner, A's Owner asks to make the cashier
+    // Finance, which waits for approval.
+    member(&options, a, 4, "owner").await;
+    let a_signed_in = {
+        let token: scanpay_tx::AccessToken =
+            a_bearer.strip_prefix("Bearer ").unwrap().parse().unwrap();
+        scanpay_tx::authenticate(&pool, &token)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let promote_key: scanpay_types::IdempotencyKey = Uuid::now_v7().to_string().parse().unwrap();
+    testing::seed_step_up(&options, &a_signed_in, "change_member_role", promote_key).await;
+    let role_request = match scanpay_organization::db::team::change_member_role(
+        &pool,
+        &a_signed_in,
+        promote_key,
+        "req-isolation",
+        a_member,
+        scanpay_organization::domain::team::Role::Finance,
+    )
+    .await
+    .unwrap()
+    .outcome
+    {
+        scanpay_tx::Outcome::Succeeded(result) => result["request_id"].as_str().unwrap().to_owned(),
+        other => panic!("a pending role change, got {other:?}"),
+    };
     let (device, cashier_session, a_member) = (
         device.to_string(),
         cashier_session.to_string(),
@@ -496,6 +524,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &approval,
         &invitation,
         &a_member,
+        &role_request,
     ];
 
     // Tills.
@@ -884,6 +913,29 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/members/{id}/role",
             (&format!("/v1/members/{a_member}/role"), Some(role.clone())),
             (&format!("/v1/members/{}/role", nobody()), Some(role)),
+            &b_bearer,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/role-change-requests",
+            "/v1/role-change-requests",
+            &b_bearer,
+            &theirs,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/role-change-requests/{id}/withdraw",
+            (
+                &format!("/v1/role-change-requests/{role_request}/withdraw"),
+                None,
+            ),
+            (
+                &format!("/v1/role-change-requests/{}/withdraw", nobody()),
+                None,
+            ),
             &b_bearer,
         )
         .await;

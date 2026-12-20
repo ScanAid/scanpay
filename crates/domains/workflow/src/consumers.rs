@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::db::approval::{self, HeldVariance, RequestedRefund};
+use crate::db::approval::{self, HeldVariance, RequestedRefund, RequestedRoleChange};
 
 fn uuid_field(payload: &Value, name: &str) -> Result<Uuid, ConsumeError> {
     payload
@@ -150,5 +150,50 @@ pub fn cash_refund_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Co
         )
         .await;
         finish(event, "request_refund_approval", result)
+    })
+}
+
+/// organization's `role_change.requested` v1: opens the request's
+/// `member_role_change` approval for an independent Owner (TEAM-05).
+pub fn role_change_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let payload = &event.payload;
+        let subject_user_id = match payload.get("subject_user_id") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(uuid_field(payload, "subject_user_id")?),
+        };
+        let requested = RequestedRoleChange {
+            request_id: uuid_field(payload, "request_id")?,
+            requested_by_user_id: uuid_field(payload, "requested_by_user_id")?,
+            subject_user_id,
+        };
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let result = approval::request_role_change_approval(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            requested,
+        )
+        .await;
+        finish(event, "request_role_change_approval", result)
+    })
+}
+
+/// organization's `role_change.withdrawn` v1: the request's pending
+/// approval ends (`superseded`).
+pub fn role_change_withdrawn<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let request = uuid_field(&event.payload, "request_id")?;
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let result = approval::supersede_role_change_approval(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            request,
+        )
+        .await;
+        finish(event, "supersede_role_change_approval", result)
     })
 }

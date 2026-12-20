@@ -447,11 +447,14 @@ paths:
         Permission `team.manage_staff` (Owner, Manager) to invite a Cashier
         or Viewer, `team.manage` (Owner) for a Manager, Finance or Owner
         (DEC-31); sensitive, so refusals are audited. An Owner or Finance
-        invitation is refused `approval_required` once the organization has
-        a second member (the second Owner's approval isn't built); the first
-        Owner acts alone until then. The person signs in with that phone and
-        accepts. Lasts 7 days (Proposed). One pending invitation per phone;
-        an expired one is replaced.
+        invitation (TEAM-05) needs the caller's step-up for this command and
+        key first (`POST /v1/sessions/step-up` with action `invite_member`):
+        a sole Owner then invites directly (201); with two or more active
+        Owners it opens a role-change request for another Owner to approve
+        through `/v1/approvals` (202), and the invitation is sent once that
+        is approved. The person signs in with that phone and accepts. Lasts
+        7 days (Proposed). One pending invitation per phone; an expired one
+        is replaced.
       operationId: inviteMember
       security: [{ bearer: [] }]
       parameters:
@@ -477,11 +480,17 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [invitation_id, role_code, expires_at]
+                required: [status, invitation_id, role_code, expires_at]
                 properties:
+                  status: { type: string, enum: [applied] }
                   invitation_id: { type: string, format: uuid }
                   role_code: { type: string }
                   expires_at: { type: string, format: date-time }
+        "202":
+          description: An Owner or Finance invitation awaiting another Owner's approval (TEAM-05). A retry with the same key returns the same.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleChangePending" }
         "400":
           description: "`invalid_request`, `invalid_idempotency_key`, `invalid_phone` or `invalid_role`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -489,10 +498,10 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `approval_required` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `step_up_required` (stored; step up, then use a new key)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`invitation_pending` (stored), or `idempotency_conflict`."
+          description: "`invitation_pending` or `role_change_pending` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
     get:
@@ -695,8 +704,14 @@ paths:
       summary: Change a member's role
       description: >-
         `team.manage_staff` when both roles are Cashier or Viewer,
-        `team.manage` otherwise; sensitive. Never your own membership; to
-        Owner or Finance is refused `approval_required`. A member whose new
+        `team.manage` otherwise; sensitive. Never your own membership. A
+        change to or from Owner or Finance (TEAM-05) needs the caller's
+        step-up for this command and key first (`POST /v1/sessions/step-up`
+        with action `change_member_role`): a sole active Owner then changes
+        the role directly (200); with two or more active Owners it opens a
+        role-change request for another Owner to approve through
+        `/v1/approvals` (202), and the role changes once that is approved
+        and rechecked. A member whose new
         role doesn't operate tills has their cashier sessions ended by the
         worker (`membership.role_changed`); their POS requests are refused at
         once.
@@ -728,10 +743,16 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [membership_id, role_code]
+                required: [status, membership_id, role_code]
                 properties:
+                  status: { type: string, enum: [applied] }
                   membership_id: { type: string, format: uuid }
                   role_code: { type: string }
+        "202":
+          description: Awaiting another Owner's approval (TEAM-05). A retry with the same key returns the same.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleChangePending" }
         "400":
           description: "`invalid_request`, `invalid_idempotency_key` or `invalid_role`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -739,13 +760,13 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), or `own_membership` or `approval_required` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), or `own_membership` or `step_up_required` (stored; step up, then use a new key)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`member_not_found`, also another organization's or an ended membership (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`role_unchanged` (stored), or `idempotency_conflict`."
+          description: "`role_unchanged` or `role_change_pending` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/suspend:
@@ -892,11 +913,98 @@ paths:
           description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/role-change-requests:
+    get:
+      tags: [team]
+      summary: The organization's pending role-change requests
+      description: >-
+        Permission `team.manage` (Owner). Requests to change a member's role
+        to or from Owner or Finance, or to invite as Owner or Finance, that
+        wait for another Owner's approval (TEAM-05). Oldest first, at most
+        500, unpaged. `phone_e164` is set for an invitation only.
+      operationId: listRoleChangeRequests
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The pending requests.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      required: [request_id, kind, membership_id, from_role_code, phone_e164, to_role_code, requested_by_user_id, created_at]
+                      properties:
+                        request_id: { type: string, format: uuid }
+                        kind: { type: string, enum: [role_change, invitation] }
+                        membership_id: { type: [string, "null"], format: uuid }
+                        from_role_code: { type: [string, "null"] }
+                        phone_e164: { type: [string, "null"] }
+                        to_role_code: { type: string }
+                        requested_by_user_id: { type: string, format: uuid }
+                        created_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/role-change-requests/{id}/withdraw:
+    post:
+      tags: [team]
+      summary: Withdraw your own pending role-change request
+      description: >-
+        Permission `team.manage` (Owner); only the request's requester;
+        sensitive and audited. Its approval request is then superseded by the
+        worker and can no longer be decided.
+      operationId: withdrawRoleChange
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Withdrawn. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [request_id, status]
+                properties:
+                  request_id: { type: string, format: uuid }
+                  status: { type: string, enum: [withdrawn] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, or `not_permitted` (audited; stored when not the requester)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`request_not_found` (stored; also another organization's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`request_not_pending` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/approvals:
     get:
       tags: [approvals]
       summary: The organization's pending approval requests
-      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund.
+      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund. A `member_role_change` request (TEAM-05) names the role-change request in both and has no `currency` or `amount_minor`; it is listed only to a caller who also holds `team.approve` (Owner).
       operationId: listApprovals
       security: [{ bearer: [] }]
       responses:
@@ -915,11 +1023,11 @@ paths:
                       required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
                       properties:
                         approval_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [till_variance, cash_refund] }
+                        kind: { type: string, enum: [till_variance, cash_refund, member_role_change] }
                         subject_id: { type: string, format: uuid }
                         subject_ref: { type: string, format: uuid }
-                        currency: { type: string }
-                        amount_minor: { type: integer, format: int64 }
+                        currency: { type: [string, "null"] }
+                        amount_minor: { type: [integer, "null"], format: int64 }
                         requested_by_user_id: { type: string, format: uuid }
                         created_at: { type: string, format: date-time }
         "401":
@@ -937,7 +1045,7 @@ paths:
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
         a reason. Never the requester's own request (`self_approval`); for a
         `till_variance` only, the organization's only member may approve
-        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A decision moves no money.
+        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money.
       operationId: approveRequest
       security: [{ bearer: [] }]
       parameters:
@@ -977,7 +1085,7 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `self_approval` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), or `self_approval` or `step_up_required` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`approval_not_found` (stored; also another organization's)."
@@ -2404,6 +2512,14 @@ components:
           schema: { type: integer, minimum: 1 }
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
+    RoleChangePending:
+      type: object
+      required: [status, request_id, membership_id, role_code]
+      properties:
+        status: { type: string, enum: [pending_approval] }
+        request_id: { type: string, format: uuid }
+        membership_id: { type: [string, "null"], format: uuid, description: "The member it changes; null for an invitation." }
+        role_code: { type: string }
     Error:
       type: object
       required: [code, message, request_id]

@@ -7,15 +7,15 @@
 
 use scanpay_tx::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, ReadTx,
-    SignedIn, domain::Organization,
+    SignedIn, SystemCommand, domain::Organization,
 };
-use scanpay_types::{IdempotencyKey, PhoneE164, new_id};
+use scanpay_types::{IdempotencyKey, OrganizationId, PhoneE164, new_id};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::team::Role;
+use crate::domain::team::{Gate, Role, gate};
 
 /// Invitations last 7 days (Proposed).
 const INVITATION_DAYS: &str = "7 days";
@@ -73,11 +73,189 @@ async fn holds(
     .await
 }
 
+/// The organization's active Owners.
+async fn active_owners(tx: &mut CommandTx<Organization>) -> Result<i64, sqlx::Error> {
+    tx.fetch_scalar(sqlx::query_scalar(
+        "SELECT count(*) FROM organization.memberships \
+         WHERE status = 'active' AND role_code = 'owner'",
+    ))
+    .await
+}
+
+/// Whether a request is pending for this member (`role_change`) or phone
+/// (`invitation`).
+async fn request_pending(
+    tx: &mut CommandTx<Organization>,
+    membership: Option<Uuid>,
+    phone: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM organization.role_change_requests \
+             WHERE status = 'pending' \
+               AND (membership_id = $1 OR phone_e164 = $2))",
+        )
+        .bind(membership)
+        .bind(phone.map(str::to_owned)),
+    )
+    .await
+}
+
+/// What a role-change request is about.
+struct Requested<'a> {
+    membership: Option<(Uuid, Uuid, Role)>,
+    phone: Option<&'a str>,
+    to: Role,
+    requester: Uuid,
+}
+
+/// Opens a pending request for an independent Owner (TEAM-05) and publishes
+/// `role_change.requested`, which names no phone.
+async fn open_request(
+    tx: &mut CommandTx<Organization>,
+    requested: Requested<'_>,
+) -> Result<Decision, sqlx::Error> {
+    let org = tx.organization_id().as_uuid();
+    let id = new_id();
+    let kind = if requested.phone.is_some() {
+        "invitation"
+    } else {
+        "role_change"
+    };
+    let (membership, subject_user, from) = match requested.membership {
+        Some((membership, user, from)) => (Some(membership), Some(user), Some(from.code())),
+        None => (None, None, None),
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO organization.role_change_requests \
+             (id, organization_id, kind, membership_id, from_role_code, phone_e164, \
+              to_role_code, requested_by_user_id, status, created_at, version) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', clock_timestamp(), 1)",
+        )
+        .bind(id)
+        .bind(org)
+        .bind(kind)
+        .bind(membership)
+        .bind(from)
+        .bind(requested.phone.map(str::to_owned))
+        .bind(requested.to.code())
+        .bind(requested.requester),
+    )
+    .await?;
+    Ok(Decision::Commit {
+        result: json!({
+            "status": "pending_approval",
+            "request_id": id,
+            "membership_id": membership,
+            "role_code": requested.to.code(),
+        }),
+        audit: Audit::new("request_role_change", "role_change_request", id),
+        events: vec![Event::new(
+            "role_change.requested",
+            1,
+            "role_change_request",
+            id,
+            1,
+            json!({
+                "request_id": id,
+                "kind": kind,
+                "membership_id": membership,
+                "subject_user_id": subject_user,
+                "from_role_code": from,
+                "to_role_code": requested.to.code(),
+                "requested_by_user_id": requested.requester,
+            }),
+        )],
+    })
+}
+
+/// Whether the command's own action-bound step-up was there to consume
+/// (CR-5): `None` if it was, the refusal if not.
+async fn stepped_up(tx: &mut CommandTx<Organization>) -> Result<Option<Decision>, sqlx::Error> {
+    Ok(if tx.consume_step_up().await? {
+        None
+    } else {
+        Some(Decision::Refuse {
+            code: "step_up_required",
+        })
+    })
+}
+
+/// Writes a pending invitation for 7 days; returns its id and expiry.
+async fn insert_invitation(
+    tx: &mut CommandTx<Organization>,
+    phone: &str,
+    role: Role,
+    inviter: Uuid,
+) -> Result<(Uuid, String), sqlx::Error> {
+    let org = tx.organization_id().as_uuid();
+    let id = new_id();
+    let expires_at: String = tx
+        .fetch_scalar(
+            sqlx::query_scalar(concat!(
+                "INSERT INTO organization.invitations \
+                 (id, organization_id, organization_name, phone_e164, role_code, \
+                  status, invited_by_user_id, created_at, expires_at, version) \
+                 SELECT $1, $2, coalesce(nullif(o.trading_name, ''), o.legal_name), \
+                        $3, $4, 'pending', $5, t.at, t.at + $6::interval, 1 \
+                 FROM shared.organization_v1 o, \
+                      (SELECT clock_timestamp() AS at) t \
+                 RETURNING to_char(expires_at AT TIME ZONE 'UTC', ",
+                "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+            ))
+            .bind(id)
+            .bind(org)
+            .bind(phone.to_owned())
+            .bind(role.code())
+            .bind(inviter)
+            .bind(INVITATION_DAYS),
+        )
+        .await?;
+    Ok((id, expires_at))
+}
+
+/// A pending invitation for `phone`: `Some(true)` if it has expired, after
+/// marking it expired so a new one can replace it; `Some(false)` if live.
+async fn pending_invitation(
+    tx: &mut CommandTx<Organization>,
+    phone: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let org = tx.organization_id().as_uuid();
+    let pending: Option<(Uuid, bool)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id, expires_at <= clock_timestamp() \
+                 FROM organization.invitations \
+                 WHERE organization_id = $1 AND phone_e164 = $2 \
+                   AND status = 'pending' FOR UPDATE",
+            )
+            .bind(org)
+            .bind(phone.to_owned()),
+        )
+        .await?;
+    if let Some((expired_id, true)) = pending {
+        tx.execute(
+            sqlx::query(
+                "UPDATE organization.invitations SET status = 'expired', \
+                 ended_at = clock_timestamp(), version = version + 1 \
+                 WHERE id = $1",
+            )
+            .bind(expired_id),
+        )
+        .await?;
+    }
+    Ok(pending.map(|(_, expired)| expired))
+}
+
 /// `invite_member`: permission `team.manage_staff` for a Cashier or Viewer,
-/// `team.manage` otherwise (DEC-31); sensitive. Stored refusals:
-/// `approval_required` (an Owner or Finance invitation once the
-/// organization has a second member: the second Owner's approval isn't
-/// built), `invitation_pending` (one pending invitation per phone; an
+/// `team.manage` otherwise (DEC-31); sensitive. An Owner or Finance
+/// invitation (TEAM-05, decided by Mwapsam 19 Dec 2026) needs the caller's
+/// action-bound step-up: a sole Owner then invites directly; with two or
+/// more active Owners it opens a role-change request for an independent
+/// Owner instead (`"status": "pending_approval"`). Stored refusals:
+/// `step_up_required`, `role_change_pending` (a pending request for this
+/// phone), `invitation_pending` (one pending invitation per phone; an
 /// expired one is marked expired and replaced). The result keeps no phone.
 pub async fn invite_member(
     pool: &PgPool,
@@ -105,76 +283,40 @@ pub async fn invite_member(
         move |tx: &mut CommandTx<Organization>| {
             let phone = phone.clone();
             Box::pin(async move {
-                let org = tx.organization_id().as_uuid();
                 lock_head(tx).await?;
-                if role.needs_second_owner() {
-                    let live: i64 = tx
-                        .fetch_scalar(sqlx::query_scalar(
-                            "SELECT count(*) FROM organization.memberships \
-                             WHERE status IN ('active', 'suspended')",
-                        ))
-                        .await?;
-                    if live > 1 {
-                        return Ok(Decision::Refuse {
-                            code: "approval_required",
-                        });
-                    }
+                let owners = active_owners(tx).await?;
+                let gated = gate(None, role, owners);
+                if gated != Gate::Direct && request_pending(tx, None, Some(&phone)).await? {
+                    return Ok(Decision::Refuse {
+                        code: "role_change_pending",
+                    });
                 }
-                let pending: Option<(Uuid, bool)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id, expires_at <= clock_timestamp() \
-                             FROM organization.invitations \
-                             WHERE organization_id = $1 AND phone_e164 = $2 \
-                               AND status = 'pending' FOR UPDATE",
-                        )
-                        .bind(org)
-                        .bind(&phone),
-                    )
-                    .await?;
-                match pending {
-                    Some((_, false)) => {
-                        return Ok(Decision::Refuse {
-                            code: "invitation_pending",
-                        });
-                    }
-                    Some((expired, true)) => {
-                        tx.execute(
-                            sqlx::query(
-                                "UPDATE organization.invitations SET status = 'expired', \
-                                 ended_at = clock_timestamp(), version = version + 1 \
-                                 WHERE id = $1",
-                            )
-                            .bind(expired),
-                        )
-                        .await?;
-                    }
-                    None => {}
+                if pending_invitation(tx, &phone).await? == Some(false) {
+                    return Ok(Decision::Refuse {
+                        code: "invitation_pending",
+                    });
                 }
-                let id = new_id();
-                let expires_at: String = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(concat!(
-                            "INSERT INTO organization.invitations \
-                             (id, organization_id, organization_name, phone_e164, role_code, \
-                              status, invited_by_user_id, created_at, expires_at, version) \
-                             SELECT $1, $2, coalesce(nullif(o.trading_name, ''), o.legal_name), \
-                                    $3, $4, 'pending', $5, t.at, t.at + $6::interval, 1 \
-                             FROM shared.organization_v1 o, \
-                                  (SELECT clock_timestamp() AS at) t \
-                             RETURNING to_char(expires_at AT TIME ZONE 'UTC', ",
-                            "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
-                        ))
-                        .bind(id)
-                        .bind(org)
-                        .bind(&phone)
-                        .bind(role.code())
-                        .bind(inviter)
-                        .bind(INVITATION_DAYS),
+                if gated != Gate::Direct
+                    && let Some(refusal) = stepped_up(tx).await?
+                {
+                    return Ok(refusal);
+                }
+                if gated == Gate::OwnerApproval {
+                    return open_request(
+                        tx,
+                        Requested {
+                            membership: None,
+                            phone: Some(&phone),
+                            to: role,
+                            requester: inviter,
+                        },
                     )
-                    .await?;
+                    .await;
+                }
+                let (id, expires_at) = insert_invitation(tx, &phone, role, inviter).await?;
                 Ok(Decision::Commit {
                     result: json!({
+                        "status": "applied",
                         "invitation_id": id,
                         "role_code": role.code(),
                         "expires_at": expires_at,
@@ -578,12 +720,107 @@ fn stored_role(code: &str) -> Result<Role, sqlx::Error> {
     Role::parse(code).map_err(|_| sqlx::Error::Protocol("a stored role does not parse".into()))
 }
 
+/// Who changes a role: a member themselves, or an independent Owner's
+/// approval applied by the system (TEAM-05).
+enum RoleActor {
+    Member {
+        user: Uuid,
+        membership: Uuid,
+        session: Uuid,
+    },
+    Approved {
+        approval: Uuid,
+    },
+}
+
+/// Sets a live membership's role, with its history row and
+/// `membership.role_changed`. The last active Owner is kept by the
+/// commit-time check.
+async fn set_role(
+    tx: &mut CommandTx<Organization>,
+    membership_id: Uuid,
+    user: Uuid,
+    from: Role,
+    to: Role,
+    actor: RoleActor,
+) -> Result<(Value, i64), sqlx::Error> {
+    let org = tx.organization_id().as_uuid();
+    let version: i32 = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "UPDATE organization.memberships SET version = version + 1, \
+                 role_code = $2 WHERE id = $1 RETURNING version",
+            )
+            .bind(membership_id)
+            .bind(to.code()),
+        )
+        .await?;
+    let (kind, actor_user, actor_membership, session, approval) = match actor {
+        RoleActor::Member {
+            user,
+            membership,
+            session,
+        } => ("member", Some(user), Some(membership), Some(session), None),
+        RoleActor::Approved { approval } => ("system", None, None, None, Some(approval)),
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO organization.membership_transitions \
+             (id, organization_id, membership_id, membership_version, \
+              transition_type, from_role_code, to_role_code, reason_code, \
+              actor_kind, actor_user_id, actor_membership_id, session_ref, \
+              approval_request_ref, occurred_at) \
+             VALUES ($1, $2, $3, $4, 'role_changed', $5, $6, 'role_changed', \
+                     $7, $8, $9, $10, $11, clock_timestamp())",
+        )
+        .bind(new_id())
+        .bind(org)
+        .bind(membership_id)
+        .bind(version)
+        .bind(from.code())
+        .bind(to.code())
+        .bind(kind)
+        .bind(actor_user)
+        .bind(actor_membership)
+        .bind(session)
+        .bind(approval),
+    )
+    .await?;
+    let head = bump_head(tx).await?;
+    Ok((
+        json!({
+            "membership_id": membership_id,
+            "user_id": user,
+            "from_role_code": from.code(),
+            "to_role_code": to.code(),
+        }),
+        head,
+    ))
+}
+
+fn role_changed(org: Uuid, head: i64, payload: Value) -> Event {
+    Event::new(
+        "membership.role_changed",
+        1,
+        "org_access",
+        org,
+        head,
+        payload,
+    )
+}
+
 /// `change_member_role`: permission `team.manage_staff` when both roles are
-/// Cashier or Viewer, `team.manage` otherwise; sensitive. Stored refusals:
-/// `member_not_found` (no live membership, also another organization's),
-/// `own_membership`, `not_permitted`, `approval_required` (to Owner or
-/// Finance), `role_unchanged`. Publishes `membership.role_changed`. The last
-/// active Owner is kept by the commit-time check.
+/// Cashier or Viewer, `team.manage` otherwise; sensitive. A change to or
+/// from Owner or Finance (TEAM-05, decided by Mwapsam 19 Dec 2026) needs
+/// the caller's action-bound step-up: a sole active Owner then changes the
+/// role directly; with two or more it opens a role-change request for an
+/// independent Owner (`"status": "pending_approval"`), applied by
+/// [`apply_role_change`]. Stored refusals: `member_not_found` (no live
+/// membership, also another organization's), `own_membership`,
+/// `not_permitted`, `role_unchanged`, `role_change_pending`,
+/// `step_up_required`. Publishes `membership.role_changed` or
+/// `role_change.requested`. The last active Owner is kept by the
+/// commit-time check.
 pub async fn change_member_role(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -630,70 +867,322 @@ pub async fn change_member_role(
                         });
                     }
                 }
-                if role.needs_second_owner() {
-                    return Ok(Decision::Refuse {
-                        code: "approval_required",
-                    });
-                }
                 if role == from_role {
                     return Ok(Decision::Refuse {
                         code: "role_unchanged",
                     });
                 }
-                let actor = own_membership(tx, caller).await?;
-                let version: i32 = tx
+                let gated = gate(Some(from_role), role, active_owners(tx).await?);
+                if gated != Gate::Direct {
+                    if request_pending(tx, Some(membership_id), None).await? {
+                        return Ok(Decision::Refuse {
+                            code: "role_change_pending",
+                        });
+                    }
+                    if let Some(refusal) = stepped_up(tx).await? {
+                        return Ok(refusal);
+                    }
+                }
+                if gated == Gate::OwnerApproval {
+                    return open_request(
+                        tx,
+                        Requested {
+                            membership: Some((membership_id, user, from_role)),
+                            phone: None,
+                            to: role,
+                            requester: caller,
+                        },
+                    )
+                    .await;
+                }
+                let membership = own_membership(tx, caller).await?;
+                let actor = RoleActor::Member {
+                    user: caller,
+                    membership,
+                    session,
+                };
+                let (payload, head) =
+                    set_role(tx, membership_id, user, from_role, role, actor).await?;
+                Ok(Decision::Commit {
+                    result: json!({
+                        "status": "applied",
+                        "membership_id": membership_id,
+                        "role_code": role.code(),
+                    }),
+                    audit: Audit::new("change_member_role", "membership", membership_id),
+                    events: vec![role_changed(org, head, payload)],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// workflow's decision on a role-change request, from `approval.decided`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleChangeDecision {
+    pub approval_id: Uuid,
+    pub request_id: Uuid,
+    pub approved: bool,
+    pub decided_by_user_id: Uuid,
+}
+
+/// A pending request, locked.
+#[derive(sqlx::FromRow)]
+struct PendingRequest {
+    kind: String,
+    membership_id: Option<Uuid>,
+    from_role_code: Option<String>,
+    phone_e164: Option<String>,
+    to_role_code: String,
+    requested_by_user_id: Uuid,
+    status: String,
+}
+
+async fn lock_request(
+    tx: &mut CommandTx<Organization>,
+    request_id: Uuid,
+) -> Result<Option<PendingRequest>, sqlx::Error> {
+    tx.fetch_optional(
+        sqlx::query_as(
+            "SELECT kind, membership_id, from_role_code, phone_e164, to_role_code, \
+                    requested_by_user_id, status \
+             FROM organization.role_change_requests WHERE id = $1 FOR UPDATE",
+        )
+        .bind(request_id),
+    )
+    .await
+}
+
+/// Ends a pending request: `applied`, `rejected` or `lapsed` (with its
+/// reason) by a decision, or `withdrawn` by its requester.
+async fn end_request(
+    tx: &mut CommandTx<Organization>,
+    request_id: Uuid,
+    status: &str,
+    approval: Option<Uuid>,
+    lapse_reason: Option<&str>,
+) -> Result<i32, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "UPDATE organization.role_change_requests SET status = $2, \
+             ended_at = clock_timestamp(), approval_ref = $3, lapse_reason = $4, \
+             version = version + 1 WHERE id = $1 RETURNING version",
+        )
+        .bind(request_id)
+        .bind(status.to_owned())
+        .bind(approval)
+        .bind(lapse_reason.map(str::to_owned)),
+    )
+    .await
+}
+
+/// `apply_role_change`: a system command keyed by the `approval.decided`
+/// event (TEAM-05). A rejection ends the request `rejected`. An approval is
+/// rechecked first and applied only if the requester is still an active
+/// Owner and, for a role change, the member still holds the role the
+/// request started from (`requester_not_owner`, `member_changed`), or, for
+/// an invitation, no invitation to that phone is pending
+/// (`invitation_pending`); otherwise the request ends `lapsed` with that
+/// reason and nothing else changes. Stored refusals: `request_not_found`
+/// (also another organization's), `request_not_pending`, `self_approval`.
+pub async fn apply_role_change(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    decision: RoleChangeDecision,
+) -> Result<Completed, CommandError> {
+    let mut canonical = decision.request_id.as_bytes().to_vec();
+    canonical.push(u8::from(decision.approved));
+    canonical.extend_from_slice(decision.decided_by_user_id.as_bytes());
+    let command = SystemCommand::new(
+        "apply_role_change",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Organization>| {
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                let id = decision.request_id;
+                let done = |status: &str| Decision::Commit {
+                    result: json!({ "request_id": id, "status": status }),
+                    audit: Audit::new("apply_role_change", "role_change_request", id),
+                    events: vec![],
+                };
+                lock_head(tx).await?;
+                let Some(request) = lock_request(tx, id).await? else {
+                    return Ok(Decision::Refuse {
+                        code: "request_not_found",
+                    });
+                };
+                if request.status != "pending" {
+                    return Ok(Decision::Refuse {
+                        code: "request_not_pending",
+                    });
+                }
+                if decision.decided_by_user_id == request.requested_by_user_id {
+                    return Ok(Decision::Refuse {
+                        code: "self_approval",
+                    });
+                }
+                let approval = Some(decision.approval_id);
+                if !decision.approved {
+                    end_request(tx, id, "rejected", approval, None).await?;
+                    return Ok(done("rejected"));
+                }
+                let still_owner: bool = tx
                     .fetch_scalar(
                         sqlx::query_scalar(
-                            "UPDATE organization.memberships SET version = version + 1, \
-                             role_code = $2 WHERE id = $1 RETURNING version",
+                            "SELECT EXISTS (SELECT 1 FROM organization.memberships \
+                             WHERE user_id = $1 AND status = 'active' AND role_code = 'owner')",
                         )
-                        .bind(membership_id)
-                        .bind(role.code()),
+                        .bind(request.requested_by_user_id),
                     )
                     .await?;
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO organization.membership_transitions \
-                         (id, organization_id, membership_id, membership_version, \
-                          transition_type, from_role_code, to_role_code, reason_code, \
-                          actor_kind, actor_user_id, actor_membership_id, session_ref, \
-                          occurred_at) \
-                         VALUES ($1, $2, $3, $4, 'role_changed', $5, $6, 'role_changed', \
-                                 'member', $7, $8, $9, clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(org)
-                    .bind(membership_id)
-                    .bind(version)
-                    .bind(&from)
-                    .bind(role.code())
-                    .bind(caller)
-                    .bind(actor)
-                    .bind(session),
-                )
-                .await?;
-                let head = bump_head(tx).await?;
+                let to = stored_role(&request.to_role_code)?;
+                let mut reason = (!still_owner).then_some("requester_not_owner");
+                if reason.is_none() && request.kind == "invitation" {
+                    let phone = request.phone_e164.clone().unwrap_or_default();
+                    if pending_invitation(tx, &phone).await? == Some(false) {
+                        reason = Some("invitation_pending");
+                    } else {
+                        insert_invitation(tx, &phone, to, request.requested_by_user_id).await?;
+                        end_request(tx, id, "applied", approval, None).await?;
+                        return Ok(done("applied"));
+                    }
+                }
+                if reason.is_none() {
+                    let membership_id = request.membership_id.unwrap_or_default();
+                    let target = lock_target(tx, membership_id).await?;
+                    match target {
+                        Some((user, current, _))
+                            if Some(&current) == request.from_role_code.as_ref() =>
+                        {
+                            let from = stored_role(&current)?;
+                            let actor = RoleActor::Approved {
+                                approval: decision.approval_id,
+                            };
+                            let (payload, head) =
+                                set_role(tx, membership_id, user, from, to, actor).await?;
+                            end_request(tx, id, "applied", approval, None).await?;
+                            let mut applied = done("applied");
+                            if let Decision::Commit { events, .. } = &mut applied {
+                                events.push(role_changed(org, head, payload));
+                            }
+                            return Ok(applied);
+                        }
+                        _ => reason = Some("member_changed"),
+                    }
+                }
+                end_request(tx, id, "lapsed", approval, reason).await?;
+                Ok(done("lapsed"))
+            })
+        },
+    )
+    .await
+}
+
+/// `withdraw_role_change`: its requester withdraws a pending role-change
+/// request (permission `team.manage`); sensitive. Stored refusals:
+/// `request_not_found` (also another organization's), `not_permitted` (not
+/// the requester), `request_not_pending`. Publishes `role_change.withdrawn`,
+/// on which workflow supersedes the approval.
+pub async fn withdraw_role_change(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    request_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let command = Command::new(
+        "withdraw_role_change",
+        key,
+        Fingerprint::new(1, request_id.as_bytes()),
+        correlation_id,
+    )
+    .sensitive()
+    .target("role_change_request", request_id);
+    let caller = signed_in.user_id();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        "team.manage",
+        command,
+        move |tx: &mut CommandTx<Organization>| {
+            Box::pin(async move {
+                lock_head(tx).await?;
+                let Some(request) = lock_request(tx, request_id).await? else {
+                    return Ok(Decision::Refuse {
+                        code: "request_not_found",
+                    });
+                };
+                if request.requested_by_user_id != caller {
+                    return Ok(Decision::Refuse {
+                        code: "not_permitted",
+                    });
+                }
+                if request.status != "pending" {
+                    return Ok(Decision::Refuse {
+                        code: "request_not_pending",
+                    });
+                }
+                let version = end_request(tx, request_id, "withdrawn", None, None).await?;
                 Ok(Decision::Commit {
-                    result: json!({ "membership_id": membership_id, "role_code": role.code() }),
-                    audit: Audit::new("change_member_role", "membership", membership_id),
+                    result: json!({ "request_id": request_id, "status": "withdrawn" }),
+                    audit: Audit::new("withdraw_role_change", "role_change_request", request_id),
                     events: vec![Event::new(
-                        "membership.role_changed",
+                        "role_change.withdrawn",
                         1,
-                        "org_access",
-                        org,
-                        head,
-                        json!({
-                            "membership_id": membership_id,
-                            "user_id": user,
-                            "from_role_code": from,
-                            "to_role_code": role.code(),
-                        }),
+                        "role_change_request",
+                        request_id,
+                        i64::from(version),
+                        json!({ "request_id": request_id }),
                     )],
                 })
             })
         },
     )
     .await
+}
+
+/// A pending role-change request, as the organization lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct RoleChangeRequest {
+    pub request_id: Uuid,
+    pub kind: String,
+    pub membership_id: Option<Uuid>,
+    pub from_role_code: Option<String>,
+    pub phone_e164: Option<String>,
+    pub to_role_code: String,
+    pub requested_by_user_id: Uuid,
+    pub created_at: String,
+}
+
+/// The organization's pending role-change requests, oldest first
+/// (permission `team.manage`). At most 500, unpaged.
+pub async fn list_role_change_requests(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+) -> Result<Vec<RoleChangeRequest>, CommandError> {
+    let mut tx = ReadTx::<Organization>::begin_member(pool, signed_in, Some("team.manage")).await?;
+    let rows = tx
+        .fetch_all(sqlx::query_as(
+            "SELECT id AS request_id, kind, membership_id, from_role_code, phone_e164, \
+                to_role_code, requested_by_user_id, \
+                to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                    AS created_at \
+             FROM organization.role_change_requests WHERE status = 'pending' \
+             ORDER BY created_at, id LIMIT 500",
+        ))
+        .await?;
+    tx.finish().await?;
+    Ok(rows)
 }
 
 /// What `change_member_status` does to a live membership.

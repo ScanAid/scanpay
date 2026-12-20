@@ -58,10 +58,25 @@ impl Walk {
         bearer: Option<&str>,
         body: Option<Value>,
     ) -> Value {
+        self.expect_keyed(expected, method, uri, bearer, body, Uuid::now_v7())
+            .await
+    }
+
+    /// As `expect`, with a chosen idempotency key (for a stepped-up
+    /// command, whose step-up names its key).
+    async fn expect_keyed(
+        &mut self,
+        expected: u16,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+        key: Uuid,
+    ) -> Value {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
-            .header("idempotency-key", Uuid::now_v7().to_string());
+            .header("idempotency-key", key.to_string());
         if let Some(bearer) = bearer {
             request = request.header("authorization", bearer);
         }
@@ -327,34 +342,6 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await
         .unwrap();
-    let request_key = Uuid::now_v7();
-    let challenge = walk
-        .expect(
-            201,
-            "POST",
-            "/v1/sessions/step-up/challenges",
-            Some(owner_bearer),
-            Some(json!({ "action": "change_member_role", "request_key": request_key })),
-        )
-        .await;
-    let challenge = text(&challenge, "challenge");
-    walk.expect(
-        200,
-        "POST",
-        "/v1/sessions/step-up",
-        Some(owner_bearer),
-        Some(json!({
-            "challenge": challenge,
-            "action": "change_member_role",
-            "request_key": request_key,
-            "signature": owner_key.sign(&StepUpChallenge::signed_message(
-                StepUpAction::ChangeMemberRole,
-                request_key,
-                &challenge,
-            )),
-        })),
-    )
-    .await;
     let cashier = testing::seed_user(&options, 2).await;
     testing::seed_member(&options, org, cashier.user_id, "cashier", "active").await;
     let cashier_member = testing::seed_bound_bearer(&options, &cashier, org).await;
@@ -639,6 +626,69 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", "/v1/members", Some(owner_bearer), None)
         .await;
     let member = format!("/v1/members/{membership}");
+
+    // TEAM-05: with a second Owner, a promotion to Finance needs the
+    // caller's step-up for that command and key, and waits for the other
+    // Owner; its requester withdraws it.
+    let second_owner = testing::seed_user(&options, 5).await;
+    testing::seed_member(&options, org, second_owner.user_id, "owner", "active").await;
+    let request_key = Uuid::now_v7();
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/sessions/step-up/challenges",
+            Some(owner_bearer),
+            Some(json!({ "action": "change_member_role", "request_key": request_key })),
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    walk.expect(
+        200,
+        "POST",
+        "/v1/sessions/step-up",
+        Some(owner_bearer),
+        Some(json!({
+            "challenge": challenge,
+            "action": "change_member_role",
+            "request_key": request_key,
+            "signature": owner_key.sign(&StepUpChallenge::signed_message(
+                StepUpAction::ChangeMemberRole,
+                request_key,
+                &challenge,
+            )),
+        })),
+    )
+    .await;
+    let pending = walk
+        .expect_keyed(
+            202,
+            "POST",
+            &format!("{member}/role"),
+            Some(owner_bearer),
+            Some(json!({ "role_code": "finance" })),
+            request_key,
+        )
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/role-change-requests",
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/role-change-requests/{}/withdraw",
+            text(&pending, "request_id")
+        ),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
     walk.expect(
         200,
         "POST",
