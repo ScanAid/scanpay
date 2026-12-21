@@ -238,3 +238,41 @@ async fn r08_totals_are_reached_only_in_their_own_organization_and_only_by_retai
         );
     }
 }
+
+/// POS-18: an export reads finished records a page at a time, in the order
+/// they finished, so each kind has an index in that order. Without it every
+/// page would read the organization's whole history.
+#[tokio::test]
+async fn pos18_finished_records_are_indexed_in_the_order_they_finished() {
+    let mut conn = superuser().await;
+    for (index, columns) in [
+        (
+            "pos_sales_completed",
+            "retail.pos_sales USING btree (organization_id, completed_at, id) \
+             WHERE (state = 'completed'::text)",
+        ),
+        (
+            "returns_authorized",
+            "retail.returns USING btree (organization_id, authorized_at, id)",
+        ),
+        (
+            "cash_refunds_executed",
+            "retail.cash_refunds USING btree (organization_id, executed_at, id) \
+             WHERE (state = 'executed'::text)",
+        ),
+        (
+            "till_sessions_closed",
+            "retail.till_sessions USING btree (organization_id, closed_at, id) \
+             WHERE (state = 'closed'::text)",
+        ),
+    ] {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'retail' AND indexname = $1",
+        )
+        .bind(index)
+        .fetch_optional(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(found, Some(format!("CREATE INDEX {index} ON {columns}")));
+    }
+}

@@ -419,6 +419,13 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 2. The worker adds each completed sale, recorded return and paid-out refund to the daily totals once, so a report trails the till, normally by seconds. If the worker is stopped, figures are missing until it catches up.
 3. **Refusals:** `invalid_request` (a missing, unreal or reversed period, or one over 366 days), `not_permitted` (a Cashier). Reports by branch wait for U6.
 
+### 6.6B Data export (Phase 2, built 21 Dec 2026)
+
+1. An Owner, Manager or Finance member (`data.export`, a member's token) asks for a CSV file: `GET /v1/exports/sales`, `/returns`, `/cash-refunds` or `/till-sessions` with `from` and `to`, or `/products` for the whole catalogue.
+2. The export is audited first (who, what and which period), then streamed. It holds records that finished in the period, on the same days as the reports: completed sales, recorded returns, paid-out refunds and closed till sessions. Open and voided sales are left out.
+3. **Refusals:** `invalid_request` (a bad period, or any period for products), `not_permitted` (a Viewer or Cashier; audited too).
+4. **Failure part-way:** the download breaks off. It is not a complete export; the member asks again. If they lose their access while it runs, it stops at the next page.
+
 ### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)
 
 1. While V25 is Open, the API refuses non-cash allocations with `tender_kind_disabled`.

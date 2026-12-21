@@ -145,7 +145,11 @@ impl Answer {
     }
 
     fn text(&self) -> String {
-        self.body.to_string()
+        // An export's body is CSV, kept as it came.
+        match &self.body {
+            Value::String(text) => text.clone(),
+            body => body.to_string(),
+        }
     }
 }
 
@@ -184,7 +188,8 @@ impl Client {
             .unwrap();
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         Answer { status, body }
     }
 
@@ -775,6 +780,36 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         client
             .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
+    }
+    // The exports, which hold A's records and none of them for B.
+    let periodic = |export: &str| format!("/v1/exports/{export}?{days}");
+    for (operation, uri, theirs) in [
+        ("/v1/exports/sales", periodic("sales"), Some(sold.as_str())),
+        (
+            "/v1/exports/products",
+            "/v1/exports/products".into(),
+            Some(product.as_str()),
+        ),
+        ("/v1/exports/returns", periodic("returns"), None),
+        ("/v1/exports/cash-refunds", periodic("cash-refunds"), None),
+        ("/v1/exports/till-sessions", periodic("till-sessions"), None),
+    ] {
+        let own = client.send(None, "GET", &uri, &a_bearer, None).await;
+        assert_eq!(own.status, StatusCode::OK, "{uri}: {}", own.text());
+        if let Some(theirs) = theirs {
+            assert!(own.text().contains(theirs), "{uri}: {}", own.text());
+        }
+        // Not only A's known ids: no record of anyone's.
+        let empty = client
+            .send(Some(operation), "GET", &uri, &b_bearer, None)
+            .await;
+        assert_eq!(empty.status, StatusCode::OK, "{uri}: {}", empty.text());
+        for line in empty.text().lines().skip(1) {
+            assert!(
+                !own.text().contains(line),
+                "{uri} showed another organization's {line}"
+            );
+        }
     }
     let tender = json!({"currency": "ZMW", "payable_minor": 1500,
                         "cash_received_minor": 1500, "change_minor": 0});

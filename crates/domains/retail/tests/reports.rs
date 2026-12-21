@@ -7,216 +7,18 @@
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_retail_reports_test`. Each
 //! test seeds its own users, organization, till, products and devices.
 
+use common::*;
 use scanpay_retail::{
     consumers,
     db::{self, SaleLineRequest},
-    domain::{
-        refund::ReturnLine, report::ReportPeriod, sale::ClientFigures, till_session::cash_amount,
-    },
+    domain::report::ReportPeriod,
 };
-use scanpay_tx::{
-    Cashier, CommandError, Completed, ConsumeError, OutboxEvent, Outcome, SignedIn, authenticate,
-    authenticate_cashier,
-    testing::{self, SeededUser},
-};
-use scanpay_types::{IdempotencyKey, Money, OrganizationId};
+use scanpay_tx::{CommandError, ConsumeError, OutboxEvent, testing};
+use scanpay_types::OrganizationId;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
-
-async fn options() -> PgConnectOptions {
-    PREPARED
-        .get_or_init(|| testing::database("scanpay_retail_reports_test"))
-        .await
-        .clone()
-}
-
-async fn superuser() -> PgConnection {
-    PgConnection::connect_with(&options().await).await.unwrap()
-}
-
-async fn pool() -> PgPool {
-    testing::app_pool(&options().await, 4).await
-}
-
-async fn user(n: u32) -> SeededUser {
-    testing::seed_user(&options().await, n).await
-}
-
-async fn member(org: OrganizationId, n: u32, role: &str) -> SeededUser {
-    let seeded = user(n).await;
-    testing::seed_member(&options().await, org, seeded.user_id, role, "active").await;
-    seeded
-}
-
-async fn signed_in(pool: &PgPool, who: &SeededUser, org: OrganizationId) -> SignedIn {
-    let token = testing::seed_bound_session(&options().await, who, org).await;
-    authenticate(pool, &token).await.unwrap().unwrap()
-}
-
-async fn at_till(pool: &PgPool, who: &SeededUser, org: OrganizationId, till: Uuid) -> Cashier {
-    let options = options().await;
-    let device = testing::seed_device(&options, org, till, Uuid::now_v7().as_bytes()).await;
-    let seeded = testing::seed_cashier_session(&options, who, org, device).await;
-    authenticate_cashier(pool, &seeded.token)
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-fn key() -> IdempotencyKey {
-    Uuid::now_v7().to_string().parse().unwrap()
-}
-
-fn k(ngwee: i64) -> Money {
-    cash_amount(ngwee, "ZMW").unwrap()
-}
-
-fn succeeded(result: Result<Completed, CommandError>) -> Value {
-    match result.map(|c| c.outcome) {
-        Ok(Outcome::Succeeded(value)) => value,
-        other => panic!("expected success, got {other:?}"),
-    }
-}
-
-fn uuid(value: &Value, field: &str) -> Uuid {
-    value[field].as_str().unwrap().parse().unwrap()
-}
-
-async fn product(org: OrganizationId, name: &str, price: i64) -> Uuid {
-    let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
-           currency, created_by_user_id, created_at, updated_at, version) \
-         VALUES ($1, $2, $3, true, $4, 'ZMW', $1, clock_timestamp(), clock_timestamp(), 1)",
-    )
-    .bind(id)
-    .bind(org.as_uuid())
-    .bind(name)
-    .bind(price)
-    .execute(&mut superuser().await)
-    .await
-    .unwrap();
-    id
-}
-
-/// A shop with an owner, a manager and a cashier at a till with an open
-/// session (float K100), a K15 soda and a K25 bread.
-struct Shop {
-    org: OrganizationId,
-    owner_user: SeededUser,
-    owner: SignedIn,
-    manager: SeededUser,
-    manager_in: SignedIn,
-    cashier_user: SeededUser,
-    cashier: Cashier,
-    soda: Uuid,
-    bread: Uuid,
-}
-
-async fn shop(n: u32) -> Shop {
-    let pool = pool().await;
-    let options = options().await;
-    let owner_user = user(n).await;
-    let org = testing::seed_organization(&options, owner_user.user_id, "active").await;
-    let till = testing::seed_till(&options, org).await;
-    let manager = member(org, n + 1, "manager").await;
-    let cashier_user = member(org, n + 2, "cashier").await;
-    let cashier = at_till(&pool, &cashier_user, org, till).await;
-    succeeded(db::open_till_session(&pool, &cashier, key(), "req", till, k(10_000)).await);
-    Shop {
-        org,
-        owner: signed_in(&pool, &owner_user, org).await,
-        owner_user,
-        manager_in: signed_in(&pool, &manager, org).await,
-        manager,
-        soda: product(org, "Soda", 1_500).await,
-        bread: product(org, "Bread", 2_500).await,
-        cashier_user,
-        cashier,
-    }
-}
-
-/// Sells `lines` (product, quantity) for `total` ngwee, paid exactly.
-async fn sell(shop: &Shop, lines: &[(Uuid, u32)], total: i64) -> Uuid {
-    let pool = pool().await;
-    let sale = Uuid::now_v7();
-    let lines: Vec<_> = lines
-        .iter()
-        .map(|&(product_id, quantity)| SaleLineRequest {
-            product_id,
-            quantity,
-        })
-        .collect();
-    succeeded(db::create_sale(&pool, &shop.cashier, "req", sale, &lines).await);
-    let figures = ClientFigures {
-        payable: k(total),
-        cash_received: k(total),
-        change: k(0),
-    };
-    succeeded(db::tender_sale(&pool, &shop.cashier, key(), "req", sale, figures).await);
-    sale
-}
-
-/// Returns `quantity` of the sale's line 1, by the manager.
-async fn give_back(shop: &Shop, sale: Uuid, quantity: u32) -> Uuid {
-    let lines = [ReturnLine {
-        line_no: 1,
-        quantity,
-    }];
-    let pool = pool().await;
-    uuid(
-        &succeeded(
-            db::record_return(
-                &pool,
-                &shop.manager_in,
-                key(),
-                "req",
-                sale,
-                &lines,
-                "Damaged",
-            )
-            .await,
-        ),
-        "return_id",
-    )
-}
-
-/// Refunds `amount` of a return: requested at the till, approved by the
-/// manager through workflow's event, paid out at the till.
-async fn refund(shop: &Shop, returned: Uuid, amount: i64) {
-    let pool = pool().await;
-    let requested = succeeded(
-        db::request_cash_refund(&pool, &shop.cashier, key(), "req", returned, k(amount)).await,
-    );
-    let refund = uuid(&requested, "refund_id");
-    let approval = Uuid::now_v7();
-    let decided = OutboxEvent {
-        event_id: Uuid::now_v7(),
-        event_type: "approval.decided".to_owned(),
-        event_version: 1,
-        producer: "workflow".to_owned(),
-        organization_id: Some(shop.org),
-        aggregate_type: "approval_request".to_owned(),
-        aggregate_id: approval,
-        aggregate_version: 2,
-        correlation_id: "req-decided".to_owned(),
-        payload: json!({
-            "approval_id": approval,
-            "kind": "cash_refund",
-            "subject_id": refund,
-            "subject_ref": refund,
-            "status": "approved",
-            "decided_by_user_id": shop.manager.user_id,
-        }),
-        attempts: 0,
-    };
-    consumers::approval_decided(&pool, &decided).await.unwrap();
-    succeeded(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await);
-}
+mod common;
 
 /// The organization's own report events as the commands published them.
 async fn published(org: OrganizationId) -> Vec<OutboxEvent> {
@@ -257,33 +59,6 @@ async fn deliver(org: OrganizationId) {
             consumers::count_in_reports(&pool, &event).await.unwrap();
         }
     }
-}
-
-/// Moves a sale's completion to `at`, behind the triggers.
-async fn completed_at(sale: Uuid, at: &str) {
-    let mut conn = superuser().await;
-    sqlx::query("SET session_replication_role = replica")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE retail.pos_sales SET completed_at = $2::timestamptz WHERE id = $1")
-        .bind(sale)
-        .bind(at)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-}
-
-/// Everything the tests do today, whichever side of midnight they run.
-async fn recent() -> ReportPeriod {
-    let (from, to): (String, String) = sqlx::query_as(
-        "SELECT (at - 1)::text, (at + 1)::text \
-         FROM (SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date AS at) d",
-    )
-    .fetch_one(&mut superuser().await)
-    .await
-    .unwrap();
-    ReportPeriod::parse(&from, &to).unwrap()
 }
 
 fn sum(rows: &[Value], field: &str) -> i64 {

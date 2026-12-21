@@ -54,6 +54,17 @@ tags:
     description: Returns of completed sales and their cash refunds (Phase 2). A return moves no money; a refund is approved by another person, then paid out at the till.
   - name: reports
     description: Totals per day, product and member (Phase 2), from read models the worker keeps. By branch waits for the branches decision (U6).
+  - name: exports
+    description: |
+      The organization's own records as a CSV file (Phase 2), streamed and
+      never stored. UTF-8, comma-separated, CRLF line ends, a header row
+      always; new columns are only ever added at the end. Money is in ngwee
+      (`_minor`), times are Africa/Lusaka (`2026-03-09T01:30:00+02:00`),
+      and staff appear by id only. Text a spreadsheet would run as a formula
+      starts with an added `'`.
+      Every export is audited. A download that breaks off is not a complete
+      export: discard it and ask again. A record that finishes while its
+      export runs may be left out of it.
 paths:
   /health:
     get:
@@ -2280,6 +2291,228 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`till_session_not_found`: no live session."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/sales:
+    get:
+      tags: [exports]
+      summary: Completed sales as CSV, one row per sale line
+      description: |
+        Sales completed in the period, oldest first. Names and prices are as sold.
+        Open and voided sales are left out. The lines of a sale add up to what was
+        paid, so a sum of `line_total_minor` is the period's sales.
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `sale_id`, `receipt_number`, `completed_at`, `completed_by_user_id`,
+            `till_code`, `till_session_id`, `line_no`, `product_id`,
+            `product_name`, `quantity`, `unit_price_minor`, `line_total_minor`,
+            `currency`, `tender_origin`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/products:
+    get:
+      tags: [exports]
+      summary: The whole product catalogue as CSV
+      description: |
+        Every product as it stands now, inactive ones included.
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportProducts
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `product_id`, `name`, `sku`, `barcode`,
+            `active`, `unit_price_minor`, `currency`, `created_at`,
+            `updated_at`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: any query parameter; the whole catalogue is exported."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/returns:
+    get:
+      tags: [exports]
+      summary: Returns as CSV, one row per returned line
+      description: |
+        Returns recorded in the period, oldest first. `reason` is what the staff
+        member typed.
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportReturns
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `return_id`, `sale_id`, `receipt_number`, `authorized_at`,
+            `authorized_by_user_id`, `line_no`, `product_id`, `product_name`,
+            `quantity`, `amount_minor`, `currency`, `reason`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/cash-refunds:
+    get:
+      tags: [exports]
+      summary: Paid-out cash refunds as CSV
+      description: |
+        Refunds paid out in the period, oldest first. One that was only requested,
+        approved or rejected is left out.
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportCashRefunds
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `refund_id`, `return_id`, `sale_id`, `receipt_number`,
+            `requested_at`, `requested_by_user_id`, `approval_id`, `paid_at`,
+            `paid_by_user_id`, `till_code`, `till_session_id`, `amount_minor`,
+            `currency`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/till-sessions:
+    get:
+      tags: [exports]
+      summary: Closed till sessions and their cash-up as CSV
+      description: |
+        Till sessions closed in the period, oldest first. `variance_minor` is
+        counted less expected cash, negative when short; `variance_approval_id`
+        is the approval that closed a session with a variance.
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportTillSessions
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `till_session_id`, `till_code`, `opened_at`, `opened_by_user_id`,
+            `closed_at`, `closed_by_user_id`, `float_minor`, `expected_cash_minor`,
+            `counted_cash_minor`, `variance_minor`, `variance_approval_id`, `currency`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/sales:

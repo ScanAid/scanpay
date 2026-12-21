@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 17] = [
+const MATRIX: [(&str, &[&str]); 18] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -187,6 +187,8 @@ const MATRIX: [(&str, &[&str]); 17] = [
     // TEAM-05: deciding a role change needs an independent Owner (Mwapsam,
     // 19 Dec 2026).
     ("team.approve", &["owner"]),
+    // POS-18: a bulk copy is narrower than `sale.read` (Mwapsam, 21 Dec 2026).
+    ("data.export", &["owner", "manager", "finance"]),
 ];
 
 #[tokio::test]

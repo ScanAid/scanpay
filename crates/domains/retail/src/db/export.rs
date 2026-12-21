@@ -1,0 +1,262 @@
+//! Data export (Phase 2; POS-18; migrations `20261221000001` and
+//! `20261221000002`): the organization's finished records as CSV, streamed
+//! and never stored (D-13).
+//!
+//! Starting an export is a sensitive command, so its audit record (who, what
+//! and which period) is committed before a row is read. The rows then come a
+//! page at a time, each page its own short read, authorized afresh: a slow
+//! caller holds no transaction open, and a member who may no longer export
+//! gets no further page.
+//!
+//! The records themselves never change once finished, so pages read apart
+//! agree. A record that finishes while its export runs may be left out; one
+//! that finished before is always there.
+
+use scanpay_tx::{
+    Audit, Command, CommandError, CommandTx, Decision, Fingerprint, ReadTx, SignedIn,
+    domain::Retail,
+};
+use scanpay_types::{IdempotencyKey, new_id};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::domain::export::{Export, csv_line};
+
+/// Decided by Mwapsam 21 Dec 2026: Owner, Manager and Finance.
+const EXPORT: &str = "data.export";
+
+/// A time as the period's days are: `2026-03-09T01:30:00+02:00`. Zambia has
+/// kept UTC+2 all year since before any record here.
+macro_rules! lusaka {
+    ($column:literal) => {
+        concat!(
+            "to_char(",
+            $column,
+            " AT TIME ZONE 'Africa/Lusaka', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+02:00\"')"
+        )
+    };
+}
+
+/// The records after a position, oldest first: `$1`, `$2` and `$3` are where
+/// the last page ended (time, id and line), `$4` the period's last day and
+/// `$5` the page size. Each row is its own position and its values, in the
+/// order of `Export::columns`.
+const SALES: &str = concat!(
+    "SELECT s.completed_at::text, s.id, l.line_no, ARRAY[ \
+       s.id::text, r.number, ",
+    lusaka!("s.completed_at"),
+    ", t.recorded_by_user_id::text, k.code, s.till_session_id::text, l.line_no::text, \
+       l.product_ref::text, l.product_name, l.quantity::text, l.unit_price_minor::text, \
+       l.line_total_minor::text, s.currency, t.origin] \
+     FROM retail.pos_sales s \
+     JOIN retail.sale_lines l ON l.organization_id = s.organization_id AND l.sale_id = s.id \
+     JOIN retail.tenders t ON t.organization_id = s.organization_id AND t.sale_id = s.id \
+     JOIN retail.receipts r ON r.organization_id = s.organization_id AND r.sale_id = s.id \
+     JOIN retail.tills k ON k.organization_id = r.organization_id AND k.id = r.till_id \
+     WHERE s.state = 'completed' AND s.completed_at >= $1::timestamptz \
+       AND s.completed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND (s.completed_at, s.id, l.line_no) > ($1::timestamptz, $2, $3) \
+     ORDER BY s.completed_at, s.id, l.line_no LIMIT $5"
+);
+
+const RETURNS: &str = concat!(
+    "SELECT r.authorized_at::text, r.id, rl.line_no, ARRAY[ \
+       r.id::text, r.sale_id::text, n.number, ",
+    lusaka!("r.authorized_at"),
+    ", r.authorized_by_user_id::text, rl.line_no::text, l.product_ref::text, l.product_name, \
+       rl.quantity::text, rl.amount_minor::text, r.currency, r.reason] \
+     FROM retail.returns r \
+     JOIN retail.return_lines rl \
+       ON rl.organization_id = r.organization_id AND rl.return_id = r.id \
+     JOIN retail.sale_lines l \
+       ON l.organization_id = rl.organization_id AND l.sale_id = rl.sale_id \
+      AND l.line_no = rl.line_no \
+     JOIN retail.receipts n ON n.organization_id = r.organization_id AND n.sale_id = r.sale_id \
+     WHERE r.authorized_at >= $1::timestamptz \
+       AND r.authorized_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND (r.authorized_at, r.id, rl.line_no) > ($1::timestamptz, $2, $3) \
+     ORDER BY r.authorized_at, r.id, rl.line_no LIMIT $5"
+);
+
+const CASH_REFUNDS: &str = concat!(
+    "SELECT f.executed_at::text, f.id, 0::smallint, ARRAY[ \
+       f.id::text, f.return_id::text, r.sale_id::text, n.number, ",
+    lusaka!("f.requested_at"),
+    ", f.requested_by_user_id::text, f.approval_ref::text, ",
+    lusaka!("f.executed_at"),
+    ", f.executed_by_user_id::text, k.code, f.till_session_id::text, f.amount_minor::text, \
+       f.currency] \
+     FROM retail.cash_refunds f \
+     JOIN retail.returns r ON r.organization_id = f.organization_id AND r.id = f.return_id \
+     JOIN retail.receipts n ON n.organization_id = r.organization_id AND n.sale_id = r.sale_id \
+     JOIN retail.till_sessions s \
+       ON s.organization_id = f.organization_id AND s.id = f.till_session_id \
+     JOIN retail.tills k ON k.organization_id = s.organization_id AND k.id = s.till_id \
+     WHERE f.state = 'executed' AND f.executed_at >= $1::timestamptz \
+       AND f.executed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND (f.executed_at, f.id, 0::smallint) > ($1::timestamptz, $2, $3) \
+     ORDER BY f.executed_at, f.id LIMIT $5"
+);
+
+const TILL_SESSIONS: &str = concat!(
+    "SELECT s.closed_at::text, s.id, 0::smallint, ARRAY[ \
+       s.id::text, k.code, ",
+    lusaka!("s.opened_at"),
+    ", s.opened_by_user_id::text, ",
+    lusaka!("s.closed_at"),
+    ", s.closed_by_user_id::text, s.float_minor::text, s.expected_cash_minor::text, \
+       s.counted_cash_minor::text, s.variance_minor::text, s.variance_approval_ref::text, \
+       s.currency] \
+     FROM retail.till_sessions s \
+     JOIN retail.tills k ON k.organization_id = s.organization_id AND k.id = s.till_id \
+     WHERE s.state = 'closed' AND s.closed_at >= $1::timestamptz \
+       AND s.closed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND (s.closed_at, s.id, 0::smallint) > ($1::timestamptz, $2, $3) \
+     ORDER BY s.closed_at, s.id LIMIT $5"
+);
+
+/// The whole catalogue by id: `$1` the last id read, `$2` the page size.
+const PRODUCTS: &str = concat!(
+    "SELECT p.created_at::text, p.id, 0::smallint, ARRAY[ \
+       p.id::text, p.name, p.sku, p.barcode, p.active::text, p.unit_price_minor::text, \
+       p.currency, ",
+    lusaka!("p.created_at"),
+    ", ",
+    lusaka!("p.updated_at"),
+    "] \
+     FROM retail.products p WHERE p.id > $1 ORDER BY p.id LIMIT $2"
+);
+
+/// A row: its position (time, id and line), then its values.
+type Row = (String, Uuid, i16, Vec<Option<String>>);
+
+/// An export that has been audited and may be read, page by page.
+#[derive(Debug)]
+pub struct RunningExport {
+    pool: PgPool,
+    signed_in: SignedIn,
+    export: Export,
+    rows_a_page: u16,
+    /// Where the next page starts; `None` once the last is read.
+    after: Option<(String, Uuid, i16)>,
+    header_due: bool,
+}
+
+impl RunningExport {
+    /// Records the export (`data.export`, sensitive: a refusal is audited
+    /// too). An export changes nothing and is never replayed, so it takes no
+    /// key from the caller: each start is one audit record.
+    pub async fn start(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        correlation_id: &str,
+        export: Export,
+        rows_a_page: u16,
+    ) -> Result<Self, CommandError> {
+        let action = match export {
+            Export::Sales(_) => "export_sales",
+            Export::Products => "export_products",
+            Export::Returns(_) => "export_returns",
+            Export::CashRefunds(_) => "export_cash_refunds",
+            Export::TillSessions(_) => "export_till_sessions",
+        };
+        let scope = export.period().map_or_else(
+            || "everything".to_owned(),
+            |period| format!("{} to {}", period.from(), period.to()),
+        );
+        let id = new_id();
+        let key: IdempotencyKey = id.to_string().parse().expect("a new id is a valid key");
+        let command = Command::new(
+            action,
+            key,
+            Fingerprint::new(1, scope.as_bytes()),
+            correlation_id,
+        )
+        .sensitive();
+        CommandTx::run_member(
+            pool,
+            signed_in,
+            EXPORT,
+            command,
+            |_: &mut CommandTx<Retail>| {
+                let audit = Audit::new(action, "data_export", id).reason(scope.clone());
+                Box::pin(async move {
+                    Ok(Decision::Commit {
+                        result: json!({ "export_id": id }),
+                        audit,
+                        events: vec![],
+                    })
+                })
+            },
+        )
+        .await?;
+        let from = export
+            .period()
+            .map(|period| format!("{}T00:00:00+02:00", period.from()));
+        Ok(Self {
+            pool: pool.clone(),
+            signed_in: signed_in.clone(),
+            export,
+            rows_a_page,
+            after: Some((from.unwrap_or_default(), Uuid::nil(), 0)),
+            header_due: true,
+        })
+    }
+
+    /// The next page of CSV, the first with the header row, or `None` after
+    /// the last. A failure part-way must break the caller's download: the
+    /// text so far is not the whole export.
+    pub async fn next_page(&mut self) -> Result<Option<String>, CommandError> {
+        let Some((at, id, line)) = &self.after else {
+            return Ok(None);
+        };
+        let limit = i64::from(self.rows_a_page);
+        let query = match self.export {
+            Export::Products => sqlx::query_as(PRODUCTS).bind(*id).bind(limit),
+            Export::Sales(period) => positioned(SALES, at, *id, *line, period.to(), limit),
+            Export::Returns(period) => positioned(RETURNS, at, *id, *line, period.to(), limit),
+            Export::CashRefunds(period) => {
+                positioned(CASH_REFUNDS, at, *id, *line, period.to(), limit)
+            }
+            Export::TillSessions(period) => {
+                positioned(TILL_SESSIONS, at, *id, *line, period.to(), limit)
+            }
+        };
+        let mut tx =
+            ReadTx::<Retail>::begin_member(&self.pool, &self.signed_in, Some(EXPORT)).await?;
+        let rows: Vec<Row> = tx.fetch_all(query).await?;
+        tx.finish().await?;
+
+        let mut text = String::new();
+        if std::mem::take(&mut self.header_due) {
+            text += &csv_line(self.export.columns().iter().map(|column| Some(*column)));
+        }
+        for (_, _, _, values) in &rows {
+            text += &csv_line(values.iter().map(Option::as_deref));
+        }
+        let full = rows.len() == usize::from(self.rows_a_page);
+        self.after = rows
+            .into_iter()
+            .last()
+            .filter(|_| full)
+            .map(|(at, id, line, _)| (at, id, line));
+        Ok((!text.is_empty()).then_some(text))
+    }
+}
+
+fn positioned<'q>(
+    query: &'static str,
+    at: &'q str,
+    id: Uuid,
+    line: i16,
+    last_day: String,
+    limit: i64,
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, Row, sqlx::postgres::PgArguments> {
+    sqlx::query_as(query)
+        .bind(at)
+        .bind(id)
+        .bind(line)
+        .bind(last_day)
+        .bind(limit)
+}

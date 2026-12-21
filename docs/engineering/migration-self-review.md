@@ -549,3 +549,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. **No backfill:** sales, returns and refunds made before it are not counted. Only staging test data exists, and forced row-level security hides the rows from `scanpay_owner`, so a backfill would mean lifting it. **Deploy the worker with or before the API:** an older worker marks `pos_sale.completed` delivered without counting it |
 | 9 | 01 POS-17, 02 §6.6A, 04 §8.4, 05 §2, 06 decision log, the retail README, `docs/api/openapi.yaml` |
 | 10 | Pending: complete on the pull request |
+
+### `20261221000001`: organization's export permission
+
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** POS-18, decided by Mwapsam 21 Dec 2026: a bulk copy of the records is narrower than reading them (`sale.read`), so a Viewer may look but not export.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261221000001_organization_export_permission.sql` inserts one row in `organization.permissions` and three in `organization.role_permissions`. Schema `organization` only; no table, function or index |
+| 2 | Opens with the guard. No object created |
+| 3 | No role and no grant changed. The reference data stays read-only at runtime (`reference_data_is_read_only_at_runtime`) |
+| 4 | No tenant row. The matrix is the same for every organization |
+| 5 | No state machine. The foreign keys to `roles` and `permissions` hold |
+| 6 | The matrix, contract-view and founder tests (4) were changed first and failed (no `data.export`), then passed. Who may export is proved by `dec31_owner_manager_and_finance_export_and_a_viewer_or_cashier_does_not` |
+| 7 | Decided (Mwapsam, 21 Dec 2026): Owner, Manager and Finance. It takes effect for every existing organization as soon as it is applied |
+| 8 | A new migration; no earlier one is edited |
+| 9 | 01 POS-18, 05 §2 (matrix and endpoints), 06 decision log, the organization README, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
+
+### `20261221000002`: retail's export indexes
+
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** an export reads the records that finished in a period, in that order, a page at a time. No existing index is in that order.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261221000002_retail_export_indexes.sql` creates four indexes on `pos_sales`, `returns`, `cash_refunds` and `till_sessions`. Schema `retail` only |
+| 2 | Opens with the guard. The indexes belong to `scanpay_owner`, as their tables do |
+| 3 | No role and no grant changed |
+| 4 | Row-level security unchanged. Every index starts with `organization_id`, so a page reads one organization's entries. Test: `r08_an_export_holds_only_its_own_organization` |
+| 5 | No constraint changes, and none of the indexes is unique: no write is refused that was accepted before |
+| 6 | `pos18_finished_records_are_indexed_in_the_order_they_finished` was written first and failed (no index), then passed. Checked by hand as `retail_producer` with row-level security on: with 200,000 completed sales, a 1,000-row page read 739 of them through `pos_sales_completed`, in 164 ms (local, debug data, rolled back) |
+| 7 | No Open decision is settled. D-13 stays Open: nothing is stored |
+| 8 | A new migration; no earlier one is edited. `CREATE INDEX` blocks writes to its table while it builds: brief on staging's data. On a large live database it would need `CONCURRENTLY`, outside a transaction |
+| 9 | 04 §8.4, 06 decision log, the retail README |
+| 10 | Pending: complete on the pull request |
