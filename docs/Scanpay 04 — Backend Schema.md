@@ -781,9 +781,15 @@ Nothing is silently dropped.
 **Phase 5.** A provider tender is held while pending. No cash may be added while it is unresolved (DEC-37), and it is confirmed only by the provider's verified answer (POS-25).
 
 **Events:**
-- **Published:** `pos_sale.completed`, `pos_sale.voided`, `till.closed`, `return.authorized`, `cash_refund.executed`, `allocation.requested` (non-cash only). Event names are working names until N13.
+- **Published:** `pos_sale.completed` (v1, built 21 Dec 2026: sale id, currency, amount), `pos_sale.voided`, `till.closed`, `return.authorized`, `cash_refund.executed`, `allocation.requested` (non-cash only). Event names are working names until N13.
 - **Consumed:** `payment_transaction.*` (verification outcome, recorded on the allocation), `approval.decided`.
 - **Contract views:** `sale_summary_v1` (for reports and payments).
+
+**Report read models (POS-17; built 21 Dec 2026, migration `20261221000000`; self-review approved by Mwapsam 21 Dec 2026).** The Retail product's reporting contract; another industry module brings its own.
+- `daily_member_totals`: per organization, `day` (Africa/Lusaka), `currency` and `user_ref`: count and amount of sales tendered, returns recorded and refunds paid out.
+- `daily_product_totals`: per organization, `day`, `currency` and `product_ref`: quantity and amount sold and returned.
+- **Filled only by the worker:** `count_in_reports`, a system command keyed by the event id, consumes retail's own `pos_sale.completed`, `return.authorized` and `cash_refund.executed`, so each is added once. It writes the member row, then product rows by id. An event naming no such record is retried, then dead-lettered, never skipped.
+- They are not financial records: the sales, returns and refunds are, and the totals can be rebuilt from them. No rebuild command exists yet. Records made before the migration aren't counted (staging test data only).
 
 **Open:** V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2, V30, V31 (V4a decided 18 Dec 2026: the catalogue is retail's; V20 decided 17 Dec 2026, CR-V20).
 

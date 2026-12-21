@@ -1,0 +1,395 @@
+//! Reports (Phase 2; POS-17; 05 §2), with a member's own token and
+//! `sale.read`:
+//! - `GET /v1/reports/sales`: totals per day.
+//! - `GET /v1/reports/products`: totals per product, most sales first.
+//! - `GET /v1/reports/cashiers`: totals per member, most sales first.
+//!
+//! Each covers `from` to `to`, whole days in Africa/Lusaka, both included.
+//! They read retail's daily totals, which the worker fills, so a report
+//! trails the till by the worker's delay. By branch waits for U6.
+
+use axum::{
+    Json, Router,
+    extract::{Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use scanpay_retail::{
+    db::{self, ReportPage},
+    domain::report::ReportPeriod,
+};
+use scanpay_tx::CommandError;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    caller::{Api, signed_in},
+    error::{self, invalid_request, refuse, unauthenticated},
+};
+
+/// Rows a page (Proposed, as the sales list).
+const PAGE_DEFAULT: u16 = 50;
+const PAGE_MAX: u16 = 200;
+
+pub fn routes(api: Api) -> Router {
+    Router::new()
+        .route("/v1/reports/sales", get(sales))
+        .route("/v1/reports/products", get(products))
+        .route("/v1/reports/cashiers", get(cashiers))
+        .with_state(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SalesQuery {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagedQuery {
+    from: String,
+    to: String,
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+}
+
+impl PagedQuery {
+    fn parse(&self) -> Option<(ReportPeriod, u16)> {
+        let limit = self.limit.unwrap_or(PAGE_DEFAULT);
+        let period = ReportPeriod::parse(&self.from, &self.to)?;
+        (1..=PAGE_MAX).contains(&limit).then_some((period, limit))
+    }
+}
+
+async fn sales(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<SalesQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(period) = query
+        .ok()
+        .and_then(|Query(q)| ReportPeriod::parse(&q.from, &q.to))
+    else {
+        return invalid_request(&headers);
+    };
+    match db::sales_report(&pool, &signed_in, period).await {
+        Ok(days) => report(period, json!({ "days": days })),
+        Err(err) => failure(&headers, err, "sales_report"),
+    }
+}
+
+async fn products(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PagedQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some((query, (period, limit))) = paged(query) else {
+        return invalid_request(&headers);
+    };
+    match db::products_report(&pool, &signed_in, period, query.cursor, limit).await {
+        Ok(ReportPage { rows, next_cursor }) => report(
+            period,
+            json!({ "products": rows, "next_cursor": next_cursor }),
+        ),
+        Err(err) => failure(&headers, err, "products_report"),
+    }
+}
+
+async fn cashiers(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PagedQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some((query, (period, limit))) = paged(query) else {
+        return invalid_request(&headers);
+    };
+    match db::cashiers_report(&pool, &signed_in, period, query.cursor, limit).await {
+        Ok(ReportPage { rows, next_cursor }) => report(
+            period,
+            json!({ "cashiers": rows, "next_cursor": next_cursor }),
+        ),
+        Err(err) => failure(&headers, err, "cashiers_report"),
+    }
+}
+
+fn paged(
+    query: Result<Query<PagedQuery>, QueryRejection>,
+) -> Option<(PagedQuery, (ReportPeriod, u16))> {
+    let Query(query) = query.ok()?;
+    let parsed = query.parse()?;
+    Some((query, parsed))
+}
+
+/// The report's rows, with the period they cover and the days' time zone.
+fn report(period: ReportPeriod, mut body: Value) -> Response {
+    body["from"] = json!(period.from());
+    body["to"] = json!(period.to());
+    body["time_zone"] = json!("Africa/Lusaka");
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn failure(headers: &HeaderMap, err: CommandError, what: &'static str) -> Response {
+    let code = match err {
+        CommandError::Refused(code) => code,
+        CommandError::Database(err) => return error::internal(headers, &err, what),
+        CommandError::Unauthenticated | CommandError::IdempotencyConflict => {
+            return unauthenticated(headers);
+        }
+    };
+    let message = match code {
+        "organization_not_selected" => "select an organization first",
+        "membership_inactive" => "your membership here is not active",
+        "organization_inactive" => "this organization is not active",
+        _ => "your role can't do that",
+    };
+    refuse(headers, StatusCode::FORBIDDEN, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use scanpay_tx::testing::{self, SeededUser};
+    use scanpay_types::OrganizationId;
+    use serde_json::{Value, json};
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+    use tokio::sync::OnceCell;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+    async fn options() -> PgConnectOptions {
+        PREPARED
+            .get_or_init(|| testing::database("scanpay_api_reports_test"))
+            .await
+            .clone()
+    }
+
+    /// The status and body of `GET uri`, and the refusal code, if any.
+    async fn get(uri: &str, bearer: Option<&str>) -> (StatusCode, Value) {
+        let pool = testing::app_pool(&options().await, 1).await;
+        let router = crate::app(routes(Api::for_tests(pool)));
+        let mut request = Request::builder().uri(uri);
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        let response = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    struct Shop {
+        org: OrganizationId,
+        owner: SeededUser,
+        cashier: SeededUser,
+        soda: Uuid,
+        bread: Uuid,
+    }
+
+    /// Two days of totals, as the worker would have left them: on the 9th
+    /// the cashier sold a K15 soda; on the 10th they sold a K25 bread and
+    /// paid out K10, and the owner recorded the soda's return.
+    async fn shop(n: u32) -> Shop {
+        let options = options().await;
+        let owner = testing::seed_user(&options, n).await;
+        let cashier = testing::seed_user(&options, n + 1).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_member(&options, org, cashier.user_id, "cashier", "active").await;
+        let (soda, bread) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        for (id, name) in [(soda, "Soda"), (bread, "Bread")] {
+            sqlx::query(
+                "INSERT INTO retail.products (id, organization_id, name, active, \
+                   unit_price_minor, currency, created_by_user_id, created_at, updated_at, \
+                   version) \
+                 VALUES ($1, $2, $3, true, 1500, 'ZMW', $1, clock_timestamp(), \
+                   clock_timestamp(), 1)",
+            )
+            .bind(id)
+            .bind(org.as_uuid())
+            .bind(name)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO retail.daily_member_totals VALUES \
+               ($1, '2026-03-09', 'ZMW', $2, 1, 1500, 0, 0, 0, 0), \
+               ($1, '2026-03-10', 'ZMW', $2, 1, 2500, 0, 0, 1, 1000), \
+               ($1, '2026-03-10', 'ZMW', $3, 0, 0, 1, 1500, 0, 0)",
+        )
+        .bind(org.as_uuid())
+        .bind(cashier.user_id)
+        .bind(owner.user_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO retail.daily_product_totals VALUES \
+               ($1, '2026-03-09', 'ZMW', $2, 1, 1500, 0, 0), \
+               ($1, '2026-03-10', 'ZMW', $2, 0, 0, 1, 1500), \
+               ($1, '2026-03-10', 'ZMW', $3, 1, 2500, 0, 0)",
+        )
+        .bind(org.as_uuid())
+        .bind(soda)
+        .bind(bread)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        Shop {
+            org,
+            owner,
+            cashier,
+            soda,
+            bread,
+        }
+    }
+
+    const MARCH: &str = "from=2026-03-01&to=2026-03-31";
+
+    #[tokio::test]
+    async fn pos17_the_sales_report_lists_days_in_the_period() {
+        let shop = shop(1).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &shop.owner, shop.org).await;
+        let (status, body) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "from": "2026-03-01", "to": "2026-03-31", "time_zone": "Africa/Lusaka",
+                "days": [
+                    { "date": "2026-03-09", "currency": "ZMW", "sales_count": 1,
+                      "sales_minor": 1500, "returns_count": 0, "returns_minor": 0,
+                      "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0 },
+                    { "date": "2026-03-10", "currency": "ZMW", "sales_count": 1,
+                      "sales_minor": 2500, "returns_count": 1, "returns_minor": 1500,
+                      "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000 },
+                ],
+            })
+        );
+        let (_, body) = get(
+            "/v1/reports/sales?from=2026-03-09&to=2026-03-09",
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(body["days"].as_array().unwrap().len(), 1, "{body}");
+    }
+
+    #[tokio::test]
+    async fn pos17_the_products_and_cashiers_reports_page_by_cursor() {
+        let shop = shop(10).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &shop.owner, shop.org).await;
+        for (report, id, first, second) in [
+            ("products", "product_id", shop.bread, shop.soda),
+            (
+                "cashiers",
+                "user_id",
+                shop.cashier.user_id,
+                shop.owner.user_id,
+            ),
+        ] {
+            let uri = format!("/v1/reports/{report}?{MARCH}&limit=1");
+            let (status, page) = get(&uri, Some(&bearer)).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["time_zone"], "Africa/Lusaka");
+            assert_eq!(page[report][0][id], first.to_string(), "{page}");
+            assert_eq!(page["next_cursor"], first.to_string());
+            let (_, page) = get(&format!("{uri}&cursor={first}"), Some(&bearer)).await;
+            assert_eq!(page[report][0][id], second.to_string(), "{page}");
+            assert_eq!(page["next_cursor"], Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn pos17_a_report_needs_a_real_bounded_period_and_page() {
+        let shop = shop(20).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &shop.owner, shop.org).await;
+        for query in [
+            "",
+            "from=2026-03-01",
+            "to=2026-03-01",
+            "from=2026-03-02&to=2026-03-01",
+            "from=2026-02-29&to=2026-03-01",
+            "from=2025-01-01&to=2026-01-02",
+            "from=2026-03-01&to=2026-03-31&branch=B01",
+        ] {
+            for report in ["sales", "products", "cashiers"] {
+                let uri = format!("/v1/reports/{report}?{query}");
+                let (status, body) = get(&uri, Some(&bearer)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+                assert_eq!(body["code"], "invalid_request", "{uri}");
+            }
+        }
+        for page in ["limit=0", "limit=201", "limit=x", "cursor=1"] {
+            for report in ["products", "cashiers"] {
+                let uri = format!("/v1/reports/{report}?{MARCH}&{page}");
+                let (status, body) = get(&uri, Some(&bearer)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+                assert_eq!(body["code"], "invalid_request", "{uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dec31_reports_need_a_members_token_and_sale_read() {
+        let shop = shop(30).await;
+        let options = options().await;
+        let till = testing::seed_till(&options, shop.org).await;
+        let device =
+            testing::seed_device(&options, shop.org, till, Uuid::now_v7().as_bytes()).await;
+        let terminal = testing::seed_cashier_session(&options, &shop.owner, shop.org, device)
+            .await
+            .bearer;
+        let cashier = testing::seed_bound_bearer(&options, &shop.cashier, shop.org).await;
+        for report in ["sales", "products", "cashiers"] {
+            let uri = format!("/v1/reports/{report}?{MARCH}");
+            for (bearer, status, code) in [
+                (None, StatusCode::UNAUTHORIZED, "unauthenticated"),
+                (
+                    Some(terminal.as_str()),
+                    StatusCode::UNAUTHORIZED,
+                    "unauthenticated",
+                ),
+                (
+                    Some(shop.owner.bearer.as_str()),
+                    StatusCode::FORBIDDEN,
+                    "organization_not_selected",
+                ),
+                (
+                    Some(cashier.as_str()),
+                    StatusCode::FORBIDDEN,
+                    "not_permitted",
+                ),
+            ] {
+                let (got, body) = get(&uri, bearer).await;
+                assert_eq!((got, body["code"].as_str()), (status, Some(code)), "{uri}");
+            }
+        }
+    }
+}

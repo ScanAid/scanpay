@@ -52,6 +52,8 @@ tags:
     description: Cash sales, tenders, voids, receipts and reprints. Commands carry the cashier token; reading also takes a member's token.
   - name: returns
     description: Returns of completed sales and their cash refunds (Phase 2). A return moves no money; a refund is approved by another person, then paid out at the till.
+  - name: reports
+    description: Totals per day, product and member (Phase 2), from read models the worker keeps. By branch waits for the branches decision (U6).
 paths:
   /health:
     get:
@@ -2280,6 +2282,184 @@ paths:
           description: "`till_session_not_found`: no live session."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/sales:
+    get:
+      tags: [reports]
+      summary: Sales, returns and refunds per day
+      description: |
+        Needs `sale.read` (Owner, Manager, Finance, Viewer), with a member's
+        token. One row per day with anything on
+        it, oldest first. A sale counts on the day it was completed, a return
+        on the day it was recorded, a refund on the day it was paid out.
+        `net_sales_minor` is sales less returns, and can be negative; refunds
+        are the cash paid for those returns, so don't subtract them again.
+        Cash sales only, no tax. Figures arrive from the worker, normally
+        within seconds of the sale; until then they are missing, not wrong.
+        Sales made before reports were introduced aren't counted.
+      operationId: reportSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: The report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, time_zone, days]
+                properties:
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  time_zone: { type: string, enum: [Africa/Lusaka] }
+                  days:
+                    type: array
+                    items: { $ref: "#/components/schemas/ReportDay" }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/products:
+    get:
+      tags: [reports]
+      summary: Sales and returns per product
+      description: |
+        Needs `sale.read` (Owner, Manager, Finance, Viewer), with a member's
+        token. Every product sold or returned
+        in the period, most sales first, under its current name. Totals can
+        move between pages when the period includes today. Counted as
+        `GET /v1/reports/sales`.
+      operationId: reportProducts
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page. An unknown one returns an empty page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The report, one page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, time_zone, products, next_cursor]
+                properties:
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  time_zone: { type: string, enum: [Africa/Lusaka] }
+                  products:
+                    type: array
+                    items: { $ref: "#/components/schemas/ReportProduct" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/cashiers:
+    get:
+      tags: [reports]
+      summary: Sales, returns and refunds per member
+      description: |
+        Needs `sale.read` (Owner, Manager, Finance, Viewer), with a member's
+        token. Every member who tendered a sale,
+        recorded a return or paid out a refund in the period, credited with
+        what they did, most sales first. Names come from `GET /v1/members`.
+        Counted as `GET /v1/reports/sales`.
+      operationId: reportCashiers
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page. An unknown one returns an empty page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: The report, one page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, time_zone, cashiers, next_cursor]
+                properties:
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  time_zone: { type: string, enum: [Africa/Lusaka] }
+                  cashiers:
+                    type: array
+                    items: { $ref: "#/components/schemas/ReportCashier" }
+                  next_cursor:
+                    type: string
+                    format: uuid
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/returns:
     post:
       tags: [returns]
@@ -2631,6 +2811,43 @@ components:
         executed_by_user_id: { type: string, format: uuid, nullable: true }
         executed_at: { type: string, format: date-time, nullable: true }
         till_session_id: { type: string, format: uuid, nullable: true, description: The till session the cash was paid out of. }
+    ReportDay:
+      type: object
+      required: [date, currency, sales_count, sales_minor, returns_count, returns_minor, net_sales_minor, refunds_count, refunds_minor]
+      properties:
+        date: { type: string, format: date }
+        currency: { type: string, example: ZMW }
+        sales_count: { type: integer, format: int64, minimum: 0 }
+        sales_minor: { type: integer, format: int64, minimum: 0 }
+        returns_count: { type: integer, format: int64, minimum: 0 }
+        returns_minor: { type: integer, format: int64, minimum: 0 }
+        net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
+        refunds_count: { type: integer, format: int64, minimum: 0 }
+        refunds_minor: { type: integer, format: int64, minimum: 0 }
+    ReportProduct:
+      type: object
+      required: [product_id, name, currency, quantity_sold, sales_minor, quantity_returned, returns_minor, net_sales_minor]
+      properties:
+        product_id: { type: string, format: uuid }
+        name: { type: string }
+        currency: { type: string, example: ZMW }
+        quantity_sold: { type: integer, format: int64, minimum: 0 }
+        sales_minor: { type: integer, format: int64, minimum: 0 }
+        quantity_returned: { type: integer, format: int64, minimum: 0 }
+        returns_minor: { type: integer, format: int64, minimum: 0 }
+        net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
+    ReportCashier:
+      type: object
+      required: [user_id, currency, sales_count, sales_minor, returns_count, returns_minor, refunds_count, refunds_minor]
+      properties:
+        user_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        sales_count: { type: integer, format: int64, minimum: 0 }
+        sales_minor: { type: integer, format: int64, minimum: 0 }
+        returns_count: { type: integer, format: int64, minimum: 0 }
+        returns_minor: { type: integer, format: int64, minimum: 0 }
+        refunds_count: { type: integer, format: int64, minimum: 0 }
+        refunds_minor: { type: integer, format: int64, minimum: 0 }
     SaleSummary:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, receipt_number, created_at, completed_at, voided_at]

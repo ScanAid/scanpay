@@ -49,6 +49,7 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261219000008` | shared: `step_up_results` and `consume_step_up` (TEAM-05 step-up, bound to one command, consumed once) | [Approved](migration-self-review.md#20261219000008-shareds-step-up-results) (item 10 on the PR) | 19 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261219000009` | organization: permission `team.approve` (Owner) and `role_change_requests` (TEAM-05 approval flow) | [Approved](migration-self-review.md#20261219000009-organizations-role-change-requests) (item 10 on the PR) | 20 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261219000010` | workflow: approval requests of kind `member_role_change`, with no amount, and `subject_user_id` (TEAM-05) | [Approved](migration-self-review.md#20261219000010-workflows-member-role-change-approvals) (item 10 on the PR) | 20 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261221000000` | retail: `daily_member_totals`, `daily_product_totals` (Phase 2; POS-17 report read models) | [Approved](migration-self-review.md#20261221000000-retails-daily-report-totals) (item 10 on the PR) | 21 Dec 2026 | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 
