@@ -1,6 +1,7 @@
 //! Database access for `retail`. Reads and writes only the `retail` schema,
 //! always through a `scanpay-tx` handle.
 
+mod export;
 mod product;
 mod receipt;
 mod refund;
@@ -9,6 +10,7 @@ mod sale;
 mod till;
 mod till_session;
 
+pub use export::RunningExport;
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };

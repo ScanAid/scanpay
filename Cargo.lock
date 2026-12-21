@@ -36,6 +36,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "flate2",
+ "futures-util",
  "http-body-util",
  "p256",
  "scanpay-config",

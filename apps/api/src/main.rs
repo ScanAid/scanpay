@@ -6,6 +6,7 @@ mod config;
 mod devices;
 mod docs;
 mod error;
+mod exports;
 mod limits;
 mod organizations;
 mod pos;
@@ -203,7 +204,8 @@ fn api_routes(
     .merge(sales::routes(api.clone()))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone()))
-    .merge(reports::routes(api))
+    .merge(reports::routes(api.clone()))
+    .merge(exports::routes(api))
     .merge(devices::routes(DevicesState {
         pool: pool.clone(),
         key: key.clone(),

@@ -571,6 +571,19 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         assert!(!body[rows].as_array().unwrap().is_empty(), "{body}");
     }
 
+    // The exports of the same records, as CSV.
+    let days = recent_days(&pool).await;
+    for uri in [
+        format!("/v1/exports/sales?{days}"),
+        "/v1/exports/products".to_owned(),
+        format!("/v1/exports/returns?{days}"),
+        format!("/v1/exports/cash-refunds?{days}"),
+        format!("/v1/exports/till-sessions?{days}"),
+    ] {
+        walk.expect(200, "GET", &uri, Some(owner_bearer), None)
+            .await;
+    }
+
     // Cash-up (float K100 + sale K24 − refund K12): K10 short is held for
     // approval, then a recount matches.
     walk.expect(

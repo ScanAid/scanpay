@@ -223,6 +223,7 @@ pub struct Audit {
     action: &'static str,
     target_type: &'static str,
     target_id: Uuid,
+    reason: Option<String>,
 }
 
 impl Audit {
@@ -231,7 +232,15 @@ impl Audit {
             action,
             target_type,
             target_id,
+            reason: None,
         }
+    }
+
+    /// Why, or on what scope, when the target alone doesn't say (an export's
+    /// period). Never personal data.
+    pub fn reason(mut self, reason: String) -> Self {
+        self.reason = Some(reason);
+        self
     }
 }
 
@@ -413,8 +422,8 @@ impl<D: Domain> CommandTx<D> {
         sqlx::query(
             "INSERT INTO shared.audit_records \
              (id, organization_id, producer, actor_kind, actor_ref, session_ref, device_ref, \
-              action, target_type, target_id, outcome, correlation_id, occurred_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'succeeded', $11, \
+              action, target_type, target_id, reason, outcome, correlation_id, occurred_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'succeeded', $12, \
                      clock_timestamp())",
         )
         .bind(new_id())
@@ -427,6 +436,7 @@ impl<D: Domain> CommandTx<D> {
         .bind(audit.action)
         .bind(audit.target_type)
         .bind(audit.target_id)
+        .bind(audit.reason.as_deref())
         .bind(correlation_id)
         .execute(&mut *self.tx)
         .await?;
