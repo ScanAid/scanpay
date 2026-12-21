@@ -78,6 +78,24 @@ pub fn consumers() -> Vec<Consumer> {
             name: "workflow.request_refund_approval",
             consume: scanpay_workflow::consumers::cash_refund_requested,
         },
+        Consumer {
+            event_type: "pos_sale.completed",
+            event_version: 1,
+            name: "retail.count_in_reports",
+            consume: scanpay_retail::consumers::count_in_reports,
+        },
+        Consumer {
+            event_type: "return.authorized",
+            event_version: 1,
+            name: "retail.count_in_reports",
+            consume: scanpay_retail::consumers::count_in_reports,
+        },
+        Consumer {
+            event_type: "cash_refund.executed",
+            event_version: 1,
+            name: "retail.count_in_reports",
+            consume: scanpay_retail::consumers::count_in_reports,
+        },
     ]
 }
 
@@ -269,6 +287,23 @@ mod tests {
                 .map(|c| c.name)
                 .collect();
             assert_eq!(matching, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn sales_returns_and_paid_refunds_reach_retails_report_totals() {
+        let consumers = consumers();
+        for kind in [
+            "pos_sale.completed",
+            "return.authorized",
+            "cash_refund.executed",
+        ] {
+            let matching: Vec<&str> = consumers
+                .iter()
+                .filter(|c| c.event_type == kind && c.event_version == 1)
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(matching, ["retail.count_in_reports"], "{kind}");
         }
     }
 

@@ -8,7 +8,9 @@ use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::db::{ApprovedVariance, DecidedRefund, close_approved_variance, record_refund_decision};
+use crate::db::{
+    self, ApprovedVariance, Counted, DecidedRefund, close_approved_variance, record_refund_decision,
+};
 
 fn uuid_field(payload: &Value, name: &str) -> Result<Uuid, ConsumeError> {
     payload
@@ -109,5 +111,29 @@ pub fn approval_decided<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
             (Some(_), Some(_)) => Ok(()),
             _ => Err(ConsumeError::Malformed),
         }
+    })
+}
+
+/// `pos_sale.completed` v1, `return.authorized` v1 and
+/// `cash_refund.executed` v1: retail's own events, added once each to the
+/// daily report totals (POS-17).
+pub fn count_in_reports<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let counted = match event.event_type.as_str() {
+            "pos_sale.completed" => Counted::Sale(uuid_field(&event.payload, "sale_id")?),
+            "return.authorized" => Counted::Return(uuid_field(&event.payload, "return_id")?),
+            "cash_refund.executed" => Counted::Refund(uuid_field(&event.payload, "refund_id")?),
+            _ => return Err(ConsumeError::Malformed),
+        };
+        let result = db::count_in_reports(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            counted,
+        )
+        .await;
+        finish(event, counted.id(), "count_in_reports", result)
     })
 }

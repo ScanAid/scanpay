@@ -16,6 +16,8 @@
 
 **Variance approval (19 Dec 2026, test first):** migration `20261219000004` (`till_sessions.variance_approval_ref`, self-review approved by Mwapsam 19 Dec 2026, merges once CI passes on the pull request). A count with a variance publishes `till_session.variance_held`, and a later matching count of a held session publishes `till_session.variance_cleared` (both v1, on the session's `till_session_cash_up` stream, versioned by the count's place in the session, so the worker delivers them in order; found by the staging end-to-end run, 19 Dec 2026); `consumers::approval_decided` runs `close_approved_variance` for an approved `till_variance`, closing the session with that count's figures only while it is counting and the count is its latest (else stored `approval_stale`). Tests: `tests/till_sessions.rs` (9).
 
+**Reports (21 Dec 2026, Phase 2, POS-17, test first):** migration `20261221000000` (`daily_member_totals`, `daily_product_totals`; self-review approved by Mwapsam 21 Dec 2026); `domain::report` (the period) and `db::report`: `count_in_reports`, run by `consumers::count_in_reports` for `pos_sale.completed` (now published by `tender_sale`), `return.authorized` and `cash_refund.executed`, and `sales_report`, `products_report` and `cashiers_report` (`sale.read`). By branch waits for U6. Tests: `crates/infra/db/tests/report_tables.rs`, `tests/reports.rs`, the API's `reports` module.
+
 **Specification:** 04 §8.4
 
 **Owns:** Tills, till sessions, the product catalogue, sales, tenders, returns, cash refunds, stock (Phase 2, not built).

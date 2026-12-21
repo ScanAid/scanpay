@@ -12,11 +12,11 @@
 //! `FOR UPDATE`, so it waits for all of them.
 
 use scanpay_tx::{
-    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
+    ReadTx, SignedIn, domain::Retail,
 };
 use scanpay_types::{Currency, IdempotencyKey, Money, new_id};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -356,6 +356,7 @@ struct LockedSale {
 /// counter (`B01-<till>-<sequence>`), and records the cash received and the
 /// change given on the till session. `sale_not_found` (also another
 /// organization's), `sale_not_open`.
+/// Publishes `pos_sale.completed`, which the reports count.
 pub async fn tender_sale(
     pool: &PgPool,
     cashier: &Cashier,
@@ -484,7 +485,20 @@ pub async fn tender_sale(
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
                     audit: Audit::new("tender_sale", "pos_sale", sale_id),
-                    events: vec![],
+                    // An open sale is version 1; completing it is its only
+                    // other version.
+                    events: vec![Event::new(
+                        "pos_sale.completed",
+                        1,
+                        "pos_sale",
+                        sale_id,
+                        2,
+                        json!({
+                            "sale_id": sale_id,
+                            "currency": tender.applied.currency().as_str(),
+                            "amount_minor": tender.applied.amount_minor(),
+                        }),
+                    )],
                 })
             })
         },

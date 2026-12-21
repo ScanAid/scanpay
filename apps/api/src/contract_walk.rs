@@ -109,6 +109,18 @@ impl Walk {
     }
 }
 
+/// A report period around today in Lusaka, whichever side of midnight a
+/// test runs.
+pub async fn recent_days(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT 'from=' || (at - 1)::text || '&to=' || (at + 1)::text \
+         FROM (SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date AS at) d",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 fn text(body: &Value, field: &str) -> String {
     body[field]
         .as_str()
@@ -535,6 +547,29 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+
+    // The reports, once the worker has counted the sale, return and refund.
+    use scanpay_retail::db::Counted;
+    for counted in [
+        Counted::Sale(sale),
+        Counted::Return(returned.parse().unwrap()),
+        Counted::Refund(refund.parse().unwrap()),
+    ] {
+        scanpay_retail::db::count_in_reports(&pool, org, Uuid::now_v7(), "contract-walk", counted)
+            .await
+            .unwrap();
+    }
+    for (report, rows) in [
+        ("sales", "days"),
+        ("products", "products"),
+        ("cashiers", "cashiers"),
+    ] {
+        let uri = format!("/v1/reports/{report}?{}", recent_days(&pool).await);
+        let body = walk
+            .expect(200, "GET", &uri, Some(owner_bearer), None)
+            .await;
+        assert!(!body[rows].as_array().unwrap().is_empty(), "{body}");
+    }
 
     // Cash-up (float K100 + sale K24 − refund K12): K10 short is held for
     // approval, then a recount matches.

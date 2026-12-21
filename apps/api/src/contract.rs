@@ -402,6 +402,7 @@ fn check_format(format: &str, value: &Value, at: &str, errors: &mut Vec<String>)
     let ok = match format {
         "uuid" => uuid::Uuid::parse_str(text).is_ok(),
         "date-time" => is_rfc3339(text),
+        "date" => text.len() == 10 && is_rfc3339(&format!("{text}T00:00:00Z")),
         // Number widths and descriptive formats constrain nothing here.
         "int64" | "int32" | "uri" => true,
         other => {

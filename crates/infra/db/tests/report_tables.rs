@@ -1,0 +1,240 @@
+//! retail's report read models (Phase 2; POS-17), against real PostgreSQL
+//! with the real roles: `daily_member_totals` and `daily_product_totals`.
+//! Totals are kept per organization, Africa/Lusaka day and currency, are
+//! never negative, and are never deleted or moved to another key. What
+//! fills and reads them is tested in the retail crate.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL` (see `common`). Uses the database
+//! `scanpay_report_test`. Each test uses its own organization and ids.
+
+use sqlx::{Connection, Executor, PgConnection, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+
+mod common;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn superuser() -> PgConnection {
+    let options = PREPARED
+        .get_or_init(|| common::migrated_database("scanpay_report_test"))
+        .await
+        .clone();
+    PgConnection::connect_with(&options).await.unwrap()
+}
+
+/// A UUID v7 numbered `n` within organization number `o`; `n` 0 is the
+/// organization itself.
+fn id(o: u32, n: u32) -> String {
+    format!("0193b3a0-{o:04x}-7000-8000-{n:012x}")
+}
+
+/// Logs in as `scanpay_app`, then acts as `role` with `org` as the tenant
+/// context, as a transaction from `scanpay-tx` would.
+async fn acting_as(role: &'static str, org: &str) -> PgConnection {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_app"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('role', $1, false), set_config('app.organization_id', $2, false)",
+    )
+    .bind(role)
+    .bind(org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn
+}
+
+fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
+    let err = result.err()?;
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+const MEMBER: &str = "INSERT INTO retail.daily_member_totals \
+    (organization_id, day, currency, user_ref, sales_count, sales_minor) \
+    VALUES ($1::uuid, '2026-12-20', 'ZMW', $2::uuid, $3, $4)";
+
+async fn member_total(
+    conn: &mut PgConnection,
+    org: &str,
+    user: &str,
+    count: i64,
+    amount: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(MEMBER)
+        .bind(org)
+        .bind(user)
+        .bind(count)
+        .bind(amount)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+const PRODUCT: &str = "INSERT INTO retail.daily_product_totals \
+    (organization_id, day, currency, product_ref, quantity_sold, sales_minor) \
+    VALUES ($1::uuid, '2026-12-20', 'ZMW', $2::uuid, $3, $4)";
+
+async fn product_total(
+    conn: &mut PgConnection,
+    org: &str,
+    product: &str,
+    quantity: i64,
+    amount: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(PRODUCT)
+        .bind(org)
+        .bind(product)
+        .bind(quantity)
+        .bind(amount)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// A product of organization `o`, as superuser.
+async fn seed_product(o: u32) -> String {
+    let product = id(o, 3);
+    sqlx::query(
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+           currency, created_by_user_id, created_at, updated_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'Soda', true, 1500, 'ZMW', $1::uuid, clock_timestamp(), \
+           clock_timestamp(), 1)",
+    )
+    .bind(&product)
+    .bind(id(o, 0))
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+    product
+}
+
+#[tokio::test]
+async fn pos17_totals_start_at_zero_and_add_up_under_one_key() {
+    let org = id(1, 0);
+    let user = id(1, 1);
+    let mut conn = acting_as("retail_producer", &org).await;
+    member_total(&mut conn, &org, &user, 1, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(member_total(&mut conn, &org, &user, 1, 3_000).await).as_deref(),
+        Some("23505"),
+        "one row per organization, day, currency and member"
+    );
+    sqlx::query(
+        "UPDATE retail.daily_member_totals SET sales_count = sales_count + 1, \
+           sales_minor = sales_minor + 1500 WHERE user_ref = $1::uuid",
+    )
+    .bind(&user)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let row: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT sales_count, sales_minor, returns_count, returns_minor, refunds_count, \
+                refunds_minor FROM retail.daily_member_totals",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(row, (2, 4_500, 0, 0, 0, 0));
+
+    let product = seed_product(1).await;
+    product_total(&mut conn, &org, &product, 2, 3_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(product_total(&mut conn, &org, &product, 1, 1_500).await).as_deref(),
+        Some("23505")
+    );
+}
+
+#[tokio::test]
+async fn pos17_a_total_is_never_negative_and_names_its_organizations_product() {
+    let org = id(2, 0);
+    let mut conn = acting_as("retail_producer", &org).await;
+    for (count, amount) in [(-1, 0), (0, -1)] {
+        assert_eq!(
+            code(member_total(&mut conn, &org, &id(2, 1), count, amount).await).as_deref(),
+            Some("23514")
+        );
+    }
+    let product = seed_product(2).await;
+    assert_eq!(
+        code(product_total(&mut conn, &org, &product, -1, 0).await).as_deref(),
+        Some("23514")
+    );
+    let theirs = seed_product(3).await;
+    assert_eq!(
+        code(product_total(&mut conn, &org, &theirs, 1, 1_500).await).as_deref(),
+        Some("23503"),
+        "another organization's product"
+    );
+}
+
+#[tokio::test]
+async fn pos17_totals_are_never_deleted_or_moved_to_another_key() {
+    let org = id(4, 0);
+    let mut conn = acting_as("retail_producer", &org).await;
+    member_total(&mut conn, &org, &id(4, 1), 1, 100)
+        .await
+        .unwrap();
+    for statement in [
+        "DELETE FROM retail.daily_member_totals",
+        "DELETE FROM retail.daily_product_totals",
+        "UPDATE retail.daily_member_totals SET day = '2026-12-21'",
+        "UPDATE retail.daily_member_totals SET user_ref = gen_random_uuid()",
+        "UPDATE retail.daily_product_totals SET day = '2026-12-21'",
+    ] {
+        assert_eq!(
+            code(sqlx::query(statement).execute(&mut conn).await).as_deref(),
+            Some("42501"),
+            "{statement}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r08_totals_are_reached_only_in_their_own_organization_and_only_by_retail() {
+    let (org, other) = (id(5, 0), id(6, 0));
+    let product = seed_product(5).await;
+    let mut conn = acting_as("retail_producer", &org).await;
+    member_total(&mut conn, &org, &id(5, 1), 1, 100)
+        .await
+        .unwrap();
+    product_total(&mut conn, &org, &product, 1, 100)
+        .await
+        .unwrap();
+
+    let count = "SELECT (SELECT count(*) FROM retail.daily_member_totals) \
+                      + (SELECT count(*) FROM retail.daily_product_totals)";
+    // Another organization, and a reset context, see nothing.
+    for context in [other.as_str(), ""] {
+        let mut conn = acting_as("retail_producer", context).await;
+        let seen: i64 = sqlx::query_scalar(count)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(seen, 0, "context {context:?}");
+        assert_eq!(
+            code(member_total(&mut conn, &org, &id(5, 2), 1, 100).await).as_deref(),
+            Some("42501"),
+            "context {context:?} can't write it either"
+        );
+    }
+    for role in [
+        "workflow_producer",
+        "organization_producer",
+        "shared_producer",
+    ] {
+        let mut conn = acting_as(role, &org).await;
+        assert_eq!(
+            code(sqlx::query(count).execute(&mut conn).await).as_deref(),
+            Some("42501"),
+            "{role}"
+        );
+    }
+}

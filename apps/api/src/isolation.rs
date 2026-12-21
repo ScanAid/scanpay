@@ -484,6 +484,17 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         a_member.to_string(),
     );
 
+    // A's sale counted in A's reports, as the worker would.
+    scanpay_retail::db::count_in_reports(
+        &pool,
+        a,
+        Uuid::now_v7(),
+        "req-isolation",
+        scanpay_retail::db::Counted::Sale(sold.parse().unwrap()),
+    )
+    .await
+    .unwrap();
+
     // Organization B: an Owner, and the Owner at B's own terminal.
     let b_owner = testing::seed_user(&options, 3).await;
     let b = testing::seed_organization(&options, b_owner.user_id, "active").await;
@@ -748,6 +759,21 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 (&format!("/v1/sales/{}", nobody()), None),
                 bearer,
             )
+            .await;
+    }
+    // Reports: A sees its own figures, B none of them.
+    let days = crate::contract_walk::recent_days(&pool).await;
+    let a_cashier_id = a_cashier.user_id.to_string();
+    for (operation, theirs) in [
+        ("/v1/reports/sales", "\"sales_minor\":1500"),
+        ("/v1/reports/products", product.as_str()),
+        ("/v1/reports/cashiers", a_cashier_id.as_str()),
+    ] {
+        let uri = format!("{operation}?{days}");
+        let own = client.own("GET", &uri, &a_bearer, None).await.to_string();
+        assert!(own.contains(theirs), "{uri}: {own}");
+        client
+            .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
     }
     let tender = json!({"currency": "ZMW", "payable_minor": 1500,

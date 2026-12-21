@@ -531,3 +531,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; `20261219000003` and `20261219000007` are not edited (the function is replaced whole) |
 | 9 | 04 §8.2, 05 §2, the workflow README, `docs/api/openapi.yaml` (`/v1/approvals`) |
 | 10 | Pending: complete on the pull request |
+
+### `20261221000000`: retail's daily report totals
+
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Why:** POS-17 and 05 §4: reports come from read models, never from scans of the live tables.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261221000000_retail_daily_report_totals.sql` creates `retail.daily_member_totals` and `retail.daily_product_totals`. Schema `retail` only; the only foreign key is to `retail.products` |
+| 2 | Opens with the guard. Both tables belong to `scanpay_owner`; no function. Test: the table list in `retail_tables.rs` |
+| 3 | No role created. `retail_producer`: SELECT, INSERT, and UPDATE of the counters only, never a key column (42501); no DELETE. No other role reads them. Tests: `pos17_totals_are_never_deleted_or_moved_to_another_key`, `r08_totals_are_reached_only_in_their_own_organization_and_only_by_retail` |
+| 4 | `organization_id` on every row; ENABLE and FORCE ROW LEVEL SECURITY; policy `own_organization` through `nullif`, so a reset context matches nothing; the composite foreign key stops a row naming another organization's product (23503) |
+| 5 | Counters are never negative (23514); one row per organization, day, currency and member or product (23505). The totals are derived, not financial records. Each event is counted once by its command key; a trigger that totals only grow was left out, so that a wrong total can be corrected |
+| 6 | `report_tables.rs` (4) was written first and failed (no table), then passed. `domain::report` (3 unit tests), `tests/reports.rs` (7), the API's `reports` module (4), the contract walk, the isolation cases and the worker's routing test were each written and seen to fail before their code |
+| 7 | Decided (Mwapsam, 21 Dec 2026): Lusaka calendar days; which day a sale, return and refund counts on; net sales as sales less returns, refunds shown beside them. Still Proposed: at most 366 days, page sizes. Readers are those with `sale.read`. No branch column (U6 Open), no tax (V23), cash only (V25), Retail only |
+| 8 | A new migration; no earlier one is edited. **No backfill:** sales, returns and refunds made before it are not counted. Only staging test data exists, and forced row-level security hides the rows from `scanpay_owner`, so a backfill would mean lifting it. **Deploy the worker with or before the API:** an older worker marks `pos_sale.completed` delivered without counting it |
+| 9 | 01 POS-17, 02 §6.6A, 04 §8.4, 05 §2, 06 decision log, the retail README, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |

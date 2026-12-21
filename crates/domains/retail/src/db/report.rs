@@ -1,0 +1,326 @@
+//! Reports (Phase 2; POS-17; migration `20261221000000`): the daily totals
+//! and what reads them. The worker adds each completed sale, authorized
+//! return and paid-out refund once, from the event its command published;
+//! the reports read only those totals, never the live tables (05 §4), so
+//! they trail the till by the worker's delay.
+//!
+//! A sale counts on the Africa/Lusaka day it was completed, a return on the
+//! day it was authorized, a refund on the day it was paid out. Net sales are
+//! sales less returns; a refund is the cash paid for a return, so it is shown
+//! beside them and never subtracted as well.
+
+use scanpay_tx::{
+    Audit, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx, SignedIn,
+    SystemCommand, domain::Retail,
+};
+use scanpay_types::OrganizationId;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::domain::report::ReportPeriod;
+
+/// DEC-31: Owner, Manager, Finance and Viewer. A Cashier reads only their own
+/// till sessions' sales (`sale.read_own`), so no report.
+const READ: &str = "sale.read";
+
+/// What one event adds to the daily totals: the sale, return or refund its
+/// id names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Counted {
+    Sale(Uuid),
+    Return(Uuid),
+    Refund(Uuid),
+}
+
+impl Counted {
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::Sale(id) | Self::Return(id) | Self::Refund(id) => id,
+        }
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Self::Sale(_) => "pos_sale",
+            Self::Return(_) => "return",
+            Self::Refund(_) => "cash_refund",
+        }
+    }
+
+    /// Adds `$1` to its member's day.
+    fn member_total(self) -> &'static str {
+        match self {
+            Self::Sale(_) => {
+                "INSERT INTO retail.daily_member_totals AS d \
+                   (organization_id, day, currency, user_ref, sales_count, sales_minor) \
+                 SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                        s.currency, t.recorded_by_user_id, 1, s.payable_minor \
+                 FROM retail.pos_sales s \
+                 JOIN retail.tenders t \
+                   ON t.organization_id = s.organization_id AND t.sale_id = s.id \
+                 WHERE s.id = $1 AND s.state = 'completed' \
+                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                 SET sales_count = d.sales_count + excluded.sales_count, \
+                     sales_minor = d.sales_minor + excluded.sales_minor"
+            }
+            Self::Return(_) => {
+                "INSERT INTO retail.daily_member_totals AS d \
+                   (organization_id, day, currency, user_ref, returns_count, returns_minor) \
+                 SELECT r.organization_id, (r.authorized_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                        r.currency, r.authorized_by_user_id, 1, r.amount_minor \
+                 FROM retail.returns r WHERE r.id = $1 \
+                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                 SET returns_count = d.returns_count + excluded.returns_count, \
+                     returns_minor = d.returns_minor + excluded.returns_minor"
+            }
+            Self::Refund(_) => {
+                "INSERT INTO retail.daily_member_totals AS d \
+                   (organization_id, day, currency, user_ref, refunds_count, refunds_minor) \
+                 SELECT f.organization_id, (f.executed_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                        f.currency, f.executed_by_user_id, 1, f.amount_minor \
+                 FROM retail.cash_refunds f WHERE f.id = $1 AND f.state = 'executed' \
+                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                 SET refunds_count = d.refunds_count + excluded.refunds_count, \
+                     refunds_minor = d.refunds_minor + excluded.refunds_minor"
+            }
+        }
+    }
+
+    /// Adds `$1`'s lines to their products' day, in product order, so two
+    /// workers never wait on each other. A refund names no product.
+    fn product_totals(self) -> Option<&'static str> {
+        match self {
+            Self::Sale(_) => Some(
+                "INSERT INTO retail.daily_product_totals AS d \
+                   (organization_id, day, currency, product_ref, quantity_sold, sales_minor) \
+                 SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                        s.currency, l.product_ref, sum(l.quantity), \
+                        sum(l.line_total_minor)::bigint \
+                 FROM retail.pos_sales s \
+                 JOIN retail.sale_lines l \
+                   ON l.organization_id = s.organization_id AND l.sale_id = s.id \
+                 WHERE s.id = $1 AND s.state = 'completed' \
+                 GROUP BY 1, 2, 3, 4 ORDER BY 4 \
+                 ON CONFLICT (organization_id, day, currency, product_ref) DO UPDATE \
+                 SET quantity_sold = d.quantity_sold + excluded.quantity_sold, \
+                     sales_minor = d.sales_minor + excluded.sales_minor",
+            ),
+            Self::Return(_) => Some(
+                "INSERT INTO retail.daily_product_totals AS d \
+                   (organization_id, day, currency, product_ref, quantity_returned, \
+                    returns_minor) \
+                 SELECT r.organization_id, (r.authorized_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                        r.currency, l.product_ref, sum(rl.quantity), \
+                        sum(rl.amount_minor)::bigint \
+                 FROM retail.returns r \
+                 JOIN retail.return_lines rl \
+                   ON rl.organization_id = r.organization_id AND rl.return_id = r.id \
+                 JOIN retail.sale_lines l \
+                   ON l.organization_id = rl.organization_id AND l.sale_id = rl.sale_id \
+                  AND l.line_no = rl.line_no \
+                 WHERE r.id = $1 \
+                 GROUP BY 1, 2, 3, 4 ORDER BY 4 \
+                 ON CONFLICT (organization_id, day, currency, product_ref) DO UPDATE \
+                 SET quantity_returned = d.quantity_returned + excluded.quantity_returned, \
+                     returns_minor = d.returns_minor + excluded.returns_minor",
+            ),
+            Self::Refund(_) => None,
+        }
+    }
+}
+
+/// `count_in_reports`: a system command keyed by the event's id, so a
+/// redelivery replays and nothing is added twice. An event naming no
+/// completed sale, return or paid-out refund of the organization is an
+/// error, never a stored refusal: it is retried, then dead-lettered, so a
+/// missing figure is visible.
+pub async fn count_in_reports(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    counted: Counted,
+) -> Result<Completed, CommandError> {
+    let canonical = format!("{}\n{}", counted.target(), counted.id());
+    let command = SystemCommand::new(
+        "count_in_reports",
+        event_id,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Retail>| {
+            Box::pin(async move {
+                let id = counted.id();
+                if tx
+                    .execute(sqlx::query(counted.member_total()).bind(id))
+                    .await?
+                    != 1
+                {
+                    return Err(sqlx::Error::RowNotFound);
+                }
+                if let Some(products) = counted.product_totals() {
+                    tx.execute(sqlx::query(products).bind(id)).await?;
+                }
+                Ok(Decision::Commit {
+                    result: json!({ "counted": counted.target(), "id": id }),
+                    audit: Audit::new("count_in_reports", counted.target(), id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// The sales report (`sale.read`): one row per day and currency with
+/// anything on it, oldest first. At most a period's days, so not paged.
+pub async fn sales_report(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    period: ReportPeriod,
+) -> Result<Vec<Value>, CommandError> {
+    let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
+    let rows: Vec<(String,)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT json_build_object( \
+                   'date', d.day::text, \
+                   'currency', d.currency, \
+                   'sales_count', sum(d.sales_count), \
+                   'sales_minor', sum(d.sales_minor), \
+                   'returns_count', sum(d.returns_count), \
+                   'returns_minor', sum(d.returns_minor), \
+                   'net_sales_minor', sum(d.sales_minor) - sum(d.returns_minor), \
+                   'refunds_count', sum(d.refunds_count), \
+                   'refunds_minor', sum(d.refunds_minor))::text \
+                 FROM retail.daily_member_totals d \
+                 WHERE d.day BETWEEN $1::date AND $2::date \
+                 GROUP BY d.day, d.currency ORDER BY d.day, d.currency",
+            )
+            .bind(period.from())
+            .bind(period.to()),
+        )
+        .await?;
+    tx.finish().await?;
+    rows.iter().map(|(text,)| value(text)).collect()
+}
+
+/// One page of a report by product or by cashier.
+#[derive(Debug, serde::Serialize)]
+pub struct ReportPage {
+    pub rows: Vec<Value>,
+    /// The last row's id when more follow; pass it as `after`.
+    pub next_cursor: Option<Uuid>,
+}
+
+/// The products report (`sale.read`): each product sold or returned in the
+/// period, most sales first, under its current name. The totals can move
+/// between two pages of a period that includes today.
+pub async fn products_report(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    period: ReportPeriod,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<ReportPage, CommandError> {
+    page(
+        pool,
+        signed_in,
+        "WITH t AS ( \
+           SELECT d.product_ref AS id, d.currency, sum(d.quantity_sold) AS quantity_sold, \
+                  sum(d.sales_minor) AS sales, sum(d.quantity_returned) AS quantity_returned, \
+                  sum(d.returns_minor) AS returns \
+           FROM retail.daily_product_totals d \
+           WHERE d.day BETWEEN $1::date AND $2::date GROUP BY 1, 2) \
+         SELECT t.id, json_build_object( \
+           'product_id', t.id, 'name', p.name, 'currency', t.currency, \
+           'quantity_sold', t.quantity_sold, 'sales_minor', t.sales, \
+           'quantity_returned', t.quantity_returned, 'returns_minor', t.returns, \
+           'net_sales_minor', t.sales - t.returns)::text \
+         FROM t JOIN retail.products p ON p.id = t.id \
+         WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
+         ORDER BY t.sales DESC, t.id DESC LIMIT $4",
+        period,
+        after,
+        limit,
+    )
+    .await
+}
+
+/// The cashiers report (`sale.read`): each member with a sale tendered, a
+/// return recorded or a refund paid out in the period, most sales first, by
+/// id only.
+pub async fn cashiers_report(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    period: ReportPeriod,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<ReportPage, CommandError> {
+    page(
+        pool,
+        signed_in,
+        "WITH t AS ( \
+           SELECT d.user_ref AS id, d.currency, sum(d.sales_count) AS sales_count, \
+                  sum(d.sales_minor) AS sales, sum(d.returns_count) AS returns_count, \
+                  sum(d.returns_minor) AS returns, sum(d.refunds_count) AS refunds_count, \
+                  sum(d.refunds_minor) AS refunds \
+           FROM retail.daily_member_totals d \
+           WHERE d.day BETWEEN $1::date AND $2::date GROUP BY 1, 2) \
+         SELECT t.id, json_build_object( \
+           'user_id', t.id, 'currency', t.currency, \
+           'sales_count', t.sales_count, 'sales_minor', t.sales, \
+           'returns_count', t.returns_count, 'returns_minor', t.returns, \
+           'refunds_count', t.refunds_count, 'refunds_minor', t.refunds)::text \
+         FROM t \
+         WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
+         ORDER BY t.sales DESC, t.id DESC LIMIT $4",
+        period,
+        after,
+        limit,
+    )
+    .await
+}
+
+/// Runs a paged report: `$1` and `$2` the period, `$3` the cursor (an unknown
+/// one matches nothing), `$4` one row more than the page, to see if more
+/// follow. ZMW is the only currency, so an id has one row; a second currency
+/// needs it in the cursor.
+async fn page(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    query: &'static str,
+    period: ReportPeriod,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<ReportPage, CommandError> {
+    let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
+    let mut found: Vec<(Uuid, String)> = tx
+        .fetch_all(
+            sqlx::query_as(query)
+                .bind(period.from())
+                .bind(period.to())
+                .bind(after)
+                .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    tx.finish().await?;
+    let more = found.len() > usize::from(limit);
+    found.truncate(usize::from(limit));
+    Ok(ReportPage {
+        next_cursor: found.last().filter(|_| more).map(|(id, _)| *id),
+        rows: found
+            .iter()
+            .map(|(_, text)| value(text))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn value(text: &str) -> Result<Value, CommandError> {
+    serde_json::from_str(text).map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))
+}

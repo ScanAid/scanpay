@@ -413,6 +413,12 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 4. An Owner or Manager who isn't the counter approves or rejects it with a reason: `POST /v1/approvals/{id}/approve` or `/reject`. Refusals: `self_approval` (for a variance, unless the organization has a single member), `approval_not_pending`, `approval_not_found`, `reason_required`.
 5. On approval the worker closes the session with the approved count, if it is still the session's latest; otherwise nothing closes and the cashier counts again. A rejection leaves the session in `counting`. Approval never moves money.
 
+### 6.6A Reports (Phase 2, built 21 Dec 2026)
+
+1. An Owner, Manager, Finance or Viewer (`sale.read`, a member's token) asks for a period of whole days: `GET /v1/reports/sales`, `/products` or `/cashiers` with `from` and `to`.
+2. The worker adds each completed sale, recorded return and paid-out refund to the daily totals once, so a report trails the till, normally by seconds. If the worker is stopped, figures are missing until it catches up.
+3. **Refusals:** `invalid_request` (a missing, unreal or reversed period, or one over 366 days), `not_permitted` (a Cashier). Reports by branch wait for U6.
+
 ### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)
 
 1. While V25 is Open, the API refuses non-cash allocations with `tender_kind_disabled`.

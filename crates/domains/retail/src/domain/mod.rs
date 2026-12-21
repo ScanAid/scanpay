@@ -2,6 +2,7 @@
 
 pub mod product;
 pub mod refund;
+pub mod report;
 pub mod sale;
 pub mod till;
 pub mod till_session;
