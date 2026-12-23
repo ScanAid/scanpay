@@ -33,6 +33,8 @@ pub enum RefundRefusal {
     ExceedsReturnable,
     #[error("the refund would exceed what the return is worth")]
     ExceedsRefundable,
+    #[error("the refund would exceed the cash the sale kept")]
+    ExceedsCashPaid,
     #[error("the refund is not authorized")]
     RefundNotAuthorized,
     #[error("the refund has already been decided")]
@@ -57,6 +59,7 @@ impl RefundRefusal {
             Self::SaleNotCompleted => "sale_not_completed",
             Self::ExceedsReturnable => "exceeds_returnable",
             Self::ExceedsRefundable => "exceeds_refundable",
+            Self::ExceedsCashPaid => "exceeds_cash_paid",
             Self::RefundNotAuthorized => "refund_not_authorized",
             Self::RefundNotRequested => "refund_not_requested",
             Self::AmountInvalid => "amount_invalid",
@@ -128,6 +131,18 @@ pub fn refundable(worth: i64, taken: i64, asked: i64) -> Result<(), RefundRefusa
     match taken.checked_add(asked) {
         Some(total) if asked > 0 && total <= worth => Ok(()),
         _ => Err(RefundRefusal::ExceedsRefundable),
+    }
+}
+
+/// Whether a cash refund of `asked` fits what a sale kept in cash (`kept`:
+/// its cash tenders applied) after the cash refunds its returns already take
+/// (`taken`, those not rejected). The part of a sale paid by a recorded
+/// tender is refunded outside Scanpay (V25), so the till never pays out cash
+/// it didn't take.
+pub fn cash_refundable(kept: i64, taken: i64, asked: i64) -> Result<(), RefundRefusal> {
+    match taken.checked_add(asked) {
+        Some(total) if total <= kept => Ok(()),
+        _ => Err(RefundRefusal::ExceedsCashPaid),
     }
 }
 
@@ -227,6 +242,7 @@ mod tests {
             (RefundRefusal::SaleNotCompleted, "sale_not_completed"),
             (RefundRefusal::ExceedsReturnable, "exceeds_returnable"),
             (RefundRefusal::ExceedsRefundable, "exceeds_refundable"),
+            (RefundRefusal::ExceedsCashPaid, "exceeds_cash_paid"),
             (RefundRefusal::RefundNotAuthorized, "refund_not_authorized"),
             (RefundRefusal::RefundNotRequested, "refund_not_requested"),
             (RefundRefusal::AmountInvalid, "amount_invalid"),
@@ -289,6 +305,22 @@ mod tests {
     #[test]
     fn pos15_refunds_never_exceed_what_the_return_is_worth() {
         assert_eq!(refundable(1_500, 0, 1_500), Ok(()));
+        // V25: cash goes back only up to the cash the sale kept, counting
+        // every earlier cash refund of any of its returns.
+        assert_eq!(cash_refundable(6_000, 0, 6_000), Ok(()));
+        assert_eq!(cash_refundable(6_000, 2_500, 3_500), Ok(()));
+        assert_eq!(
+            cash_refundable(6_000, 2_500, 3_501),
+            Err(RefundRefusal::ExceedsCashPaid)
+        );
+        assert_eq!(
+            cash_refundable(0, 0, 1),
+            Err(RefundRefusal::ExceedsCashPaid)
+        );
+        assert_eq!(
+            cash_refundable(i64::MAX, i64::MAX, 1),
+            Err(RefundRefusal::ExceedsCashPaid)
+        );
         assert_eq!(refundable(1_500, 1_000, 500), Ok(()));
         assert_eq!(
             refundable(1_500, 1_000, 501),

@@ -88,7 +88,8 @@ async fn pos17_a_completed_sale_publishes_its_event_and_an_open_or_voided_one_do
     assert_eq!(events[0].aggregate_id, sale);
     assert_eq!(
         events[0].payload,
-        json!({ "sale_id": sale, "currency": "ZMW", "amount_minor": 3_000 })
+        json!({ "sale_id": sale, "currency": "ZMW", "amount_minor": 3_000,
+                "cash_minor": 3_000, "recorded_external_minor": 0 })
     );
 }
 
@@ -237,10 +238,10 @@ async fn pos17_the_cashiers_report_credits_each_member_with_what_they_did() {
         [
             json!({ "user_id": shop.cashier_user.user_id, "currency": "ZMW", "sales_count": 1,
                     "sales_minor": 3_000, "returns_count": 0, "returns_minor": 0,
-                    "refunds_count": 1, "refunds_minor": 1_500 }),
+                    "refunds_count": 1, "refunds_minor": 1_500, "recorded_external_minor": 0 }),
             json!({ "user_id": shop.manager.user_id, "currency": "ZMW", "sales_count": 0,
                     "sales_minor": 0, "returns_count": 1, "returns_minor": 1_500,
-                    "refunds_count": 0, "refunds_minor": 0 }),
+                    "refunds_count": 0, "refunds_minor": 0, "recorded_external_minor": 0 }),
         ]
     );
     let first = db::cashiers_report(&pool, &shop.owner, period, None, 1)

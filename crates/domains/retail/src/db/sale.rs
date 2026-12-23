@@ -1,6 +1,7 @@
-//! Phase 1 cash sales (04 §8.4; POS-02 to POS-06; CR-V20): a sale is created
-//! open with its lines, then completed by one cash tender, which issues its
-//! receipt number, or voided while open with a reason. POS commands, through
+//! Cash sales (04 §8.4; POS-02 to POS-06; CR-V20; V25): a sale is created
+//! open with its lines, then completed by the tender that covers it, which
+//! issues its receipt number (earlier tenders leave it open: POS-20), or
+//! voided while open with a reason. POS commands, through
 //! `CommandTx::run_pos`, so the cashier session and device are checked inside
 //! each transaction.
 //!
@@ -23,8 +24,8 @@ use uuid::Uuid;
 
 use super::stock::take_out_sold;
 use crate::domain::sale::{
-    ClientFigures, SaleLine, SaleState, check_lines, check_sale_id, payable, receipt_number,
-    tender_cash, void, void_reason,
+    Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
+    check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
 };
 
 /// DEC-31: Owner, Manager and Cashier submit and tender sales.
@@ -75,12 +76,32 @@ macro_rules! sale_json {
                        'line_total_minor', l.line_total_minor) ORDER BY l.line_no) \
                      FROM retail.sale_lines l \
                      WHERE l.organization_id = s.organization_id AND l.sale_id = s.id), \
+           'paid_minor', (SELECT coalesce(sum(t.amount_minor), 0)::bigint FROM retail.tenders t \
+                          WHERE t.organization_id = s.organization_id AND t.sale_id = s.id), \
+           'remaining_minor', CASE WHEN s.state = 'open' THEN s.payable_minor - \
+                                (SELECT coalesce(sum(t.amount_minor), 0)::bigint \
+                                 FROM retail.tenders t \
+                                 WHERE t.organization_id = s.organization_id \
+                                   AND t.sale_id = s.id) ELSE 0 END, \
            'tender', (SELECT json_build_object( \
                         'origin', t.origin, 'amount_minor', t.amount_minor, \
                         'cash_received_minor', t.cash_received_minor, \
                         'change_minor', t.change_minor) \
                       FROM retail.tenders t \
-                      WHERE t.organization_id = s.organization_id AND t.sale_id = s.id) \
+                      WHERE t.organization_id = s.organization_id AND t.sale_id = s.id \
+                        AND (SELECT count(*) FROM retail.tenders c \
+                             WHERE c.organization_id = s.organization_id \
+                               AND c.sale_id = s.id) = 1), \
+           'tenders', (SELECT coalesce(json_agg(json_build_object( \
+                         'origin', t.origin, 'amount_minor', t.amount_minor, \
+                         'cash_received_minor', t.cash_received_minor, \
+                         'change_minor', t.change_minor, 'method', t.method, \
+                         'reference', t.reference, \
+                         'label', CASE WHEN t.origin = 'recorded_external' \
+                                       THEN 'recorded_by_cashier' END) \
+                         ORDER BY t.recorded_at, t.id), '[]'::json) \
+                       FROM retail.tenders t \
+                       WHERE t.organization_id = s.organization_id AND t.sale_id = s.id) \
          )::text \
          FROM retail.pos_sales s WHERE s.id = $1"
     };
@@ -349,17 +370,9 @@ struct LockedSale {
     creator: Uuid,
 }
 
-/// `tender_sale` (04 §8.4; POS-03, POS-04; V29 safe defaults): permission
-/// `sale.create`, by the till session's opener on its till
-/// (`not_permitted`). The one Phase 1 cash tender must cover the payable
-/// amount stored at creation: the client's figures are compared, never
-/// trusted (`total_mismatch`, `change_mismatch`, `underpaid`; nothing is
-/// recorded). Completes the sale, issues its receipt number from the till's
-/// counter (`B01-<till>-<sequence>`), and records the cash received and the
-/// change given on the till session. Tracked products leave stock in the
-/// same transaction, below zero if need be (POS-13). `sale_not_found` (also another
-/// organization's), `sale_not_open`.
-/// Publishes `pos_sale.completed`, which the reports count.
+/// `tender_sale` (04 §8.4; POS-03, POS-04; V29 safe defaults): the Phase 1
+/// call, one cash tender for the whole payable amount, whatever the split
+/// setting; see [`record_tender`].
 pub async fn tender_sale(
     pool: &PgPool,
     cashier: &Cashier,
@@ -368,21 +381,96 @@ pub async fn tender_sale(
     sale_id: Uuid,
     client: ClientFigures,
 ) -> Result<Completed, CommandError> {
-    let canonical = format!(
-        "{sale_id}\n{}\n{}\n{}\n{}\n{}\n{}",
-        client.payable.currency(),
-        client.payable.amount_minor(),
-        client.cash_received.currency(),
-        client.cash_received.amount_minor(),
-        client.change.currency(),
-        client.change.amount_minor(),
-    );
-    let command = Command::new(
+    let intent = TenderIntent {
+        payable: client.payable,
+        amount: None,
+        kind: TenderKind::Cash {
+            received: client.cash_received,
+            change: client.change,
+        },
+    };
+    record_tender(pool, cashier, key, correlation_id, sale_id, intent, false).await
+}
+
+/// What a tender says, for the command's fingerprint. A whole cash tender
+/// keeps its Phase 1 text, so keys stored before V25 still match.
+fn canonical_tender(sale_id: Uuid, intent: &TenderIntent) -> String {
+    let payable = intent.payable;
+    let amount = intent.amount.map(|a| a.amount_minor());
+    match &intent.kind {
+        TenderKind::Cash { received, change } => {
+            let mut text = format!(
+                "{sale_id}\n{}\n{}\n{}\n{}\n{}\n{}",
+                payable.currency(),
+                payable.amount_minor(),
+                received.currency(),
+                received.amount_minor(),
+                change.currency(),
+                change.amount_minor(),
+            );
+            if let Some(amount) = amount {
+                text.push_str(&format!("\namount\n{amount}"));
+            }
+            text
+        }
+        TenderKind::Recorded { method, reference } => format!(
+            "{sale_id}\nrecorded_external\n{}\n{}\n{}\n{}\n{}",
+            payable.currency(),
+            payable.amount_minor(),
+            amount.map_or_else(|| "rest".to_owned(), |a| a.to_string()),
+            method.as_str(),
+            reference.as_deref().unwrap_or(""),
+        ),
+    }
+}
+
+/// `record_tender` (04 §8.4; POS-03, POS-04, POS-19, POS-20; V25; V29 safe
+/// defaults): permission `sale.create`, by the till session's opener on its
+/// till (`not_permitted`). One tender of an open sale, cash or a payment the
+/// cashier records as made outside Scanpay (never verified, never till
+/// cash), for `amount` or, if none, for everything left. The sale stays open
+/// until its tenders cover the payable amount stored at creation, and the
+/// tender that covers it completes it, issues its receipt number from the
+/// till's counter (`B01-<till>-<sequence>`) and takes its tracked products
+/// out of stock (POS-13), in the same transaction. The client's figures are
+/// compared, never trusted (`total_mismatch`, `change_mismatch`,
+/// `underpaid`); a tender over what is left is refused
+/// (`amount_exceeds_remaining`), never turned into change, and nothing is
+/// recorded on a refusal. Cash puts its received amount and change on the
+/// till session; a recorded tender writes no cash movement. With
+/// `split_enabled` off (the deployment's setting), only one cash tender for
+/// the whole amount is accepted (`tender_kind_disabled`).
+/// `sale_not_found` (also another organization's), `sale_not_open`,
+/// `session_closed`, `too_many_tenders`, `tender_amount_invalid`.
+/// Audited as `tender_sale`, or, for a recorded tender, `record_external_tender`.
+/// Publishes `pos_sale.completed` when it completes the sale.
+pub async fn record_tender(
+    pool: &PgPool,
+    cashier: &Cashier,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    intent: TenderIntent,
+    split_enabled: bool,
+) -> Result<Completed, CommandError> {
+    let canonical = canonical_tender(sale_id, &intent);
+    let recorded = matches!(intent.kind, TenderKind::Recorded { .. });
+    // One command kind for both origins: a key is scoped to its kind, so a
+    // second kind would let one key run twice. Only the audit action differs.
+    let action = if recorded {
+        "record_external_tender"
+    } else {
+        "tender_sale"
+    };
+    let mut command = Command::new(
         "tender_sale",
         key,
         Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     );
+    if recorded {
+        command = command.sensitive().target("pos_sale", sale_id);
+    }
     let (device_till, user_id) = (cashier.till_id(), cashier.user_id());
     CommandTx::run_pos(
         pool,
@@ -390,6 +478,7 @@ pub async fn tender_sale(
         CREATE,
         command,
         |tx: &mut CommandTx<Retail>| {
+            let intent = intent.clone();
             Box::pin(async move {
                 let Some(sale) = lock_sale(tx, sale_id).await? else {
                     return refuse("sale_not_found");
@@ -397,67 +486,63 @@ pub async fn tender_sale(
                 if sale.till_id != device_till || sale.opener != user_id {
                     return refuse("not_permitted");
                 }
-                let completed = match tender_cash(sale.state, sale.payable, client) {
-                    Ok(completed) => completed,
+                let (applied, tenders): (i64, i64) = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT coalesce(sum(amount_minor), 0)::bigint, count(*) \
+                             FROM retail.tenders WHERE sale_id = $1",
+                        )
+                        .bind(sale_id),
+                    )
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let balance = Balance {
+                    state: sale.state,
+                    payable: sale.payable,
+                    applied: Money::new(applied, sale.payable.currency()),
+                    tenders,
+                };
+                let settlement = match settle_tender(balance, intent.clone(), split_enabled) {
+                    Ok(settlement) => settlement,
                     Err(e) => return refuse(e.code()),
                 };
                 if !sale.session_open {
                     return refuse("session_closed");
                 }
 
-                let (till_code, seq): (String, i64) = tx
-                .fetch_optional(
-                    sqlx::query_as(
-                        "SELECT code, next_receipt_seq FROM retail.tills WHERE id = $1 FOR UPDATE",
-                    )
-                    .bind(sale.till_id),
-                )
-                .await?
-                .ok_or_else(|| sqlx::Error::Protocol("a till session's till is missing".into()))?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-                     WHERE id = $1",
-                    )
-                    .bind(sale.till_id),
-                )
-                .await?;
                 let organization = tx.organization_id().as_uuid();
-                let tender = completed.tender;
+                let (origin, method, reference) = match &intent.kind {
+                    TenderKind::Cash { .. } => ("cash", None, None),
+                    TenderKind::Recorded { method, reference } => (
+                        "recorded_external",
+                        Some(method.as_str()),
+                        reference.as_deref(),
+                    ),
+                };
                 tx.execute(
                     sqlx::query(
                         "INSERT INTO retail.tenders \
                      (id, organization_id, sale_id, origin, currency, amount_minor, \
-                      cash_received_minor, change_minor, cash_returned_minor, \
+                      cash_received_minor, change_minor, cash_returned_minor, method, reference, \
                       recorded_by_user_id, recorded_at) \
-                     VALUES ($1, $2, $3, 'cash', $4, $5, $6, $7, 0, $8, clock_timestamp())",
+                     VALUES ($1, $2, $3, $9, $4, $5, $6, $7, 0, $10, $11, $8, clock_timestamp())",
                     )
                     .bind(new_id())
                     .bind(organization)
                     .bind(sale_id)
-                    .bind(tender.applied.currency().as_str())
-                    .bind(tender.applied.amount_minor())
-                    .bind(tender.received.amount_minor())
-                    .bind(tender.change.amount_minor())
-                    .bind(user_id),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.receipts \
-                     (id, organization_id, sale_id, till_id, number, issued_at) \
-                     VALUES ($1, $2, $3, $4, $5, clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(organization)
-                    .bind(sale_id)
-                    .bind(sale.till_id)
-                    .bind(receipt_number(&till_code, seq)),
+                    .bind(settlement.applied.currency().as_str())
+                    .bind(settlement.applied.amount_minor())
+                    .bind(settlement.received.amount_minor())
+                    .bind(settlement.change.amount_minor())
+                    .bind(user_id)
+                    .bind(origin)
+                    .bind(method)
+                    .bind(reference),
                 )
                 .await?;
                 for (kind, amount) in [
-                    ("sale_in", tender.received.amount_minor()),
-                    ("change_out", tender.change.amount_minor()),
+                    ("sale_in", settlement.received.amount_minor()),
+                    ("change_out", settlement.change.amount_minor()),
                 ] {
                     if amount > 0 {
                         tx.execute(
@@ -477,6 +562,48 @@ pub async fn tender_sale(
                         .await?;
                     }
                 }
+                let audit = Audit::new(action, "pos_sale", sale_id);
+                if !settlement.completes {
+                    return Ok(Decision::Commit {
+                        result: sale_json(tx, sale_id).await?,
+                        audit,
+                        events: vec![],
+                    });
+                }
+
+                let (till_code, seq): (String, i64) = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT code, next_receipt_seq FROM retail.tills \
+                             WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(sale.till_id),
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        sqlx::Error::Protocol("a till session's till is missing".into())
+                    })?;
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
+                     WHERE id = $1",
+                    )
+                    .bind(sale.till_id),
+                )
+                .await?;
+                tx.execute(
+                    sqlx::query(
+                        "INSERT INTO retail.receipts \
+                     (id, organization_id, sale_id, till_id, number, issued_at) \
+                     VALUES ($1, $2, $3, $4, $5, clock_timestamp())",
+                    )
+                    .bind(new_id())
+                    .bind(organization)
+                    .bind(sale_id)
+                    .bind(sale.till_id)
+                    .bind(receipt_number(&till_code, seq)),
+                )
+                .await?;
                 tx.execute(
                     sqlx::query(
                         "UPDATE retail.pos_sales SET state = 'completed', \
@@ -486,11 +613,24 @@ pub async fn tender_sale(
                 )
                 .await?;
                 take_out_sold(tx, sale_id, user_id).await?;
+                let (cash_minor, recorded_minor): (i64, i64) = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
+                                             0)::bigint, \
+                                    coalesce(sum(amount_minor) FILTER \
+                                             (WHERE origin = 'recorded_external'), 0)::bigint \
+                             FROM retail.tenders WHERE sale_id = $1",
+                        )
+                        .bind(sale_id),
+                    )
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
-                    audit: Audit::new("tender_sale", "pos_sale", sale_id),
+                    audit,
                     // An open sale is version 1; completing it is its only
-                    // other version.
+                    // other version, however many tenders it took.
                     events: vec![Event::new(
                         "pos_sale.completed",
                         1,
@@ -499,8 +639,10 @@ pub async fn tender_sale(
                         2,
                         json!({
                             "sale_id": sale_id,
-                            "currency": tender.applied.currency().as_str(),
-                            "amount_minor": tender.applied.amount_minor(),
+                            "currency": settlement.applied.currency().as_str(),
+                            "amount_minor": sale.payable.amount_minor(),
+                            "cash_minor": cash_minor,
+                            "recorded_external_minor": recorded_minor,
                         }),
                     )],
                 })
@@ -510,11 +652,14 @@ pub async fn tender_sale(
     .await
 }
 
-/// `void_sale` (04 §8.4; POS-06; V20, CR-V20): at a terminal of the sale's
+/// `void_sale` (04 §8.4; POS-06; V20, CR-V20; V25): at a terminal of the sale's
 /// till, by a member with `sale.void` (Owner, Manager; also in an R-10
 /// takeover), or the sale's own cashier with `sale.void_own` while they
-/// hold its till session (`not_permitted`). Only an open sale with no tender
-/// (`sale_has_tender`, `sale_not_open`), with a reason of 1 to 200 characters
+/// hold its till session (`not_permitted`). Only an open sale
+/// (`sale_has_tender` for a completed one, `sale_not_open`), and never one
+/// holding a recorded tender (`sale_has_recorded_tender`: Scanpay can't hand
+/// that payment back). A partly paid sale holding only cash is abandoned and
+/// its cash goes back out of the till (`abandon_out`). With a reason of 1 to 200 characters
 /// (`reason_required`, `reason_too_long`, `reason_invalid`, refused before
 /// the transaction). Audited, and an authorization refusal is audited too.
 pub async fn void_sale(
@@ -564,16 +709,37 @@ pub async fn void_sale(
                 if !(holds("sale.void") || (own && holds("sale.void_own"))) {
                     return refuse("not_permitted");
                 }
-                let has_tender: bool = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(
-                            "SELECT EXISTS (SELECT 1 FROM retail.tenders WHERE sale_id = $1)",
+                let (recorded, cash): (bool, i64) = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT coalesce(bool_or(origin = 'recorded_external'), false), \
+                                    coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
+                                             0)::bigint \
+                             FROM retail.tenders WHERE sale_id = $1",
                         )
                         .bind(sale_id),
                     )
-                    .await?;
-                if let Err(e) = void(sale.state, has_tender, &reason) {
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                if let Err(e) = void(sale.state, recorded, &reason) {
                     return refuse(e.code());
+                }
+                // Abandoning a partly paid sale hands its cash back (V25).
+                if cash > 0 {
+                    tx.execute(
+                        sqlx::query(
+                            "INSERT INTO retail.cash_movements \
+                             (id, organization_id, till_session_id, kind, amount_minor, \
+                              source_ref, occurred_at) \
+                             VALUES ($1, $2, $3, 'abandon_out', $4, $5, clock_timestamp())",
+                        )
+                        .bind(new_id())
+                        .bind(tx.organization_id().as_uuid())
+                        .bind(sale.session_id)
+                        .bind(cash)
+                        .bind(sale_id),
+                    )
+                    .await?;
                 }
                 tx.execute(
                     sqlx::query(

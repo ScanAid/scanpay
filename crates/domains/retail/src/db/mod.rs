@@ -25,7 +25,7 @@ pub use report::{
 };
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, list_sales, read_sale,
-    tender_sale, void_sale,
+    record_tender, tender_sale, void_sale,
 };
 pub use stock::{
     StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,

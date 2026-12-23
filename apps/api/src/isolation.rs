@@ -330,6 +330,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         crate::client::TrustedProxies::default(),
         crate::limits::Limits::unlimited(),
         crate::limits::SignInLimits::unlimited(),
+        true,
     );
     let mut client = Client {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),
@@ -846,6 +847,18 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/sales/{id}/tenders",
             (&format!("/v1/sales/{sold}/tenders"), Some(tender.clone())),
             (&format!("/v1/sales/{fresh}/tenders"), Some(tender)),
+            &b_pos,
+        )
+        .await;
+    // A recorded tender is held to the same wall as a cash one.
+    let recorded = json!({"currency": "ZMW", "payable_minor": 1500, "origin": "recorded_external",
+                          "method": "card"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales/{id}/tenders",
+            (&format!("/v1/sales/{sold}/tenders"), Some(recorded.clone())),
+            (&format!("/v1/sales/{fresh}/tenders"), Some(recorded)),
             &b_pos,
         )
         .await;

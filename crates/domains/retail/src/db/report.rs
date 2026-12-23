@@ -53,16 +53,20 @@ impl Counted {
         match self {
             Self::Sale(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
-                   (organization_id, day, currency, user_ref, sales_count, sales_minor) \
+                   (organization_id, day, currency, user_ref, sales_count, sales_minor, \
+                    recorded_external_minor) \
                  SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        s.currency, t.recorded_by_user_id, 1, s.payable_minor \
+                        s.currency, s.created_by_user_id, 1, s.payable_minor, \
+                        (SELECT coalesce(sum(t.amount_minor), 0)::bigint FROM retail.tenders t \
+                          WHERE t.organization_id = s.organization_id AND t.sale_id = s.id \
+                            AND t.origin = 'recorded_external') \
                  FROM retail.pos_sales s \
-                 JOIN retail.tenders t \
-                   ON t.organization_id = s.organization_id AND t.sale_id = s.id \
                  WHERE s.id = $1 AND s.state = 'completed' \
                  ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
                  SET sales_count = d.sales_count + excluded.sales_count, \
-                     sales_minor = d.sales_minor + excluded.sales_minor"
+                     sales_minor = d.sales_minor + excluded.sales_minor, \
+                     recorded_external_minor = d.recorded_external_minor \
+                                               + excluded.recorded_external_minor"
             }
             Self::Return(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
@@ -193,6 +197,7 @@ pub async fn sales_report(
                    'currency', d.currency, \
                    'sales_count', sum(d.sales_count), \
                    'sales_minor', sum(d.sales_minor), \
+                   'recorded_external_minor', sum(d.recorded_external_minor), \
                    'returns_count', sum(d.returns_count), \
                    'returns_minor', sum(d.returns_minor), \
                    'net_sales_minor', sum(d.sales_minor) - sum(d.returns_minor), \
@@ -269,14 +274,16 @@ pub async fn cashiers_report(
            SELECT d.user_ref AS id, d.currency, sum(d.sales_count) AS sales_count, \
                   sum(d.sales_minor) AS sales, sum(d.returns_count) AS returns_count, \
                   sum(d.returns_minor) AS returns, sum(d.refunds_count) AS refunds_count, \
-                  sum(d.refunds_minor) AS refunds \
+                  sum(d.refunds_minor) AS refunds, \
+                  sum(d.recorded_external_minor) AS recorded \
            FROM retail.daily_member_totals d \
            WHERE d.day BETWEEN $1::date AND $2::date GROUP BY 1, 2) \
          SELECT t.id, json_build_object( \
            'user_id', t.id, 'currency', t.currency, \
            'sales_count', t.sales_count, 'sales_minor', t.sales, \
            'returns_count', t.returns_count, 'returns_minor', t.returns, \
-           'refunds_count', t.refunds_count, 'refunds_minor', t.refunds)::text \
+           'refunds_count', t.refunds_count, 'refunds_minor', t.refunds, \
+           'recorded_external_minor', t.recorded)::text \
          FROM t \
          WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
          ORDER BY t.sales DESC, t.id DESC LIMIT $4",

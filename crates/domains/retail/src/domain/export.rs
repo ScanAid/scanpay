@@ -48,6 +48,8 @@ impl Export {
                 "line_total_minor",
                 "currency",
                 "tender_origin",
+                "cash_minor",
+                "recorded_external_minor",
             ],
             Self::Products => &[
                 "product_id",

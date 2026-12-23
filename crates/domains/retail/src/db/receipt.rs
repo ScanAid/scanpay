@@ -52,7 +52,20 @@ macro_rules! receipt_json {
                         'cash_received_minor', p.cash_received_minor, \
                         'change_minor', p.change_minor) \
                       FROM retail.tenders p \
-                      WHERE p.organization_id = s.organization_id AND p.sale_id = s.id), \
+                      WHERE p.organization_id = s.organization_id AND p.sale_id = s.id \
+                        AND (SELECT count(*) FROM retail.tenders c \
+                             WHERE c.organization_id = s.organization_id \
+                               AND c.sale_id = s.id) = 1), \
+           'tenders', (SELECT json_agg(json_build_object( \
+                         'origin', p.origin, 'amount_minor', p.amount_minor, \
+                         'cash_received_minor', p.cash_received_minor, \
+                         'change_minor', p.change_minor, 'method', p.method, \
+                         'reference', p.reference, \
+                         'label', CASE WHEN p.origin = 'recorded_external' \
+                                       THEN 'recorded_by_cashier' END) \
+                         ORDER BY p.recorded_at, p.id) \
+                       FROM retail.tenders p \
+                       WHERE p.organization_id = s.organization_id AND p.sale_id = s.id), \
            'reprint_count', r.reprint_count, \
            'reprint', NULL \
          )::text \

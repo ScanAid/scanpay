@@ -171,6 +171,58 @@ async fn insert_tender(
     .map(|_| ())
 }
 
+/// A recorded tender; `cash_received` is 0 unless a test says otherwise.
+async fn insert_recorded(
+    conn: &mut PgConnection,
+    org: &str,
+    sale: &str,
+    amount: i64,
+    method: Option<&str>,
+    reference: Option<&str>,
+    cash_received: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.tenders (id, organization_id, sale_id, origin, currency, \
+           amount_minor, cash_received_minor, change_minor, cash_returned_minor, method, \
+           reference, recorded_by_user_id, recorded_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'recorded_external', 'ZMW', $3, $6, 0, \
+           0, $4, $5, $2::uuid, clock_timestamp())",
+    )
+    .bind(org)
+    .bind(sale)
+    .bind(amount)
+    .bind(method)
+    .bind(reference)
+    .bind(cash_received)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// A cash movement of `kind` for `sale` in the organization's till session.
+async fn movement(
+    conn: &mut PgConnection,
+    org: &str,
+    o: u32,
+    sale: &str,
+    kind: &str,
+    amount: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.cash_movements (id, organization_id, till_session_id, kind, \
+           amount_minor, source_ref, occurred_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3, $4, $5::uuid, clock_timestamp())",
+    )
+    .bind(org)
+    .bind(id(o, SESSION))
+    .bind(kind)
+    .bind(amount)
+    .bind(sale)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 async fn insert_receipt(
     conn: &mut PgConnection,
     org: &str,
@@ -378,18 +430,22 @@ async fn v29_cash_is_conserved_and_phase_1_takes_cash_only() {
             "{applied} {received} {change}"
         );
     }
-    let recorded = sqlx::query(
-        "INSERT INTO retail.tenders (id, organization_id, sale_id, origin, currency, \
-           amount_minor, cash_received_minor, change_minor, cash_returned_minor, \
-           recorded_by_user_id, recorded_at) \
-         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'recorded_external', 'ZMW', 3000, 3000, \
-           0, 0, $2::uuid, clock_timestamp())",
+    // A recorded tender holds no cash: cash figures on one are refused (V25).
+    let recorded = insert_recorded(
+        &mut producer(&org).await,
+        &org,
+        &sale,
+        3000,
+        Some("mobile_money"),
+        None,
+        3000,
     )
-    .bind(&org)
-    .bind(&sale)
-    .execute(&mut producer(&org).await)
     .await;
-    assert_eq!(code(recorded).as_deref(), Some("23514"), "V25: cash only");
+    assert_eq!(
+        code(recorded).as_deref(),
+        Some("23514"),
+        "V25: no cash figures"
+    );
 }
 
 #[tokio::test]
@@ -590,7 +646,8 @@ async fn a_tender_records_cash_in_and_change_out() {
         .bind(kind)
     };
     // refund_out arrived with Phase 2 cash refunds (migration 20261219000006).
-    for kind in ["sale_in", "change_out", "refund_out"] {
+    // abandon_out arrived with V25's split tenders (migration 20261223000000).
+    for kind in ["sale_in", "change_out", "refund_out", "abandon_out"] {
         movement(kind).execute(&mut conn).await.expect(kind);
     }
     for kind in ["drop_out"] {
@@ -600,4 +657,240 @@ async fn a_tender_records_cash_in_and_change_out() {
             "{kind}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// V25: split and recorded tenders (migration 20261223000000).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn v25_a_sale_takes_several_tenders_and_the_last_one_completes_it() {
+    let o = 16;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    // K10 of K30 in cash, with change: a partly paid sale commits, still open.
+    insert_tender(&mut conn, &org, &sale, 1000, 2000, 1000)
+        .await
+        .unwrap();
+    // K5 recorded, still open.
+    insert_recorded(
+        &mut conn,
+        &org,
+        &sale,
+        500,
+        Some("mobile_money"),
+        Some("MM-1"),
+        0,
+    )
+    .await
+    .unwrap();
+    // The K15 left, in cash, with the receipt, completes it.
+    let mut tx = conn.begin().await.unwrap();
+    insert_tender(&mut tx, &org, &sale, 1500, 1500, 0)
+        .await
+        .unwrap();
+    insert_receipt(&mut tx, &org, &sale, o, "B01-T03-000001")
+        .await
+        .unwrap();
+    complete(&mut tx, &sale).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn v25_a_covered_sale_is_never_left_open_at_commit() {
+    let o = 17;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    insert_tender(&mut conn, &org, &sale, 1000, 1000, 0)
+        .await
+        .unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    insert_recorded(&mut tx, &org, &sale, 2000, Some("card"), None, 0)
+        .await
+        .unwrap();
+    assert_eq!(code(tx.commit().await).as_deref(), Some("23514"));
+}
+
+#[tokio::test]
+async fn v25_tenders_never_add_up_to_more_than_the_sale_charged() {
+    let o = 18;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    insert_tender(&mut conn, &org, &sale, 2000, 2000, 0)
+        .await
+        .unwrap();
+    for over in [1001, 5000] {
+        assert_eq!(
+            code(insert_tender(&mut conn, &org, &sale, over, over, 0).await).as_deref(),
+            Some("23514"),
+            "cash {over}"
+        );
+        assert_eq!(
+            code(insert_recorded(&mut conn, &org, &sale, over, Some("card"), None, 0).await)
+                .as_deref(),
+            Some("23514"),
+            "recorded {over}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v25_a_sale_takes_at_most_ten_tenders() {
+    let o = 19;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    for _ in 0..10 {
+        insert_recorded(&mut conn, &org, &sale, 100, Some("other"), None, 0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        code(insert_recorded(&mut conn, &org, &sale, 100, Some("other"), None, 0).await).as_deref(),
+        Some("23514")
+    );
+}
+
+#[tokio::test]
+async fn v25_a_recorded_tender_has_a_method_and_no_cash_and_a_cash_tender_neither() {
+    let o = 20;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    for (method, reference) in [
+        (None, None),
+        (Some("cash"), None),
+        (Some("mobile_money"), Some("")),
+        (Some("mobile_money"), Some("a\nb")),
+    ] {
+        assert_eq!(
+            code(insert_recorded(&mut conn, &org, &sale, 100, method, reference, 0).await)
+                .as_deref(),
+            Some("23514"),
+            "{method:?} {reference:?}"
+        );
+    }
+    let long = "r".repeat(65);
+    assert_eq!(
+        code(insert_recorded(&mut conn, &org, &sale, 100, Some("card"), Some(&long), 0).await)
+            .as_deref(),
+        Some("23514")
+    );
+    // A cash tender with a method is refused too.
+    let cash_with_method = sqlx::query(
+        "INSERT INTO retail.tenders (id, organization_id, sale_id, origin, currency, \
+           amount_minor, cash_received_minor, change_minor, cash_returned_minor, method, \
+           recorded_by_user_id, recorded_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'cash', 'ZMW', 100, 100, 0, 0, 'card', \
+           $2::uuid, clock_timestamp())",
+    )
+    .bind(&org)
+    .bind(&sale)
+    .execute(&mut conn)
+    .await;
+    assert_eq!(code(cash_with_method).as_deref(), Some("23514"));
+    for method in ["mobile_money", "card", "bank_transfer", "other"] {
+        insert_recorded(&mut conn, &org, &sale, 100, Some(method), Some("ref 1"), 0)
+            .await
+            .expect(method);
+    }
+}
+
+#[tokio::test]
+async fn v25_a_sale_holding_a_recorded_tender_is_never_abandoned() {
+    let o = 21;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    insert_tender(&mut conn, &org, &sale, 1000, 1000, 0)
+        .await
+        .unwrap();
+    insert_recorded(&mut conn, &org, &sale, 500, Some("mobile_money"), None, 0)
+        .await
+        .unwrap();
+    // Even with its cash handed back, a recorded tender keeps the sale open.
+    movement(&mut conn, &org, o, &sale, "abandon_out", 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(void(&mut conn, &sale, Some("customer left")).await).as_deref(),
+        Some("23514")
+    );
+}
+
+#[tokio::test]
+async fn v25_an_abandoned_sale_hands_back_exactly_the_cash_it_took() {
+    let o = 22;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let mut conn = producer(&org).await;
+    insert_tender(&mut conn, &org, &sale, 1000, 1500, 500)
+        .await
+        .unwrap();
+    // Nothing handed back, too little and too much are all refused.
+    assert_eq!(
+        code(void(&mut conn, &sale, Some("customer left")).await).as_deref(),
+        Some("23514"),
+        "nothing handed back"
+    );
+    let mut tx = conn.begin().await.unwrap();
+    movement(&mut tx, &org, o, &sale, "abandon_out", 999)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(void(&mut tx, &sale, Some("customer left")).await).as_deref(),
+        Some("23514"),
+        "too little"
+    );
+    drop(tx);
+    let mut tx = conn.begin().await.unwrap();
+    movement(&mut tx, &org, o, &sale, "abandon_out", 1001)
+        .await
+        .unwrap();
+    assert_eq!(
+        code(void(&mut tx, &sale, Some("customer left")).await).as_deref(),
+        Some("23514"),
+        "too much"
+    );
+    drop(tx);
+    let mut tx = conn.begin().await.unwrap();
+    movement(&mut tx, &org, o, &sale, "abandon_out", 1000)
+        .await
+        .unwrap();
+    void(&mut tx, &sale, Some("customer left")).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn v25_a_days_recorded_tenders_are_totalled_apart_from_its_sales() {
+    let o = 23;
+    let org = seed(o).await;
+    let mut conn = producer(&org).await;
+    sqlx::query(
+        "INSERT INTO retail.daily_member_totals (organization_id, day, currency, user_ref, \
+           sales_count, sales_minor) VALUES ($1::uuid, current_date, 'ZMW', $1::uuid, 1, 3000)",
+    )
+    .bind(&org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE retail.daily_member_totals SET recorded_external_minor = recorded_external_minor \
+           + 500 WHERE organization_id = $1::uuid",
+    )
+    .bind(&org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let negative = sqlx::query(
+        "UPDATE retail.daily_member_totals SET recorded_external_minor = -1 \
+         WHERE organization_id = $1::uuid",
+    )
+    .bind(&org)
+    .execute(&mut conn)
+    .await;
+    assert_eq!(code(negative).as_deref(), Some("23514"));
 }

@@ -1,11 +1,15 @@
-//! Phase 1 cash sales (04 §8.4; POS-02 to POS-06; CR-V20; 05 §2).
+//! Cash sales (04 §8.4; POS-02 to POS-06; POS-19, POS-20; CR-V20; V25; 05 §2).
 //!
 //! With the cashier token (POS requests):
 //! - `POST /v1/sales`: create a sale open with its lines, keyed by the
 //!   device's sale id; answers the server's payable amount.
-//! - `POST /v1/sales/{id}/tenders`: tender it in cash; completes it and
-//!   issues its receipt number.
-//! - `POST /v1/sales/{id}/void`: void it while open, with a reason.
+//! - `POST /v1/sales/{id}/tenders`: tender it, in cash or as a payment the
+//!   cashier records as made outside Scanpay. The tender that covers the
+//!   sale completes it and issues its receipt number; an earlier one leaves
+//!   it open. Anything but one cash tender for the whole amount needs the
+//!   deployment's `POS_RECORDED_TENDERS` setting.
+//! - `POST /v1/sales/{id}/void`: void it while open, with a reason; never
+//!   once a recorded tender is on it.
 //!
 //! With the cashier token or a member's own token:
 //! - `GET /v1/sales`: sale summaries, newest first, paged by cursor.
@@ -15,6 +19,7 @@
 //! session, never the body (R-01). The handlers authenticate, then parse,
 //! then call retail. Lines, amounts, reasons and bodies are never logged.
 
+use axum::Extension;
 use axum::{
     Json, Router,
     extract::{
@@ -28,7 +33,9 @@ use axum::{
 use scanpay_retail::{
     db::{self, SaleLineRequest, SaleQuery, SaleReader},
     domain::{
-        sale::{ClientFigures, SaleState},
+        sale::{
+            RecordedMethod, SaleRefusal, SaleState, TenderIntent, TenderKind, tender_reference,
+        },
         till_session::cash_amount,
     },
 };
@@ -49,13 +56,19 @@ const BODY_LIMIT: usize = 32 * 1024;
 const PAGE_DEFAULT: u16 = 50;
 const PAGE_MAX: u16 = 200;
 
-pub fn routes(api: Api) -> Router {
+/// Whether tenders other than one whole cash tender are accepted
+/// (`POS_RECORDED_TENDERS`).
+#[derive(Debug, Clone, Copy)]
+struct RecordedTenders(bool);
+
+pub fn routes(api: Api, recorded_tenders: bool) -> Router {
     Router::new()
         .route("/v1/sales", get(list).post(create))
         .route("/v1/sales/{id}", get(read))
         .route("/v1/sales/{id}/tenders", post(tender))
         .route("/v1/sales/{id}/void", post(void))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(Extension(RecordedTenders(recorded_tenders)))
         .with_state(api)
 }
 
@@ -78,8 +91,16 @@ struct CreateBody {
 struct TenderBody {
     currency: String,
     payable_minor: i64,
-    cash_received_minor: i64,
-    change_minor: i64,
+    /// `cash` (the default) or `recorded_external`.
+    origin: Option<String>,
+    /// The part of the sale this tender covers; none means all that is left.
+    amount_minor: Option<i64>,
+    /// Cash tenders only.
+    cash_received_minor: Option<i64>,
+    change_minor: Option<i64>,
+    /// Recorded tenders only.
+    method: Option<String>,
+    reference: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +180,32 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "change_mismatch" => (StatusCode::CONFLICT, "the change differs from the server's"),
         "underpaid" => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the cash received is less than the payable amount",
+            "the cash received is less than the amount of this tender",
+        ),
+        "amount_exceeds_remaining" => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this tender is more than what is left to pay on the sale",
+        ),
+        "tender_amount_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "a tender amount must be more than zero",
+        ),
+        "too_many_tenders" => (StatusCode::CONFLICT, "a sale takes at most 10 tenders"),
+        "method_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "the method is mobile_money, card, bank_transfer or other",
+        ),
+        "reference_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "a reference is 1 to 64 characters of plain text",
+        ),
+        "tender_kind_disabled" => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "recorded and split tenders aren't enabled; send one cash tender for the whole amount",
+        ),
+        "sale_has_recorded_tender" => (
+            StatusCode::CONFLICT,
+            "a sale with a recorded tender can't be voided; complete it, or return the goods",
         ),
         "idempotency_conflict" => (
             StatusCode::CONFLICT,
@@ -251,8 +297,65 @@ async fn create(
     )
 }
 
+/// The tender the body asks for, or the response that refuses it before the
+/// transaction: fields of the other origin are a malformed request, a bad
+/// method, reference or amount has its own code.
+#[allow(clippy::result_large_err)]
+fn tender_intent(headers: &HeaderMap, body: &TenderBody) -> Result<TenderIntent, Response> {
+    let amount = |minor: i64| cash_amount(minor, &body.currency);
+    let refuse_with = |code: &str| refusal(headers, code);
+    let payable = amount(body.payable_minor).map_err(|e| refuse_with(e.code()))?;
+    let part = match body.amount_minor {
+        None => None,
+        Some(minor) if minor <= 0 => {
+            return Err(refuse_with(SaleRefusal::TenderAmountInvalid.code()));
+        }
+        Some(minor) => Some(amount(minor).map_err(|e| refuse_with(e.code()))?),
+    };
+    let kind = match body.origin.as_deref() {
+        None | Some("cash") => {
+            let (Some(received), Some(change), None, None) = (
+                body.cash_received_minor,
+                body.change_minor,
+                &body.method,
+                &body.reference,
+            ) else {
+                return Err(invalid_request(headers));
+            };
+            TenderKind::Cash {
+                received: amount(received).map_err(|e| refuse_with(e.code()))?,
+                change: amount(change).map_err(|e| refuse_with(e.code()))?,
+            }
+        }
+        Some("recorded_external") => {
+            if body.cash_received_minor.is_some() || body.change_minor.is_some() {
+                return Err(invalid_request(headers));
+            }
+            let method = body
+                .method
+                .as_deref()
+                .map_or(Err(SaleRefusal::MethodInvalid), RecordedMethod::parse)
+                .map_err(|e| refuse_with(e.code()))?;
+            let reference = body
+                .reference
+                .as_deref()
+                .map(tender_reference)
+                .transpose()
+                .map_err(|e| refuse_with(e.code()))?;
+            TenderKind::Recorded { method, reference }
+        }
+        Some(_) => return Err(invalid_request(headers)),
+    };
+    Ok(TenderIntent {
+        payable,
+        amount: part,
+        kind,
+    })
+}
+
 async fn tender(
     State(Api { pool, limits }): State<Api>,
+    Extension(RecordedTenders(recorded_tenders)): Extension<RecordedTenders>,
     headers: HeaderMap,
     Path(sale_id): Path<Uuid>,
     body: Result<Json<TenderBody>, JsonRejection>,
@@ -267,23 +370,20 @@ async fn tender(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let amount = |minor: i64| cash_amount(minor, &body.currency);
-    let figures = match (
-        amount(body.payable_minor),
-        amount(body.cash_received_minor),
-        amount(body.change_minor),
-    ) {
-        (Ok(payable), Ok(cash_received), Ok(change)) => ClientFigures {
-            payable,
-            cash_received,
-            change,
-        },
-        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
-            return refusal(&headers, err.code());
-        }
+    let intent = match tender_intent(&headers, &body) {
+        Ok(intent) => intent,
+        Err(response) => return response,
     };
-    let tendered =
-        db::tender_sale(&pool, &cashier, key, request_id(&headers), sale_id, figures).await;
+    let tendered = db::record_tender(
+        &pool,
+        &cashier,
+        key,
+        request_id(&headers),
+        sale_id,
+        intent,
+        recorded_tenders,
+    )
+    .await;
     command_response(&headers, "tender_sale", sale_id, tendered, StatusCode::OK)
 }
 
@@ -428,15 +528,22 @@ mod tests {
         testing::app_pool(&options().await, 2).await
     }
 
-    /// The sales routes, and the till session routes for closing.
+    /// The sales routes, and the till session routes for closing, with
+    /// recorded and split tenders off (the default).
     async fn router() -> Router {
+        router_with(false).await
+    }
+
+    async fn router_with(recorded_tenders: bool) -> Router {
         let pool = pool().await;
         let pos = PosState {
             pool: pool.clone(),
             key: AuthKey::new(&[7; 32]).unwrap(),
             limits: crate::limits::Limits::unlimited(),
         };
-        crate::app(routes(crate::caller::Api::for_tests(pool)).merge(pos::routes(pos)))
+        crate::app(
+            routes(crate::caller::Api::for_tests(pool), recorded_tenders).merge(pos::routes(pos)),
+        )
     }
 
     async fn user(n: u32) -> SeededUser {
@@ -1048,5 +1155,345 @@ mod tests {
             list("Bearer nonsense".to_owned(), "").await.status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+    /// A tender body for the V25 tests: only the fields given are sent.
+    async fn tender_body(
+        router: &Router,
+        bearer: &str,
+        key: &str,
+        sale: Uuid,
+        body: Value,
+    ) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            &format!("/v1/sales/{sale}/tenders"),
+            Some(bearer),
+            Some(key),
+            Some(body),
+        )
+        .await
+    }
+
+    fn recorded(amount: Option<i64>, payable: i64) -> Value {
+        let mut body = json!({
+            "currency": "ZMW", "payable_minor": payable, "origin": "recorded_external",
+            "method": "mobile_money", "reference": "MM-4471",
+        });
+        if let Some(amount) = amount {
+            body["amount_minor"] = json!(amount);
+        }
+        body
+    }
+
+    /// A cashier at an open till with a K30 sale (two sodas).
+    async fn sale_of_two_sodas(router: &Router, n: u32) -> (String, Uuid) {
+        let owner = user(n).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, n + 1, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        open_till(&cashier).await;
+        let sale = Uuid::now_v7();
+        succeeded_sale(router, &cashier, one_soda(&shop, sale, 2)).await;
+        (cashier, sale)
+    }
+
+    #[tokio::test]
+    async fn pos20_v25_a_sale_takes_a_recorded_tender_then_cash_and_completes_on_the_last() {
+        let router = router_with(true).await;
+        let (cashier, sale) = sale_of_two_sodas(&router, 30).await;
+
+        let k1 = key();
+        let first = tender_body(&router, &cashier, &k1, sale, recorded(Some(1_000), 3_000)).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = json_body(first).await;
+        assert_eq!(first["state"], "open");
+        assert_eq!(first["paid_minor"], 1_000);
+        assert_eq!(first["remaining_minor"], 2_000);
+        assert_eq!(first["receipt_number"], Value::Null);
+        assert_eq!(first["tenders"][0]["origin"], "recorded_external");
+        assert_eq!(first["tenders"][0]["label"], "recorded_by_cashier");
+        assert_eq!(first["tenders"][0]["method"], "mobile_money");
+        assert_eq!(first["tenders"][0]["reference"], "MM-4471");
+        // A retry with the same key and body returns the stored answer.
+        let again = tender_body(&router, &cashier, &k1, sale, recorded(Some(1_000), 3_000)).await;
+        assert_eq!(json_body(again).await, first);
+        // The same key with another amount is another request.
+        let changed = tender_body(&router, &cashier, &k1, sale, recorded(Some(1_500), 3_000)).await;
+        assert_eq!(
+            refusal(changed, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+
+        // The K20 left in cash: K50 given, K30 change.
+        let last = tender_body(
+            &router,
+            &cashier,
+            &key(),
+            sale,
+            json!({ "currency": "ZMW", "payable_minor": 3_000, "cash_received_minor": 5_000,
+                    "change_minor": 3_000 }),
+        )
+        .await;
+        assert_eq!(last.status(), StatusCode::OK);
+        let last = json_body(last).await;
+        assert_eq!(last["state"], "completed");
+        assert_eq!(last["paid_minor"], 3_000);
+        assert_eq!(last["remaining_minor"], 0);
+        assert!(last["receipt_number"].is_string());
+        assert_eq!(last["tenders"].as_array().unwrap().len(), 2);
+        assert_eq!(last["tenders"][1]["origin"], "cash");
+        assert_eq!(last["tenders"][1]["amount_minor"], 2_000);
+        assert_eq!(
+            last["tender"],
+            Value::Null,
+            "no one tender for a split sale"
+        );
+
+        let read = send(
+            &router,
+            "GET",
+            &format!("/v1/sales/{sale}"),
+            Some(&cashier),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(json_body(read).await, last);
+    }
+
+    #[tokio::test]
+    async fn v25_tender_refusals_and_validation() {
+        let router = router_with(true).await;
+        let (cashier, sale) = sale_of_two_sodas(&router, 32).await;
+        let cash = |extra: Value| {
+            let mut body = json!({ "currency": "ZMW", "payable_minor": 3_000,
+                                   "cash_received_minor": 3_000, "change_minor": 0 });
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            body
+        };
+        let without = |body: Value, field: &str| {
+            let mut body = body;
+            body.as_object_mut().unwrap().remove(field);
+            body
+        };
+        let cases = [
+            // Fields that belong to the other origin.
+            (
+                cash(json!({ "method": "card" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                cash(json!({ "reference": "x" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                cash(json!({ "origin": "provider" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                without(cash(json!({})), "cash_received_minor"),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                {
+                    let mut body = recorded(None, 3_000);
+                    body["cash_received_minor"] = json!(3_000);
+                    body
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                {
+                    let mut body = recorded(None, 3_000);
+                    body["change_minor"] = json!(0);
+                    body
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                without(recorded(None, 3_000), "method"),
+                StatusCode::BAD_REQUEST,
+                "method_invalid",
+            ),
+            (
+                {
+                    let mut body = recorded(None, 3_000);
+                    body["method"] = json!("cash");
+                    body
+                },
+                StatusCode::BAD_REQUEST,
+                "method_invalid",
+            ),
+            (
+                {
+                    let mut body = recorded(None, 3_000);
+                    body["reference"] = json!("a\nb");
+                    body
+                },
+                StatusCode::BAD_REQUEST,
+                "reference_invalid",
+            ),
+            (
+                recorded(Some(0), 3_000),
+                StatusCode::BAD_REQUEST,
+                "tender_amount_invalid",
+            ),
+            (
+                recorded(Some(-5), 3_000),
+                StatusCode::BAD_REQUEST,
+                "tender_amount_invalid",
+            ),
+            (
+                recorded(Some(3_001), 3_000),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "amount_exceeds_remaining",
+            ),
+            (
+                recorded(None, 2_999),
+                StatusCode::CONFLICT,
+                "total_mismatch",
+            ),
+            (
+                cash(json!({ "amount_minor": 1_000, "cash_received_minor": 900 })),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "underpaid",
+            ),
+            (
+                cash(json!({ "amount_minor": 1_000, "cash_received_minor": 1_500,
+                             "change_minor": 0 })),
+                StatusCode::CONFLICT,
+                "change_mismatch",
+            ),
+        ];
+        for (body, status, code) in cases {
+            let response = tender_body(&router, &cashier, &key(), sale, body.clone()).await;
+            assert_eq!(refusal(response, status).await, code, "{body}");
+        }
+        // Nothing above recorded a tender: the sale is still unpaid.
+        let read = send(
+            &router,
+            "GET",
+            &format!("/v1/sales/{sale}"),
+            Some(&cashier),
+            None,
+            None,
+        )
+        .await;
+        let read = json_body(read).await;
+        assert_eq!(read["paid_minor"], 0);
+        assert_eq!(read["tenders"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn v25_a_sale_with_a_recorded_tender_cannot_be_voided() {
+        let router = router_with(true).await;
+        let (cashier, sale) = sale_of_two_sodas(&router, 34).await;
+        let done = tender_body(
+            &router,
+            &cashier,
+            &key(),
+            sale,
+            recorded(Some(1_000), 3_000),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let voided = void_sale(&router, &cashier, &key(), sale, "left").await;
+        assert_eq!(
+            refusal(voided, StatusCode::CONFLICT).await,
+            "sale_has_recorded_tender"
+        );
+        // Cash only is abandoned: a second sale, K10 in cash, then void.
+        let (cashier, sale) = sale_of_two_sodas(&router, 36).await;
+        let part = tender_body(
+            &router,
+            &cashier,
+            &key(),
+            sale,
+            json!({ "currency": "ZMW", "payable_minor": 3_000, "amount_minor": 1_000,
+                    "cash_received_minor": 1_000, "change_minor": 0 }),
+        )
+        .await;
+        assert_eq!(part.status(), StatusCode::OK);
+        let voided = void_sale(&router, &cashier, &key(), sale, "left").await;
+        assert_eq!(voided.status(), StatusCode::OK);
+        assert_eq!(json_body(voided).await["state"], "voided");
+    }
+
+    #[tokio::test]
+    async fn v25_with_the_setting_off_only_a_whole_cash_tender_is_accepted() {
+        let router = router().await;
+        let (cashier, sale) = sale_of_two_sodas(&router, 38).await;
+        for body in [
+            recorded(None, 3_000),
+            json!({ "currency": "ZMW", "payable_minor": 3_000, "amount_minor": 1_000,
+                    "cash_received_minor": 1_000, "change_minor": 0 }),
+        ] {
+            let response = tender_body(&router, &cashier, &key(), sale, body).await;
+            assert_eq!(
+                refusal(response, StatusCode::UNPROCESSABLE_ENTITY).await,
+                "tender_kind_disabled"
+            );
+        }
+        // Today's call is unchanged, and an explicit whole amount is the same.
+        let done = tender_body(
+            &router,
+            &cashier,
+            &key(),
+            sale,
+            json!({ "currency": "ZMW", "payable_minor": 3_000, "amount_minor": 3_000,
+                    "origin": "cash", "cash_received_minor": 5_000, "change_minor": 2_000 }),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let done = json_body(done).await;
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["tender"]["origin"], "cash");
+        assert_eq!(done["tender"]["amount_minor"], 3_000);
+    }
+
+    #[tokio::test]
+    async fn v25_only_the_till_sessions_opener_records_a_tender() {
+        let router = router_with(true).await;
+        let owner = user(40).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 41, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        open_till(&cashier).await;
+        let sale = Uuid::now_v7();
+        succeeded_sale(&router, &cashier, one_soda(&shop, sale, 2)).await;
+        let takeover_user = member(shop.org, 42, "manager").await;
+        let takeover = at_till(&takeover_user, shop.org, shop.till).await;
+        let response = tender_body(
+            &router,
+            &takeover,
+            &key(),
+            sale,
+            recorded(Some(1_000), 3_000),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        // A member's own token is not a cashier token.
+        let member_token = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let response = tender_body(
+            &router,
+            &member_token,
+            &key(),
+            sale,
+            recorded(Some(1_000), 3_000),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }

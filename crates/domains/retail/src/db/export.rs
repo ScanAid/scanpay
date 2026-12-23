@@ -46,12 +46,20 @@ const SALES: &str = concat!(
     "SELECT s.completed_at::text, s.id, l.line_no, ARRAY[ \
        s.id::text, r.number, ",
     lusaka!("s.completed_at"),
-    ", t.recorded_by_user_id::text, k.code, s.till_session_id::text, l.line_no::text, \
+    ", s.created_by_user_id::text, k.code, s.till_session_id::text, l.line_no::text, \
        l.product_ref::text, l.product_name, l.quantity::text, l.unit_price_minor::text, \
-       l.line_total_minor::text, s.currency, t.origin] \
+       l.line_total_minor::text, s.currency, \
+       CASE WHEN t.recorded = 0 THEN 'cash' \
+            WHEN t.cash = 0 THEN 'recorded_external' ELSE 'split' END, \
+       t.cash::text, t.recorded::text] \
      FROM retail.pos_sales s \
      JOIN retail.sale_lines l ON l.organization_id = s.organization_id AND l.sale_id = s.id \
-     JOIN retail.tenders t ON t.organization_id = s.organization_id AND t.sale_id = s.id \
+     CROSS JOIN LATERAL ( \
+       SELECT coalesce(sum(p.amount_minor) FILTER (WHERE p.origin = 'cash'), 0)::bigint AS cash, \
+              coalesce(sum(p.amount_minor) FILTER (WHERE p.origin = 'recorded_external'), \
+                       0)::bigint AS recorded \
+       FROM retail.tenders p \
+       WHERE p.organization_id = s.organization_id AND p.sale_id = s.id) t \
      JOIN retail.receipts r ON r.organization_id = s.organization_id AND r.sale_id = s.id \
      JOIN retail.tills k ON k.organization_id = r.organization_id AND k.id = r.till_id \
      WHERE s.state = 'completed' AND s.completed_at >= $1::timestamptz \

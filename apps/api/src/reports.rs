@@ -285,10 +285,12 @@ mod tests {
                 "from": "2026-03-01", "to": "2026-03-31", "time_zone": "Africa/Lusaka",
                 "days": [
                     { "date": "2026-03-09", "currency": "ZMW", "sales_count": 1,
-                      "sales_minor": 1500, "returns_count": 0, "returns_minor": 0,
+                      "sales_minor": 1500, "recorded_external_minor": 0,
+                      "returns_count": 0, "returns_minor": 0,
                       "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0 },
                     { "date": "2026-03-10", "currency": "ZMW", "sales_count": 1,
-                      "sales_minor": 2500, "returns_count": 1, "returns_minor": 1500,
+                      "sales_minor": 2500, "recorded_external_minor": 0,
+                      "returns_count": 1, "returns_minor": 1500,
                       "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000 },
                 ],
             })

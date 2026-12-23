@@ -127,6 +127,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "more would come back than was sold, counting earlier returns",
         ),
+        "exceeds_cash_paid" => (
+            StatusCode::CONFLICT,
+            "cash goes back only up to the cash the sale kept; refund the rest outside Scanpay",
+        ),
         "exceeds_refundable" => (
             StatusCode::CONFLICT,
             "the refund would exceed what the return is worth, counting other refunds",
@@ -773,8 +777,8 @@ mod tests {
             json_body(page).await["products"][0]["stock_on_hand"].clone()
         };
 
-        // Sold before tracking began: the count already left these out, so a
-        // return can't put them back, and says it didn't.
+        // Sold before tracking began: the count was taken without these, so
+        // putting them back on the shelf adds to it, and the return says so.
         let response = send(
             &router,
             "POST",
@@ -789,12 +793,12 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(json_body(response).await["lines"][0]["restock"], false);
-        assert_eq!(on_hand().await, 10);
+        assert_eq!(json_body(response).await["lines"][0]["restock"], true);
+        assert_eq!(on_hand().await, 11);
 
         // Sold while tracked: two sodas leave the shelf.
         let sale = sell_soda(&shop.cashier, soda, 2, 3_000).await;
-        assert_eq!(on_hand().await, 8);
+        assert_eq!(on_hand().await, 9);
 
         let response = send(
             &router,
@@ -811,7 +815,7 @@ mod tests {
             false,
             "left out means the goods are not put back"
         );
-        assert_eq!(on_hand().await, 8);
+        assert_eq!(on_hand().await, 9);
 
         let k = key();
         let restocked = json!({
@@ -831,7 +835,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let returned = json_body(response).await;
         assert_eq!(returned["lines"][0]["restock"], true);
-        assert_eq!(on_hand().await, 9);
+        assert_eq!(on_hand().await, 10);
 
         let replay = send(
             &router,
@@ -843,7 +847,7 @@ mod tests {
         )
         .await;
         assert_eq!(json_body(replay).await, returned);
-        assert_eq!(on_hand().await, 9, "a retry puts them back once");
+        assert_eq!(on_hand().await, 10, "a retry puts them back once");
         let flipped = json!({
             "sale_id": sale,
             "lines": [{ "line_no": 1, "quantity": 1, "restock": false }],

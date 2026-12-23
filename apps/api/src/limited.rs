@@ -54,6 +54,7 @@ async fn router() -> Router {
         TrustedProxies::default(),
         Limits::new(SMALL),
         SignInLimits::unlimited(),
+        false,
     );
     crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 3, 0, 1], 4000))))
 }
@@ -290,6 +291,7 @@ async fn sign_in_router(trusted: TrustedProxies) -> Router {
         trusted,
         Limits::unlimited(),
         SignInLimits::new(FEW),
+        false,
     );
     crate::app(routes)
 }
