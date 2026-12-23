@@ -21,7 +21,7 @@ use axum::{
 };
 use scanpay_retail::{
     db::{self, ProductReader},
-    domain::product::{NewProduct, ProductChange, ProductError},
+    domain::product::{self, NewProduct, ProductChange, ProductError},
 };
 use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
 use serde::{Deserialize, Deserializer};
@@ -85,6 +85,7 @@ struct ListQuery {
     cursor: Option<Uuid>,
     limit: Option<u16>,
     active: Option<bool>,
+    barcode: Option<String>,
 }
 
 /// A member's token, or else a till terminal's cashier token.
@@ -304,8 +305,21 @@ async fn list(
         Reader::Member(signed_in) => ProductReader::Member(signed_in),
         Reader::Terminal(cashier) => ProductReader::Terminal(cashier),
     };
+    let barcode = match query.barcode.as_deref().map(product::barcode).transpose() {
+        Ok(barcode) => barcode,
+        Err(err) => return invalid(&headers, err),
+    };
     let active_only = query.active.unwrap_or(false);
-    match db::list_products(&pool, reader, query.cursor, limit, active_only).await {
+    match db::list_products(
+        &pool,
+        reader,
+        query.cursor,
+        limit,
+        active_only,
+        barcode.as_deref(),
+    )
+    .await
+    {
         Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_products"),
@@ -708,6 +722,49 @@ mod tests {
             "unauthenticated",
             "a cashier token only reads the catalogue"
         );
+    }
+
+    #[tokio::test]
+    async fn pos13_a_barcode_finds_its_product_and_only_in_the_callers_organization() {
+        let router = router().await;
+        let (a, b) = (user(12).await, user(13).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let (bearer_a, bearer_b) = (bound(&a, org_a).await, bound(&b, org_b).await);
+        let soda = created(&router, &bearer_a, 51, soda()).await;
+        let gum = json!({
+            "name": "Gum", "unit_price_minor": 500, "currency": "ZMW", "barcode": "6009999999999"
+        });
+        created(&router, &bearer_a, 52, gum).await;
+        let till = terminal(&a, org_a, 2).await;
+
+        for who in [&bearer_a, &till] {
+            let response = list(&router, Some(who), "?barcode=6001234567890").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await,
+                json!({ "products": [soda], "next_cursor": null })
+            );
+        }
+        let response = list(&router, Some(&bearer_a), "?barcode=0000").await;
+        assert_eq!(
+            json_body(response).await,
+            json!({ "products": [], "next_cursor": null }),
+            "an unknown barcode is an empty page"
+        );
+        let response = list(&router, Some(&bearer_b), "?barcode=6001234567890").await;
+        assert_eq!(
+            json_body(response).await,
+            json!({ "products": [], "next_cursor": null }),
+            "R8: another organization's barcode is unknown"
+        );
+        for bad in ["?barcode=", "?barcode=a%20b", "?barcode=a-b"] {
+            let response = list(&router, Some(&bearer_a), bad).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "barcode_invalid",
+                "{bad}"
+            );
+        }
     }
 
     #[tokio::test]

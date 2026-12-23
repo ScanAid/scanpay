@@ -86,6 +86,14 @@ pub fn succeeded(result: Result<Completed, CommandError>) -> Value {
     }
 }
 
+pub fn refused(result: Result<Completed, CommandError>) -> String {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Refused(code)) => code,
+        Err(CommandError::Refused(code)) => code.to_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 pub fn uuid(value: &Value, field: &str) -> Uuid {
     value[field].as_str().unwrap().parse().unwrap()
 }
@@ -168,12 +176,19 @@ pub async fn sell(shop: &Shop, lines: &[(Uuid, u32)], total: i64) -> Uuid {
     sale
 }
 
-/// Returns `quantity` of the sale's line 1, by the manager.
+/// Returns `quantity` of the sale's line 1, by the manager; nothing goes
+/// back on the shelf.
 pub async fn give_back(shop: &Shop, sale: Uuid, quantity: u32) -> Uuid {
-    let lines = [ReturnLine {
+    let line = ReturnLine {
         line_no: 1,
         quantity,
-    }];
+        restock: false,
+    };
+    return_lines(shop, sale, &[line]).await
+}
+
+/// Returns `lines` of the sale, by the manager.
+pub async fn return_lines(shop: &Shop, sale: Uuid, lines: &[ReturnLine]) -> Uuid {
     let pool = pool().await;
     uuid(
         &succeeded(
@@ -183,7 +198,7 @@ pub async fn give_back(shop: &Shop, sale: Uuid, quantity: u32) -> Uuid {
                 key(),
                 "req",
                 sale,
-                &lines,
+                lines,
                 "Damaged",
             )
             .await,

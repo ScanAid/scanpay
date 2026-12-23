@@ -65,11 +65,13 @@ impl RefundRefusal {
     }
 }
 
-/// One line coming back: the sale's line number and how many.
+/// One line coming back: the sale's line number, how many, and whether they
+/// go back on the shelf (POS-13; otherwise stock is unchanged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReturnLine {
     pub line_no: u16,
     pub quantity: u32,
+    pub restock: bool,
 }
 
 /// Checks a return's lines: 1 to [`MAX_LINES`], each sale line at most once,
@@ -205,7 +207,11 @@ mod tests {
     use super::*;
 
     fn line(line_no: u16, quantity: u32) -> ReturnLine {
-        ReturnLine { line_no, quantity }
+        ReturnLine {
+            line_no,
+            quantity,
+            restock: false,
+        }
     }
 
     #[test]

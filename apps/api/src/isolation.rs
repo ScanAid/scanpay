@@ -719,6 +719,31 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
 
+    // Stock: B's owner may change stock, but not of A's product (POS-13).
+    for (method, tail, body) in [
+        ("POST", "tracking", Some(json!({"count": 1}))),
+        ("DELETE", "tracking", None),
+        (
+            "POST",
+            "movements",
+            Some(json!({"kind": "received", "quantity": 1})),
+        ),
+        ("GET", "movements", None),
+    ] {
+        client
+            .as_unknown(
+                method,
+                &format!("/v1/products/{{id}}/stock/{tail}"),
+                (
+                    &format!("/v1/products/{product}/stock/{tail}"),
+                    body.clone(),
+                ),
+                (&format!("/v1/products/{}/stock/{tail}", nobody()), body),
+                &b_bearer,
+            )
+            .await;
+    }
+
     // Sales.
     client
         .as_unknown(

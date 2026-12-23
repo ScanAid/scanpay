@@ -585,3 +585,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. `CREATE INDEX` blocks writes to its table while it builds: brief on staging's data. On a large live database it would need `CONCURRENTLY`, outside a transaction |
 | 9 | 04 §8.4, 06 decision log, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261221000003`: organization's stock permission
+
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
+- **Why:** POS-13, decided by Mwapsam 21 Dec 2026: Owners and Managers change stock. Seeing a level needs only `catalogue.read`, which every role has.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261221000003_organization_stock_permission.sql` inserts one row in `organization.permissions` and two in `organization.role_permissions`. Schema `organization` only; no table, function or index |
+| 2 | Opens with the guard. No object created |
+| 3 | No role and no grant changed. The reference data stays read-only at runtime (`reference_data_is_read_only_at_runtime`) |
+| 4 | No tenant row. The matrix is the same for every organization |
+| 5 | Not applicable: no table |
+| 6 | The matrix, contract-view and founder tests (`organization_tables.rs`, `founding_membership.rs`) cover `stock.manage`; passing on 23 Dec 2026. Who may change stock is proved at retail (`dec31_only_an_owner_or_manager_changes_stock_and_a_cashier_reads_no_history`) and on the API (`stock::tests::dec31_only_an_owner_or_manager_changes_stock_and_a_cashier_reads_no_history`). **Not recorded:** whether these tests were seen failing before the migration; the migration was written in an earlier session |
+| 7 | Decided (Mwapsam, 21 Dec 2026): Owner and Manager. It takes effect for every existing organization as soon as it is applied |
+| 8 | A new migration; no earlier one is edited |
+| 9 | 01 POS-13, 05 §2 (matrix and endpoints), the organization and retail READMEs, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
+
+### `20261221000004`: retail's stock
+
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
+- **Why:** POS-13 (V4b decided: retail). Stock is tracked product by product from an opening count; every change is a permanent movement, and the level is what its movements add up to.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261221000004_retail_stock.sql`, touching schema `retail` only: `return_lines.restock`, `stock_levels` and `stock_movements`. Every foreign key stays inside `retail` (`products`, `pos_sales`, `returns`, `stock_levels`) |
+| 2 | Opens with the guard. The tables and the three trigger functions belong to `scanpay_owner`; the functions have `search_path` fixed to `pg_catalog` and `REVOKE ALL … FROM PUBLIC` |
+| 3 | No role created. `retail_producer` gets SELECT and INSERT on both tables and UPDATE on four columns of `stock_levels` (`tracked`, `on_hand`, `last_seq`, `updated_at`); no DELETE anywhere. Test: `r08_stock_is_reached_only_in_its_own_organization_and_only_by_retail` |
+| 4 | `organization_id` on both tables; ENABLE and FORCE ROW LEVEL SECURITY; policy `own_organization` through `nullif`, so a reset context matches nothing. Test: the same `r08_` test |
+| 5 | `stock_movements` grants no UPDATE or DELETE. Test: `r03_movements_are_never_edited_and_nothing_is_deleted`. `stock_levels` is updated only through the `step` trigger, which refuses a change without its movement |
+| 6 | `crates/infra/db/tests/stock_tables.rs` (9) passing on PostgreSQL 17 under the real roles on 23 Dec 2026, including `pos13_a_level_never_changes_without_its_movement`, `pos13_each_kind_moves_stock_its_own_way`, `pos13_a_sale_takes_out_exactly_what_it_sold_once` and `pos13_a_return_puts_back_exactly_its_restocked_lines_once`. Above it: `crates/domains/retail/tests/stock.rs` (11, including `pos13_two_tills_selling_the_same_products_at_once_never_lose_a_unit_or_deadlock`) and the API's `stock` module. **Not recorded:** whether the table tests were seen failing before the migration; it was written in an earlier session |
+| 7 | V4b decided (retail). Open and kept at their safe defaults: V3 (whole units only) and U6 (one level an organization, no branch column). Proposed: at most 1,000,000 units a movement |
+| 8 | A new migration; no earlier one is edited. `return_lines.restock` is added `NOT NULL DEFAULT false`, so a return recorded before stock existed puts nothing back. There is no backfill: no product is tracked until it has an opening count. The last trigger is a deferred constraint trigger, checked at commit |
+| 9 | 01 POS-13, 04 §8.4, 05 §2, the retail README, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
