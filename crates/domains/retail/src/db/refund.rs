@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::db::{SaleReader, till_session::EXPECTED_CASH};
+use crate::db::{SaleReader, stock::put_back_returned, till_session::EXPECTED_CASH};
 use crate::domain::refund::{
     RefundState, ReturnLine, check_return_lines, payable_from, refund_amount, refundable,
     return_reason, returnable,
@@ -53,7 +53,7 @@ macro_rules! return_json {
            'authorized_at', to_char(r.authorized_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'lines', (SELECT json_agg(json_build_object( \
                        'line_no', l.line_no, 'quantity', l.quantity, \
-                       'amount_minor', l.amount_minor) ORDER BY l.line_no) \
+                       'amount_minor', l.amount_minor, 'restock', l.restock) ORDER BY l.line_no) \
                      FROM retail.return_lines l \
                      WHERE l.organization_id = r.organization_id AND l.return_id = r.id) \
          )::text \
@@ -117,7 +117,8 @@ fn refund_state(text: &str) -> Result<RefundState, sqlx::Error> {
 /// `reason_required`, `reason_too_long`, `reason_invalid`. Stored refusals:
 /// `sale_not_found` (also another organization's), `sale_not_completed`,
 /// `line_not_found`, `exceeds_returnable` (counting earlier returns, with
-/// the sale locked). Each line is valued at the price sold. Publishes
+/// the sale locked). Each line is valued at the price sold; a tracked product
+/// marked `restock` goes back in stock (POS-13). Publishes
 /// `return.authorized`.
 pub async fn record_return(
     pool: &PgPool,
@@ -133,6 +134,11 @@ pub async fn record_return(
     let mut canonical = format!("{sale_id}\n{reason}");
     for line in lines {
         canonical.push_str(&format!("\n{}:{}", line.line_no, line.quantity));
+        // Only when asked for, so a key stored before restocking existed
+        // still matches its request.
+        if line.restock {
+            canonical.push_str(":restock");
+        }
     }
     let command = Command::new(
         "record_return",
@@ -198,7 +204,7 @@ pub async fn record_return(
                     amount = amount
                         .checked_add(line_amount)
                         .ok_or_else(|| sqlx::Error::Protocol("return overflow".into()))?;
-                    priced.push((line.line_no, line.quantity, line_amount));
+                    priced.push((line, line_amount));
                 }
 
                 let return_id = new_id();
@@ -218,22 +224,24 @@ pub async fn record_return(
                     .bind(user_id),
                 )
                 .await?;
-                for (line_no, quantity, line_amount) in priced {
+                for (line, line_amount) in priced {
                     tx.execute(
                         sqlx::query(
                             "INSERT INTO retail.return_lines (organization_id, return_id, \
-                               sale_id, line_no, quantity, amount_minor) \
-                             VALUES ($1, $2, $3, $4, $5, $6)",
+                               sale_id, line_no, quantity, amount_minor, restock) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)",
                         )
                         .bind(organization)
                         .bind(return_id)
                         .bind(sale_id)
-                        .bind(i16::try_from(line_no).unwrap_or(i16::MAX))
-                        .bind(i32::try_from(quantity).unwrap_or(i32::MAX))
-                        .bind(line_amount),
+                        .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX))
+                        .bind(i32::try_from(line.quantity).unwrap_or(i32::MAX))
+                        .bind(line_amount)
+                        .bind(line.restock),
                     )
                     .await?;
                 }
+                put_back_returned(tx, return_id, user_id).await?;
                 Ok(Decision::Commit {
                     result: json_of(tx, return_json!(), return_id).await?,
                     audit: Audit::new("record_return", "return", return_id),

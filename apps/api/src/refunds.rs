@@ -57,6 +57,9 @@ pub fn routes(api: Api) -> Router {
 struct LineBody {
     line_no: u16,
     quantity: u32,
+    /// Put the goods back on the shelf (POS-13); left out, they are not.
+    #[serde(default)]
+    restock: bool,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +217,7 @@ async fn record(
         .map(|l| ReturnLine {
             line_no: l.line_no,
             quantity: l.quantity,
+            restock: l.restock,
         })
         .collect();
     let recorded = db::record_return(
@@ -381,8 +385,15 @@ mod tests {
         testing::app_pool(&options().await, 2).await
     }
 
+    /// Returns, with the catalogue and stock a restocked return is read back
+    /// through.
     async fn router() -> Router {
-        crate::app(routes(crate::caller::Api::for_tests(pool().await)))
+        let api = crate::caller::Api::for_tests(pool().await);
+        crate::app(
+            routes(api.clone())
+                .merge(crate::products::routes(api.clone()))
+                .merge(crate::stock::routes(api)),
+        )
     }
 
     async fn user(n: u32) -> SeededUser {
@@ -697,6 +708,122 @@ mod tests {
         .await;
         assert_eq!(read.status(), StatusCode::OK);
         assert_eq!(json_body(read).await, paid);
+    }
+
+    #[tokio::test]
+    async fn pos13_a_return_puts_back_only_the_lines_marked_restock() {
+        let router = router().await;
+        let shop = shop(50).await;
+        let soda: Uuid =
+            sqlx::query_scalar("SELECT id FROM retail.products WHERE organization_id = $1")
+                .bind(shop.org.as_uuid())
+                .fetch_one(
+                    &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(&options().await)
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        let tracked = send(
+            &router,
+            "POST",
+            &format!("/v1/products/{soda}/stock/tracking"),
+            &shop.owner,
+            Some(&key()),
+            Some(json!({ "count": 10 })),
+        )
+        .await;
+        assert_eq!(tracked.status(), StatusCode::OK);
+        let on_hand = async || -> Value {
+            let page = send(&router, "GET", "/v1/products", &shop.owner, None, None).await;
+            json_body(page).await["products"][0]["stock_on_hand"].clone()
+        };
+
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&key()),
+            Some(a_return(shop.sale, 1)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            json_body(response).await["lines"][0]["restock"],
+            false,
+            "left out means the goods are not put back"
+        );
+        assert_eq!(on_hand().await, 10);
+
+        let k = key();
+        let restocked = json!({
+            "sale_id": shop.sale,
+            "lines": [{ "line_no": 1, "quantity": 1, "restock": true }],
+            "reason": "Unopened"
+        });
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&k),
+            Some(restocked.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let returned = json_body(response).await;
+        assert_eq!(returned["lines"][0]["restock"], true);
+        assert_eq!(on_hand().await, 11);
+
+        let replay = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&k),
+            Some(restocked),
+        )
+        .await;
+        assert_eq!(json_body(replay).await, returned);
+        assert_eq!(on_hand().await, 11, "a retry puts them back once");
+        let flipped = json!({
+            "sale_id": shop.sale,
+            "lines": [{ "line_no": 1, "quantity": 1, "restock": false }],
+            "reason": "Unopened"
+        });
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&k),
+            Some(flipped),
+        )
+        .await;
+        assert_eq!(
+            code(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict",
+            "restock is part of what the key stands for"
+        );
+        let bad = json!({
+            "sale_id": shop.sale,
+            "lines": [{ "line_no": 1, "quantity": 1, "restock": "yes" }],
+            "reason": "Unopened"
+        });
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&key()),
+            Some(bad),
+        )
+        .await;
+        assert_eq!(
+            code(response, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
     }
 
     #[tokio::test]

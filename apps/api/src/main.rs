@@ -19,6 +19,7 @@ mod sessions;
 mod sign_in;
 mod sms;
 mod step_up;
+mod stock;
 mod team;
 mod tills;
 
@@ -201,6 +202,7 @@ fn api_routes(
     .merge(team::routes(api.clone()))
     .merge(approvals::routes(api.clone()))
     .merge(products::routes(api.clone()))
+    .merge(stock::routes(api.clone()))
     .merge(sales::routes(api.clone()))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone()))

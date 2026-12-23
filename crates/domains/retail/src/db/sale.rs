@@ -8,7 +8,8 @@
 //! Creating locks the till session `FOR SHARE`; tendering and voiding lock it
 //! `FOR SHARE`, then the sale `FOR UPDATE`, and only then check its state, so
 //! a racing tender and void have one winner; the completing tender then locks
-//! the till for its receipt counter. Closing a till session locks it
+//! the till for its receipt counter and, last, the stock levels of what it
+//! sold (POS-13). Closing a till session locks it
 //! `FOR UPDATE`, so it waits for all of them.
 
 use scanpay_tx::{
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::stock::take_out_sold;
 use crate::domain::sale::{
     ClientFigures, SaleLine, SaleState, check_lines, check_sale_id, payable, receipt_number,
     tender_cash, void, void_reason,
@@ -354,7 +356,8 @@ struct LockedSale {
 /// trusted (`total_mismatch`, `change_mismatch`, `underpaid`; nothing is
 /// recorded). Completes the sale, issues its receipt number from the till's
 /// counter (`B01-<till>-<sequence>`), and records the cash received and the
-/// change given on the till session. `sale_not_found` (also another
+/// change given on the till session. Tracked products leave stock in the
+/// same transaction, below zero if need be (POS-13). `sale_not_found` (also another
 /// organization's), `sale_not_open`.
 /// Publishes `pos_sale.completed`, which the reports count.
 pub async fn tender_sale(
@@ -482,6 +485,7 @@ pub async fn tender_sale(
                     .bind(sale_id),
                 )
                 .await?;
+                take_out_sold(tx, sale_id, user_id).await?;
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
                     audit: Audit::new("tender_sale", "pos_sale", sale_id),

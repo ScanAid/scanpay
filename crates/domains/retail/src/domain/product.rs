@@ -92,7 +92,9 @@ fn sku(raw: &str) -> Result<String, ProductError> {
 }
 
 /// Trimmed and otherwise kept as scanned.
-fn barcode(raw: &str) -> Result<String, ProductError> {
+/// A barcode as scanned: trimmed, 1 to 64 letters and digits. Also what a
+/// lookup by barcode accepts (POS-13).
+pub fn barcode(raw: &str) -> Result<String, ProductError> {
     let barcode = raw.trim();
     let valid = (1..=CODE_MAX_CHARS).contains(&barcode.len())
         && barcode.chars().all(|c| c.is_ascii_alphanumeric());

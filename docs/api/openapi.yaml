@@ -45,6 +45,14 @@ tags:
   - name: tills
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
+  - name: stock
+    description: |
+      Stock levels (Phase 2, POS-13). A product is tracked from an opening
+      count; completed sales take units out and returns put back only the lines
+      their recorder says, in the same transaction, and Owners and Managers
+      record goods received and adjustments. The level is the product's
+      `stock_on_hand` (`null` when not tracked); it may go below zero when more
+      was sold than counted. Whole units only. Movements are never edited.
   - name: devices
   - name: pos
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
@@ -1261,6 +1269,11 @@ paths:
           required: false
           description: "`true` returns only active products: what a till can sell."
           schema: { type: boolean, default: false }
+        - name: barcode
+          in: query
+          required: false
+          description: "The product with exactly this barcode, as scanned (1 to 64 letters and digits): a page of one, or an empty page when none matches (POS-13)."
+          schema: { type: string, pattern: "^[A-Za-z0-9]{1,64}$" }
       responses:
         "200":
           description: One page.
@@ -1279,7 +1292,7 @@ paths:
                     nullable: true
                     description: "`null` on the last page."
         "400":
-          description: "`invalid_request`: a bad `cursor`, `limit` or `active`."
+          description: "`invalid_request`: a bad `cursor`, `limit` or `active`. `barcode_invalid`: a `barcode` that is empty, too long or not letters and digits."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
@@ -1393,6 +1406,208 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/products/{id}/stock/tracking:
+    post:
+      tags: [stock]
+      summary: Start tracking a product's stock from an opening count
+      description: |
+        Permission `stock.manage` (Owner, Manager). `count` is how many are on
+        the shelf now, 0 to 1,000,000 whole units. From then on completed sales
+        take units out and returns put back the lines their recorder marked for
+        restocking. Tracking a product again after it was stopped takes a new
+        count; the opening movement holds the difference. Returns the product
+        with its `stock_on_hand`.
+      operationId: startStockTracking
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each request. The same key and body returns the same product; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [count]
+              properties:
+                count: { type: integer, format: int64, minimum: 0, maximum: 1000000, example: 24 }
+      responses:
+        "200":
+          description: Tracked. A retry with the same key and body returns the same product.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` or `quantity_invalid`: a `count` below 0 or above 1,000,000."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`stock_already_tracked` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      tags: [stock]
+      summary: Stop tracking a product's stock
+      description: |
+        Permission `stock.manage` (Owner, Manager). Sales and returns no longer
+        move the product, and its movements are kept and still readable.
+        Returns the product with `stock_on_hand` `null`.
+      operationId: stopStockTracking
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each request.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Stopped. A retry with the same key returns the same product.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`stock_not_tracked` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/products/{id}/stock/movements:
+    post:
+      tags: [stock]
+      summary: Record goods received, or an adjustment with its reason
+      description: |
+        Permission `stock.manage` (Owner, Manager), audited as a sensitive
+        action with its reason. `received` adds 1 to 1,000,000 units and may
+        carry a note. `adjustment` adds or removes up to 1,000,000 units and
+        always needs a `reason` (1 to 200 characters, no control characters).
+        Whole units only. The level may go below zero. The product's stock must
+        be tracked first. Returns the new movement with the level after it.
+      operationId: recordStockMovement
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each movement. The same key and body returns the same movement and counts once; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, quantity]
+              properties:
+                kind: { type: string, enum: [received, adjustment] }
+                quantity: { type: integer, format: int64, minimum: -1000000, maximum: 1000000, description: "Not 0. `received` is 1 or more; an adjustment may be negative.", example: 12 }
+                reason: { type: string, minLength: 1, maxLength: 200, example: Stock take }
+      responses:
+        "201":
+          description: Recorded. A retry with the same key and body returns the same movement.
+          content: { application/json: { schema: { $ref: "#/components/schemas/StockMovement" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` (also an unknown `kind`), `quantity_invalid`, `reason_required` (an adjustment without one), `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`stock_not_tracked` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      tags: [stock]
+      summary: A product's stock movements, newest first, a page at a time
+      description: |
+        Permission `sale.read` (Owner, Manager, Finance, Viewer; a Cashier has
+        none, because movements name sales and staff). A member's token only.
+        Movements stay readable after tracking stops. Pass `next_cursor` back
+        as `before` until it is `null`.
+      operationId: listStockMovements
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: before
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page (a movement `seq`).
+          schema: { type: integer, format: int64 }
+        - name: limit
+          in: query
+          required: false
+          description: Movements per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [movements, next_cursor]
+                properties:
+                  movements:
+                    type: array
+                    items: { $ref: "#/components/schemas/StockMovement" }
+                  next_cursor:
+                    type: integer
+                    format: int64
+                    nullable: true
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `before` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`: no such product in this organization, or a malformed id."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales:
@@ -2734,6 +2949,7 @@ paths:
                     properties:
                       line_no: { type: integer, minimum: 1, description: The sale line; each at most once. }
                       quantity: { type: integer, minimum: 1, maximum: 9999 }
+                      restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Applies only if the product's stock is tracked; it is part of what the Idempotency-Key stands for." }
                 reason: { type: string, minLength: 1, maxLength: 200, example: damaged, description: Trimmed; no control characters. }
       responses:
         "201":
@@ -2961,7 +3177,7 @@ components:
         variance_minor: { type: integer, format: int64, description: Counted minus expected. }
     Product:
       type: object
-      required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version]
+      required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version, stock_on_hand]
       properties:
         product_id: { type: string, format: uuid }
         name: { type: string, example: Soda 500ml }
@@ -2971,6 +3187,22 @@ components:
         barcode: { type: string, nullable: true, example: "6001234567890" }
         active: { type: boolean }
         version: { type: integer, description: Send it back to change the product. }
+        stock_on_hand: { type: integer, format: int64, nullable: true, example: 24, description: "Units on hand, or `null` when stock isn't tracked. Below zero when more was sold than counted. Changing stock doesn't change `version`." }
+    StockMovement:
+      type: object
+      required: [movement_id, product_id, seq, kind, quantity, on_hand, sale_id, return_id, reason, recorded_by_user_id, recorded_at]
+      properties:
+        movement_id: { type: string, format: uuid }
+        product_id: { type: string, format: uuid }
+        seq: { type: integer, format: int64, description: "The product's movement number, rising by one; also the page cursor." }
+        kind: { type: string, enum: [opening_count, received, adjustment, sale, return] }
+        quantity: { type: integer, format: int64, description: "Units added to the level, negative when removed. An opening count's is the count less the level before it (the count itself the first time)." }
+        on_hand: { type: integer, format: int64, description: The level after this movement. }
+        sale_id: { type: string, format: uuid, nullable: true, description: "Set for `sale`." }
+        return_id: { type: string, format: uuid, nullable: true, description: "Set for `return`." }
+        reason: { type: string, nullable: true, description: "Set for an `adjustment`, and for goods `received` when a note was given." }
+        recorded_by_user_id: { type: string, format: uuid, description: "The member who recorded it, or the cashier whose sale or return caused it." }
+        recorded_at: { type: string, format: date-time }
     Sale:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender]
@@ -3023,11 +3255,12 @@ components:
           type: array
           items:
             type: object
-            required: [line_no, quantity, amount_minor]
+            required: [line_no, quantity, amount_minor, restock]
             properties:
               line_no: { type: integer }
               quantity: { type: integer }
               amount_minor: { type: integer, format: int64 }
+              restock: { type: boolean, description: Whether these goods were put back on the shelf (POS-13). }
     CashRefund:
       type: object
       required: [refund_id, return_id, currency, amount_minor, state, requested_by_user_id, requested_at, approval_id, decided_at, executed_by_user_id, executed_at, till_session_id]

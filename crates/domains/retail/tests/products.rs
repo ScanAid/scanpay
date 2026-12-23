@@ -140,7 +140,7 @@ async fn pos10_an_owner_creates_a_product_and_a_retry_returns_it() {
     assert!(replay.replayed);
     assert_eq!(replay.outcome, Outcome::Succeeded(created.clone()));
 
-    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false)
+    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false, None)
         .await
         .unwrap();
     assert_eq!(page.next_cursor, None);
@@ -273,7 +273,7 @@ async fn a_stale_version_is_refused_version_conflict_and_nothing_changes() {
         refused(update(&pool, &owner, 12, id, &price_to(1, 1_300)).await),
         "version_conflict"
     );
-    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false)
+    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -374,7 +374,7 @@ async fn r08_another_organizations_product_is_not_found_and_never_listed() {
         refused(update(&pool, &b, 25, Uuid::now_v7(), &price_to(1, 1)).await),
         "product_not_found"
     );
-    let page = db::list_products(&pool, ProductReader::Member(&b), None, 100, false)
+    let page = db::list_products(&pool, ProductReader::Member(&b), None, 100, false, None)
         .await
         .unwrap();
     assert!(page.products.is_empty());
@@ -400,9 +400,16 @@ async fn dec31_a_cashier_reads_the_catalogue_but_never_writes_it() {
         refused(update(&pool, &cashier, 29, id, &price_to(1, 1)).await),
         "not_permitted"
     );
-    let page = db::list_products(&pool, ProductReader::Member(&cashier), None, 100, false)
-        .await
-        .unwrap();
+    let page = db::list_products(
+        &pool,
+        ProductReader::Member(&cashier),
+        None,
+        100,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.products.len(), 1, "05 §2: all roles read products");
 }
 
@@ -422,7 +429,7 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
     succeeded(update(&pool, &owner, 33, ids[1], &retire).await);
     let reader = ProductReader::Member(&owner);
 
-    let first = db::list_products(&pool, reader, None, 2, false)
+    let first = db::list_products(&pool, reader, None, 2, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -434,7 +441,7 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
         ids[..2]
     );
     assert_eq!(first.next_cursor, Some(ids[1]));
-    let second = db::list_products(&pool, reader, first.next_cursor, 2, false)
+    let second = db::list_products(&pool, reader, first.next_cursor, 2, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -447,7 +454,7 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
     );
     assert_eq!(second.next_cursor, None);
 
-    let sellable = db::list_products(&pool, reader, None, 100, true)
+    let sellable = db::list_products(&pool, reader, None, 100, true, None)
         .await
         .unwrap();
     assert_eq!(
@@ -476,9 +483,16 @@ async fn a_till_terminal_reads_its_organizations_catalogue() {
     succeeded(create(&pool, &other_owner, 35, &product("Gum", 500, None, None)).await);
 
     let terminal = at_till(&pool, &owner_user, org, 1).await;
-    let page = db::list_products(&pool, ProductReader::Terminal(&terminal), None, 100, true)
-        .await
-        .unwrap();
+    let page = db::list_products(
+        &pool,
+        ProductReader::Terminal(&terminal),
+        None,
+        100,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         page.products
             .iter()
@@ -486,4 +500,36 @@ async fn a_till_terminal_reads_its_organizations_catalogue() {
             .collect::<Vec<_>>(),
         [id]
     );
+}
+
+#[tokio::test]
+async fn pos13_a_barcode_finds_its_one_product() {
+    let pool = pool().await;
+    let (a, b) = (user(60).await, user(61).await);
+    let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+    let (a, b) = (
+        signed_in(&pool, &a, org_a).await,
+        signed_in(&pool, &b, org_b).await,
+    );
+    let soda = succeeded(create(&pool, &a, 61, &product("Soda", 1_500, None, Some("6001"))).await);
+    succeeded(create(&pool, &a, 62, &product("Bread", 2_500, None, Some("6002"))).await);
+    succeeded(create(&pool, &a, 63, &product("Loose", 100, None, None)).await);
+    let find = async |who, code| {
+        db::list_products(
+            &pool,
+            ProductReader::Member(who),
+            None,
+            100,
+            false,
+            Some(code),
+        )
+        .await
+        .unwrap()
+        .products
+    };
+    let found = find(&a, "6001").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].product_id, id_of(&soda));
+    assert!(find(&a, "600").await.is_empty(), "the whole code only");
+    assert!(find(&b, "6001").await.is_empty(), "R8");
 }

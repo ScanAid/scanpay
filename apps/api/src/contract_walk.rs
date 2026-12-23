@@ -402,6 +402,41 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", "/v1/products?limit=100", Some(&pos), None)
         .await;
 
+    // Stock, tracked and stopped again before any sale.
+    let stock = format!("/v1/products/{product}/stock");
+    walk.expect(
+        200,
+        "POST",
+        &format!("{stock}/tracking"),
+        Some(owner_bearer),
+        Some(json!({ "count": 24 })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("{stock}/movements"),
+        Some(owner_bearer),
+        Some(json!({ "kind": "adjustment", "quantity": -2, "reason": "Broken" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("{stock}/movements?limit=50"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "DELETE",
+        &format!("{stock}/tracking"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+
     // A till session, two sales, a receipt and its reprint.
     let session = walk
         .expect(

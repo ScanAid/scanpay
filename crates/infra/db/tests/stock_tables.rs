@@ -1,0 +1,443 @@
+//! retail's stock (Phase 2; POS-13; decided by Mwapsam 21 Dec 2026), against
+//! real PostgreSQL with the real roles: `stock_levels`, `stock_movements`
+//! and `return_lines.restock`. A level is always what its movements add up
+//! to: each movement continues the one before it, a level never changes
+//! without one, and none is edited or deleted. A sale's or return's movement
+//! is exactly what was sold or put back, once. Their commands are tested in
+//! the retail crate.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL` (see `common`). Uses the database
+//! `scanpay_stock_test`. Each test uses its own organization and ids.
+
+use sqlx::{Connection, Executor, PgConnection, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+
+mod common;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn superuser() -> PgConnection {
+    let options = PREPARED
+        .get_or_init(|| common::migrated_database("scanpay_stock_test"))
+        .await
+        .clone();
+    PgConnection::connect_with(&options).await.unwrap()
+}
+
+/// A UUID v7 numbered `n` within organization number `o`; `n` 0 is the
+/// organization itself.
+fn id(o: u32, n: u32) -> String {
+    format!("0193b3a0-{o:04x}-7000-8000-{n:012x}")
+}
+const USER: u32 = 1;
+const PRODUCT: u32 = 3;
+const SALE: u32 = 10;
+const RETURN: u32 = 20;
+
+/// Logs in as `scanpay_app`, then acts as `role` with organization `o` as
+/// the tenant context, as a transaction from `scanpay-tx` would.
+async fn acting_as(role: &'static str, o: u32) -> PgConnection {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_app"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('role', $1, false), set_config('app.organization_id', $2, false)",
+    )
+    .bind(role)
+    .bind(id(o, 0))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn
+}
+
+async fn producer(o: u32) -> PgConnection {
+    acting_as("retail_producer", o).await
+}
+
+fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
+    let err = result.err()?;
+    err.as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned())
+}
+
+/// Organization `o`'s product, as superuser.
+async fn seed_product(o: u32) {
+    sqlx::query(
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+           currency, created_by_user_id, created_at, updated_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'Soda', true, 1500, 'ZMW', $1::uuid, clock_timestamp(), \
+           clock_timestamp(), 1)",
+    )
+    .bind(id(o, PRODUCT))
+    .bind(id(o, 0))
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+}
+
+/// A sale of three sodas on two lines (2 and 1), in `state`, and return
+/// `RETURN` of two of them, one put back on the shelf. As superuser, behind
+/// the triggers.
+async fn seed_sale(o: u32, state: &str) {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET session_replication_role = replica"))
+        .await
+        .unwrap();
+    let (org, product, sale, ret) = (id(o, 0), id(o, PRODUCT), id(o, SALE), id(o, RETURN));
+    let script = format!(
+        "INSERT INTO retail.pos_sales (id, organization_id, till_session_id, created_by_user_id, \
+           device_ref, cashier_session_ref, state, currency, payable_minor, created_at, \
+           completed_at, version) \
+         VALUES ('{sale}', '{org}', '{sale}', '{sale}', '{sale}', '{sale}', '{state}', 'ZMW', \
+           4500, now(), CASE WHEN '{state}' = 'completed' THEN now() END, 2); \
+         INSERT INTO retail.sale_lines (organization_id, sale_id, line_no, product_ref, \
+           product_name, quantity, unit_price_minor, line_total_minor) \
+         VALUES ('{org}', '{sale}', 1, '{product}', 'Soda', 2, 1500, 3000), \
+                ('{org}', '{sale}', 2, '{product}', 'Soda', 1, 1500, 1500); \
+         INSERT INTO retail.returns (id, organization_id, sale_id, currency, amount_minor, \
+           reason, authorized_by_user_id, authorized_at) \
+         VALUES ('{ret}', '{org}', '{sale}', 'ZMW', 3000, 'x', '{sale}', now()); \
+         INSERT INTO retail.return_lines (organization_id, return_id, sale_id, line_no, \
+           quantity, amount_minor, restock) \
+         VALUES ('{org}', '{ret}', '{sale}', 1, 1, 1500, true), \
+                ('{org}', '{ret}', '{sale}', 2, 1, 1500, false)"
+    );
+    conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(script)))
+        .await
+        .unwrap();
+}
+
+/// One movement, as a command writes it.
+struct Move {
+    kind: &'static str,
+    quantity: i64,
+    sale: Option<String>,
+    ret: Option<String>,
+    reason: Option<&'static str>,
+}
+
+fn moved(kind: &'static str, quantity: i64) -> Move {
+    Move {
+        kind,
+        quantity,
+        sale: None,
+        ret: None,
+        reason: (kind == "adjustment").then_some("Broken"),
+    }
+}
+
+/// Moves organization `o`'s product: the level (made at its first movement),
+/// then the movement, committed together.
+async fn apply(conn: &mut PgConnection, o: u32, m: Move) -> Result<(), sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    let (on_hand, seq): (i64, i64) = sqlx::query_as(
+        "INSERT INTO retail.stock_levels AS l \
+         (organization_id, product_id, tracked, on_hand, last_seq, updated_at) \
+         VALUES ($1::uuid, $2::uuid, true, $3, 1, clock_timestamp()) \
+         ON CONFLICT (organization_id, product_id) DO UPDATE \
+         SET tracked = true, on_hand = l.on_hand + $3, last_seq = l.last_seq + 1, \
+             updated_at = clock_timestamp() \
+         RETURNING on_hand, last_seq",
+    )
+    .bind(id(o, 0))
+    .bind(id(o, PRODUCT))
+    .bind(m.quantity)
+    .fetch_one(&mut *tx)
+    .await?;
+    movement(&mut tx, o, &m, seq, on_hand).await?;
+    tx.commit().await
+}
+
+async fn movement(
+    conn: &mut PgConnection,
+    o: u32,
+    m: &Move,
+    seq: i64,
+    on_hand: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
+           quantity, on_hand_after, sale_id, return_id, reason, recorded_by_user_id, recorded_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid, $8::uuid, $9, \
+           $10::uuid, clock_timestamp())",
+    )
+    .bind(id(o, 0))
+    .bind(id(o, PRODUCT))
+    .bind(seq)
+    .bind(m.kind)
+    .bind(m.quantity)
+    .bind(on_hand)
+    .bind(&m.sale)
+    .bind(&m.ret)
+    .bind(m.reason)
+    .bind(id(o, USER))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+async fn on_hand(o: u32) -> i64 {
+    sqlx::query_scalar("SELECT on_hand FROM retail.stock_levels WHERE organization_id = $1::uuid")
+        .bind(id(o, 0))
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pos13_a_level_is_what_its_movements_add_up_to_and_may_go_below_zero() {
+    let o = 1;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    for m in [
+        moved("opening_count", 5),
+        moved("received", 10),
+        moved("adjustment", -20),
+    ] {
+        apply(&mut conn, o, m).await.unwrap();
+    }
+    assert_eq!(on_hand(o).await, -5);
+}
+
+#[tokio::test]
+async fn pos13_the_first_movement_is_an_opening_count_which_may_be_zero() {
+    let o = 2;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    let first = apply(&mut conn, o, moved("received", 5)).await;
+    assert_eq!(code(first).as_deref(), Some("23514"));
+    apply(&mut conn, o, moved("opening_count", 0))
+        .await
+        .unwrap();
+    assert_eq!(on_hand(o).await, 0);
+}
+
+#[tokio::test]
+async fn pos13_each_kind_moves_stock_its_own_way() {
+    let o = 3;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    for (what, m) in [
+        ("nothing received", moved("received", 0)),
+        ("received is never negative", moved("received", -1)),
+        ("too much received", moved("received", 1_000_001)),
+        ("an adjustment changes something", moved("adjustment", 0)),
+        ("too large an adjustment", moved("adjustment", -1_000_001)),
+        ("an unknown kind", moved("stolen", -1)),
+        ("an opening count below zero", moved("opening_count", -6)),
+        (
+            "an adjustment without a reason",
+            Move {
+                reason: None,
+                ..moved("adjustment", -1)
+            },
+        ),
+        ("a sale movement without its sale", moved("sale", -1)),
+        ("a return movement without its return", moved("return", 1)),
+    ] {
+        let refused = apply(&mut conn, o, m).await;
+        assert_eq!(code(refused).as_deref(), Some("23514"), "{what}");
+    }
+    assert_eq!(on_hand(o).await, 5);
+}
+
+#[tokio::test]
+async fn pos13_a_level_never_changes_without_its_movement() {
+    let o = 4;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    for (what, change) in [
+        ("the level alone", "on_hand = 9"),
+        (
+            "a step with no movement",
+            "on_hand = 9, last_seq = last_seq + 1",
+        ),
+        ("a skipped step", "last_seq = last_seq + 2"),
+        ("a step back", "last_seq = last_seq - 1"),
+    ] {
+        let sql = format!("UPDATE retail.stock_levels SET {change}");
+        let refused = conn.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql))).await;
+        assert_eq!(code(refused).as_deref(), Some("23514"), "{what}");
+    }
+    // A movement that doesn't match the level, or repeats a step.
+    let m = moved("received", 5);
+    for (seq, after) in [(2, 10), (1, 5), (1, 10)] {
+        let refused = movement(&mut conn, o, &m, seq, after).await;
+        assert!(refused.is_err(), "seq {seq}, after {after}");
+    }
+    assert_eq!(on_hand(o).await, 5);
+}
+
+#[tokio::test]
+async fn pos13_tracking_stops_and_starts_again_only_with_a_new_count() {
+    let o = 5;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    conn.execute(sqlx::raw_sql(
+        "UPDATE retail.stock_levels SET tracked = false",
+    ))
+    .await
+    .unwrap();
+    let untracked = movement(&mut conn, o, &moved("received", 1), 2, 6).await;
+    assert_eq!(code(untracked).as_deref(), Some("23514"));
+    let silently = conn
+        .execute(sqlx::raw_sql(
+            "UPDATE retail.stock_levels SET tracked = true",
+        ))
+        .await;
+    assert_eq!(code(silently).as_deref(), Some("23514"));
+    let without_a_count = apply(&mut conn, o, moved("received", 1)).await;
+    assert_eq!(code(without_a_count).as_deref(), Some("23514"));
+    apply(&mut conn, o, moved("opening_count", -2))
+        .await
+        .unwrap();
+    assert_eq!(on_hand(o).await, 3);
+}
+
+#[tokio::test]
+async fn pos13_a_sale_takes_out_exactly_what_it_sold_once() {
+    let o = 6;
+    seed_product(o).await;
+    seed_sale(o, "completed").await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    let sold = |quantity| Move {
+        sale: Some(id(o, SALE)),
+        ..moved("sale", quantity)
+    };
+    assert_eq!(
+        code(apply(&mut conn, o, sold(-2)).await).as_deref(),
+        Some("23514"),
+        "both lines count"
+    );
+    apply(&mut conn, o, sold(-3)).await.unwrap();
+    assert_eq!(
+        code(apply(&mut conn, o, sold(-3)).await).as_deref(),
+        Some("23505"),
+        "once"
+    );
+    assert_eq!(on_hand(o).await, 2);
+
+    let open = 7;
+    seed_product(open).await;
+    seed_sale(open, "open").await;
+    let mut conn = producer(open).await;
+    apply(&mut conn, open, moved("opening_count", 5))
+        .await
+        .unwrap();
+    let unsold = Move {
+        sale: Some(id(open, SALE)),
+        ..moved("sale", -3)
+    };
+    assert_eq!(
+        code(apply(&mut conn, open, unsold).await).as_deref(),
+        Some("23514"),
+        "an open sale has sold nothing"
+    );
+}
+
+#[tokio::test]
+async fn pos13_a_return_puts_back_exactly_its_restocked_lines_once() {
+    let o = 8;
+    seed_product(o).await;
+    seed_sale(o, "completed").await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    let back = |quantity| Move {
+        ret: Some(id(o, RETURN)),
+        ..moved("return", quantity)
+    };
+    assert_eq!(
+        code(apply(&mut conn, o, back(2)).await).as_deref(),
+        Some("23514"),
+        "only the line put back on the shelf"
+    );
+    apply(&mut conn, o, back(1)).await.unwrap();
+    assert_eq!(
+        code(apply(&mut conn, o, back(1)).await).as_deref(),
+        Some("23505"),
+        "once"
+    );
+    assert_eq!(on_hand(o).await, 6);
+}
+
+#[tokio::test]
+async fn r03_movements_are_never_edited_and_nothing_is_deleted() {
+    let o = 9;
+    seed_product(o).await;
+    let mut conn = producer(o).await;
+    apply(&mut conn, o, moved("opening_count", 5))
+        .await
+        .unwrap();
+    for denied in [
+        "UPDATE retail.stock_movements SET quantity = 1",
+        "DELETE FROM retail.stock_movements",
+        "DELETE FROM retail.stock_levels",
+        "UPDATE retail.stock_levels SET product_id = organization_id",
+        "UPDATE retail.return_lines SET restock = true",
+    ] {
+        let result = conn.execute(sqlx::raw_sql(denied)).await;
+        assert_eq!(code(result).as_deref(), Some("42501"), "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn r08_stock_is_reached_only_in_its_own_organization_and_only_by_retail() {
+    let (a, b) = (10, 11);
+    seed_product(a).await;
+    seed_product(b).await;
+    apply(&mut producer(a).await, a, moved("opening_count", 5))
+        .await
+        .unwrap();
+    for table in ["stock_levels", "stock_movements"] {
+        let count = format!("SELECT count(*) FROM retail.{table}");
+        let seen: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count.clone()))
+            .fetch_one(&mut producer(b).await)
+            .await
+            .unwrap();
+        assert_eq!(seen, 0, "{table}");
+        let mut other = acting_as("shared_producer", a).await;
+        let denied = other
+            .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(count)))
+            .await;
+        assert_eq!(code(denied).as_deref(), Some("42501"), "{table}");
+    }
+    // A level names a product of its own organization.
+    let elsewhere = sqlx::query(
+        "INSERT INTO retail.stock_levels \
+         (organization_id, product_id, tracked, on_hand, last_seq, updated_at) \
+         VALUES ($1::uuid, $2::uuid, true, 0, 1, clock_timestamp())",
+    )
+    .bind(id(b, 0))
+    .bind(id(a, PRODUCT))
+    .execute(&mut producer(b).await)
+    .await;
+    assert_eq!(code(elsewhere).as_deref(), Some("23503"));
+    // And a row can't be written for another organization.
+    let planted = sqlx::query(
+        "INSERT INTO retail.stock_levels \
+         (organization_id, product_id, tracked, on_hand, last_seq, updated_at) \
+         VALUES ($1::uuid, $2::uuid, true, 0, 1, clock_timestamp())",
+    )
+    .bind(id(a, 0))
+    .bind(id(a, PRODUCT))
+    .execute(&mut producer(b).await)
+    .await;
+    assert_eq!(code(planted).as_deref(), Some("42501"));
+}

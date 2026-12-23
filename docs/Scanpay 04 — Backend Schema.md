@@ -791,6 +791,14 @@ Nothing is silently dropped.
 - **Filled only by the worker:** `count_in_reports`, a system command keyed by the event id, consumes retail's own `pos_sale.completed`, `return.authorized` and `cash_refund.executed`, so each is added once. It writes the member row, then product rows by id. An event naming no such record is retried, then dead-lettered, never skipped.
 - They are not financial records: the sales, returns and refunds are, and the totals can be rebuilt from them. No rebuild command exists yet. Records made before the migration aren't counted (staging test data only).
 
+**Stock (POS-13; built 21–23 Dec 2026, migrations `20261221000003`–`0004`; self-reviews approved by Mwapsam 23 Dec 2026).** Retail's (V4b, decided 19 Dec 2026), tracked product by product and off until an opening count.
+- `stock_levels`: per organization and product, `tracked`, `on_hand` (may be below zero), `last_seq`. The row is kept when tracking stops; starting again takes a new count.
+- `stock_movements`: append-only, numbered per product from 1: `opening_count`, `received`, `adjustment` (always with a reason), `sale` or `return`, with the units changed, the level after, the sale or return it came from and who recorded it. A level never changes without its movement, and each movement continues the one before it (triggers; the last check runs at commit).
+- `return_lines.restock`: whether a returned line goes back on the shelf. Only the person recording the return knows, so it defaults to false, and a return recorded before stock existed puts nothing back.
+- A sale's movement is written in the transaction that completes it, and a return's in the one that records it, so two tills selling the same products take their level rows in product-id order and never wait on each other in a circle. A product is moved once per sale and once per return.
+- Whole units only (V3 Open) and one level per organization until branches (U6 Open). No cost, supplier or reorder level. Proposed: at most 1,000,000 units a movement.
+- Permission `stock.manage` (Owner, Manager) changes stock; the level is on the product for every role, and the history needs `sale.read`.
+
 **Data export (POS-18; built 21 Dec 2026, migration `20261221000002`; self-reviews approved by Mwapsam 21 Dec 2026).** Reads the records themselves, not the totals, and adds no table: indexes in the order records finish (`pos_sales_completed`, `returns_authorized`, `cash_refunds_executed`, `till_sessions_closed`). Each export is a `data_export` audit record (`export_sales`, `export_products`, `export_returns`, `export_cash_refunds`, `export_till_sessions`) whose `reason` holds the period, committed with its command key before the first row. Pages are separate short reads, each authorized afresh; finished records never change, so they agree.
 
 **Open:** V29, V23, V25, V28, V17, DEC-37, U6, V3, V5, V2, V30, V31 (V4a decided 18 Dec 2026: the catalogue is retail's; V20 decided 17 Dec 2026, CR-V20).

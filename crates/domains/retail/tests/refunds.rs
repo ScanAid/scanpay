@@ -181,7 +181,11 @@ async fn product(org: OrganizationId, name: &str, price: i64) -> Uuid {
 }
 
 fn line(line_no: u16, quantity: u32) -> ReturnLine {
-    ReturnLine { line_no, quantity }
+    ReturnLine {
+        line_no,
+        quantity,
+        restock: false,
+    }
 }
 
 async fn record(

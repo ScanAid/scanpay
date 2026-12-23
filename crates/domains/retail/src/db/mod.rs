@@ -7,6 +7,7 @@ mod receipt;
 mod refund;
 mod report;
 mod sale;
+mod stock;
 mod till;
 mod till_session;
 
@@ -25,6 +26,10 @@ pub use report::{
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, list_sales, read_sale,
     tender_sale, void_sale,
+};
+pub use stock::{
+    StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,
+    stop_stock_tracking,
 };
 pub use till::{Till, create_till, list_tills};
 pub use till_session::{

@@ -29,6 +29,33 @@ pub struct Product {
     pub barcode: Option<String>,
     pub active: bool,
     pub version: i32,
+    /// How many are on hand, or `None` when stock isn't tracked (POS-13).
+    /// Below zero when more were sold than were counted.
+    pub stock_on_hand: Option<i64>,
+}
+
+/// Products as [`Product`] reads them; the caller adds the rest.
+macro_rules! select_products {
+    ($rest:literal) => {
+        concat!(
+            "SELECT p.id AS product_id, p.name, p.unit_price_minor, p.currency, p.sku, p.barcode, \
+                    p.active, p.version, \
+                    (SELECT l.on_hand FROM retail.stock_levels l \
+                     WHERE l.organization_id = p.organization_id AND l.product_id = p.id \
+                       AND l.tracked) AS stock_on_hand \
+             FROM retail.products p ",
+            $rest
+        )
+    };
+}
+
+/// The session organization's product, or `None`.
+pub(super) async fn read_product(
+    tx: &mut CommandTx<Retail>,
+    product_id: Uuid,
+) -> Result<Option<Product>, sqlx::Error> {
+    tx.fetch_optional(sqlx::query_as(select_products!("WHERE p.id = $1")).bind(product_id))
+        .await
 }
 
 impl Product {
@@ -112,6 +139,7 @@ pub async fn create_product(
                     barcode: request.barcode().map(str::to_owned),
                     active: true,
                     version: 1,
+                    stock_on_hand: None,
                 };
                 Ok(Decision::Commit {
                     result: json!(product),
@@ -202,12 +230,8 @@ pub async fn update_product(
             Box::pin(async move {
                 let current: Option<Product> = tx
                     .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id AS product_id, name, unit_price_minor, currency, sku, \
-                             barcode, active, version \
-                             FROM retail.products WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(product_id),
+                        sqlx::query_as(select_products!("WHERE p.id = $1 FOR UPDATE OF p"))
+                            .bind(product_id),
                     )
                     .await?;
                 let Some(current) = current else {
@@ -314,7 +338,8 @@ pub struct ProductPage {
 }
 
 /// The session organization's products by id, after `after`, at most
-/// `limit` (the caller bounds it), only active ones if `active_only`.
+/// `limit` (the caller bounds it), only active ones if `active_only`, only
+/// the one with `barcode` if given (POS-13).
 /// Permission `catalogue.read` (every role).
 pub async fn list_products(
     pool: &PgPool,
@@ -322,6 +347,7 @@ pub async fn list_products(
     after: Option<Uuid>,
     limit: u16,
     active_only: bool,
+    barcode: Option<&str>,
 ) -> Result<ProductPage, CommandError> {
     let mut tx = match reader {
         ProductReader::Member(signed_in) => {
@@ -333,16 +359,15 @@ pub async fn list_products(
     };
     let mut products: Vec<Product> = tx
         .fetch_all(
-            sqlx::query_as(
-                "SELECT id AS product_id, name, unit_price_minor, currency, sku, barcode, active, \
-                 version \
-                 FROM retail.products \
-                 WHERE ($1::uuid IS NULL OR id > $1) AND (NOT $2 OR active) \
-                 ORDER BY id LIMIT $3",
-            )
+            sqlx::query_as(select_products!(
+                "WHERE ($1::uuid IS NULL OR p.id > $1) AND (NOT $2 OR p.active) \
+                   AND ($4::text IS NULL OR p.barcode = $4) \
+                 ORDER BY p.id LIMIT $3"
+            ))
             .bind(after)
             .bind(active_only)
-            .bind(i64::from(limit) + 1),
+            .bind(i64::from(limit) + 1)
+            .bind(barcode),
         )
         .await?;
     tx.finish().await?;
