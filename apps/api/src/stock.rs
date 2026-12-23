@@ -622,6 +622,12 @@ mod tests {
             "idempotency_conflict"
         );
         assert_eq!(on_hand(&router, &bearer, &soda).await, 8, "counted once");
+        let replay = track(&router, &bearer, 11, &soda, json!({ "count": 5 })).await;
+        assert_eq!(
+            json_body(replay).await["stock_on_hand"],
+            5,
+            "a replay is the answer first given, not the level now"
+        );
 
         let first = json_body(untrack(&router, &bearer, 13, &soda).await).await;
         let again = untrack(&router, &bearer, 13, &soda).await;

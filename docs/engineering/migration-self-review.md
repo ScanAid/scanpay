@@ -588,7 +588,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261221000003`: organization's stock permission
 
-- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
 - **Why:** POS-13, decided by Mwapsam 21 Dec 2026: Owners and Managers change stock. Seeing a level needs only `catalogue.read`, which every role has.
 
 | # | Evidence |
@@ -606,7 +606,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261221000004`: retail's stock
 
-- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
 - **Why:** POS-13 (V4b decided: retail). Stock is tracked product by product from an opening count; every change is a permanent movement, and the level is what its movements add up to.
 
 | # | Evidence |

@@ -117,8 +117,10 @@ fn refund_state(text: &str) -> Result<RefundState, sqlx::Error> {
 /// `reason_required`, `reason_too_long`, `reason_invalid`. Stored refusals:
 /// `sale_not_found` (also another organization's), `sale_not_completed`,
 /// `line_not_found`, `exceeds_returnable` (counting earlier returns, with
-/// the sale locked). Each line is valued at the price sold; a tracked product
-/// marked `restock` goes back in stock (POS-13). Publishes
+/// the sale locked). Each line is valued at the price sold; a line marked
+/// `restock` goes back in stock only if its sale took the product out and it is
+/// still tracked, and the line's stored `restock` says whether it did (POS-13).
+/// Publishes
 /// `return.authorized`.
 pub async fn record_return(
     pool: &PgPool,
@@ -224,12 +226,49 @@ pub async fn record_return(
                     .bind(user_id),
                 )
                 .await?;
+                if lines.iter().any(|l| l.restock) {
+                    // What goes back is decided and done under the same locks,
+                    // so tracking can't stop in between. After the sale's own
+                    // lock and by product id, as everywhere (db/stock.rs).
+                    let wanted: Vec<i16> = lines
+                        .iter()
+                        .map(|l| i16::try_from(l.line_no).unwrap_or(i16::MAX))
+                        .collect();
+                    let _: Vec<(Uuid,)> = tx
+                        .fetch_all(
+                            sqlx::query_as(
+                                "SELECT s.product_id FROM retail.stock_levels s \
+                                 WHERE s.tracked AND s.product_id IN \
+                                   (SELECT product_ref FROM retail.sale_lines \
+                                    WHERE sale_id = $1 AND line_no = ANY($2)) \
+                                 ORDER BY s.product_id FOR UPDATE",
+                            )
+                            .bind(sale_id)
+                            .bind(&wanted),
+                        )
+                        .await?;
+                }
                 for (line, line_amount) in priced {
+                    // `restock` is stored as what happens, not as asked: the
+                    // goods go back only if the sale took them out of stock
+                    // (it ran while the product was tracked) and the product
+                    // is still tracked. Otherwise the level was counted
+                    // without them, or isn't kept (POS-13).
                     tx.execute(
                         sqlx::query(
                             "INSERT INTO retail.return_lines (organization_id, return_id, \
                                sale_id, line_no, quantity, amount_minor, restock) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                             SELECT $1, $2, $3, $4, $5, $6, \
+                                    $7 AND EXISTS ( \
+                                      SELECT 1 FROM retail.sale_lines sl \
+                                      JOIN retail.stock_movements m \
+                                        ON m.organization_id = sl.organization_id \
+                                       AND m.product_id = sl.product_ref \
+                                       AND m.sale_id = sl.sale_id \
+                                      JOIN retail.stock_levels lv \
+                                        ON lv.organization_id = m.organization_id \
+                                       AND lv.product_id = m.product_id AND lv.tracked \
+                                      WHERE sl.sale_id = $3 AND sl.line_no = $4)",
                         )
                         .bind(organization)
                         .bind(return_id)

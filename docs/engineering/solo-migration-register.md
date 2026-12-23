@@ -52,8 +52,8 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261221000000` | retail: `daily_member_totals`, `daily_product_totals` (Phase 2; POS-17 report read models) | [Approved](migration-self-review.md#20261221000000-retails-daily-report-totals) (item 10 on the PR) | 21 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261221000001` | organization: permission `data.export` (Owner, Manager, Finance) (Phase 2; POS-18) | [Approved](migration-self-review.md#20261221000001-organizations-export-permission) (item 10 on the PR) | 21 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261221000002` | retail: four indexes the data export pages by (Phase 2; POS-18) | [Approved](migration-self-review.md#20261221000002-retails-export-indexes) (item 10 on the PR) | 21 Dec 2026 | Not yet | Pending (due before G1) |
-| `20261221000003` | organization: permission `stock.manage` (Owner, Manager) (Phase 2; POS-13) | [Approved](migration-self-review.md#20261221000003-organizations-stock-permission) (item 10 on the PR) | 23 Dec 2026 | Not yet | Pending (due before G1) |
-| `20261221000004` | retail: `stock_levels`, `stock_movements` and `return_lines.restock` (Phase 2; POS-13; V4b decided) | [Approved](migration-self-review.md#20261221000004-retails-stock) (item 10 on the PR) | 23 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261221000003` | organization: permission `stock.manage` (Owner, Manager) (Phase 2; POS-13) | [Approved](migration-self-review.md#20261221000003-organizations-stock-permission) (item 10 open: no PR yet) | 23 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261221000004` | retail: `stock_levels`, `stock_movements` and `return_lines.restock` (Phase 2; POS-13; V4b decided) | [Approved](migration-self-review.md#20261221000004-retails-stock) (item 10 open: no PR yet) | 23 Dec 2026 | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

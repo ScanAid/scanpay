@@ -514,6 +514,40 @@ mod tests {
         }
     }
 
+    /// A completed cash sale of `quantity` sodas at the till, as the cashier.
+    async fn sell_soda(cashier: &str, soda: Uuid, quantity: u32, total: i64) -> Uuid {
+        let pool = pool().await;
+        let token = cashier.trim_start_matches("Bearer ").parse().unwrap();
+        let at = authenticate_cashier(&pool, &token).await.unwrap().unwrap();
+        let sale = Uuid::now_v7();
+        ok(db::create_sale(
+            &pool,
+            &at,
+            "req",
+            sale,
+            &[SaleLineRequest {
+                product_id: soda,
+                quantity,
+            }],
+        )
+        .await);
+        let k = |m| cash_amount(m, "ZMW").unwrap();
+        ok(db::tender_sale(
+            &pool,
+            &at,
+            idem(),
+            "req",
+            sale,
+            ClientFigures {
+                payable: k(total),
+                cash_received: k(total),
+                change: k(0),
+            },
+        )
+        .await);
+        sale
+    }
+
     async fn send(
         router: &Router,
         method: &str,
@@ -739,13 +773,36 @@ mod tests {
             json_body(page).await["products"][0]["stock_on_hand"].clone()
         };
 
+        // Sold before tracking began: the count already left these out, so a
+        // return can't put them back, and says it didn't.
         let response = send(
             &router,
             "POST",
             "/v1/returns",
             &shop.manager,
             Some(&key()),
-            Some(a_return(shop.sale, 1)),
+            Some(json!({
+                "sale_id": shop.sale,
+                "lines": [{ "line_no": 1, "quantity": 1, "restock": true }],
+                "reason": "Unopened"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(json_body(response).await["lines"][0]["restock"], false);
+        assert_eq!(on_hand().await, 10);
+
+        // Sold while tracked: two sodas leave the shelf.
+        let sale = sell_soda(&shop.cashier, soda, 2, 3_000).await;
+        assert_eq!(on_hand().await, 8);
+
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&key()),
+            Some(a_return(sale, 1)),
         )
         .await;
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -754,11 +811,11 @@ mod tests {
             false,
             "left out means the goods are not put back"
         );
-        assert_eq!(on_hand().await, 10);
+        assert_eq!(on_hand().await, 8);
 
         let k = key();
         let restocked = json!({
-            "sale_id": shop.sale,
+            "sale_id": sale,
             "lines": [{ "line_no": 1, "quantity": 1, "restock": true }],
             "reason": "Unopened"
         });
@@ -774,7 +831,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let returned = json_body(response).await;
         assert_eq!(returned["lines"][0]["restock"], true);
-        assert_eq!(on_hand().await, 11);
+        assert_eq!(on_hand().await, 9);
 
         let replay = send(
             &router,
@@ -786,9 +843,9 @@ mod tests {
         )
         .await;
         assert_eq!(json_body(replay).await, returned);
-        assert_eq!(on_hand().await, 11, "a retry puts them back once");
+        assert_eq!(on_hand().await, 9, "a retry puts them back once");
         let flipped = json!({
-            "sale_id": shop.sale,
+            "sale_id": sale,
             "lines": [{ "line_no": 1, "quantity": 1, "restock": false }],
             "reason": "Unopened"
         });
@@ -807,7 +864,7 @@ mod tests {
             "restock is part of what the key stands for"
         );
         let bad = json!({
-            "sale_id": shop.sale,
+            "sale_id": sale,
             "lines": [{ "line_no": 1, "quantity": 1, "restock": "yes" }],
             "reason": "Unopened"
         });

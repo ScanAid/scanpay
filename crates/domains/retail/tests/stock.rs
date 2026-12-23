@@ -250,6 +250,56 @@ async fn pos13_a_return_restocks_only_the_lines_its_recorder_says() {
     assert_eq!(uuid(&newest.movements[0], "return_id"), returned);
 }
 
+/// Whether the return's first line says its goods went back on the shelf.
+async fn restocked(who: &SignedIn, return_id: Uuid) -> Value {
+    db::read_return(&pool().await, db::SaleReader::Member(who), return_id)
+        .await
+        .unwrap()
+        .unwrap()["lines"][0]["restock"]
+        .clone()
+}
+
+#[tokio::test]
+async fn pos13_a_return_puts_back_only_what_its_sale_took_out_and_says_so() {
+    let shop = shop(110).await;
+    let line = ReturnLine {
+        line_no: 1,
+        quantity: 2,
+        restock: true,
+    };
+
+    // Never tracked: nothing moves, and the return doesn't claim it did, not
+    // even once tracking starts later.
+    let sale = sell(&shop, &[(shop.bread, 2)], 5_000).await;
+    let returned = return_lines(&shop, sale, &[line]).await;
+    assert_eq!(restocked(&shop.owner, returned).await, false);
+    assert_eq!(on_hand(&shop.owner, shop.bread).await, None);
+    succeeded(track(&shop.owner, shop.bread, 7).await);
+    assert_eq!(restocked(&shop.owner, returned).await, false);
+    assert_eq!(history(&shop.owner, shop.bread).await.len(), 1);
+
+    // Sold before tracking began: the count already left those units out, so
+    // putting them back would overstate the level.
+    let sale = sell(&shop, &[(shop.soda, 5)], 7_500).await;
+    succeeded(track(&shop.owner, shop.soda, 10).await);
+    let returned = return_lines(&shop, sale, &[line]).await;
+    assert_eq!(restocked(&shop.owner, returned).await, false);
+    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(10));
+    assert_eq!(history(&shop.owner, shop.soda).await.len(), 1);
+
+    // Sold while tracked, but tracking has since stopped.
+    let sale = sell(&shop, &[(shop.soda, 3)], 4_500).await;
+    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(7));
+    let stopped =
+        db::stop_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda).await;
+    succeeded(stopped);
+    let returned = return_lines(&shop, sale, &[line]).await;
+    assert_eq!(restocked(&shop.owner, returned).await, false);
+    let restarted = succeeded(track(&shop.owner, shop.soda, 4).await);
+    assert_eq!(restarted["stock_on_hand"], 4);
+    assert_eq!(history(&shop.owner, shop.soda).await[0].0, "opening_count");
+}
+
 #[tokio::test]
 async fn pos13_restocking_is_part_of_what_a_returns_key_stands_for() {
     let shop = shop(50).await;

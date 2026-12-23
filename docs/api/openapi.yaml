@@ -2949,7 +2949,7 @@ paths:
                     properties:
                       line_no: { type: integer, minimum: 1, description: The sale line; each at most once. }
                       quantity: { type: integer, minimum: 1, maximum: 9999 }
-                      restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Applies only if the product's stock is tracked; it is part of what the Idempotency-Key stands for." }
+                      restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Honoured only if the sale took these goods out of stock (it ran while the product's stock was tracked) and the stock is still tracked; otherwise nothing moves, and the returned line's `restock` says false. It is part of what the Idempotency-Key stands for." }
                 reason: { type: string, minLength: 1, maxLength: 200, example: damaged, description: Trimmed; no control characters. }
       responses:
         "201":
@@ -3187,7 +3187,7 @@ components:
         barcode: { type: string, nullable: true, example: "6001234567890" }
         active: { type: boolean }
         version: { type: integer, description: Send it back to change the product. }
-        stock_on_hand: { type: integer, format: int64, nullable: true, example: 24, description: "Units on hand, or `null` when stock isn't tracked. Below zero when more was sold than counted. Changing stock doesn't change `version`." }
+        stock_on_hand: { type: integer, format: int64, nullable: true, example: 24, description: "Units on hand, or `null` when stock isn't tracked. Below zero when more was sold than counted. Changing stock doesn't change `version`. A retry with the same Idempotency-Key returns the product as it was when first answered, so this and `version` can then be out of date: read the catalogue for the level now." }
     StockMovement:
       type: object
       required: [movement_id, product_id, seq, kind, quantity, on_hand, sale_id, return_id, reason, recorded_by_user_id, recorded_at]
@@ -3260,7 +3260,7 @@ components:
               line_no: { type: integer }
               quantity: { type: integer }
               amount_minor: { type: integer, format: int64 }
-              restock: { type: boolean, description: Whether these goods were put back on the shelf (POS-13). }
+              restock: { type: boolean, description: "Whether these goods were put back on the shelf (POS-13). False when not asked for, and also when it was asked for but the sale ran before the product's stock was tracked or tracking has stopped: it records what happened, not what was asked." }
     CashRefund:
       type: object
       required: [refund_id, return_id, currency, amount_minor, state, requested_by_user_id, requested_at, approval_id, decided_at, executed_by_user_id, executed_at, till_session_id]
