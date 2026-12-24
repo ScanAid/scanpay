@@ -612,6 +612,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .await;
     client
         .as_unknown(
+            "POST",
+            "/v1/branches/{id}/close",
+            (&format!("/v1/branches/{branch}/close"), None),
+            (&format!("/v1/branches/{}/close", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
             "PATCH",
             "/v1/tills/{id}",
             (

@@ -1,5 +1,5 @@
 //! Branches (04 §8.0.2; U6, decided 23 Dec 2026): `create_branch`,
-//! `rename_branch` and the list. Every organization has a default branch from
+//! `rename_branch`, `close_branch` and the list. Every organization has a default branch from
 //! the moment it exists (a trigger); roles stay organization-wide.
 
 use scanpay_tx::{
@@ -94,9 +94,9 @@ pub async fn create_branch(
 }
 
 /// `rename_branch`: permission `branch.manage`. The default branch may be
-/// renamed. A branch that isn't the session organization's (row-level
-/// security hides it) is refused `branch_not_found`, and the refusal is
-/// stored.
+/// renamed; a closed one may not (`branch_closed`). A branch that isn't the
+/// session organization's (row-level security hides it) is refused
+/// `branch_not_found`, and the refusal is stored.
 pub async fn rename_branch(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -121,7 +121,28 @@ pub async fn rename_branch(
         |tx: &mut CommandTx<Shared>| {
             let name = name.clone();
             Box::pin(async move {
-                let renamed: Option<Branch> = tx
+                let found = tx
+                    .fetch_optional(
+                        sqlx::query_as::<_, (String,)>(
+                            "SELECT status FROM shared.branches WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(branch_id),
+                    )
+                    .await?;
+                match found.as_ref().map(|(status,)| status.as_str()) {
+                    None => {
+                        return Ok(Decision::Refuse {
+                            code: "branch_not_found",
+                        });
+                    }
+                    Some("closed") => {
+                        return Ok(Decision::Refuse {
+                            code: "branch_closed",
+                        });
+                    }
+                    Some(_) => {}
+                }
+                let branch: Branch = tx
                     .fetch_optional(
                         sqlx::query_as(
                             "UPDATE shared.branches SET name = $2, version = version + 1 \
@@ -131,15 +152,101 @@ pub async fn rename_branch(
                         .bind(branch_id)
                         .bind(name.as_str()),
                     )
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                Ok(Decision::Commit {
+                    result: json!(branch),
+                    audit: Audit::new("rename_branch", "branch", branch_id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// `close_branch` (U6, decided 23 Dec 2026; closing, 24 Dec 2026):
+/// permission `branch.manage`; audited. Closing is final and changes nothing
+/// else: a member's home branch is left as it is, and nothing is reopened.
+/// Stored refusals: `branch_not_found` (also another organization's),
+/// `branch_is_default` (the default branch always stays), `branch_closed`
+/// (already closed), `branch_has_tills` (an active till is still in it: move
+/// or retire it first). A closed branch can't be named for a new till, a till
+/// move or a home branch.
+pub async fn close_branch(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    branch_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let command = Command::new(
+        "close_branch",
+        key,
+        Fingerprint::new(1, branch_id.as_bytes()),
+        correlation_id,
+    )
+    .sensitive()
+    .target("branch", branch_id);
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        MANAGE,
+        command,
+        |tx: &mut CommandTx<Shared>| {
+            Box::pin(async move {
+                let found = tx
+                    .fetch_optional(
+                        sqlx::query_as::<_, (String, bool)>(
+                            "SELECT status, is_default FROM shared.branches \
+                             WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(branch_id),
+                    )
                     .await?;
-                let Some(branch) = renamed else {
+                let Some((status, is_default)) = found else {
                     return Ok(Decision::Refuse {
                         code: "branch_not_found",
                     });
                 };
+                if status == "closed" {
+                    return Ok(Decision::Refuse {
+                        code: "branch_closed",
+                    });
+                }
+                if is_default {
+                    return Ok(Decision::Refuse {
+                        code: "branch_is_default",
+                    });
+                }
+                let has_tills: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.till_v1 \
+                             WHERE branch_ref = $1 AND status = 'active')",
+                        )
+                        .bind(branch_id),
+                    )
+                    .await?;
+                if has_tills {
+                    return Ok(Decision::Refuse {
+                        code: "branch_has_tills",
+                    });
+                }
+                let closed: Branch = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "UPDATE shared.branches SET status = 'closed', version = version + 1 \
+                             WHERE id = $1 \
+                             RETURNING id AS branch_id, code, name, status, is_default",
+                        )
+                        .bind(branch_id),
+                    )
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(Decision::Commit {
-                    result: json!(branch),
-                    audit: Audit::new("rename_branch", "branch", branch_id),
+                    result: json!(closed),
+                    audit: Audit::new("close_branch", "branch", branch_id),
                     events: vec![],
                 })
             })

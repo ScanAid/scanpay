@@ -1,7 +1,7 @@
-//! `POST /v1/branches`, `GET /v1/branches` and `PATCH /v1/branches/{id}`: an
-//! organization's branches (04 §8.0.2; U6, decided 23 Dec 2026).
+//! `POST /v1/branches`, `GET /v1/branches`, `PATCH /v1/branches/{id}` and
+//! `POST /v1/branches/{id}/close`: an organization's branches (04 §8.0.2; U6, decided 23 Dec 2026).
 //!
-//! Creating and renaming need `branch.manage` (Owner only); any active member
+//! Creating, renaming and closing need `branch.manage` (Owner only); any active member
 //! may list. Roles stay organization-wide: a branch attributes and filters, it
 //! never limits what a member may do. The organization comes from the session
 //! (R-01). Names are never logged.
@@ -14,7 +14,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use scanpay_shared::{
     db::branch,
@@ -39,6 +39,7 @@ pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/branches", get(list).post(create))
         .route("/v1/branches/{id}", patch(rename))
+        .route("/v1/branches/{id}/close", post(close))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -107,6 +108,24 @@ fn respond(
                     StatusCode::NOT_FOUND,
                     "branch_not_found",
                     "no such branch here",
+                ),
+                "branch_closed" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "branch_closed",
+                    "this branch is closed and can't change",
+                ),
+                "branch_is_default" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "branch_is_default",
+                    "the default branch can't be closed",
+                ),
+                "branch_has_tills" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "branch_has_tills",
+                    "move or retire this branch's tills before closing it",
                 ),
                 _ => {
                     error!(command_key = command, "unexpected stored refusal");
@@ -233,6 +252,32 @@ async fn rename(
     respond(
         &headers,
         "rename_branch",
+        &organization_of(&signed_in),
+        StatusCode::OK,
+        result,
+    )
+}
+
+async fn close(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(branch_id)) = id else {
+        return invalid_request(&headers);
+    };
+    let result =
+        branch::close_branch(&pool, &signed_in, key, request_id(&headers), branch_id).await;
+    respond(
+        &headers,
+        "close_branch",
         &organization_of(&signed_in),
         StatusCode::OK,
         result,
@@ -715,6 +760,193 @@ mod tests {
         assert_eq!(
             refusal(response, StatusCode::BAD_REQUEST).await,
             "branch_name_required"
+        );
+    }
+
+    async fn close(router: &Router, bearer: &str, n: u32, branch: &str) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            &format!("/v1/branches/{branch}/close"),
+            Some(bearer),
+            Some(&key(n)),
+            "",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn u6_the_owner_closes_a_branch_for_good() {
+        let router = router().await;
+        let owner = user(60).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let made = json_body(create(&router, &bearer, 60, kitwe()).await).await;
+        let id = made["branch_id"].as_str().unwrap();
+
+        let response = close(&router, &bearer, 61, id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let closed = json_body(response).await;
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["branch_id"], id);
+        let again = json_body(close(&router, &bearer, 61, id).await).await;
+        assert_eq!(again, closed, "a retry repeats the answer");
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        assert_eq!(listed["branches"][1]["status"], "closed");
+
+        // Closing is final: no second close, no rename.
+        assert_eq!(
+            refusal(close(&router, &bearer, 62, id).await, StatusCode::CONFLICT).await,
+            "branch_closed"
+        );
+        assert_eq!(
+            refusal(
+                rename(&router, &bearer, 63, id, json!({ "name": "Again" })).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "branch_closed"
+        );
+        // Another request with the same key is a conflict.
+        let other = json_body(
+            create(
+                &router,
+                &bearer,
+                64,
+                json!({ "code": "LS1", "name": "Lusaka 2" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            refusal(
+                close(&router, &bearer, 61, other["branch_id"].as_str().unwrap()).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        // The audit records the close.
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.audit_records \
+             WHERE organization_id = $1 AND action = 'close_branch' AND outcome = 'succeeded'",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+    }
+
+    #[tokio::test]
+    async fn u6_the_default_branch_and_a_branch_with_an_active_till_cannot_close() {
+        let router = router().await;
+        let owner = user(65).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let default =
+            json_body(list(&router, Some(&bearer)).await).await["branches"][0]["branch_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert_eq!(
+            refusal(
+                close(&router, &bearer, 66, &default).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "branch_is_default"
+        );
+
+        let made = json_body(create(&router, &bearer, 67, kitwe()).await).await;
+        let id = made["branch_id"].as_str().unwrap();
+        let till = testing::seed_till(&options().await, org).await;
+        sqlx::query("UPDATE retail.tills SET branch_ref = $2::uuid WHERE id = $1")
+            .bind(till)
+            .bind(id)
+            .execute(&mut superuser().await)
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(close(&router, &bearer, 68, id).await, StatusCode::CONFLICT).await,
+            "branch_has_tills"
+        );
+        // Moved back (or retired), the branch closes.
+        sqlx::query("UPDATE retail.tills SET status = 'retired' WHERE id = $1")
+            .bind(till)
+            .execute(&mut superuser().await)
+            .await
+            .unwrap();
+        assert_eq!(
+            close(&router, &bearer, 69, id).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn u6_closing_needs_branch_manage_and_stays_inside_the_organization() {
+        let router = router().await;
+        let owner = user(70).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let made = json_body(create(&router, &bearer, 70, kitwe()).await).await;
+        let id = made["branch_id"].as_str().unwrap();
+        for (n, role) in [(71, "manager"), (72, "cashier")] {
+            let member = user(n).await;
+            testing::seed_member(&options().await, org, member.user_id, role, "active").await;
+            let who = bound(&member, org).await;
+            assert_eq!(
+                refusal(close(&router, &who, n, id).await, StatusCode::FORBIDDEN).await,
+                "not_permitted",
+                "{role}"
+            );
+        }
+        let other_owner = user(73).await;
+        let other = organization(&other_owner).await;
+        let theirs = bound(&other_owner, other).await;
+        assert_eq!(
+            refusal(close(&router, &theirs, 73, id).await, StatusCode::NOT_FOUND).await,
+            "branch_not_found"
+        );
+        assert_eq!(
+            refusal(
+                close(&router, &bearer, 74, &Uuid::now_v7().to_string()).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/branches/{id}/close"),
+                    Some(&bearer),
+                    None,
+                    ""
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/branches/{id}/close"),
+                    None,
+                    Some(&key(75)),
+                    ""
+                )
+                .await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "unauthenticated"
         );
     }
 }

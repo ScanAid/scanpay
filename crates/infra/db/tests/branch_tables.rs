@@ -411,3 +411,59 @@ async fn u6_a_till_session_has_a_branch_after_the_backfill() {
     .unwrap();
     assert_eq!(nullable, "NO");
 }
+
+#[tokio::test]
+async fn u6_a_closed_branch_is_final() {
+    let org = seed_organization(9_300).await;
+    let mut conn = producer("shared", &org).await;
+    insert_branch(&mut conn, 9_301, &org, "B02", false)
+        .await
+        .unwrap();
+    let close = sqlx::query(
+        "UPDATE shared.branches SET status = 'closed', version = version + 1 WHERE id = $1::uuid",
+    )
+    .bind(id(9_301))
+    .execute(&mut conn)
+    .await;
+    assert!(close.is_ok());
+    // Nothing about a closed branch changes: not its status, not its name.
+    for statement in [
+        "UPDATE shared.branches SET status = 'active', version = version + 1 \
+         WHERE id = '0193b3a0-0000-7000-8000-000000002455'",
+        "UPDATE shared.branches SET name = 'Renamed', version = version + 1 \
+         WHERE id = '0193b3a0-0000-7000-8000-000000002455'",
+    ] {
+        assert_eq!(
+            code(conn.execute(statement).await).as_deref(),
+            Some("23514"),
+            "{statement}"
+        );
+    }
+    // An active branch still renames.
+    insert_branch(&mut conn, 9_302, &org, "B03", false)
+        .await
+        .unwrap();
+    let rename = sqlx::query(
+        "UPDATE shared.branches SET name = 'Renamed', version = version + 1 WHERE id = $1::uuid",
+    )
+    .bind(id(9_302))
+    .execute(&mut conn)
+    .await;
+    assert!(rename.is_ok());
+}
+
+#[tokio::test]
+async fn u6_the_till_view_shows_each_tills_branch_to_shared() {
+    let org = seed_organization(9_310).await;
+    let (default, _) = default_branch(&org).await;
+    insert_till(&mut superuser().await, 9_311, &org, "T1", Some(&default))
+        .await
+        .unwrap();
+    let mut conn = producer("shared", &org).await;
+    let seen: Vec<(String, String)> =
+        sqlx::query_as("SELECT code, branch_ref::text FROM retail.till_v1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(seen, [("T1".to_owned(), default)]);
+}

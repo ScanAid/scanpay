@@ -824,4 +824,34 @@ mod tests {
         }
         assert_eq!(tills_in(org).await, 0);
     }
+
+    #[tokio::test]
+    async fn u6_a_closed_branch_takes_no_new_till_and_no_move() {
+        let router = router().await;
+        let owner = user(60).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let closed = seed_branch(org, "KW9").await;
+        sqlx::query("UPDATE shared.branches SET status = 'closed', version = 2 WHERE id = $1")
+            .bind(closed)
+            .execute(&mut superuser().await)
+            .await
+            .unwrap();
+        let body = json!({ "code": "t01", "name": "Front counter", "branch_id": closed });
+        assert_eq!(
+            refusal(
+                create(&router, &bearer, 60, body).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
+        let till = json_body(create(&router, &bearer, 61, front()).await).await;
+        let id = till["till_id"].as_str().unwrap();
+        let moved = move_till(&router, &bearer, 62, id, json!({ "branch_id": closed })).await;
+        assert_eq!(
+            refusal(moved, StatusCode::NOT_FOUND).await,
+            "branch_not_found"
+        );
+    }
 }

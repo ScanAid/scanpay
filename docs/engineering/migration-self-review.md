@@ -749,3 +749,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. `list_members` takes a branch filter and `Member` gains `home_branch_id` |
 | 9 | `docs/api/openapi.yaml` (`POST /v1/members/{id}/home-branch`, `home_branch_id` and `branch_id` on `GET /v1/members`), CLAUDE.md, the organization README |
 | 10 | Pending: complete on the pull request |
+
+### `20261224000003`: shared's closed branch is final
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026), closing a branch: a closed branch is never reopened or renamed, and the database says so.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000003_shared_closed_branch_is_final.sql`, creating one trigger function and one `BEFORE UPDATE` trigger on `shared.branches`. Schema `shared` only; no table, column or key |
+| 2 | Opens with the guard. The function is `SET search_path = pg_catalog` and `REVOKE ALL ... FROM PUBLIC`, like the branch trigger beside it |
+| 3 | No role created and no grant added or widened: the producer already may update `name`, `status` and `version`. The trigger only narrows what it can do |
+| 4 | No new table, no backfill, no lifting of row-level security. Rows already closed (none exist; nothing could close a branch before) would become unchangeable |
+| 5 | Reads: refuses any update of a row whose old status is `closed` (23514). Closing is an ordinary update of an active branch. The default branch can never be closed: the table's own CHECK (`NOT is_default OR status = 'active'`) |
+| 6 | `branch_tables.rs`: `u6_a_closed_branch_is_final` (seen failing first, then passing): a closed branch can't be reopened or renamed (23514), an active one still renames. API: `branches::tests` for closing, for the default branch, for a branch with an active till, for permission and organization, and `tills::tests` for a closed branch taking no new till or move; written with the code and **not seen failing first**. **Not tested:** a till created or moved into a branch in the same moment it is closed (the till commands read the branch through `branch_v1` without locking it, so a till can slip in after the close checked for tills); a closed branch with sessions open would need that till to be in it |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026); closing decided by Mwapsam 24 Dec 2026: refuse while an active till is in the branch, leave members' home branch as it is, closing final. Proposed here: a closed branch can't be renamed |
+| 8 | A new migration; no earlier one is edited |
+| 9 | `docs/api/openapi.yaml` (`POST /v1/branches/{id}/close`, `branch_closed` on rename), CLAUDE.md, the shared README |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000004`: retail's till view shows the branch
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** U6 closing a branch: shared must see which branch a till is in without reading retail's table, to refuse closing a branch that still has an active till.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000004_retail_till_view_branch.sql`: `CREATE OR REPLACE VIEW retail.till_v1` with `branch_ref` added as the last column. Retail's view only; no table touched |
+| 2 | Opens with the guard. The replace runs as `retail_contract` (`SET ROLE`, then back to `scanpay_owner`), the view's owner, as `20261218000002` does for its view |
+| 3 | No role created and no grant added: the view keeps its owner, its `security_barrier`, its organization filter and its one reader, `shared_producer` (grants survive `CREATE OR REPLACE`). What changes is one more column that reader can see: the branch id of the organization's own tills |
+| 4 | No backfill, no table change, no lifting of row-level security |
+| 5 | `branch_tables.rs`: `u6_the_till_view_shows_each_tills_branch_to_shared` (seen failing first, then passing): shared sees each till's branch through the view |
+| 6 | The existing role tests (`roles.rs`, `retail_tables.rs`) still pass: `till_v1` is still read only by shared and retail |
+| 7 | Proposed here: `branch_ref` is exposed on the existing view, not a new view |
+| 8 | A new migration; no earlier one is edited |
+| 9 | CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |

@@ -401,6 +401,24 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "branch_id": branch })),
     )
     .await;
+    // A branch with no till closes for good.
+    let spare_branch = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/branches",
+            Some(owner_bearer),
+            Some(json!({ "code": "LS2", "name": "Lusaka 2" })),
+        )
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/branches/{}/close", text(&spare_branch, "branch_id")),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
 
     // Terminals.
     let terminal = Key::new(42);

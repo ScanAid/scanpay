@@ -1445,9 +1445,10 @@ paths:
       tags: [branches]
       summary: Rename a branch
       description: |
-        Permission `branch.manage` (Owner). The default branch may be renamed.
-        A branch's code never changes, and there is no delete: a branch is
-        kept for the sales and till sessions that name it.
+        Permission `branch.manage` (Owner). The default branch may be renamed;
+        a closed branch may not (`branch_closed`). A branch's code never
+        changes, and there is no delete: a branch is kept for the sales and
+        till sessions that name it.
       operationId: renameBranch
       security: [{ bearer: [] }]
       parameters:
@@ -1487,7 +1488,51 @@ paths:
           description: "`branch_not_found`: no such branch in this organization (stored: a retry gets the same answer)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`idempotency_conflict`: this key was used with a different body."
+          description: "`branch_closed`: a closed branch can't change (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches/{id}/close:
+    post:
+      tags: [branches]
+      summary: Close a branch
+      description: |
+        Permission `branch.manage` (Owner); audited. Closing is final: a closed
+        branch is never reopened and never renamed, and it can't be named for a
+        new till, a till move or a member's home branch. Its history (sales,
+        till sessions, totals) stays under it. The default branch can't be
+        closed, and nor can a branch while an active till is still in it: move
+        the till (`PATCH /v1/tills/{id}`) first. A member whose home branch it
+        was keeps it as shown until an Owner changes or clears it.
+      operationId: closeBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each close. The same key and branch returns the same answer; the same key for another branch is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Closed. A retry with the same key returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_closed` (already closed), `branch_is_default` or `branch_has_tills` (stored: a retry gets the same answer; use a new key once the till has moved), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
