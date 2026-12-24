@@ -335,6 +335,10 @@ In the server's `.env`, next to `compose.yaml`:
 
 For example: `API_TRUSTED_PROXIES=172.18.0.0/16, 173.245.48.0/20, 103.21.244.0/22` (and the rest of Cloudflare's list). Addresses are never logged.
 
+## Recorded and split tenders (V25)
+
+`POST /v1/sales/{id}/tenders` takes one cash tender for the whole amount, as it always has. Several tenders a sale, a tender for part of the amount, and tenders the cashier records as paid outside Scanpay (`origin: recorded_external`) are accepted only when the deployment sets `POS_RECORDED_TENDERS=true`; until then they are refused `tender_kind_disabled` (422) and nothing is recorded. The setting is read at startup, so restart the API after changing it (`docker compose --profile staging up -d api` on staging). A recorded tender is the cashier's claim: Scanpay never verifies it, it is never till cash, and receipts, reports and exports label and total it apart. Turn it on only with G1's configuration record.
+
 ## Smoke-test a deployment
 
 After each staging deploy, run the smoke suite: from GitHub, Actions → **Staging smoke** → Run workflow, or from Git Bash:
