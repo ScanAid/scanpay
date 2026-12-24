@@ -360,6 +360,17 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .unwrap()
         .to_owned();
     let till_id: Uuid = till.parse().unwrap();
+    let branch = client
+        .own(
+            "POST",
+            "/v1/branches",
+            &a_bearer,
+            Some(json!({"code": "KW1", "name": "Kitwe"})),
+        )
+        .await["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let product = client
         .own(
             "POST",
@@ -542,6 +553,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &invitation,
         &a_member,
         &role_request,
+        &branch,
     ];
 
     // Tills.
@@ -563,6 +575,56 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         "{}",
         code_reused.text()
     );
+
+    // Branches: B has its own default branch, but none of A's.
+    client
+        .lists_none("/v1/branches", "/v1/branches", &b_bearer, &theirs)
+        .await;
+    let code_reused = client
+        .send(
+            Some("/v1/branches"),
+            "POST",
+            "/v1/branches",
+            &b_bearer,
+            Some(json!({"code": "KW1", "name": "Kitwe"})),
+        )
+        .await;
+    assert_eq!(
+        code_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        code_reused.text()
+    );
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/branches/{id}",
+            (
+                &format!("/v1/branches/{branch}"),
+                Some(json!({"name": "Mine now"})),
+            ),
+            (
+                &format!("/v1/branches/{}", nobody()),
+                Some(json!({"name": "Mine now"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/tills/{id}",
+            (
+                &format!("/v1/tills/{till}"),
+                Some(json!({"branch_id": nobody()})),
+            ),
+            (
+                &format!("/v1/tills/{}", nobody()),
+                Some(json!({"branch_id": nobody()})),
+            ),
+            &b_bearer,
+        )
+        .await;
 
     // Devices and enrollment.
     client

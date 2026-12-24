@@ -1,5 +1,6 @@
 mod approvals;
 mod bearer;
+mod branches;
 mod caller;
 mod client;
 mod config;
@@ -199,6 +200,7 @@ fn api_routes(
     })
     .merge(organizations::routes(api.clone()))
     .merge(sessions::routes(api.clone()))
+    .merge(branches::routes(api.clone()))
     .merge(tills::routes(api.clone()))
     .merge(team::routes(api.clone()))
     .merge(approvals::routes(api.clone()))

@@ -55,6 +55,9 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261221000003` | organization: permission `stock.manage` (Owner, Manager) (Phase 2; POS-13) | [Approved](migration-self-review.md#20261221000003-organizations-stock-permission) (item 10 open: no PR yet) | 23 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261221000004` | retail: `stock_levels`, `stock_movements` and `return_lines.restock` (Phase 2; POS-13; V4b decided) | [Approved](migration-self-review.md#20261221000004-retails-stock) (item 10 open: no PR yet) | 23 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261223000000` | retail: split and recorded tenders (`tenders` method and reference, `abandon_out` cash movements, `daily_member_totals.recorded_external_minor`; Phase 2; POS-19, POS-20; V25 decided) | [Approved](migration-self-review.md#20261223000000-retails-split-and-recorded-tenders) (item 10 open: no PR yet) | 23 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261223000001` | organization: permission `branch.manage` (Owner; Phase 2; U6 decided) | [Awaiting approval](migration-self-review.md#20261223000001-organizations-branch-permission) | 24 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261223000002` | shared: `branches`, the default branch of every organization (trigger and backfill), `branch_v1` (Phase 2; U6 decided; **backfill lifts FORCE RLS for one statement**) | [Awaiting approval](migration-self-review.md#20261223000002-shareds-branches) | 24 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261223000003` | retail: every till has a branch (`branch_ref` backfilled and NOT NULL, producer may move a till; **backfill lifts FORCE RLS for one statement**) | [Awaiting approval](migration-self-review.md#20261223000003-retails-till-branches) | 24 Dec 2026 | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

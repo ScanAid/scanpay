@@ -31,7 +31,7 @@ pub use stock::{
     StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,
     stop_stock_tracking,
 };
-pub use till::{Till, create_till, list_tills};
+pub use till::{Till, create_till, list_tills, move_till};
 pub use till_session::{
     ApprovedVariance, TillSession, close_approved_variance, close_till_session,
     current_till_session, open_till_session,

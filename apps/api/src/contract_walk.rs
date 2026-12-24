@@ -372,6 +372,36 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", "/v1/tills", Some(owner_bearer), None)
         .await;
 
+    // Branches (U6): the default exists; add one, rename it, move the till.
+    let branch = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/branches",
+            Some(owner_bearer),
+            Some(json!({ "code": "KW1", "name": "Kitwe" })),
+        )
+        .await;
+    let branch = text(&branch, "branch_id");
+    walk.expect(200, "GET", "/v1/branches", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/branches/{branch}"),
+        Some(owner_bearer),
+        Some(json!({ "name": "Kitwe central" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/tills/{till}"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": branch })),
+    )
+    .await;
+
     // Terminals.
     let terminal = Key::new(42);
     let device = enroll(&mut walk, owner_bearer, &till, &terminal).await;

@@ -364,7 +364,7 @@ The schema is created empty by forward-only migrations; no legacy schema, data o
 
 **Takes from, never restates:** the role set and the permission for each command come from **DEC-31**; the PostgreSQL roles, ownership and grants come from **ADR-017** (accepted 17 Dec 2026, option B). Where either is still Open, this section names the dependency and its safe default (OPEN-CODE).
 
-**In scope:** organizations (the tenant entity), branches (logical contract; tables wait for U6), users and their identifiers and credentials, user sessions, POS devices and their credentials, cashier sessions on a device, step-up results, staff grants, audit records, the outbox, consumer deduplication, jobs, and the database-security and transaction rules every domain uses.
+**In scope:** organizations (the tenant entity), branches (built 24 Dec 2026, U6 slice 1), users and their identifiers and credentials, user sessions, POS devices and their credentials, cashier sessions on a device, step-up results, staff grants, audit records, the outbox, consumer deduplication, jobs, and the database-security and transaction rules every domain uses.
 
 **Out of scope, and who owns it:**
 - **Memberships and role assignment belong to `organization`** (Organization 0.4 §3 and §5; 04 §1 mapping). shared never stores a member's role. Authorization reads organization's membership contract view.
@@ -392,7 +392,7 @@ All tables are in schema `shared`, owned per ADR-017 (not by a runtime role), wi
 | Table | Key columns | Constraints and notes |
 | --- | --- | --- |
 | `organizations` | `id`, `legal_name`, `trading_name`, `status` (`active`, `suspended`, `closed`), `created_by_user_id`, `created_at`, `version` | `id` is immutable and never reused. Creating one emits `organization.created` naming the founding user (CR-3); organization then creates the founding Owner membership. Whether `verification_status` exists here is CR-2 (§8.0.10) |
-| `branches` | `id`, `organization_id`, `code`, `name`, `status` | **Decided 23 Dec 2026 (U6); not built yet.** `organization_id` is set at creation and never changes (CR-10: enforced by a trigger that rejects any update of it). UNIQUE (`organization_id`, `code`). Until U6, branch references elsewhere (`branch_ref`) stay nullable |
+| `branches` | `id`, `organization_id`, `code`, `name`, `status` | **Decided 23 Dec 2026 (U6); built 24 Dec 2026 (slice 1, migration `20261223000002`).** `organization_id` is set at creation and never changes (CR-10: enforced by a trigger that rejects any update of it). UNIQUE (`organization_id`, `code`). Also `is_default` (exactly one an organization, `B01` until renamed; it never changes and the default branch is never closed), `created_by_user_id`, `created_at`, `version`. `status` is `active` or `closed`; nothing closes a branch yet. Every organization has its default branch from the moment it exists (a trigger on `organizations`; existing organizations were backfilled by the migration). The producer may change only `name`, `status` and `version`; no DELETE. Tills hold their branch as `branch_ref` (NOT NULL, no cross-schema foreign key: retail checks it through `branch_v1`); sales and till sessions get theirs in a later slice |
 | `users` | `id`, `display_name` (PII), `status` (`active`, `held`, `closed`), `created_at`, `version` | Global, not per organization: a user may belong to several organizations through organization's memberships. No role column |
 | `user_identifiers` | `user_id`, `kind` (`phone`), `value_e164` (PII), `verified_at` | UNIQUE (`kind`, `value_e164`) among verified rows. Exposed read-only as `user_identifiers_v1` (CR-4) |
 | `user_credentials` | `user_id`, `kind` (`device_key`, `passkey`, `pos_pin`), `public_key` or `secret_hash`, `created_at`, `revoked_at` | Public keys, or Argon2id hashes with per-credential salt. Never a plain secret. `pos_pin` exists only if ADR-018 accepts PINs (§8.0.3) |
@@ -440,7 +440,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | (every member command) | Checked by the transaction crate before the command's own rules: `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted`, `step_up_required` (05 TX-5; built 18 Dec 2026) | — |
 | `select_organization` | A user with an active membership in it | `membership_inactive`, `organization_inactive`, `not_permitted` (also for an unknown organization, so existence isn't revealed). Built 18 Dec 2026 with `POST /v1/sessions/organization`: no command key, no audit record or event (it only issues a session; 05 §2) |
 | `suspend_organization`, `close_organization` | Platform staff with grant | `not_permitted`, `invalid_transition` |
-| `create_branch`, `rename_branch` (after U6) | Owner | `branch_code_taken`, `not_permitted` |
+| `create_branch`, `rename_branch` (built 24 Dec 2026; permission `branch.manage`) | Owner | `branch_code_taken`, `branch_not_found`, `not_permitted` |
 | `issue_device_enrollment_code` | Administrator | `till_not_found`, `not_permitted` |
 | `enroll_device` | Holder of a valid code | `code_invalid`, `code_expired`, `code_used`, `device_already_bound`, `rate_limited` (built 18 Dec 2026; `device_key_invalid` at the edge) |
 | `revoke_device` | Administrator | `device_not_found`, `already_revoked` |
@@ -457,7 +457,7 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | View | For | Rows visible |
 | --- | --- | --- |
 | `organization_v1` | All domains | The session's organization only |
-| `branch_v1` (after U6) | organization, retail | The session's organization only |
+| `branch_v1` (built 24 Dec 2026) | organization, retail | The session's organization only |
 | `user_identifiers_v1` | organization (invitations) | The context user's own verified identifiers only (CR-4; filtered on `app.user_id`, not the organization). Built 19 Dec 2026 |
 | `device_binding_v1` | retail | Devices of the session's organization: status, `till_ref` |
 | `cashier_session_v1` | retail and every POS command | Active cashier sessions of the session's organization |
@@ -474,7 +474,7 @@ Each view filters by `app.organization_id` and is granted SELECT only to the con
 - **Dedup and ordering:** consumers write `processed_events` (consumer, event_id) in the same transaction as their effect, and apply events per aggregate by `aggregate_version` (Baseline 2.0 §10.3).
 - **Retry, dead letter and replay (CR-9):** the dispatcher retries with exponential backoff up to a per-event-type attempt limit (Proposed default: 10). After that the row is dead-lettered (`dead_lettered_at` set), an alert fires to the producing domain's owner, and it stays visible until replayed or closed by an operator with a reason (audited). Replay re-publishes the same `event_id`, so consumers deduplicate it. Nothing is deleted.
 - **Built (18 Dec 2026; decided by Mwapsam):** the worker's dispatcher (`scanpay_shared::db::outbox`, on `scanpay_tx::DispatchTx`) claims one due event at a time as `shared_dispatcher` (`FOR UPDATE SKIP LOCKED`; oldest first; an event waits while an earlier version of its aggregate is undelivered, dead-lettered included), calls every consumer registered for its type and version in their own transactions, then marks it published. An event with no consumer is published at once. Backoff (Proposed): 1 s doubling, 10 attempts in all, then dead-lettered with an error log (no alerting system yet); a malformed event is dead-lettered at once. `last_error` holds a short code, never a database message. `next_attempt_at` (migration `20261218000001`; self-review approved by Mwapsam 18 Dec 2026, merges once CI passes on the pull request) says when a failed event is due again. **Deduplication, for now:** a consumer that runs a system command deduplicates through that command's key, which is the event's id; `processed_events` comes with the first consumer that has no command. The first consumer is organization's `organization.created` → founding Owner membership.
-- **Published by shared:** `organization.created` (CR-3), `organization.status_changed`, `branch.created` (after U6), `device.enrolled`, `device.revoked`, `cashier_session.started`, `cashier_session.ended`, `user_hold.imposed`, `user_hold.lifted`. Working names until N13.
+- **Published by shared:** `organization.created` (CR-3), `organization.status_changed`, `branch.created` (U6; not published yet, nothing consumes it), `device.enrolled`, `device.revoked`, `cashier_session.started`, `cashier_session.ended`, `user_hold.imposed`, `user_hold.lifted`. Working names until N13.
 
 #### 8.0.7 Audit and jobs
 
@@ -559,7 +559,7 @@ Command sequence (the exact placement of locks, the command key and the savepoin
 | CR-7 | Named cross-schema read-only views allowed under producer roles | §8.0.5; ADR-017 option B; `shr_24` | Proposed |
 | CR-8 | How a domain writes audit records, transactionally | Direct INSERT in the command transaction (§8.0.7); ADR-019; `shr_07`, `tx_08` | Proposed; ADR-019 not written |
 | CR-9 | Dead-letter, retry limit and replay | §8.0.6 | Proposed |
-| CR-10 | A branch never moves between organizations | Trigger on `branches` (§8.0.2); test `shr_10` | Proposed; tables wait for U6 |
+| CR-10 | A branch never moves between organizations | Trigger on `branches` (§8.0.2); test `shr_10` | Proposed; built 24 Dec 2026 (`shr_10_branch_cannot_move_organization`) |
 | CR-11 | Staff grants view with stable ids and full history | `staff_grants_v1` (§8.0.5); `shr_25` | Proposed |
 
 #### 8.0.11 Open decisions this draft depends on
@@ -685,7 +685,7 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 
 | Table | Key fields | Constraints and rules |
 | --- | --- | --- |
-| `tills` | `organization_id`, `branch_ref` (nullable until U6), `code`, name, status, `next_receipt_seq` | UNIQUE (`organization_id`, `code`). The till code appears in receipt numbers. `next_receipt_seq` is the till's receipt counter (see Locks and receipt numbers) |
+| `tills` | `organization_id`, `branch_ref` (NOT NULL since 24 Dec 2026; U6), `code`, name, status, `next_receipt_seq` | UNIQUE (`organization_id`, `code`). The till code appears in receipt numbers. `next_receipt_seq` is the till's receipt counter (see Locks and receipt numbers) |
 | `devices` | Owned by **shared** (device registration and credentials); retail reads `device_binding_v1` | A device is bound to one organization and till; it can be revoked |
 | `till_sessions` | `till_id`, `device_ref`, `opened_by_membership_ref`, `float_minor`, `state` (`open`, `counting`, `closed`), `expected_cash_minor`, `counted_cash_minor`, `variance_minor`, `variance_approval_ref`, `closed_at` | One open session per till (partial UNIQUE). Expected cash = float + net retained cash − cash refunds paid out. A variance needs approval (DEC-37; safe default: every variance). Built 19 Dec 2026 (migration `20261219000004`, self-review approved by Mwapsam 19 Dec 2026, merges once CI passes on the pull request): a count with a variance publishes `till_session.variance_held`, and a later matching count of a held session publishes `till_session.variance_cleared` (both on the session's `till_session_cash_up` stream, aggregate version the count's place in the session); consuming workflow's `approval.decided`, the system command `close_approved_variance` closes the session with that count's figures and `variance_approval_ref` only while the session is counting and the count is its latest (else stored `approval_stale`); a closed session's variance is zero unless an approval is recorded |
 

@@ -639,3 +639,57 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. `method` and `reference` are nullable and existing rows are cash, so no backfill; `recorded_external_minor` is `NOT NULL DEFAULT 0`, true for every earlier day, which was all cash. The old deferred `sale_completed` trigger on `tenders` is dropped (a partly paid sale may be open at commit) and replaced by `sale_covered`, checked at commit; the one on `receipts` stays. Dropping two constraints and one trigger by name is safe only on a database that ran `20261218000009` |
 | 9 | 01 POS-19 and POS-20, 04 §8.4, 05 §2, the retail README, `docs/api/openapi.yaml`, CLAUDE.md |
 | 10 | Pending: complete on the pull request |
+
+### `20261223000001`: organization's branch permission
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026): the Owner creates and renames branches. Seeing branches needs only an active membership, like tills.
+
+| # | Evidence |
+| --- | --- |
+| 1 | `20261223000001_organization_branch_permission.sql` inserts one row in `organization.permissions` and one in `organization.role_permissions`. Schema `organization` only; no table, function or index |
+| 2 | Opens with the guard. No object created |
+| 3 | No role and no grant changed. The reference data stays read-only at runtime |
+| 4 | No tenant row. The matrix is the same for every organization |
+| 5 | Not applicable: no table |
+| 6 | The matrix and founder tests (`organization_tables.rs`, `founding_membership.rs`) are updated to demand `branch.manage` for the Owner only. Who may create or rename a branch is proved on the API (`branches::tests::dec31_only_an_owner_creates_or_renames_but_every_member_lists`). Results are in the entry for `20261223000003` |
+| 7 | Decided (Mwapsam, 23 Dec 2026): Owner only. It takes effect for every existing organization as soon as it is applied |
+| 8 | A new migration; no earlier one is edited |
+| 9 | 04 §8.0.2 and §8.0.4, 05 §2 (matrix and endpoints), 06 decision log, `docs/api/openapi.yaml` |
+| 10 | Pending: complete on the pull request |
+
+### `20261223000002`: shared's branches
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026): a minimal branch model. An organization has branches and always a default one; roles and stock stay organization-wide.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261223000002_shared_branches.sql`, touching schema `shared` only: `branches`, an index, two trigger functions, a trigger on `organizations`, one policy for `shared_contract` and the view `branch_v1`. The foreign key to `shared.organizations` stays inside `shared` |
+| 2 | Opens with the guard. The table, functions and view belong to `scanpay_owner`, except `branch_v1`, which belongs to `shared_contract` as `organization_v1` does. Both functions have `search_path` fixed to `pg_catalog` and run with the caller's rights |
+| 3 | No role created. `shared_producer` gets SELECT and INSERT and UPDATE on `name`, `status` and `version` only; no DELETE. `shared_contract` gets SELECT (and a policy) to own the view; `organization_producer` and `retail_producer` get SELECT on the view and nothing on the table |
+| 4 | `organization_id`; ENABLE and FORCE ROW LEVEL SECURITY; policy `own_organization` through `nullif`, so a reset context matches nothing. **The backfill lifts FORCE for one `INSERT` and restores it in the same migration (one transaction)**, because FORCE applies to the owner too. Reviewer: confirm this is acceptable, or prefer a different backfill |
+| 5 | Not append-only. The producer cannot change `organization_id`, `code` or `is_default`; the trigger `branches_immutable_organization` also refuses a change of `organization_id` or `is_default` from any role (CR-10). A closed default is refused by a CHECK. Branches are never deleted |
+| 6 | `crates/infra/db/tests/branch_tables.rs` (11) written first and seen failing (no table), then passing on PostgreSQL 17 under the real roles on 24 Dec 2026: a new organization has `B01`; one default; unique code in an organization only; `shr_10_branch_cannot_move_organization`; the default stays default and active and may be renamed; no delete; own organization only; `branch_v1` for organization and retail, nothing with no context, and no direct table access. The API tests (`branches::tests`, 10) and the isolation and contract-walk suites run through the real roles too |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here, not decided: the code and name limits (1–8 letters or digits; 1–80 characters), the default's code `B01` and name `Main branch`, `closed` existing as a status though nothing closes a branch. Open and kept at their safe defaults: V24, V23, DEC-37 |
+| 8 | A new migration; no earlier one is edited. The trigger on `organizations` gives every new organization its default branch, including test seeds that insert as superuser; the backfill gives it to every existing one |
+| 9 | 01 TEAM-07 and the U6 row, 04 §8.0.2, §8.0.4 and §8.0.5, 05 §2, 06, the shared and organization READMEs, `docs/api/openapi.yaml`, CLAUDE.md |
+| 10 | Pending: complete on the pull request |
+
+### `20261223000003`: retail's till branches
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026): tills are attributable to a branch, and a till moves while it has no open till session.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261223000003_retail_till_branches.sql`, touching `retail.tills` only. It reads `shared.branches` once, to backfill; there is no foreign key across schemas (04 §8.4), so the command checks the branch through `branch_v1` |
+| 2 | Opens with the guard. No object created |
+| 3 | No role created. `retail_producer` gains UPDATE on `branch_ref` and `version` of `tills`, nothing else: code, name, status and the receipt counter stay as they were. Opening a till session now takes a share lock on the till (`FOR SHARE`), which needs that UPDATE privilege |
+| 4 | No new table. **The backfill lifts FORCE ROW LEVEL SECURITY on `retail.tills` and `shared.branches` and restores both before the migration ends (one transaction)**; same question for the reviewer as in `20261223000002` |
+| 5 | `branch_ref` becomes NOT NULL after the backfill (every till gets its organization's default branch). Not append-only |
+| 6 | `branch_tables.rs`: `u6_a_till_has_a_branch` (seen failing, then passing), `u6_a_till_moves_to_another_branch_and_nothing_else_changes`, `u6_every_till_that_existed_has_the_default_branch_after_the_backfill`. API: `tills::tests` for creating in a branch or the default, a foreign or unknown branch, moving, moving refused with a session open or counting, permission and cross-organization. **Not tested:** a session opening at the same moment as a move (the locks are the control); the backfill against a database that already holds tills, because the test database is migrated empty. Both are for the reviewer or a staging run |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here: a till may move only with no session open or counting. Receipts keep `B01`; sales and till sessions do not yet record a branch |
+| 8 | A new migration; no earlier one is edited. Nine existing tests that insert tills directly now name a branch |
+| 9 | 01 TEAM-07, 04 §8.4, 05 §2, 06, the retail README, `docs/api/openapi.yaml`, CLAUDE.md |
+| 10 | Pending: complete on the pull request |

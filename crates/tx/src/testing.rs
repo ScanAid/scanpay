@@ -446,9 +446,9 @@ pub async fn seed_till(options: &PgConnectOptions, organization_id: Organization
     let code = format!("T{}", &id.simple().to_string()[25..32]).to_uppercase();
     let mut conn = PgConnection::connect_with(options).await.unwrap();
     sqlx::query(
-        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+        "INSERT INTO retail.tills (id, organization_id, branch_ref, code, name, status, next_receipt_seq, \
          created_by_user_id, created_at, version) \
-         VALUES ($1, $2, $3, 'Front', 'active', 1, $1, clock_timestamp(), 1)",
+         VALUES ($1, $2, (SELECT id FROM shared.branches WHERE organization_id = $2 AND is_default), $3, 'Front', 'active', 1, $1, clock_timestamp(), 1)",
     )
     .bind(id)
     .bind(organization_id.as_uuid())

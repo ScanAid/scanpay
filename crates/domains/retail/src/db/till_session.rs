@@ -70,7 +70,7 @@ pub async fn open_till_session(
                     .fetch_scalar(
                         sqlx::query_scalar(
                             "SELECT EXISTS (SELECT 1 FROM retail.tills \
-                         WHERE id = $1 AND status = 'active')",
+                         WHERE id = $1 AND status = 'active' FOR SHARE)",
                         )
                         .bind(till_id),
                     )

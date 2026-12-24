@@ -43,6 +43,8 @@ tags:
       Approving or rejecting a cash-up variance, with a reason, never on one's
       own count. An approval moves no money; the worker closes the till session.
   - name: tills
+  - name: branches
+    description: U6 (decided 23 Dec 2026). Branches attribute and filter; roles stay organization-wide and stock stays organization-wide.
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
   - name: stock
@@ -1206,6 +1208,8 @@ paths:
         Permission `till.manage` (Owner, Manager). The till starts `active`.
         The code is trimmed and upper-cased, so `t01` and `T01` are one code;
         it appears in receipt numbers. The organization comes from the session.
+        The till belongs to `branch_id`, or to the organization's default
+        branch when none is sent (U6).
       operationId: createTill
       security: [{ bearer: [] }]
       parameters:
@@ -1225,6 +1229,7 @@ paths:
               properties:
                 code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: T01 }
                 name: { type: string, minLength: 1, maxLength: 80, example: Front counter }
+                branch_id: { type: string, format: uuid, description: "An active branch of the organization. Defaults to the default branch." }
       responses:
         "201":
           description: Created. A retry with the same key and body returns the same till.
@@ -1238,8 +1243,183 @@ paths:
         "403":
           description: "`organization_not_selected` (call `POST /v1/sessions/organization` first), `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such active branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/tills/{id}:
+    patch:
+      tags: [tills]
+      summary: Move a till to another branch
+      description: |
+        Permission `till.manage` (Owner, Manager). A till with a till session
+        open or being counted stays where it is: close the session first. Sales
+        and till sessions keep the branch they were made in, so a move never
+        changes recorded history. Moving a till to the branch it is already in
+        succeeds.
+      operationId: moveTill
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each move. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [branch_id]
+              properties:
+                branch_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Moved. A retry with the same key and body returns the same till.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Till" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found` or `branch_not_found` (the branch must be an active branch of this organization). Stored: a retry gets the same answer."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`till_session_open`: the till has a session open or being counted (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches:
+    get:
+      tags: [branches]
+      summary: List the session organization's branches, the default first
+      description: |
+        Any active member, every role (05 §2). At most 500 branches, unpaged.
+      operationId: listBranches
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The branches.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [branches]
+                properties:
+                  branches:
+                    type: array
+                    items: { $ref: "#/components/schemas/Branch" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [branches]
+      summary: Create a branch in the session organization
+      description: |
+        Permission `branch.manage` (Owner). Every organization already has a
+        default branch, `B01`; a new branch is never the default. The code is
+        trimmed and upper-cased. The organization comes from the session.
+      operationId: createBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each branch. The same key and body returns the same branch; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: KW1 }
+                name: { type: string, minLength: 1, maxLength: 80, example: Kitwe }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `branch_code_invalid`, `branch_name_required`, `branch_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_code_taken`: another branch here uses the code, the default branch's `B01` included (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches/{id}:
+    patch:
+      tags: [branches]
+      summary: Rename a branch
+      description: |
+        Permission `branch.manage` (Owner). The default branch may be renamed.
+        A branch's code never changes, and there is no delete: a branch is
+        kept for the sales and till sessions that name it.
+      operationId: renameBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each rename. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, example: Kitwe central }
+      responses:
+        "200":
+          description: Renamed. A retry with the same key and body returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `branch_name_required`, `branch_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
@@ -3439,12 +3619,22 @@ components:
             till_code: { type: string, example: T03 }
     Till:
       type: object
-      required: [till_id, code, name, status]
+      required: [till_id, code, name, status, branch_id]
       properties:
         till_id: { type: string, format: uuid }
         code: { type: string, example: T01 }
         name: { type: string }
         status: { type: string, enum: [active, retired] }
+        branch_id: { type: string, format: uuid, description: The branch the till is in (U6). }
+    Branch:
+      type: object
+      required: [branch_id, code, name, status, is_default]
+      properties:
+        branch_id: { type: string, format: uuid }
+        code: { type: string, example: B01 }
+        name: { type: string }
+        status: { type: string, enum: [active, closed], description: "Only `active` exists until a branch can be closed." }
+        is_default: { type: boolean, description: "Every organization has exactly one default branch, B01 until renamed." }
     Tokens:
       type: object
       required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]

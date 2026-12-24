@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 19] = [
+const MATRIX: [(&str, &[&str]); 20] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -191,6 +191,8 @@ const MATRIX: [(&str, &[&str]); 19] = [
     ("data.export", &["owner", "manager", "finance"]),
     // POS-13: changing stock (Mwapsam, 21 Dec 2026).
     ("stock.manage", &["owner", "manager"]),
+    // U6: creating and renaming branches (Mwapsam, 23 Dec 2026).
+    ("branch.manage", &["owner"]),
 ];
 
 #[tokio::test]

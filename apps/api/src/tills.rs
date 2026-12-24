@@ -10,16 +10,20 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, State,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, patch},
 };
 use scanpay_retail::{db, domain::till::NewTill};
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{error, info};
+use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
@@ -33,6 +37,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/tills", get(list).post(create))
+        .route("/v1/tills/{id}", patch(move_till))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -42,6 +47,14 @@ pub fn routes(api: Api) -> Router {
 struct CreateBody {
     code: String,
     name: String,
+    /// U6: the till's branch; the default branch when absent.
+    branch_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveBody {
+    branch_id: Uuid,
 }
 
 /// The member-authorization refusals (05 TX-5), all 403.
@@ -56,6 +69,107 @@ fn not_allowed(headers: &HeaderMap, code: &'static str) -> Response {
     refuse(headers, StatusCode::FORBIDDEN, code, message)
 }
 
+/// Maps a finished command to its response; `success` is 201 or 200.
+fn respond(
+    headers: &HeaderMap,
+    command: &'static str,
+    organization_id: &str,
+    success: StatusCode,
+    result: Result<Completed, CommandError>,
+) -> Response {
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(
+                command_key = command,
+                aggregate_id = result["till_id"].as_str().unwrap_or_default(),
+                organization_id,
+                outcome = "succeeded",
+                replayed,
+            );
+            (success, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            info!(command_key = command, organization_id, refusal = code);
+            match code.as_str() {
+                "till_code_taken" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "till_code_taken",
+                    "another till here already uses this code",
+                ),
+                "till_session_open" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "till_session_open",
+                    "close this till's session before moving it",
+                ),
+                "till_not_found" => refuse(
+                    headers,
+                    StatusCode::NOT_FOUND,
+                    "till_not_found",
+                    "no such till here",
+                ),
+                "branch_not_found" => refuse(
+                    headers,
+                    StatusCode::NOT_FOUND,
+                    "branch_not_found",
+                    "no such active branch here",
+                ),
+                _ => {
+                    error!(command_key = command, "unexpected stored refusal");
+                    refuse(
+                        headers,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "something went wrong; try again",
+                    )
+                }
+            }
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(headers),
+        Err(CommandError::Refused(code)) => {
+            info!(command_key = command, organization_id, refusal = code);
+            not_allowed(headers, code)
+        }
+        Err(CommandError::IdempotencyConflict) => {
+            info!(
+                command_key = command,
+                organization_id,
+                refusal = "idempotency_conflict"
+            );
+            refuse(
+                headers,
+                StatusCode::CONFLICT,
+                "idempotency_conflict",
+                "this Idempotency-Key was used for a different request",
+            )
+        }
+        Err(CommandError::Database(err)) => error::internal(headers, &err, command),
+    }
+}
+
+fn missing_key(headers: &HeaderMap) -> Response {
+    refuse(
+        headers,
+        StatusCode::BAD_REQUEST,
+        "invalid_idempotency_key",
+        "send an Idempotency-Key header: a lower-case UUID",
+    )
+}
+
+fn organization_of(signed_in: &scanpay_tx::SignedIn) -> String {
+    signed_in
+        .organization()
+        .map(|o| o.organization_id().to_string())
+        .unwrap_or_default()
+}
+
 async fn create(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
@@ -66,12 +180,7 @@ async fn create(
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
-        return refuse(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "invalid_idempotency_key",
-            "send an Idempotency-Key header: a lower-case UUID",
-        );
+        return missing_key(&headers);
     };
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
@@ -88,74 +197,56 @@ async fn create(
         }
     };
 
-    let result = db::create_till(&pool, &signed_in, key, request_id(&headers), &request).await;
-    let organization_id = signed_in
-        .organization()
-        .map(|o| o.organization_id().to_string())
-        .unwrap_or_default();
-    match result {
-        Ok(Completed {
-            outcome: Outcome::Succeeded(result),
-            replayed,
-        }) => {
-            info!(
-                command_key = "create_till",
-                aggregate_id = result["till_id"].as_str().unwrap_or_default(),
-                organization_id,
-                outcome = "succeeded",
-                replayed,
-            );
-            (StatusCode::CREATED, Json(result)).into_response()
-        }
-        Ok(Completed {
-            outcome: Outcome::Refused(code),
-            ..
-        }) if code == "till_code_taken" => {
-            info!(
-                command_key = "create_till",
-                organization_id,
-                refusal = "till_code_taken"
-            );
-            refuse(
-                &headers,
-                StatusCode::CONFLICT,
-                "till_code_taken",
-                "another till here already uses this code",
-            )
-        }
-        // create_till stores no other refusal.
-        Ok(Completed {
-            outcome: Outcome::Refused(_),
-            ..
-        }) => {
-            error!(command_key = "create_till", "unexpected stored refusal");
-            refuse(
-                &headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "something went wrong; try again",
-            )
-        }
-        Err(CommandError::Unauthenticated) => unauthenticated(&headers),
-        Err(CommandError::Refused(code)) => {
-            info!(command_key = "create_till", organization_id, refusal = code);
-            not_allowed(&headers, code)
-        }
-        Err(CommandError::IdempotencyConflict) => {
-            info!(
-                command_key = "create_till",
-                organization_id,
-                refusal = "idempotency_conflict"
-            );
-            refuse(
-                &headers,
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-                "this Idempotency-Key was used for a different request",
-            )
-        }
-        Err(CommandError::Database(err)) => error::internal(&headers, &err, "create_till"),
-    }
+    let result = db::create_till(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        &request,
+        body.branch_id,
+    )
+    .await;
+    respond(
+        &headers,
+        "create_till",
+        &organization_of(&signed_in),
+        StatusCode::CREATED,
+        result,
+    )
+}
+
+async fn move_till(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<MoveBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let (Ok(Path(till_id)), Ok(Json(body))) = (id, body) else {
+        return invalid_request(&headers);
+    };
+    let result = db::move_till(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        till_id,
+        body.branch_id,
+    )
+    .await;
+    respond(
+        &headers,
+        "move_till",
+        &organization_of(&signed_in),
+        StatusCode::OK,
+        result,
+    )
 }
 
 async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
@@ -309,6 +400,263 @@ mod tests {
         let response = list(&router, Some(&bearer)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await, json!({ "tills": [created] }));
+    }
+
+    async fn default_branch(org: OrganizationId) -> Uuid {
+        sqlx::query_scalar(
+            "SELECT id FROM shared.branches WHERE organization_id = $1 AND is_default",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+    }
+
+    async fn seed_branch(org: OrganizationId, code: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO shared.branches (id, organization_id, code, name, status, is_default, \
+             created_by_user_id, created_at, version) \
+             VALUES ($1, $2, $3, 'Branch', 'active', false, $1, clock_timestamp(), 1)",
+        )
+        .bind(id)
+        .bind(org.as_uuid())
+        .bind(code)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn move_till(
+        router: &Router,
+        bearer: &str,
+        n: u32,
+        till: &str,
+        body: Value,
+    ) -> Response<Body> {
+        let request = Request::patch(format!("/v1/tills/{till}"))
+            .header("content-type", "application/json")
+            .header("x-request-id", "req-tills")
+            .header("authorization", bearer)
+            .header("idempotency-key", key(n))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router.clone().oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn u6_a_till_is_created_in_the_default_branch_unless_another_is_named() {
+        let router = router().await;
+        let owner = user(20).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let default = default_branch(org).await;
+        let kitwe = seed_branch(org, "KW1").await;
+
+        let first = json_body(create(&router, &bearer, 20, front()).await).await;
+        assert_eq!(first["branch_id"], json!(default));
+        let named = json!({ "code": "T02", "name": "Kitwe till", "branch_id": kitwe });
+        let second = json_body(create(&router, &bearer, 21, named.clone()).await).await;
+        assert_eq!(second["branch_id"], json!(kitwe));
+
+        // The same key with a different branch is a different request.
+        let other = json!({ "code": "T02", "name": "Kitwe till", "branch_id": default });
+        let response = create(&router, &bearer, 21, other).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        assert_eq!(listed, json!({ "tills": [first, second] }));
+    }
+
+    #[tokio::test]
+    async fn u6_a_till_cannot_be_created_in_a_branch_that_is_not_the_organizations() {
+        let router = router().await;
+        let (a, b) = (user(22).await, user(23).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let bearer_b = bound(&b, org_b).await;
+        let foreign = default_branch(org_a).await;
+
+        for (n, branch) in [(22, foreign), (23, Uuid::now_v7())] {
+            let body = json!({ "code": "T01", "name": "x", "branch_id": branch });
+            let response = create(&router, &bearer_b, n, body).await;
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "branch_not_found"
+            );
+        }
+        assert_eq!(tills_in(org_b).await, 0);
+    }
+
+    #[tokio::test]
+    async fn u6_a_till_moves_to_another_branch_and_history_does_not() {
+        let router = router().await;
+        let owner = user(24).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let kitwe = seed_branch(org, "KW1").await;
+        let till = json_body(create(&router, &bearer, 24, front()).await).await;
+        let id = till["till_id"].as_str().unwrap();
+
+        let response = move_till(&router, &bearer, 25, id, json!({ "branch_id": kitwe })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let moved = json_body(response).await;
+        assert_eq!(moved["branch_id"], json!(kitwe));
+        assert_eq!(moved["code"], "T01");
+        let again = move_till(&router, &bearer, 25, id, json!({ "branch_id": kitwe })).await;
+        assert_eq!(json_body(again).await, moved, "a retry repeats the answer");
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        assert_eq!(listed["tills"][0]["branch_id"], json!(kitwe));
+        let other = move_till(
+            &router,
+            &bearer,
+            25,
+            id,
+            json!({ "branch_id": default_branch(org).await }),
+        )
+        .await;
+        assert_eq!(
+            refusal(other, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn u6_a_till_with_an_open_session_cannot_move() {
+        let router = router().await;
+        let owner = user(26).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let kitwe = seed_branch(org, "KW1").await;
+        let till = json_body(create(&router, &bearer, 26, front()).await).await;
+        let id: Uuid = till["till_id"].as_str().unwrap().parse().unwrap();
+        let session = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO retail.till_sessions (id, organization_id, till_id, device_ref, \
+             cashier_session_ref, opened_by_user_id, currency, float_minor, state, opened_at, \
+             version) \
+             VALUES ($1, $2, $3, $1, $1, $1, 'ZMW', 0, 'open', clock_timestamp(), 1)",
+        )
+        .bind(session)
+        .bind(org.as_uuid())
+        .bind(id)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+
+        let response = move_till(
+            &router,
+            &bearer,
+            27,
+            &id.to_string(),
+            json!({ "branch_id": kitwe }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "till_session_open"
+        );
+        sqlx::query(
+            "UPDATE retail.till_sessions SET state = 'counting', version = 2 WHERE id = $1",
+        )
+        .bind(session)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        let response = move_till(
+            &router,
+            &bearer,
+            28,
+            &id.to_string(),
+            json!({ "branch_id": kitwe }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "till_session_open",
+            "a session being counted still holds the till"
+        );
+    }
+
+    #[tokio::test]
+    async fn u6_moving_a_till_needs_till_manage_and_stays_inside_the_organization() {
+        let router = router().await;
+        let (owner, cashier, other) = (user(29).await, user(30).await, user(31).await);
+        let org = organization(&owner).await;
+        let other_org = organization(&other).await;
+        testing::seed_member(&options().await, org, cashier.user_id, "cashier", "active").await;
+        let (owner_bearer, cashier_bearer, other_bearer) = (
+            bound(&owner, org).await,
+            bound(&cashier, org).await,
+            bound(&other, other_org).await,
+        );
+        let kitwe = seed_branch(org, "KW1").await;
+        let till = json_body(create(&router, &owner_bearer, 29, front()).await).await;
+        let id = till["till_id"].as_str().unwrap();
+
+        let response = move_till(
+            &router,
+            &cashier_bearer,
+            30,
+            id,
+            json!({ "branch_id": kitwe }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        // Another organization sees no such till, and no such branch.
+        let theirs = default_branch(other_org).await;
+        let response = move_till(
+            &router,
+            &other_bearer,
+            31,
+            id,
+            json!({ "branch_id": theirs }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "till_not_found"
+        );
+        let response = move_till(
+            &router,
+            &owner_bearer,
+            32,
+            id,
+            json!({ "branch_id": theirs }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "branch_not_found"
+        );
+        let response = move_till(
+            &router,
+            &owner_bearer,
+            33,
+            &Uuid::now_v7().to_string(),
+            json!({ "branch_id": kitwe }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "till_not_found"
+        );
+        for bad in [
+            json!({}),
+            json!({ "branch_id": "x" }),
+            json!({ "branch_id": kitwe, "code": "T9" }),
+        ] {
+            let response = move_till(&router, &owner_bearer, 34, id, bad).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request"
+            );
+        }
     }
 
     #[tokio::test]
