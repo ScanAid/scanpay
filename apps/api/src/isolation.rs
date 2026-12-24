@@ -371,6 +371,18 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    let customer = client
+        .own(
+            "POST",
+            "/v1/customers",
+            &a_bearer,
+            Some(json!({"name": "Mulenga Banda", "phone": "0971110302",
+                        "customer_informed": true})),
+        )
+        .await["customer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let product = client
         .own(
             "POST",
@@ -554,6 +566,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &a_member,
         &role_request,
         &branch,
+        &customer,
     ];
 
     // Tills.
@@ -631,6 +644,61 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 &format!("/v1/tills/{}", nobody()),
                 Some(json!({"branch_id": nobody()})),
             ),
+            &b_bearer,
+        )
+        .await;
+
+    // Customers: B sees none of A's, may hold the same phone, and can't read,
+    // edit or erase one.
+    client
+        .lists_none("/v1/customers", "/v1/customers", &b_bearer, &theirs)
+        .await;
+    let phone_reused = client
+        .send(
+            Some("/v1/customers"),
+            "POST",
+            "/v1/customers",
+            &b_bearer,
+            Some(json!({"name": "Mulenga Banda", "phone": "0971110302",
+                        "customer_informed": true})),
+        )
+        .await;
+    assert_eq!(
+        phone_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        phone_reused.text()
+    );
+    client
+        .as_unknown(
+            "GET",
+            "/v1/customers/{id}",
+            (&format!("/v1/customers/{customer}"), None),
+            (&format!("/v1/customers/{}", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/customers/{id}",
+            (
+                &format!("/v1/customers/{customer}"),
+                Some(json!({"version": 1, "name": "Mine now"})),
+            ),
+            (
+                &format!("/v1/customers/{}", nobody()),
+                Some(json!({"version": 1, "name": "Mine now"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/customers/{id}/erase",
+            (&format!("/v1/customers/{customer}/erase"), None),
+            (&format!("/v1/customers/{}/erase", nobody()), None),
             &b_bearer,
         )
         .await;

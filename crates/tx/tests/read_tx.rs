@@ -19,7 +19,6 @@ use sqlx::{
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-const BOOTSTRAP: &str = include_str!("../../../ops/postgres/bootstrap.sql");
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
 const ORG_A: &str = "0193b3a0-0000-7000-8000-00000000000a";
@@ -59,9 +58,11 @@ async fn prepared() -> PgConnectOptions {
                 .unwrap();
             conn.close().await.unwrap();
 
-            let test_db = admin.database("scanpay_tx_test");
+            let test_db = admin.clone().database("scanpay_tx_test");
             let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-            conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+            scanpay_tx::testing::bootstrap_roles(&admin, &mut conn)
+                .await
+                .unwrap();
             conn.execute(sqlx::raw_sql("SET ROLE scanpay_owner"))
                 .await
                 .unwrap();

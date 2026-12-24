@@ -49,6 +49,26 @@ pub fn admin_options() -> PgConnectOptions {
         .expect("SCANPAY_TEST_ADMIN_URL is not a valid PostgreSQL URL")
 }
 
+/// Runs the role script (`ops/postgres/bootstrap.sql`) on `target`, one run at
+/// a time. The script is cluster-wide, so two runs at once, in this process or
+/// another (a second `cargo test`), fail with "tuple concurrently updated".
+/// An advisory lock queues them. Advisory locks belong to one database, so it
+/// is taken on a connection to the admin database (`admin`'s own), never on
+/// `target`; closing that connection releases it, even if the script fails.
+pub async fn bootstrap_roles(
+    admin: &PgConnectOptions,
+    target: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    let mut lock = PgConnection::connect_with(admin).await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BOOTSTRAP_LOCK)
+        .execute(&mut lock)
+        .await?;
+    let outcome = target.execute(sqlx::raw_sql(BOOTSTRAP)).await.map(|_| ());
+    lock.close().await?;
+    outcome
+}
+
 /// Recreates `database`, bootstraps the roles (cluster-wide, idempotent) and
 /// applies every migration as `scanpay_migrator` acting as `scanpay_owner`.
 /// Returns superuser options for it. Give each test file its own database.
@@ -67,20 +87,10 @@ pub async fn database(database: &'static str) -> PgConnectOptions {
     .await
     .unwrap();
 
-    // The role script is cluster-wide: two runs at once fail with "tuple
-    // concurrently updated". An advisory lock in the admin database queues
-    // every preparation, in this process or another; closing the admin
-    // connection releases it.
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(BOOTSTRAP_LOCK)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    let test_db = admin.database(database);
-    let mut test_conn = PgConnection::connect_with(&test_db).await.unwrap();
-    test_conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
     conn.close().await.unwrap();
-    let mut conn = test_conn;
+    let test_db = admin.clone().database(database);
+    let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
+    bootstrap_roles(&admin, &mut conn).await.unwrap();
     conn.execute(sqlx::raw_sql(
         "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
     ))

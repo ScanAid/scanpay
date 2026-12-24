@@ -63,6 +63,8 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261224000002` | organization: `member_home_branches`, a member's optional informational home branch (Phase 2; U6 decided; one row a membership, no backfill) | [Approved](migration-self-review.md#20261224000002-organizations-member-home-branch) (item 10 open: no PR yet) | 24 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261224000003` | shared: a closed branch is final (trigger refuses any update of a closed branch; Phase 2; U6 closing decided) | [Approved](migration-self-review.md#20261224000003-shareds-closed-branch-is-final) (item 10 open: no PR yet) | 24 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261224000004` | retail: `till_v1` also shows each till's `branch_ref` (one column added; Phase 2; U6 closing decided) | [Approved](migration-self-review.md#20261224000004-retails-till-view-shows-the-branch) (item 10 open: no PR yet) | 24 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261224000005` | organization: permissions `customer.manage` and `customer.read` as reference data (Phase 2; V24 decided) | [Approved](migration-self-review.md#20261224000005-organizations-customer-permissions) (item 10 open: no PR yet) | 24 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261224000006` | commerce: `customers` and `command_keys`, commerce's first tables (name, optional phone and note, informed flag, erasable; Phase 2; V24 decided) | [Approved](migration-self-review.md#20261224000006-commerces-customers) (item 10 open: no PR yet) | 24 Dec 2026 | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

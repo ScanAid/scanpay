@@ -785,3 +785,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited |
 | 9 | CLAUDE.md, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261224000005`: organization's customer permissions
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** V24 (decided by Mwapsam 24 Dec 2026): customer records need two permissions in DEC-31's matrix.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000005_organization_customer_permissions.sql`: two rows in `organization.permissions` and six in `organization.role_permissions`. Schema `organization` only; reference data, no table or column |
+| 2 | Opens with the guard. No role created, no grant added or widened |
+| 3 | `customer.manage`: Owner, Manager. `customer.read`: Owner, Manager, Cashier, Viewer. Finance holds neither (proposed here: nothing it does needs a customer's name or phone) |
+| 4 | No backfill, no lifting of row-level security. Existing members gain the permissions through their roles at once, but no endpoint used them before this slice |
+| 5 | `organization_tables.rs` (the permission matrix, now 22 entries) fails if a role gains or loses a permission silently |
+| 6 | API tests in `apps/api/src/customers.rs` check Finance, Cashier and Viewer are refused writes and Finance refused reads; written with the code and **not seen failing first** |
+| 7 | Decided by Mwapsam, 24 Dec 2026: Owner and Manager write, Cashier and Viewer read. Proposed here: Finance has neither |
+| 8 | A new migration; no earlier one is edited |
+| 9 | `docs/api/openapi.yaml`, CLAUDE.md, the organization README |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000006`: commerce's customers
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet. commerce's first tables.
+- **Why:** V24 (decided by Mwapsam 24 Dec 2026): commerce owns customer records; each holds a name, an optional phone and an optional note, and can be erased on request.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000006_commerce_customers.sql`, creating `commerce.command_keys` (same shape and triggers as retail's) and `commerce.customers`. Schema `commerce` only; no foreign key to another schema (04 §8.4) |
+| 2 | Opens with the guard. No role created: `commerce_producer` gets SELECT and INSERT, and UPDATE on `display_name`, `phone_e164`, `note`, `status`, `erased_at`, `erased_by_user_id` and `version` only; no DELETE, no grant to any other role. Row-level security enabled and forced, one policy `own_organization` |
+| 3 | `customer_informed` is a column that must be true (CHECK): a record cannot be created unless the staff member says the customer was told it is kept. Who took it and when are `created_by_user_id` and `created_at` |
+| 4 | Erasing blanks the name (to `Erased customer`), phone and note, keeps the row so past records still add up, and is final: a trigger refuses any later change to an erased row and any version step other than one. CHECKs tie `erased_at` and `erased_by_user_id` to the status |
+| 5 | A phone is unique per organization among rows that have one (partial unique index); erasing frees it |
+| 6 | `commerce_tables.rs` (8 tests, seen failing first, then passing): ownership and forced RLS, the table list, phone uniqueness, producer isolation, the CHECKs, the erase rules, column grants and no delete, the command-key outcome trigger, no other domain reads the table. `commerce/tests/customers.rs` (9) and the 12 API tests were written with the code and **not seen failing first**, except the domain's compile-first red |
+| 7 | Decided by Mwapsam, 24 Dec 2026: commerce owns customers; fields are name, optional phone, optional note; informed flag, erase on request, audit, no marketing use. **The legal basis for holding the data is not settled here** and stays a pilot-entry item. Proposed here: Finance has no access; customers are read with a member token only (no till-terminal read); the name and note are limited to 80 and 200 characters |
+| 8 | A new migration; no earlier one is edited. **Known limits:** a command's fingerprint is a plain SHA-256 of the request, so a phone number inside it could be recovered by guessing from a stored hash (stored results and audit records hold only the customer id); two simultaneous edits that both take one phone resolve at the unique index and the loser gets an error rather than a stored refusal |
+| 9 | `docs/api/openapi.yaml` (`/v1/customers`, `/v1/customers/{id}`, `/v1/customers/{id}/erase`, schema `Customer`), CLAUDE.md, the commerce README |
+| 10 | Pending: complete on the pull request |

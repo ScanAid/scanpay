@@ -420,6 +420,49 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     )
     .await;
 
+    // Customers (V24): take one, look it up, edit it, erase it.
+    let customer = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/customers",
+            Some(owner_bearer),
+            Some(json!({
+                "name": "Mulenga Banda",
+                "phone": "0971110301",
+                "note": "prefers SMS receipts",
+                "customer_informed": true
+            })),
+        )
+        .await;
+    let customer = text(&customer, "customer_id");
+    walk.expect(200, "GET", "/v1/customers", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/customers/{customer}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/customers/{customer}"),
+        Some(owner_bearer),
+        Some(json!({ "version": 1, "name": "Mulenga B", "note": null })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/customers/{customer}/erase"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+
     // Terminals.
     let terminal = Key::new(42);
     let device = enroll(&mut walk, owner_bearer, &till, &terminal).await;

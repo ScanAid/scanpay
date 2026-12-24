@@ -39,6 +39,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "p256",
+ "scanpay-commerce",
  "scanpay-config",
  "scanpay-db",
  "scanpay-organization",
@@ -1935,6 +1936,16 @@ dependencies = [
 [[package]]
 name = "scanpay-commerce"
 version = "0.1.0"
+dependencies = [
+ "scanpay-tx",
+ "scanpay-types",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "scanpay-config"

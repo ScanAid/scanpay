@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 20] = [
+const MATRIX: [(&str, &[&str]); 22] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -193,6 +193,11 @@ const MATRIX: [(&str, &[&str]); 20] = [
     ("stock.manage", &["owner", "manager"]),
     // U6: creating and renaming branches (Mwapsam, 23 Dec 2026).
     ("branch.manage", &["owner"]),
+    // V24: customer records (Mwapsam, 24 Dec 2026). Owner and Manager write;
+    // every role that serves or reviews sales looks them up; Finance has no
+    // need yet (Open).
+    ("customer.manage", &["owner", "manager"]),
+    ("customer.read", &["owner", "manager", "cashier", "viewer"]),
 ];
 
 #[tokio::test]

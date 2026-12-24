@@ -45,6 +45,13 @@ tags:
   - name: tills
   - name: branches
     description: U6 (decided 23 Dec 2026). Branches attribute and filter; roles stay organization-wide and stock stays organization-wide.
+  - name: customers
+    description: |
+      Customer records (V24, decided 24 Dec 2026). A record is a name, an
+      optional phone and an optional note, and nothing else, taken only with the
+      customer told it is kept. Owners and Managers write; Owners, Managers,
+      Cashiers and Viewers look up. Erasing blanks the record and keeps the row.
+      Personal data, never logged and never in an audit record.
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
   - name: stock
@@ -1533,6 +1540,241 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`branch_closed` (already closed), `branch_is_default` or `branch_has_tills` (stored: a retry gets the same answer; use a new key once the till has moved), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers:
+    get:
+      tags: [customers]
+      summary: Look up the session organization's customers, by id, a page at a time
+      description: |
+        Permission `customer.read` (Owner, Manager, Cashier, Viewer; Finance
+        has none). Only active customers are listed: an erased one is not. Pages
+        run in creation order; pass `next_cursor` back as `cursor` until it is
+        `null`. `q` and `phone` narrow the list and may be combined. Needs a
+        member's token bound to the organization.
+      operationId: listCustomers
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Customers per page, 1 to 500 (default 100; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: q
+          in: query
+          required: false
+          description: Part of a name, any case (at most 80 characters). `%` and `_` are ordinary characters. A blank `q` is no search.
+          schema: { type: string, maxLength: 80 }
+        - name: phone
+          in: query
+          required: false
+          description: The customer with exactly this phone, as E.164 or a Zambian local number.
+          schema: { type: string, example: "0971234567" }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customers, next_cursor]
+                properties:
+                  customers:
+                    type: array
+                    items: { $ref: "#/components/schemas/Customer" }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: The last customer's id when more follow; otherwise `null`.
+        "400":
+          description: "`invalid_request` (a bad cursor, a limit outside 1 to 500 or an unknown parameter), `invalid_phone`, `customer_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [customers]
+      summary: Take a customer record
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited. A record holds a
+        name, an optional phone (E.164, or a Zambian local number, which is
+        normalised) and an optional note, and nothing else.
+        `customer_informed` must be `true`: the customer was told the record is
+        kept; it is stored with who took the record and when. A phone is unique
+        among an organization's customers. The answer is the customer's current
+        record, so a retry after an erase shows the blank record. The
+        organization comes from the session.
+      operationId: createCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each customer. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, customer_informed]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, example: Mulenga Banda }
+                phone: { type: string, example: "0971234567" }
+                note: { type: string, maxLength: 200, example: prefers SMS receipts }
+                customer_informed: { type: boolean, description: "Must be `true`." }
+      responses:
+        "201":
+          description: Created. A retry with the same key and request returns the customer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `customer_name_required`, `customer_name_too_long`, `name_has_control_character`, `invalid_phone`, `customer_note_too_long`, `note_has_control_character` or `customer_not_informed`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`customer_phone_taken`: another customer here has this phone (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different request."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers/{id}:
+    get:
+      tags: [customers]
+      summary: Read one customer
+      description: |
+        Permission `customer.read` (Owner, Manager, Cashier, Viewer). An erased
+        customer is returned as its blank record, with `status` `erased`.
+      operationId: getCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The customer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      tags: [customers]
+      summary: Edit a customer record
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited. Send the
+        `version` you last read and at least one field. A field left out keeps
+        its value; `phone` or `note` sent as `null` is cleared. A change that
+        changes nothing keeps the version. An erased customer can't be edited.
+      operationId: updateCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each edit. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1, description: The version you last read. }
+                name: { type: string, minLength: 1, maxLength: 80 }
+                phone: { type: [string, "null"], description: "`null` clears it." }
+                note: { type: [string, "null"], maxLength: 200, description: "`null` clears it." }
+      responses:
+        "200":
+          description: Edited. A retry with the same key and request returns the customer as it is now.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `version_invalid`, `nothing_to_change`, `customer_name_required`, `customer_name_too_long`, `name_has_control_character`, `invalid_phone`, `customer_note_too_long` or `note_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`: the customer changed since you read it. `customer_erased`. `customer_phone_taken`: another customer here has this phone. (These three are stored: a retry gets the same answer.) `idempotency_conflict`: this key was used with a different request."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers/{id}/erase:
+    post:
+      tags: [customers]
+      summary: Erase a customer
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited, and a refusal is
+        audited too. Blanks the name (to `Erased customer`), phone and note and
+        keeps the record, so sales and other records that name the customer
+        still add up. The phone is free again. Final: an erased customer is
+        never edited or restored.
+      operationId: eraseCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each erase. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Erased. A retry with the same key returns the blank record.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`customer_erased`: already erased (stored: a retry gets the same answer). `idempotency_conflict`: this key was used for another customer."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
@@ -3804,8 +4046,18 @@ components:
         branch_id: { type: string, format: uuid }
         code: { type: string, example: B01 }
         name: { type: string }
-        status: { type: string, enum: [active, closed], description: "Only `active` exists until a branch can be closed." }
+        status: { type: string, enum: [active, closed], description: "A closed branch is final: never reopened, never renamed." }
         is_default: { type: boolean, description: "Every organization has exactly one default branch, B01 until renamed." }
+    Customer:
+      type: object
+      required: [customer_id, name, phone, note, status, version]
+      properties:
+        customer_id: { type: string, format: uuid }
+        name: { type: string, description: "`Erased customer` once erased." }
+        phone: { type: [string, "null"], description: "E.164; `null` when none, or once erased.", example: "+260971234567" }
+        note: { type: [string, "null"], description: "`null` when none, or once erased." }
+        status: { type: string, enum: [active, erased] }
+        version: { type: integer, description: Pass it back when editing. }
     Tokens:
       type: object
       required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]

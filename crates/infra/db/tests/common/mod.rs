@@ -3,8 +3,6 @@
 
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, postgres::PgConnectOptions};
 
-const BOOTSTRAP: &str = include_str!("../../../../../ops/postgres/bootstrap.sql");
-
 /// `SCANPAY_TEST_ADMIN_URL` from the environment (CI), else the workspace
 /// `.env` (local runs from any shell).
 pub fn admin_url() -> String {
@@ -43,9 +41,12 @@ pub async fn migrated_database(database: &'static str) -> PgConnectOptions {
     .unwrap();
     conn.close().await.unwrap();
 
-    let test_db = admin.database(database);
+    let test_db = admin.clone().database(database);
     let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-    conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+    // Queued behind any other run of the cluster-wide role script.
+    scanpay_tx::testing::bootstrap_roles(&admin, &mut conn)
+        .await
+        .unwrap();
     // As scanpay_migrator logs in: its role default is scanpay_owner.
     conn.execute(sqlx::raw_sql(
         "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
@@ -77,9 +78,12 @@ pub async fn database_before(database: &'static str, before: i64) -> PgConnectOp
     .unwrap();
     conn.close().await.unwrap();
 
-    let test_db = admin.database(database);
+    let test_db = admin.clone().database(database);
     let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-    conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+    // Queued behind any other run of the cluster-wide role script.
+    scanpay_tx::testing::bootstrap_roles(&admin, &mut conn)
+        .await
+        .unwrap();
     conn.execute(sqlx::raw_sql(
         "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
     ))
