@@ -642,7 +642,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261223000001`: organization's branch permission
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** U6 (decided 23 Dec 2026): the Owner creates and renames branches. Seeing branches needs only an active membership, like tills.
 
 | # | Evidence |
@@ -660,7 +660,8 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261223000002`: shared's branches
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Change after approval:** the backfill read `shared.organizations`, which is also under forced row-level security with no policy for the owner, so on a database that already held organizations it added no default branch and the next migration failed. It now lifts FORCE on `shared.organizations` too, around the one INSERT, and restores it. `upgrade_with_data.rs` reproduced the failure before the fix and passes after it.
 - **Why:** U6 (decided 23 Dec 2026): a minimal branch model. An organization has branches and always a default one; roles and stock stay organization-wide.
 
 | # | Evidence |
@@ -678,7 +679,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261223000003`: retail's till branches
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** U6 (decided 23 Dec 2026): tills are attributable to a branch, and a till moves while it has no open till session.
 
 | # | Evidence |
@@ -688,8 +689,63 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 3 | No role created. `retail_producer` gains UPDATE on `branch_ref` and `version` of `tills`, nothing else: code, name, status and the receipt counter stay as they were. Opening a till session now takes a share lock on the till (`FOR SHARE`), which needs that UPDATE privilege |
 | 4 | No new table. **The backfill lifts FORCE ROW LEVEL SECURITY on `retail.tills` and `shared.branches` and restores both before the migration ends (one transaction)**; same question for the reviewer as in `20261223000002` |
 | 5 | `branch_ref` becomes NOT NULL after the backfill (every till gets its organization's default branch). Not append-only |
-| 6 | `branch_tables.rs`: `u6_a_till_has_a_branch` (seen failing, then passing), `u6_a_till_moves_to_another_branch_and_nothing_else_changes`, `u6_every_till_that_existed_has_the_default_branch_after_the_backfill`. API: `tills::tests` for creating in a branch or the default, a foreign or unknown branch, moving, moving refused with a session open or counting, permission and cross-organization. **Not tested:** a session opening at the same moment as a move (the locks are the control); the backfill against a database that already holds tills, because the test database is migrated empty. Both are for the reviewer or a staging run |
+| 6 | `branch_tables.rs`: `u6_a_till_has_a_branch` (seen failing, then passing), `u6_a_till_moves_to_another_branch_and_nothing_else_changes`, `u6_every_till_that_existed_has_the_default_branch_after_the_backfill`. API: `tills::tests` for creating in a branch or the default, a foreign or unknown branch, moving, moving refused with a session open or counting, permission and cross-organization. **Not tested:** a session opening at the same moment as a move (the locks are the control); the backfill on a database that already holds tills is proved by `upgrade_with_data.rs`. The first is for the reviewer or a staging run |
 | 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here: a till may move only with no session open or counting. Receipts keep `B01`; sales and till sessions do not yet record a branch |
 | 8 | A new migration; no earlier one is edited. Nine existing tests that insert tills directly now name a branch |
 | 9 | 01 TEAM-07, 04 §8.4, 05 §2, 06, the retail README, `docs/api/openapi.yaml`, CLAUDE.md |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000000`: retail's till session branch
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Change after approval:** the backfill UPDATE fired the `transition` trigger on `till_sessions`, which refuses any change to a closed session and any update that does not move the state, so the migration failed on a database that already held a session. The trigger is now disabled for that one statement and enabled again straight after, in the same transaction. `upgrade_with_data.rs` reproduced the failure (an open and a closed session) before the fix, and checks the trigger is enabled again.
+- **Why:** U6 (decided 23 Dec 2026): a till session records its till's branch when it opens, so moving a till never moves history. Sales take their branch through their till session.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000000_retail_till_session_branch.sql`, touching `retail.till_sessions` and reading `retail.tills`, both retail's own tables |
+| 2 | Opens with the guard. One function and one trigger created, in `retail` |
+| 3 | No role created and no grant added. `branch_ref` is not in the UPDATE column grant, so a session's branch cannot change; the trigger sets it on INSERT from the till, so the caller cannot choose it |
+| 4 | No new table. **The backfill lifts FORCE ROW LEVEL SECURITY on `retail.till_sessions` and `retail.tills` and restores both before the migration ends (one transaction)**; same question for the reviewer as in `20261223000002` |
+| 5 | `branch_ref` becomes NOT NULL after the backfill from each session's till. Not append-only |
+| 6 | `branch_tables.rs`: a session takes its till's branch, keeps it when the till moves, cannot change it (42501), and the column is NOT NULL. These were written with the migration, not seen failing first. API: `pos::tests` checks `branch_id` on opening and on `GET /v1/till-sessions/current`. **Not tested:** the backfill on a database that already holds sessions is proved by `upgrade_with_data.rs` |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026). No Open decision is coded |
+| 8 | A new migration; no earlier one is edited. Seeds that insert sessions directly need no change, because the trigger fills the branch |
+| 9 | `docs/api/openapi.yaml`, CLAUDE.md |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000001`: retail's report totals by branch
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026): reports and exports can be read for one branch or for all of them.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000001_retail_report_totals_branch.sql`, touching `retail.daily_member_totals` and `retail.daily_product_totals`. It reads `shared.branches` once, to backfill; no foreign key across schemas (04 §8.4) |
+| 2 | Opens with the guard. No object created |
+| 3 | No role created and no grant added or widened. `branch_ref` is part of each table's key and is not in the UPDATE column grants, so it can never change |
+| 4 | No new table. **The backfill lifts FORCE ROW LEVEL SECURITY on both totals tables and `shared.branches` and restores all three before the migration ends (one transaction)**; same question for the reviewer as in `20261223000002` |
+| 5 | `branch_ref` becomes NOT NULL and **the primary key of both tables is replaced** to include it. Totals written before this migration cannot be split by branch, so each is given its organization's default branch: correct while every till was in that branch, which holds until U6 slice 1 is deployed. Not append-only |
+| 6 | `report_tables.rs`: totals are kept per branch, the branch cannot change (42501), the column is NOT NULL. `retail/tests/reports.rs`: a sale, a return and a refund count in the right branch (a refund in the branch of the till session that paid it out), reports read for one branch or all, and an unknown branch is refused `branch_not_found`. `retail/tests/export.rs` and the API tests cover the exports. These were written with the code and **not seen failing first**; the table tests were. The backfill and key change on a database that already holds totals are proved by `upgrade_with_data.rs` |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here: a return counts in its sale's branch; a refund in the branch of the till session that paid it out; the catalogue export is not limited by branch |
+| 8 | A new migration; no earlier one is edited. Three test files that insert totals directly now name a branch |
+| 9 | `docs/api/openapi.yaml` (`branch_id` on the three reports and four period exports, a `branch_id` column last in those four files, a 404), CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000002`: organization's member home branch
+
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** U6 (decided 23 Dec 2026): a member may have an optional home branch, informational only; roles stay organization-wide.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000002_organization_member_home_branch.sql`, creating `organization.member_home_branches` (schema `organization` only). It reads nothing from another schema: the command checks the branch through `shared.branch_v1`, so there is no foreign key across schemas (04 §8.4). The key to `memberships (id, organization_id)` is inside the schema |
+| 2 | A table of its own, not a column on `memberships`: a membership change must change its status or its role and nothing else (0.4 §3.3, the `membership_rules` trigger), so a home branch cannot ride on it |
+| 3 | No role created. `organization_producer` gets SELECT, INSERT and DELETE, and UPDATE on `branch_ref`, `set_by_user_id` and `set_at` only; the membership and organization never change (42501). No other role gets anything. Row-level security enabled and forced, one policy `own_organization` with a check on both sides |
+| 4 | No backfill: no member has a home branch until an Owner sets one. Nothing lifts row-level security |
+| 5 | One row a membership (primary key). Clearing deletes the row; the audit record of the command is the history (its reason says `from <branch or none> to <branch or none>`), so this table is not append-only. Proposed here, not decided: clearing by deleting, and no history table or event for a change |
+| 6 | `home_branch_tables.rs` (4 tests): one row a membership, change and clear, identity columns immutable, another organization's membership refused (23503), another organization sees and writes nothing (42501), only organization's producer writes; seen failing first, then passing. `organization/tests/home_branch.rs` (5), the API test in `apps/api/src/team.rs`, a `contract_walk.rs` step and an `isolation.rs` case were written with the code and **not seen failing first** |
+| 7 | U6 decided (Mwapsam, 23 Dec 2026): an optional home branch, set by an Owner, audited, informational. Proposed here: permission `team.manage` (Owner only; no new permission), only an active branch can be named, setting the same branch again is not refused, and `GET /v1/members?branch_id=` filters the list. **Not built:** reports by member home branch; the cashiers report still groups by the sales' branch |
+| 8 | A new migration; no earlier one is edited. `list_members` takes a branch filter and `Member` gains `home_branch_id` |
+| 9 | `docs/api/openapi.yaml` (`POST /v1/members/{id}/home-branch`, `home_branch_id` and `branch_id` on `GET /v1/members`), CLAUDE.md, the organization README |
 | 10 | Pending: complete on the pull request |

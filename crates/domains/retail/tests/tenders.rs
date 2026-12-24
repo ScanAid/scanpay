@@ -640,7 +640,7 @@ async fn v25_reports_total_what_cashiers_recorded_apart_from_sales() {
     split_and_cash_sales(&shop).await;
     deliver(&shop).await;
 
-    let days = db::sales_report(&pool, &shop.owner, recent().await)
+    let days = db::sales_report(&pool, &shop.owner, recent().await, None)
         .await
         .unwrap();
     let today = days.last().unwrap();
@@ -648,7 +648,7 @@ async fn v25_reports_total_what_cashiers_recorded_apart_from_sales() {
     assert_eq!(today["sales_minor"], 13_000, "sales stay counted in full");
     assert_eq!(today["recorded_external_minor"], 4_000);
 
-    let page = db::cashiers_report(&pool, &shop.owner, recent().await, None, 50)
+    let page = db::cashiers_report(&pool, &shop.owner, recent().await, None, None, 50)
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 1);
@@ -668,6 +668,7 @@ async fn v25_the_sales_export_lists_a_split_sale_once_per_line_and_says_how_it_w
         &shop.owner,
         "req-export",
         Export::Sales(recent().await),
+        None,
         50,
     )
     .await
@@ -740,4 +741,73 @@ async fn v25_a_receipt_lists_each_tender_and_labels_what_the_cashier_recorded() 
     .unwrap();
     assert_eq!(receipt["tender"]["origin"], "cash");
     assert_eq!(receipt["tenders"].as_array().unwrap().len(), 1);
+}
+
+/// Abandoning a partly paid sale hands its cash back, so the till must still
+/// hold it: a refund paid out of this session (for an earlier session's
+/// sale) may already have spent it. Expected cash never goes below zero
+/// (04 §8.4).
+#[tokio::test]
+async fn v25_abandoning_cash_the_till_no_longer_holds_is_refused_insufficient_cash() {
+    let shop = shop(7_190).await;
+    let pool = pool().await;
+    // A completed sale in the first session, then that session is closed and
+    // the till is opened again with no float.
+    let earlier = common::sell(&shop, &[(shop.bread, 4)], 10_000).await;
+    succeeded(
+        db::close_till_session(
+            &pool,
+            &shop.cashier,
+            key(),
+            "req",
+            shop.till_session,
+            k(20_000),
+        )
+        .await,
+    );
+    succeeded(
+        db::open_till_session(
+            &pool,
+            &shop.cashier,
+            key(),
+            "req",
+            till_of(&shop).await,
+            k(0),
+        )
+        .await,
+    );
+    let sale = open_sale(&shop).await;
+    tender(&shop, sale, cash(Some(3_000), 3_000, 0)).await;
+    assert_eq!(expected_cash(&shop).await, 3_000);
+
+    // The earlier sale's goods come back and 3,000 of it is paid out of the
+    // till, leaving nothing in it.
+    let returned = common::give_back(&shop, earlier, 4).await;
+    common::refund(&shop, returned, 3_000).await;
+    assert_eq!(expected_cash(&shop).await, 0);
+
+    assert_eq!(
+        refused(db::void_sale(&pool, &shop.cashier, key(), "req", sale, "left").await),
+        "insufficient_cash"
+    );
+    assert_eq!(expected_cash(&shop).await, 0, "nothing was handed back");
+    let still = db::read_sale(&pool, db::SaleReader::Terminal(&shop.cashier), sale)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still["state"], "open", "the sale stays open");
+
+    // With the cash back in the till the same void goes through.
+    let top_up = open_sale(&shop).await;
+    tender(&shop, top_up, cash(Some(3_000), 3_000, 0)).await;
+    succeeded(db::void_sale(&pool, &shop.cashier, key(), "req", sale, "left").await);
+    assert_eq!(expected_cash(&shop).await, 0);
+}
+
+async fn till_of(shop: &Shop) -> Uuid {
+    sqlx::query_scalar("SELECT till_id FROM retail.till_sessions WHERE id = $1")
+        .bind(shop.till_session)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
 }

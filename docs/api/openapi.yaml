@@ -689,9 +689,14 @@ paths:
     get:
       tags: [team]
       summary: The organization's live members
-      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder).
+      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder). `home_branch_id` is the member's home branch (U6), informational only, null when none; `branch_id` limits the list to the members whose home branch it is.
       operationId: listMembers
       security: [{ bearer: [] }]
+      parameters:
+        - name: branch_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The members.
@@ -705,7 +710,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164]
+                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164, home_branch_id]
                       properties:
                         membership_id: { type: string, format: uuid }
                         user_id: { type: string, format: uuid }
@@ -714,11 +719,74 @@ paths:
                         founding: { type: boolean }
                         joined_at: { type: string, format: date-time }
                         phone_e164: { type: [string, "null"] }
+                        home_branch_id: { type: [string, "null"], format: uuid }
+        "400":
+          description: "`invalid_request`: `branch_id` is not a UUID, or another parameter was sent."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/members/{id}/home-branch:
+    post:
+      tags: [team]
+      summary: Set, change or clear a member's home branch
+      description: >-
+        Permission `team.manage` (Owner); audited. The home branch is
+        informational (U6, decided 23 Dec 2026): it shows on the member and
+        filters the member list, and never limits what the member may do or
+        see; roles stay organization-wide. `branch_id` must be present;
+        `null` clears it. Setting the branch a member already has changes
+        nothing.
+      operationId: setMemberHomeBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [branch_id]
+              additionalProperties: false
+              properties:
+                branch_id: { type: [string, "null"], format: uuid }
+      responses:
+        "200":
+          description: Done. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, home_branch_id]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  home_branch_id: { type: [string, "null"], format: uuid }
+        "400":
+          description: "`invalid_request` or `invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found` (also another organization's or an ended membership) or `branch_not_found` (not an active branch of this organization). Stored: a retry gets the same answer."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/role:
@@ -2087,7 +2155,7 @@ paths:
           description: "`sale_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`sale_has_tender`: a completed sale can't be voided; use a return (stored). `sale_has_recorded_tender`: a sale holding a recorded tender can't be voided (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          description: "`sale_has_tender`: a completed sale can't be voided; use a return (stored). `sale_has_recorded_tender`: a sale holding a recorded tender can't be voided (stored). `insufficient_cash`: the sale is partly paid in cash and the till session no longer holds that cash (stored; retry with a new key once it does). `sale_not_open`: already voided (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/receipts/{number}:
@@ -2594,10 +2662,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [till_session_id, till_id, state, currency, float_minor, opened_at]
+                required: [till_session_id, till_id, branch_id, state, currency, float_minor, opened_at]
                 properties:
                   till_session_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
+                  branch_id: { type: string, format: uuid, description: "The branch of the till when the session opened; it never changes." }
                   state: { type: string, enum: [open] }
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
@@ -2702,10 +2771,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [till_session_id, till_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
+                required: [till_session_id, till_id, branch_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
                 properties:
                   till_session_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
+                  branch_id: { type: string, format: uuid }
                   state: { type: string, enum: [open, counting] }
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
@@ -2745,6 +2815,11 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
@@ -2753,7 +2828,7 @@ paths:
             `product_name`, `quantity`, `unit_price_minor`, `line_total_minor`,
             `currency`, `tender_origin` (`cash`, `recorded_external` or `split`),
             `cash_minor` and `recorded_external_minor` (the sale's tenders by
-            origin, repeated on each of its lines).
+            origin, repeated on each of its lines) and `branch_id` (last).
           headers:
             Content-Disposition:
               required: true
@@ -2770,6 +2845,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/products:
@@ -2828,12 +2906,17 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `return_id`, `sale_id`, `receipt_number`, `authorized_at`,
             `authorized_by_user_id`, `line_no`, `product_id`, `product_name`,
-            `quantity`, `amount_minor`, `currency`, `reason`.
+            `quantity`, `amount_minor`, `currency`, `reason`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2850,6 +2933,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/cash-refunds:
@@ -2874,13 +2960,18 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `refund_id`, `return_id`, `sale_id`, `receipt_number`,
             `requested_at`, `requested_by_user_id`, `approval_id`, `paid_at`,
             `paid_by_user_id`, `till_code`, `till_session_id`, `amount_minor`,
-            `currency`.
+            `currency`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2897,6 +2988,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/till-sessions:
@@ -2922,12 +3016,17 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `till_session_id`, `till_code`, `opened_at`, `opened_by_user_id`,
             `closed_at`, `closed_by_user_id`, `float_minor`, `expected_cash_minor`,
-            `counted_cash_minor`, `variance_minor`, `variance_approval_id`, `currency`.
+            `counted_cash_minor`, `variance_minor`, `variance_approval_id`, `currency`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2944,6 +3043,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/sales:
@@ -2973,6 +3075,11 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report.
@@ -2996,6 +3103,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/products:
@@ -3031,6 +3141,11 @@ paths:
           required: false
           description: Rows per page, 1 to 200 (default 50; Proposed).
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report, one page.
@@ -3059,6 +3174,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/cashiers:
@@ -3094,6 +3212,11 @@ paths:
           required: false
           description: Rows per page, 1 to 200 (default 50; Proposed).
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report, one page.
@@ -3122,6 +3245,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/returns:

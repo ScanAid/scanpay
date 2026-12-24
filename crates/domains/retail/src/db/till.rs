@@ -199,6 +199,12 @@ pub async fn move_till(
                         code: "branch_not_found",
                     });
                 }
+                let was: Uuid = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar("SELECT branch_ref FROM retail.tills WHERE id = $1")
+                            .bind(till_id),
+                    )
+                    .await?;
                 let in_use: bool = tx
                     .fetch_scalar(
                         sqlx::query_scalar(
@@ -227,7 +233,8 @@ pub async fn move_till(
                     .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(Decision::Commit {
                     result: json!(moved),
-                    audit: Audit::new("move_till", "till", till_id),
+                    audit: Audit::new("move_till", "till", till_id)
+                        .reason(format!("from {was} to {branch_id}")),
                     events: vec![],
                 })
             })

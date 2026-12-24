@@ -688,7 +688,11 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(json_body(response).await["expected_cash_minor"], 50_000);
+        let current = json_body(response).await;
+        assert_eq!(current["expected_cash_minor"], 50_000);
+        // U6: the session carries its till's branch, the same in both answers.
+        assert!(opened["branch_id"].is_string());
+        assert_eq!(current["branch_id"], opened["branch_id"]);
 
         let response = close(&router, &cashier, 3, &session, 49_500).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);

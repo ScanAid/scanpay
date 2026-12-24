@@ -524,7 +524,8 @@ pub async fn record_refund_decision(
 ///
 /// The session is locked `FOR UPDATE` before its expected cash is read, so
 /// payouts from one till take turns and never spend the same cash; sales
-/// lock it `FOR SHARE` and only ever add cash.
+/// lock it `FOR SHARE` and only add cash, except abandoning a partly paid
+/// sale, which hands cash back and locks it `FOR UPDATE` too.
 pub async fn execute_cash_refund(
     pool: &PgPool,
     cashier: &Cashier,

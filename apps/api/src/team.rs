@@ -7,7 +7,10 @@
 //! - `GET /v1/me/invitations`: invitations to the caller's own verified
 //!   phone, in any organization (no organization needs to be selected).
 //! - `POST /v1/invitations/{id}/accept`: join the organization.
-//! - `GET /v1/members`: the organization's live members.
+//! - `GET /v1/members`: the organization's live members, with their home
+//!   branch (U6); `?branch_id=` limits it to one branch's members.
+//! - `POST /v1/members/{id}/home-branch`: an Owner sets, changes or clears
+//!   (`"branch_id": null`) a member's home branch (informational only).
 //! - `POST /v1/members/{id}/role`: change a member's role.
 //! - `POST /v1/members/{id}/suspend`, `/reinstate`, `/remove`.
 //! - `GET /v1/role-change-requests`: pending TEAM-05 requests.
@@ -21,7 +24,10 @@
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection, rejection::PathRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -56,6 +62,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/me/invitations", get(my_invitations))
         .route("/v1/members", get(list_members))
         .route("/v1/members/{id}/role", post(change_role))
+        .route("/v1/members/{id}/home-branch", post(set_home_branch))
         .route("/v1/members/{id}/suspend", post(suspend))
         .route("/v1/members/{id}/reinstate", post(reinstate))
         .route("/v1/members/{id}/remove", post(remove))
@@ -97,6 +104,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "invitation_not_found" => (StatusCode::NOT_FOUND, "no such invitation for you"),
         "member_not_found" => (StatusCode::NOT_FOUND, "no such member here"),
+        "branch_not_found" => (StatusCode::NOT_FOUND, "no such branch here"),
         "invitation_pending" => (
             StatusCode::CONFLICT,
             "this phone already has a pending invitation here",
@@ -248,12 +256,25 @@ async fn my_invitations(State(Api { pool, limits }): State<Api>, headers: Header
     read_response(&headers, "my_invitations", "invitations", result)
 }
 
-async fn list_members(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembersQuery {
+    branch_id: Option<Uuid>,
+}
+
+async fn list_members(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<MembersQuery>, QueryRejection>,
+) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
-    let result = team::list_members(&pool, &signed_in).await;
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let result = team::list_members(&pool, &signed_in, query.branch_id).await;
     read_response(&headers, "list_members", "members", result)
 }
 
@@ -329,6 +350,43 @@ async fn change_role(
     let result =
         team::change_member_role(&pool, &signed_in, key, request_id(&headers), id, role).await;
     command_response(&headers, "change_member_role", result, StatusCode::OK)
+}
+
+/// `branch_id` must be present; `null` clears the home branch.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeBranchBody {
+    #[serde(deserialize_with = "present")]
+    branch_id: Option<Uuid>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+    Option::<Uuid>::deserialize(d)
+}
+
+async fn set_home_branch(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<HomeBranchBody>, JsonRejection>,
+) -> Response {
+    let (signed_in, key, id) = match keyed(&pool, &limits, &headers, id, "member_not_found").await {
+        Ok(parts) => parts,
+        Err(response) => return *response,
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let result = team::set_home_branch(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        id,
+        body.branch_id,
+    )
+    .await;
+    command_response(&headers, "set_home_branch", result, StatusCode::OK)
 }
 
 async fn list_role_change_requests(
@@ -408,7 +466,7 @@ mod tests {
     use scanpay_tx::testing::{self, SeededUser};
     use scanpay_types::OrganizationId;
     use serde_json::{Value, json};
-    use sqlx::postgres::PgConnectOptions;
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
     use tokio::sync::OnceCell;
     use tower::ServiceExt;
 
@@ -421,6 +479,10 @@ mod tests {
             .get_or_init(|| testing::database("scanpay_api_team_test"))
             .await
             .clone()
+    }
+
+    async fn superuser() -> PgConnection {
+        PgConnection::connect_with(&options().await).await.unwrap()
     }
 
     async fn router() -> Router {
@@ -952,6 +1014,234 @@ mod tests {
             )
             .await,
             "not_permitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn u6_a_members_home_branch_is_set_listed_filtered_and_cleared() {
+        let router = router().await;
+        let owner = user(60).await;
+        let org = shop(&owner).await;
+        let cashier = member(org, 61, "cashier").await;
+        let manager = member(org, 62, "manager").await;
+        let as_owner = bound(&owner, org).await;
+        let as_manager = bound(&manager, org).await;
+        let members =
+            json_body(send(&router, "GET", "/v1/members", Some(&as_owner), None, None).await).await;
+        assert!(
+            members["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["home_branch_id"].is_null()),
+            "nobody has a home branch yet"
+        );
+        let cashier_m: String =
+            sqlx::query_scalar("SELECT id::text FROM organization.memberships WHERE user_id = $1")
+                .bind(cashier.user_id)
+                .fetch_one(&mut superuser().await)
+                .await
+                .unwrap();
+        let second = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO shared.branches \
+             (id, organization_id, code, name, status, is_default, created_by_user_id, \
+              created_at, version) \
+             VALUES ($1, $2, 'B02', 'Second', 'active', false, $2, clock_timestamp(), 1)",
+        )
+        .bind(second)
+        .bind(org.as_uuid())
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        let uri = format!("/v1/members/{cashier_m}/home-branch");
+        let set = |n: u32, body: Value| {
+            let (router, as_owner, uri) = (router.clone(), as_owner.clone(), uri.clone());
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_owner),
+                    Some(&key(n)),
+                    Some(body),
+                )
+                .await
+            }
+        };
+
+        let done = set(1, json!({ "branch_id": second })).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let body = json_body(done).await;
+        assert_eq!(body["membership_id"], cashier_m);
+        assert_eq!(body["home_branch_id"], second.to_string());
+        let replay = set(1, json!({ "branch_id": second })).await;
+        assert_eq!(replay.status(), StatusCode::OK);
+        assert_eq!(
+            refusal(
+                set(1, json!({ "branch_id": null })).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+
+        let listed =
+            json_body(send(&router, "GET", "/v1/members", Some(&as_owner), None, None).await).await;
+        let homes: Vec<(String, Option<String>)> = listed["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["membership_id"].as_str().unwrap().to_owned(),
+                    m["home_branch_id"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        assert!(homes.contains(&(cashier_m.clone(), Some(second.to_string()))));
+        let filtered = json_body(
+            send(
+                &router,
+                "GET",
+                &format!("/v1/members?branch_id={second}"),
+                Some(&as_owner),
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(filtered["members"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["members"][0]["membership_id"], cashier_m);
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/members?branch_id=main",
+                    Some(&as_owner),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_request"
+        );
+
+        let cleared = set(2, json!({ "branch_id": null })).await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert!(json_body(cleared).await["home_branch_id"].is_null());
+
+        // Refusals: each has its code.
+        assert_eq!(
+            refusal(
+                set(3, json!({ "branch_id": Uuid::now_v7() })).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
+        assert_eq!(
+            refusal(set(4, json!({})).await, StatusCode::BAD_REQUEST).await,
+            "invalid_request",
+            "an absent branch_id is not a request to clear it"
+        );
+        assert_eq!(
+            refusal(
+                set(5, json!({ "branch_id": null, "extra": 1 })).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_request"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_owner),
+                    None,
+                    Some(json!({ "branch_id": null }))
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/members/{}/home-branch", Uuid::now_v7()),
+                    Some(&as_owner),
+                    Some(&key(6)),
+                    Some(json!({ "branch_id": null }))
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "member_not_found"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_manager),
+                    Some(&key(7)),
+                    Some(json!({ "branch_id": null }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted",
+            "only an Owner sets a home branch"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    None,
+                    Some(&key(8)),
+                    Some(json!({ "branch_id": null }))
+                )
+                .await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "unauthenticated"
+        );
+
+        // Another organization's Owner finds no such member.
+        let other_owner = user(63).await;
+        let other = shop(&other_owner).await;
+        let as_other = bound(&other_owner, other).await;
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&as_other),
+                    Some(&key(9)),
+                    Some(json!({ "branch_id": null }))
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "member_not_found"
         );
     }
 }

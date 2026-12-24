@@ -8,12 +8,17 @@
 //! caller holds no transaction open, and a member who may no longer export
 //! gets no further page.
 //!
+//! A branch (U6) limits the four period exports to the records made in it: a
+//! sale or a till session in its own branch, a return in the branch of its
+//! sale, a refund in the branch of the till session that paid it out. The
+//! catalogue is the organization's, so a branch does not apply to it.
+//!
 //! The records themselves never change once finished, so pages read apart
 //! agree. A record that finishes while its export runs may be left out; one
 //! that finished before is always there.
 
 use scanpay_tx::{
-    Audit, Command, CommandError, CommandTx, Decision, Fingerprint, ReadTx, SignedIn,
+    Audit, Command, CommandError, CommandTx, Decision, Fingerprint, Outcome, ReadTx, SignedIn,
     domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, new_id};
@@ -39,8 +44,8 @@ macro_rules! lusaka {
 }
 
 /// The records after a position, oldest first: `$1`, `$2` and `$3` are where
-/// the last page ended (time, id and line), `$4` the period's last day and
-/// `$5` the page size. Each row is its own position and its values, in the
+/// the last page ended (time, id and line), `$4` the period's last day,
+/// `$5` the page size and `$6` the branch, or NULL for every branch. Each row is its own position and its values, in the
 /// order of `Export::columns`.
 const SALES: &str = concat!(
     "SELECT s.completed_at::text, s.id, l.line_no, ARRAY[ \
@@ -51,8 +56,10 @@ const SALES: &str = concat!(
        l.line_total_minor::text, s.currency, \
        CASE WHEN t.recorded = 0 THEN 'cash' \
             WHEN t.cash = 0 THEN 'recorded_external' ELSE 'split' END, \
-       t.cash::text, t.recorded::text] \
+       t.cash::text, t.recorded::text, ts.branch_ref::text] \
      FROM retail.pos_sales s \
+     JOIN retail.till_sessions ts \
+       ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
      JOIN retail.sale_lines l ON l.organization_id = s.organization_id AND l.sale_id = s.id \
      CROSS JOIN LATERAL ( \
        SELECT coalesce(sum(p.amount_minor) FILTER (WHERE p.origin = 'cash'), 0)::bigint AS cash, \
@@ -64,6 +71,7 @@ const SALES: &str = concat!(
      JOIN retail.tills k ON k.organization_id = r.organization_id AND k.id = r.till_id \
      WHERE s.state = 'completed' AND s.completed_at >= $1::timestamptz \
        AND s.completed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR ts.branch_ref = $6) \
        AND (s.completed_at, s.id, l.line_no) > ($1::timestamptz, $2, $3) \
      ORDER BY s.completed_at, s.id, l.line_no LIMIT $5"
 );
@@ -73,8 +81,11 @@ const RETURNS: &str = concat!(
        r.id::text, r.sale_id::text, n.number, ",
     lusaka!("r.authorized_at"),
     ", r.authorized_by_user_id::text, rl.line_no::text, l.product_ref::text, l.product_name, \
-       rl.quantity::text, rl.amount_minor::text, r.currency, r.reason] \
+       rl.quantity::text, rl.amount_minor::text, r.currency, r.reason, ts.branch_ref::text] \
      FROM retail.returns r \
+     JOIN retail.pos_sales ps ON ps.organization_id = r.organization_id AND ps.id = r.sale_id \
+     JOIN retail.till_sessions ts \
+       ON ts.organization_id = ps.organization_id AND ts.id = ps.till_session_id \
      JOIN retail.return_lines rl \
        ON rl.organization_id = r.organization_id AND rl.return_id = r.id \
      JOIN retail.sale_lines l \
@@ -83,6 +94,7 @@ const RETURNS: &str = concat!(
      JOIN retail.receipts n ON n.organization_id = r.organization_id AND n.sale_id = r.sale_id \
      WHERE r.authorized_at >= $1::timestamptz \
        AND r.authorized_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR ts.branch_ref = $6) \
        AND (r.authorized_at, r.id, rl.line_no) > ($1::timestamptz, $2, $3) \
      ORDER BY r.authorized_at, r.id, rl.line_no LIMIT $5"
 );
@@ -94,7 +106,7 @@ const CASH_REFUNDS: &str = concat!(
     ", f.requested_by_user_id::text, f.approval_ref::text, ",
     lusaka!("f.executed_at"),
     ", f.executed_by_user_id::text, k.code, f.till_session_id::text, f.amount_minor::text, \
-       f.currency] \
+       f.currency, s.branch_ref::text] \
      FROM retail.cash_refunds f \
      JOIN retail.returns r ON r.organization_id = f.organization_id AND r.id = f.return_id \
      JOIN retail.receipts n ON n.organization_id = r.organization_id AND n.sale_id = r.sale_id \
@@ -103,6 +115,7 @@ const CASH_REFUNDS: &str = concat!(
      JOIN retail.tills k ON k.organization_id = s.organization_id AND k.id = s.till_id \
      WHERE f.state = 'executed' AND f.executed_at >= $1::timestamptz \
        AND f.executed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR s.branch_ref = $6) \
        AND (f.executed_at, f.id, 0::smallint) > ($1::timestamptz, $2, $3) \
      ORDER BY f.executed_at, f.id LIMIT $5"
 );
@@ -115,11 +128,12 @@ const TILL_SESSIONS: &str = concat!(
     lusaka!("s.closed_at"),
     ", s.closed_by_user_id::text, s.float_minor::text, s.expected_cash_minor::text, \
        s.counted_cash_minor::text, s.variance_minor::text, s.variance_approval_ref::text, \
-       s.currency] \
+       s.currency, s.branch_ref::text] \
      FROM retail.till_sessions s \
      JOIN retail.tills k ON k.organization_id = s.organization_id AND k.id = s.till_id \
      WHERE s.state = 'closed' AND s.closed_at >= $1::timestamptz \
        AND s.closed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR s.branch_ref = $6) \
        AND (s.closed_at, s.id, 0::smallint) > ($1::timestamptz, $2, $3) \
      ORDER BY s.closed_at, s.id LIMIT $5"
 );
@@ -145,6 +159,7 @@ pub struct RunningExport {
     pool: PgPool,
     signed_in: SignedIn,
     export: Export,
+    branch: Option<Uuid>,
     rows_a_page: u16,
     /// Where the next page starts; `None` once the last is read.
     after: Option<(String, Uuid, i16)>,
@@ -154,12 +169,15 @@ pub struct RunningExport {
 impl RunningExport {
     /// Records the export (`data.export`, sensitive: a refusal is audited
     /// too). An export changes nothing and is never replayed, so it takes no
-    /// key from the caller: each start is one audit record.
+    /// key from the caller: each start is one audit record. A `branch` that
+    /// isn't the organization's is refused `branch_not_found` after that
+    /// record, so a member without `data.export` learns nothing about it.
     pub async fn start(
         pool: &PgPool,
         signed_in: &SignedIn,
         correlation_id: &str,
         export: Export,
+        branch: Option<Uuid>,
         rows_a_page: u16,
     ) -> Result<Self, CommandError> {
         let action = match export {
@@ -169,10 +187,14 @@ impl RunningExport {
             Export::CashRefunds(_) => "export_cash_refunds",
             Export::TillSessions(_) => "export_till_sessions",
         };
-        let scope = export.period().map_or_else(
+        let mut scope = export.period().map_or_else(
             || "everything".to_owned(),
             |period| format!("{} to {}", period.from(), period.to()),
         );
+        let branch = branch.filter(|_| export.period().is_some());
+        if let Some(branch) = branch {
+            scope = format!("{scope}, branch {branch}");
+        }
         let id = new_id();
         let key: IdempotencyKey = id.to_string().parse().expect("a new id is a valid key");
         let command = Command::new(
@@ -182,14 +204,30 @@ impl RunningExport {
             correlation_id,
         )
         .sensitive();
-        CommandTx::run_member(
+        // The branch is checked inside the command, after authorization, so an
+        // export for a branch that isn't the organization's is a refusal and
+        // never recorded as an export that happened (R9).
+        let started = CommandTx::run_member(
             pool,
             signed_in,
             EXPORT,
             command,
-            |_: &mut CommandTx<Retail>| {
+            |tx: &mut CommandTx<Retail>| {
                 let audit = Audit::new(action, "data_export", id).reason(scope.clone());
                 Box::pin(async move {
+                    if let Some(branch) = branch {
+                        let found: Option<(Uuid,)> = tx
+                            .fetch_optional(
+                                sqlx::query_as("SELECT id FROM shared.branch_v1 WHERE id = $1")
+                                    .bind(branch),
+                            )
+                            .await?;
+                        if found.is_none() {
+                            return Ok(Decision::Refuse {
+                                code: "branch_not_found",
+                            });
+                        }
+                    }
                     Ok(Decision::Commit {
                         result: json!({ "export_id": id }),
                         audit,
@@ -199,6 +237,12 @@ impl RunningExport {
             },
         )
         .await?;
+        if let Outcome::Refused(code) = started.outcome {
+            return Err(CommandError::Refused(match code.as_str() {
+                "branch_not_found" => "branch_not_found",
+                _ => "not_permitted",
+            }));
+        }
         let from = export
             .period()
             .map(|period| format!("{}T00:00:00+02:00", period.from()));
@@ -206,6 +250,7 @@ impl RunningExport {
             pool: pool.clone(),
             signed_in: signed_in.clone(),
             export,
+            branch,
             rows_a_page,
             after: Some((from.unwrap_or_default(), Uuid::nil(), 0)),
             header_due: true,
@@ -222,14 +267,30 @@ impl RunningExport {
         let limit = i64::from(self.rows_a_page);
         let query = match self.export {
             Export::Products => sqlx::query_as(PRODUCTS).bind(*id).bind(limit),
-            Export::Sales(period) => positioned(SALES, at, *id, *line, period.to(), limit),
-            Export::Returns(period) => positioned(RETURNS, at, *id, *line, period.to(), limit),
-            Export::CashRefunds(period) => {
-                positioned(CASH_REFUNDS, at, *id, *line, period.to(), limit)
+            Export::Sales(period) => {
+                positioned(SALES, at, *id, *line, period.to(), limit, self.branch)
             }
-            Export::TillSessions(period) => {
-                positioned(TILL_SESSIONS, at, *id, *line, period.to(), limit)
+            Export::Returns(period) => {
+                positioned(RETURNS, at, *id, *line, period.to(), limit, self.branch)
             }
+            Export::CashRefunds(period) => positioned(
+                CASH_REFUNDS,
+                at,
+                *id,
+                *line,
+                period.to(),
+                limit,
+                self.branch,
+            ),
+            Export::TillSessions(period) => positioned(
+                TILL_SESSIONS,
+                at,
+                *id,
+                *line,
+                period.to(),
+                limit,
+                self.branch,
+            ),
         };
         let mut tx =
             ReadTx::<Retail>::begin_member(&self.pool, &self.signed_in, Some(EXPORT)).await?;
@@ -260,6 +321,7 @@ fn positioned<'q>(
     line: i16,
     last_day: String,
     limit: i64,
+    branch: Option<Uuid>,
 ) -> sqlx::query::QueryAs<'q, sqlx::Postgres, Row, sqlx::postgres::PgArguments> {
     sqlx::query_as(query)
         .bind(at)
@@ -267,4 +329,5 @@ fn positioned<'q>(
         .bind(line)
         .bind(last_day)
         .bind(limit)
+        .bind(branch)
 }

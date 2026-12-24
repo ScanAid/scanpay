@@ -1077,6 +1077,19 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_bearer,
         )
         .await;
+    let home = json!({"branch_id": null});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/members/{id}/home-branch",
+            (
+                &format!("/v1/members/{a_member}/home-branch"),
+                Some(home.clone()),
+            ),
+            (&format!("/v1/members/{}/home-branch", nobody()), Some(home)),
+            &b_bearer,
+        )
+        .await;
     client
         .lists_none(
             "/v1/role-change-requests",

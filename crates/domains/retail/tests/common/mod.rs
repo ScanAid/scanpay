@@ -266,3 +266,72 @@ pub async fn recent() -> ReportPeriod {
     .unwrap();
     ReportPeriod::parse(&from, &to).unwrap()
 }
+
+/// A second branch of the shop's organization, with a till in it and a cashier
+/// selling there on a session opened after the till was placed.
+pub async fn second_branch(shop: &Shop, n: u32) -> (Uuid, Uuid, Shop2) {
+    let pool = pool().await;
+    let options = options().await;
+    let branch = Uuid::now_v7();
+    let mut conn = superuser().await;
+    sqlx::query(
+        "INSERT INTO shared.branches \
+         (id, organization_id, code, name, status, is_default, created_by_user_id, created_at, \
+          version) \
+         VALUES ($1, $2, 'B02', 'Second', 'active', false, $2, clock_timestamp(), 1)",
+    )
+    .bind(branch)
+    .bind(shop.org.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let till = testing::seed_till(&options, shop.org).await;
+    sqlx::query("UPDATE retail.tills SET branch_ref = $1 WHERE id = $2")
+        .bind(branch)
+        .bind(till)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let other = member(shop.org, n, "cashier").await;
+    let cashier = at_till(&pool, &other, shop.org, till).await;
+    let opened = succeeded(db::open_till_session(&pool, &cashier, key(), "req", till, k(0)).await);
+    let default: Uuid = sqlx::query_scalar(
+        "SELECT id FROM shared.branches WHERE organization_id = $1 AND is_default",
+    )
+    .bind(shop.org.as_uuid())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    (
+        default,
+        branch,
+        Shop2 {
+            cashier,
+            session: uuid(&opened, "till_session_id"),
+        },
+    )
+}
+
+pub struct Shop2 {
+    pub cashier: Cashier,
+    pub session: Uuid,
+}
+
+/// Sells at the second branch's till.
+pub async fn sell_there(shop: &Shop, there: &Shop2, product: Uuid, total: i64) -> Uuid {
+    let pool = pool().await;
+    let sale = Uuid::now_v7();
+    let lines = [SaleLineRequest {
+        product_id: product,
+        quantity: 1,
+    }];
+    succeeded(db::create_sale(&pool, &there.cashier, "req", sale, &lines).await);
+    let figures = scanpay_retail::domain::sale::ClientFigures {
+        payable: k(total),
+        cash_received: k(total),
+        change: k(0),
+    };
+    succeeded(db::tender_sale(&pool, &there.cashier, key(), "req", sale, figures).await);
+    let _ = shop;
+    sale
+}

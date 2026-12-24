@@ -87,13 +87,16 @@ $fn$;
 CREATE TRIGGER organizations_default_branch AFTER INSERT ON shared.organizations
     FOR EACH ROW EXECUTE FUNCTION shared.organizations_default_branch();
 
--- Backfill: the owner passes RLS only without FORCE.
+-- Backfill: the owner passes RLS only without FORCE, on the table written and
+-- on the one read (organizations has no policy for the owner either).
 ALTER TABLE shared.branches NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE shared.organizations NO FORCE ROW LEVEL SECURITY;
 INSERT INTO shared.branches
     (id, organization_id, code, name, status, is_default, created_by_user_id, created_at, version)
 SELECT gen_random_uuid(), o.id, 'B01', 'Main branch', 'active', true, o.created_by_user_id, o.created_at, 1
 FROM shared.organizations o
 WHERE NOT EXISTS (SELECT 1 FROM shared.branches b WHERE b.organization_id = o.id);
+ALTER TABLE shared.organizations FORCE ROW LEVEL SECURITY;
 ALTER TABLE shared.branches FORCE ROW LEVEL SECURITY;
 
 -- branch_v1: the session's organization only, for organization and retail

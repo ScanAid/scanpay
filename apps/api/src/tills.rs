@@ -521,6 +521,17 @@ mod tests {
             refusal(other, StatusCode::CONFLICT).await,
             "idempotency_conflict"
         );
+        // The audit says where the till came from and went to, once.
+        let main = default_branch(org).await;
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT reason FROM shared.audit_records \
+             WHERE organization_id = $1 AND action = 'move_till' ORDER BY occurred_at",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(&mut superuser().await)
+        .await
+        .unwrap();
+        assert_eq!(reasons, [format!("from {main} to {kitwe}")]);
     }
 
     #[tokio::test]

@@ -17,7 +17,12 @@ mod common;
 
 /// A whole export's CSV, read `rows` at a time.
 async fn export(who: &SignedIn, export: Export, rows: u16) -> String {
-    let mut running = RunningExport::start(&pool().await, who, "req-export", export, rows)
+    export_in(who, export, None, rows).await
+}
+
+/// The same, for one branch.
+async fn export_in(who: &SignedIn, export: Export, branch: Option<Uuid>, rows: u16) -> String {
+    let mut running = RunningExport::start(&pool().await, who, "req-export", export, branch, rows)
         .await
         .unwrap();
     let mut text = String::new();
@@ -214,8 +219,15 @@ async fn r09_an_export_is_audited_before_its_first_row_with_who_what_and_period(
     };
     let march = ReportPeriod::parse("2026-03-01", "2026-03-31").unwrap();
     let pool = pool().await;
-    let started =
-        RunningExport::start(&pool, &shop.owner, "req-export", Export::Sales(march), 50).await;
+    let started = RunningExport::start(
+        &pool,
+        &shop.owner,
+        "req-export",
+        Export::Sales(march),
+        None,
+        50,
+    )
+    .await;
     assert!(started.is_ok());
     let who = Some(shop.owner_user.user_id);
     let session = Some(shop.owner.session_id());
@@ -235,7 +247,8 @@ async fn r09_an_export_is_audited_before_its_first_row_with_who_what_and_period(
 
     export(&shop.owner, Export::Products, 50).await;
     let cashier = signed_in(&pool, &shop.cashier_user, shop.org).await;
-    let refusal = RunningExport::start(&pool, &cashier, "req-export", Export::Products, 50).await;
+    let refusal =
+        RunningExport::start(&pool, &cashier, "req-export", Export::Products, None, 50).await;
     assert_eq!(refused(refusal), "not_permitted");
     let products = |outcome: &str, code: Option<&str>, by: &SignedIn, reason: Option<&str>| {
         (
@@ -277,7 +290,7 @@ async fn dec31_owner_manager_and_finance_export_and_a_viewer_or_cashier_does_not
             assert!(csv.starts_with(what.columns()[0]), "{csv}");
         }
         for who in [&viewer, &cashier] {
-            let result = RunningExport::start(&pool, who, "req", what, 50).await;
+            let result = RunningExport::start(&pool, who, "req", what, None, 50).await;
             assert_eq!(refused(result), "not_permitted", "{what:?}");
         }
     }
@@ -308,9 +321,10 @@ async fn r08_an_export_holds_only_its_own_organization() {
 async fn an_export_stops_when_its_member_may_no_longer_export() {
     let shop = shop(70).await;
     let pool = pool().await;
-    let mut running = RunningExport::start(&pool, &shop.manager_in, "req", Export::Products, 1)
-        .await
-        .unwrap();
+    let mut running =
+        RunningExport::start(&pool, &shop.manager_in, "req", Export::Products, None, 1)
+            .await
+            .unwrap();
     assert!(running.next_page().await.unwrap().unwrap().contains("Soda"));
     let manager = shop.manager.user_id;
     testing::set_member_status(&options().await, shop.org, manager, "suspended").await;
@@ -318,4 +332,90 @@ async fn an_export_stops_when_its_member_may_no_longer_export() {
         running.next_page().await,
         Err(CommandError::Refused("membership_inactive"))
     ));
+}
+
+#[tokio::test]
+async fn u6_an_export_names_each_records_branch_and_can_be_limited_to_one() {
+    let shop = shop(120).await;
+    let pool = pool().await;
+    let (first, second, there) = second_branch(&shop, 123).await;
+    let here = sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    let elsewhere = sell_there(&shop, &there, shop.bread, 2_500).await;
+    let returned = give_back(&shop, elsewhere, 1).await;
+    // Paid out at the first branch's till, though the sale was made in the second.
+    refund(&shop, returned, 1_000).await;
+    succeeded(
+        db::close_till_session(
+            &pool,
+            &shop.cashier,
+            key(),
+            "req",
+            shop.till_session,
+            k(12_000),
+        )
+        .await,
+    );
+    succeeded(
+        db::close_till_session(&pool, &there.cashier, key(), "req", there.session, k(2_500)).await,
+    );
+    let period = recent().await;
+
+    let sales = |branch| export_in(&shop.owner, Export::Sales(period), branch, 50);
+    let all = records(&sales(None).await);
+    assert_eq!(all.len(), 2);
+    let mine = records(&sales(Some(first)).await);
+    assert_eq!(mine.len(), 1);
+    assert_record!(mine[0], { "sale_id": here, "branch_id": first });
+    let theirs = records(&sales(Some(second)).await);
+    assert_eq!(theirs.len(), 1);
+    assert_record!(theirs[0], { "sale_id": elsewhere, "branch_id": second });
+
+    let returns = |branch| export_in(&shop.owner, Export::Returns(period), branch, 50);
+    assert!(records(&returns(Some(first)).await).is_empty());
+    let back = records(&returns(Some(second)).await);
+    assert_eq!(back.len(), 1);
+    assert_record!(back[0], { "return_id": returned, "branch_id": second });
+
+    let refunds = |branch| export_in(&shop.owner, Export::CashRefunds(period), branch, 50);
+    assert!(records(&refunds(Some(second)).await).is_empty());
+    let paid = records(&refunds(Some(first)).await);
+    assert_eq!(paid.len(), 1);
+    assert_record!(paid[0], { "branch_id": first });
+
+    let sessions = |branch| export_in(&shop.owner, Export::TillSessions(period), branch, 50);
+    assert_eq!(records(&sessions(None).await).len(), 2);
+    let one = records(&sessions(Some(second)).await);
+    assert_eq!(one.len(), 1);
+    assert_record!(one[0], { "till_session_id": there.session, "branch_id": second });
+}
+
+#[tokio::test]
+async fn u6_an_export_for_a_branch_that_is_not_the_organizations_is_refused() {
+    let shop = shop(130).await;
+    let pool = pool().await;
+    let period = recent().await;
+    let unknown = Some(Uuid::now_v7());
+    for what in [
+        Export::Sales(period),
+        Export::Returns(period),
+        Export::CashRefunds(period),
+        Export::TillSessions(period),
+    ] {
+        let result =
+            RunningExport::start(&pool, &shop.owner, "req-export", what, unknown, 50).await;
+        assert_eq!(refused(result), "branch_not_found", "{what:?}");
+    }
+    // Nothing was exported, so the audit trail records no successful export.
+    let succeeded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_type = 'data_export' AND outcome = 'succeeded'",
+    )
+    .bind(shop.org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        succeeded, 0,
+        "a refused export is not audited as one that happened"
+    );
 }

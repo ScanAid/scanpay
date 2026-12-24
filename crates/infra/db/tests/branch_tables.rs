@@ -300,3 +300,114 @@ async fn u6_every_till_that_existed_has_the_default_branch_after_the_backfill() 
     .unwrap();
     assert_eq!(nullable, "NO");
 }
+
+async fn insert_session(
+    conn: &mut PgConnection,
+    n: u32,
+    org: &str,
+    till: u32,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.till_sessions \
+         (id, organization_id, till_id, device_ref, cashier_session_ref, opened_by_user_id, \
+          currency, float_minor, state, opened_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $1::uuid, $1::uuid, $2::uuid, 'ZMW', 0, 'open', \
+                 clock_timestamp(), 1)",
+    )
+    .bind(id(n))
+    .bind(org)
+    .bind(id(till))
+    .execute(conn)
+    .await
+}
+
+async fn session_branch(conn: &mut PgConnection, n: u32) -> String {
+    sqlx::query_scalar("SELECT branch_ref::text FROM retail.till_sessions WHERE id = $1::uuid")
+        .bind(id(n))
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn u6_a_till_session_takes_its_tills_branch_when_it_opens() {
+    let org = seed_organization(9_130).await;
+    let (default_id, _) = default_branch(&org).await;
+    let mut shared = producer("shared", &org).await;
+    insert_branch(&mut shared, 9_131, &org, "B02", false)
+        .await
+        .unwrap();
+    let mut conn = producer("retail", &org).await;
+    insert_till(&mut conn, 9_132, &org, "T1", Some(&id(9_131)))
+        .await
+        .unwrap();
+    insert_session(&mut conn, 9_133, &org, 9_132).await.unwrap();
+    assert_eq!(session_branch(&mut conn, 9_133).await, id(9_131));
+    assert_ne!(session_branch(&mut conn, 9_133).await, default_id);
+}
+
+#[tokio::test]
+async fn u6_a_till_session_keeps_its_branch_when_the_till_moves() {
+    let org = seed_organization(9_134).await;
+    let (default_id, _) = default_branch(&org).await;
+    let mut shared = producer("shared", &org).await;
+    insert_branch(&mut shared, 9_135, &org, "B02", false)
+        .await
+        .unwrap();
+    let mut conn = producer("retail", &org).await;
+    insert_till(&mut conn, 9_136, &org, "T1", Some(&default_id))
+        .await
+        .unwrap();
+    insert_session(&mut conn, 9_137, &org, 9_136).await.unwrap();
+    sqlx::query(
+        "UPDATE retail.till_sessions SET state = 'closed', expected_cash_minor = 0, \
+         counted_cash_minor = 0, variance_minor = 0, closed_at = clock_timestamp(), \
+         closed_by_user_id = $2::uuid, version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(9_137))
+    .bind(&org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE retail.tills SET branch_ref = $1::uuid, version = version + 1 WHERE id = $2::uuid",
+    )
+    .bind(id(9_135))
+    .bind(id(9_136))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(session_branch(&mut conn, 9_137).await, default_id);
+}
+
+#[tokio::test]
+async fn u6_a_till_sessions_branch_cannot_be_changed() {
+    let org = seed_organization(9_138).await;
+    let (default_id, _) = default_branch(&org).await;
+    let mut conn = producer("retail", &org).await;
+    insert_till(&mut conn, 9_139, &org, "T1", Some(&default_id))
+        .await
+        .unwrap();
+    insert_session(&mut conn, 9_140, &org, 9_139).await.unwrap();
+    let changed =
+        sqlx::query("UPDATE retail.till_sessions SET branch_ref = $1::uuid WHERE id = $2::uuid")
+            .bind(id(9_141))
+            .bind(id(9_140))
+            .execute(&mut conn)
+            .await;
+    assert_eq!(code(changed).as_deref(), Some("42501"));
+}
+
+#[tokio::test]
+async fn u6_a_till_session_has_a_branch_after_the_backfill() {
+    let mut conn = superuser().await;
+    let nullable: String = sqlx::query_scalar(
+        "SELECT is_nullable FROM information_schema.columns \
+         WHERE table_schema = 'retail' AND table_name = 'till_sessions' \
+           AND column_name = 'branch_ref'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(nullable, "NO");
+}

@@ -207,6 +207,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "a sale with a recorded tender can't be voided; complete it, or return the goods",
         ),
+        "insufficient_cash" => (
+            StatusCode::CONFLICT,
+            "the till no longer holds the cash this sale took, so it can't be handed back",
+        ),
         "idempotency_conflict" => (
             StatusCode::CONFLICT,
             "this sale id or Idempotency-Key was used for a different request",
@@ -1423,6 +1427,47 @@ mod tests {
         )
         .await;
         assert_eq!(part.status(), StatusCode::OK);
+        // The till pays out all it holds (a refund for an earlier session's
+        // sale): the cash can't go back to the customer.
+        let mut superuser = PgConnection::connect_with(&options().await).await.unwrap();
+        let session: Uuid =
+            sqlx::query_scalar("SELECT till_session_id FROM retail.pos_sales WHERE id = $1")
+                .bind(sale)
+                .fetch_one(&mut superuser)
+                .await
+                .unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "SELECT sum(CASE WHEN kind IN ('change_out', 'refund_out', 'abandon_out') \
+                        THEN -amount_minor ELSE amount_minor END)::bigint \
+             FROM retail.cash_movements WHERE till_session_id = $1",
+        )
+        .bind(session)
+        .fetch_one(&mut superuser)
+        .await
+        .unwrap();
+        let drain = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO retail.cash_movements \
+             (id, organization_id, till_session_id, kind, amount_minor, source_ref, occurred_at) \
+             SELECT $1, organization_id, id, 'refund_out', $2, $1, clock_timestamp() \
+             FROM retail.till_sessions WHERE id = $3",
+        )
+        .bind(drain)
+        .bind(held)
+        .bind(session)
+        .execute(&mut superuser)
+        .await
+        .unwrap();
+        let short = void_sale(&router, &cashier, &key(), sale, "left").await;
+        assert_eq!(
+            refusal(short, StatusCode::CONFLICT).await,
+            "insufficient_cash"
+        );
+        sqlx::query("DELETE FROM retail.cash_movements WHERE id = $1")
+            .bind(drain)
+            .execute(&mut superuser)
+            .await
+            .unwrap();
         let voided = void_sale(&router, &cashier, &key(), sale, "left").await;
         assert_eq!(voided.status(), StatusCode::OK);
         assert_eq!(json_body(voided).await["state"], "voided");

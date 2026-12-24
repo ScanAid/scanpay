@@ -850,6 +850,31 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "role_code": "viewer" })),
     )
     .await;
+    // U6: a member's home branch is set, then listed by it and cleared.
+    walk.expect(
+        200,
+        "POST",
+        &format!("{member}/home-branch"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": branch })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/members?branch_id={branch}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("{member}/home-branch"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": null })),
+    )
+    .await;
     for change in ["suspend", "reinstate", "remove"] {
         walk.expect(
             200,

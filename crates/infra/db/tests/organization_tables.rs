@@ -673,6 +673,7 @@ async fn every_organization_tenant_table_forces_row_level_security() {
         [
             "command_keys",
             "invitations",
+            "member_home_branches",
             "membership_transitions",
             "memberships",
             "org_access_heads",

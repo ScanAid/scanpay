@@ -81,7 +81,7 @@ pub async fn open_till_session(
                     });
                 }
                 let id = new_id();
-                let opened: Option<(String,)> = tx
+                let opened: Option<(String, Uuid)> = tx
                     .fetch_optional(
                         sqlx::query_as(
                             "INSERT INTO retail.till_sessions \
@@ -91,7 +91,7 @@ pub async fn open_till_session(
                          ON CONFLICT (organization_id, till_id) \
                              WHERE state IN ('open', 'counting') DO NOTHING \
                          RETURNING to_char(opened_at AT TIME ZONE 'UTC', \
-                                           'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+                                           'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), branch_ref",
                         )
                         .bind(id)
                         .bind(tx.organization_id().as_uuid())
@@ -103,7 +103,7 @@ pub async fn open_till_session(
                         .bind(float.amount_minor()),
                     )
                     .await?;
-                let Some((opened_at,)) = opened else {
+                let Some((opened_at, branch_id)) = opened else {
                     return Ok(Decision::Refuse {
                         code: "session_already_open",
                     });
@@ -127,6 +127,7 @@ pub async fn open_till_session(
                     result: json!({
                         "till_session_id": id,
                         "till_id": till_id,
+                        "branch_id": branch_id,
                         "state": "open",
                         "currency": float.currency().as_str(),
                         "float_minor": float.amount_minor(),
@@ -480,6 +481,7 @@ pub async fn close_approved_variance(
 pub struct TillSession {
     pub till_session_id: Uuid,
     pub till_id: Uuid,
+    pub branch_id: Uuid,
     pub state: String,
     pub currency: String,
     pub float_minor: i64,
@@ -498,7 +500,7 @@ pub async fn current_till_session(
     let session = tx
         .fetch_optional(
             sqlx::query_as(
-                "SELECT s.id AS till_session_id, s.till_id, s.state, s.currency::text AS currency, \
+                "SELECT s.id AS till_session_id, s.till_id, s.branch_ref AS branch_id, s.state, s.currency::text AS currency, \
                         s.float_minor, \
                         (SELECT coalesce(sum(CASE WHEN m.kind IN ('change_out', 'refund_out', 'abandon_out') \
                                                   THEN -m.amount_minor \

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::stock::take_out_sold;
+use super::{stock::take_out_sold, till_session::EXPECTED_CASH};
 use crate::domain::sale::{
     Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
     check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
@@ -659,7 +659,8 @@ pub async fn record_tender(
 /// (`sale_has_tender` for a completed one, `sale_not_open`), and never one
 /// holding a recorded tender (`sale_has_recorded_tender`: Scanpay can't hand
 /// that payment back). A partly paid sale holding only cash is abandoned and
-/// its cash goes back out of the till (`abandon_out`). With a reason of 1 to 200 characters
+/// its cash goes back out of the till (`abandon_out`), unless the session no
+/// longer holds it (`insufficient_cash`). With a reason of 1 to 200 characters
 /// (`reason_required`, `reason_too_long`, `reason_invalid`, refused before
 /// the transaction). Audited, and an authorization refusal is audited too.
 pub async fn void_sale(
@@ -724,8 +725,22 @@ pub async fn void_sale(
                 if let Err(e) = void(sale.state, recorded, &reason) {
                     return refuse(e.code());
                 }
-                // Abandoning a partly paid sale hands its cash back (V25).
+                // Abandoning a partly paid sale hands its cash back (V25), so the
+                // session must still hold it: a refund paid out of this session
+                // for an earlier session's sale may have spent it. Locked
+                // FOR UPDATE, like a payout, so the two take turns.
                 if cash > 0 {
+                    tx.execute(
+                        sqlx::query("SELECT 1 FROM retail.till_sessions WHERE id = $1 FOR UPDATE")
+                            .bind(sale.session_id),
+                    )
+                    .await?;
+                    let expected: i64 = tx
+                        .fetch_scalar(sqlx::query_scalar(EXPECTED_CASH).bind(sale.session_id))
+                        .await?;
+                    if expected < cash {
+                        return refuse("insufficient_cash");
+                    }
                     tx.execute(
                         sqlx::query(
                             "INSERT INTO retail.cash_movements \

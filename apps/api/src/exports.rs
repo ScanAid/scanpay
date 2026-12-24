@@ -26,6 +26,7 @@ use scanpay_retail::{
 use scanpay_tx::CommandError;
 use serde::Deserialize;
 use tracing::{error, info};
+use uuid::Uuid;
 
 use crate::{
     caller::{Api, signed_in},
@@ -51,6 +52,8 @@ pub fn routes(api: Api) -> Router {
 struct PeriodQuery {
     from: String,
     to: String,
+    /// U6: only the records made in this branch.
+    branch_id: Option<Uuid>,
 }
 
 /// Products are exported whole, so a period is refused, not ignored.
@@ -60,17 +63,29 @@ struct NoQuery {}
 
 type Asked<T> = Result<Query<T>, QueryRejection>;
 
-fn period(query: Asked<PeriodQuery>) -> Option<ReportPeriod> {
-    let Query(PeriodQuery { from, to }) = query.ok()?;
-    ReportPeriod::parse(&from, &to)
+fn period(query: Asked<PeriodQuery>) -> Option<(ReportPeriod, Option<Uuid>)> {
+    let Query(PeriodQuery {
+        from,
+        to,
+        branch_id,
+    }) = query.ok()?;
+    Some((ReportPeriod::parse(&from, &to)?, branch_id))
+}
+
+/// The export and the branch to limit it to, from a period query.
+fn asked(
+    query: Asked<PeriodQuery>,
+    export: fn(ReportPeriod) -> Export,
+) -> Option<(Export, Option<Uuid>)> {
+    period(query).map(|(period, branch)| (export(period), branch))
 }
 
 async fn sales(State(api): State<Api>, headers: HeaderMap, query: Asked<PeriodQuery>) -> Response {
-    download(api, headers, period(query).map(Export::Sales)).await
+    download(api, headers, asked(query, Export::Sales)).await
 }
 
 async fn products(State(api): State<Api>, headers: HeaderMap, query: Asked<NoQuery>) -> Response {
-    download(api, headers, query.ok().map(|_| Export::Products)).await
+    download(api, headers, query.ok().map(|_| (Export::Products, None))).await
 }
 
 async fn returns(
@@ -78,7 +93,7 @@ async fn returns(
     headers: HeaderMap,
     query: Asked<PeriodQuery>,
 ) -> Response {
-    download(api, headers, period(query).map(Export::Returns)).await
+    download(api, headers, asked(query, Export::Returns)).await
 }
 
 async fn cash_refunds(
@@ -86,7 +101,7 @@ async fn cash_refunds(
     headers: HeaderMap,
     query: Asked<PeriodQuery>,
 ) -> Response {
-    download(api, headers, period(query).map(Export::CashRefunds)).await
+    download(api, headers, asked(query, Export::CashRefunds)).await
 }
 
 async fn till_sessions(
@@ -94,7 +109,7 @@ async fn till_sessions(
     headers: HeaderMap,
     query: Asked<PeriodQuery>,
 ) -> Response {
-    download(api, headers, period(query).map(Export::TillSessions)).await
+    download(api, headers, asked(query, Export::TillSessions)).await
 }
 
 /// The file, its first page read before the answer starts, so that whatever
@@ -102,18 +117,25 @@ async fn till_sessions(
 async fn download(
     Api { pool, limits }: Api,
     headers: HeaderMap,
-    export: Option<Export>,
+    export: Option<(Export, Option<Uuid>)>,
 ) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
-    let Some(export) = export else {
+    let Some((export, branch)) = export else {
         return invalid_request(&headers);
     };
     let correlation_id = request_id(&headers);
-    let started =
-        RunningExport::start(&pool, &signed_in, correlation_id, export, ROWS_A_PAGE).await;
+    let started = RunningExport::start(
+        &pool,
+        &signed_in,
+        correlation_id,
+        export,
+        branch,
+        ROWS_A_PAGE,
+    )
+    .await;
     let mut running = match started {
         Ok(running) => running,
         Err(err) => return failure(&headers, err),
@@ -171,6 +193,14 @@ fn failure(headers: &HeaderMap, err: CommandError) -> Response {
             return unauthenticated(headers);
         }
     };
+    if code == "branch_not_found" {
+        return refuse(
+            headers,
+            StatusCode::NOT_FOUND,
+            code,
+            "no such branch in this organization",
+        );
+    }
     let message = match code {
         "organization_not_selected" => "select an organization first",
         "membership_inactive" => "your membership here is not active",
@@ -379,5 +409,41 @@ mod tests {
             }
             assert_eq!(get(&uri, Some(&bearer)).await.0, StatusCode::OK, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn u6_a_period_export_can_be_limited_to_a_branch_that_exists() {
+        let (org, _, bearer) = shop(40, 0).await;
+        let default: Uuid = sqlx::query_scalar(
+            "SELECT id FROM shared.branches WHERE organization_id = $1 AND is_default",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(&mut PgConnection::connect_with(&options().await).await.unwrap())
+        .await
+        .unwrap();
+        for export in PERIODIC {
+            let uri = format!("/v1/exports/{export}?{MARCH}&branch_id={default}");
+            let (status, _, csv) = get(&uri, Some(&bearer)).await;
+            assert_eq!(status, StatusCode::OK, "{export}: {csv}");
+            assert!(csv.trim_end().ends_with("branch_id"), "{export}: {csv}");
+            let uri = format!("/v1/exports/{export}?{MARCH}&branch_id={}", Uuid::now_v7());
+            assert_eq!(
+                refusal(&uri, Some(&bearer)).await,
+                (StatusCode::NOT_FOUND, "branch_not_found".to_owned()),
+                "{export}"
+            );
+            let uri = format!("/v1/exports/{export}?{MARCH}&branch_id=main");
+            assert_eq!(
+                refusal(&uri, Some(&bearer)).await,
+                (StatusCode::BAD_REQUEST, "invalid_request".to_owned()),
+                "{export}"
+            );
+        }
+        // The catalogue is the organization's, not a branch's.
+        let uri = format!("/v1/exports/products?branch_id={default}");
+        assert_eq!(
+            refusal(&uri, Some(&bearer)).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -870,8 +870,9 @@ async fn v25_a_days_recorded_tenders_are_totalled_apart_from_its_sales() {
     let org = seed(o).await;
     let mut conn = producer(&org).await;
     sqlx::query(
-        "INSERT INTO retail.daily_member_totals (organization_id, day, currency, user_ref, \
-           sales_count, sales_minor) VALUES ($1::uuid, current_date, 'ZMW', $1::uuid, 1, 3000)",
+        "INSERT INTO retail.daily_member_totals (organization_id, day, currency, branch_ref, \
+           user_ref, sales_count, sales_minor) \
+         VALUES ($1::uuid, current_date, 'ZMW', $1::uuid, $1::uuid, 1, 3000)",
     )
     .bind(&org)
     .execute(&mut conn)
