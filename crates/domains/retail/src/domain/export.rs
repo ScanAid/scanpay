@@ -8,10 +8,12 @@ use super::report::ReportPeriod;
 /// count it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Export {
-    /// Completed sales, one row a line, on the day of completion.
+    /// Completed sales, one row a line, on the day of completion. The tax part
+    /// of a sale (V23) is on its first line only, so a column adds up.
     Sales(ReportPeriod),
     Products,
-    /// Recorded returns, one row a line, on the day recorded.
+    /// Recorded returns, one row a line, on the day recorded. A return's tax
+    /// part (V23) is on its first line only.
     Returns(ReportPeriod),
     /// Paid-out cash refunds, on the day paid out.
     CashRefunds(ReportPeriod),
@@ -50,6 +52,8 @@ impl Export {
                 "tender_origin",
                 "cash_minor",
                 "recorded_external_minor",
+                "tax_rate_percent",
+                "tax_minor",
                 "branch_id",
             ],
             Self::Products => &[
@@ -76,6 +80,8 @@ impl Export {
                 "amount_minor",
                 "currency",
                 "reason",
+                "tax_rate_percent",
+                "tax_minor",
                 "branch_id",
             ],
             Self::CashRefunds(_) => &[

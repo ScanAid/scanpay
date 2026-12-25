@@ -14,20 +14,22 @@ use axum::{
     extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use scanpay_retail::{
     db::{self, ReportPage},
     domain::report::ReportPeriod,
 };
-use scanpay_tx::CommandError;
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::{
+    bearer::idempotency_key,
     caller::{Api, signed_in},
-    error::{self, invalid_request, refuse, unauthenticated},
+    error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
 /// Rows a page (Proposed, as the sales list).
@@ -39,6 +41,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/reports/sales", get(sales))
         .route("/v1/reports/products", get(products))
         .route("/v1/reports/cashiers", get(cashiers))
+        .route("/v1/reports/rebuild", post(rebuild))
         .with_state(api)
 }
 
@@ -146,6 +149,60 @@ async fn cashiers(
             json!({ "cashiers": rows, "next_cursor": next_cursor }),
         ),
         Err(err) => failure(&headers, err, "cashiers_report"),
+    }
+}
+
+/// `POST /v1/reports/rebuild` (Owner, `report.rebuild`): rewrites every
+/// report total of the organization from its sales, returns and refunds.
+/// Takes an `Idempotency-Key` and no body.
+async fn rebuild(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return refuse(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "send an Idempotency-Key header: a lower-case UUID",
+        );
+    };
+    match db::rebuild_report_totals(&pool, &signed_in, key, request_id(&headers)).await {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(
+                command_key = "rebuild_report_totals",
+                outcome = "succeeded",
+                replayed
+            );
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            error!(
+                command_key = "rebuild_report_totals",
+                refusal = code.as_str(),
+                "unexpected stored refusal"
+            );
+            refuse(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "something went wrong; try again",
+            )
+        }
+        Err(CommandError::IdempotencyConflict) => refuse(
+            &headers,
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "this Idempotency-Key was used for a different request",
+        ),
+        Err(err) => failure(&headers, err, "rebuild_report_totals"),
     }
 }
 
@@ -535,5 +592,76 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    async fn post(uri: &str, bearer: Option<&str>, key: Option<&str>) -> (StatusCode, Value) {
+        let pool = testing::app_pool(&options().await, 1).await;
+        let router = crate::app(routes(Api::for_tests(pool)));
+        let mut request = Request::builder().method("POST").uri(uri);
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        let response = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn pos17_the_owner_rebuilds_the_totals_from_the_records_and_a_retry_replays() {
+        let shop = shop(70).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &shop.owner, shop.org).await;
+        let (status, before) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["days"].as_array().unwrap().len(), 2, "seeded totals");
+
+        let key = Uuid::now_v7().to_string();
+        let (status, done) = post("/v1/reports/rebuild", Some(&bearer), Some(&key)).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        // The seeded totals name no sale, return or refund, so they come out
+        // as the records say: nothing.
+        assert_eq!(
+            done,
+            json!({ "rebuilt": { "sales": 0, "returns": 0, "refunds": 0 } })
+        );
+        let (_, after) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(after["days"], json!([]));
+        let (status, again) = post("/v1/reports/rebuild", Some(&bearer), Some(&key)).await;
+        assert_eq!((status, again), (StatusCode::OK, done));
+    }
+
+    #[tokio::test]
+    async fn dec31_a_rebuild_needs_the_owner_a_key_and_a_session() {
+        let shop = shop(80).await;
+        let options = options().await;
+        let owner = testing::seed_bound_bearer(&options, &shop.owner, shop.org).await;
+        let cashier = testing::seed_bound_bearer(&options, &shop.cashier, shop.org).await;
+        let key = Uuid::now_v7().to_string();
+        let (status, body) = post("/v1/reports/rebuild", Some(&cashier), Some(&key)).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+        let (status, body) = post("/v1/reports/rebuild", Some(&owner), None).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_idempotency_key"))
+        );
+        let (status, body) = post("/v1/reports/rebuild", Some(&owner), Some("not-a-key")).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_idempotency_key"))
+        );
+        let (status, body) = post("/v1/reports/rebuild", None, Some(&key)).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("unauthenticated"))
+        );
     }
 }

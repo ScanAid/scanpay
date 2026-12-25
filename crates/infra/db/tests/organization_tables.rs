@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 24] = [
+const MATRIX: [(&str, &[&str]); 25] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -200,6 +200,7 @@ const MATRIX: [(&str, &[&str]); 24] = [
     ("customer.read", &["owner", "manager", "cashier", "viewer"]),
     ("tax.manage", &["owner"]),
     ("tax.read", &["owner", "manager", "finance"]),
+    ("report.rebuild", &["owner"]),
 ];
 
 #[tokio::test]

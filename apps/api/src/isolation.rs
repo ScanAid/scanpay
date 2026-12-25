@@ -1002,6 +1002,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
     }
+    // B rebuilding its totals leaves A's alone.
+    let rebuilt = client
+        .send(
+            Some("/v1/reports/rebuild"),
+            "POST",
+            "/v1/reports/rebuild",
+            &b_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(rebuilt.status, StatusCode::OK, "{}", rebuilt.text());
+    let uri = format!("/v1/reports/sales?{days}");
+    let own = client.own("GET", &uri, &a_bearer, None).await.to_string();
+    assert!(own.contains("\"sales_minor\":1500"), "{own}");
     // The exports, which hold A's records and none of them for B.
     let periodic = |export: &str| format!("/v1/exports/{export}?{days}");
     for (operation, uri, theirs) in [

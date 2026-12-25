@@ -386,3 +386,72 @@ async fn v23_a_days_tax_is_kept_apart_and_never_exceeds_what_it_is_part_of() {
         assert_eq!(code(refused).as_deref(), Some("23514"), "{what}");
     }
 }
+
+const COUNTED: &str = "INSERT INTO retail.report_counted \
+     (organization_id, kind, item_id, counted_at) \
+     VALUES ($1::uuid, $2, $3::uuid, clock_timestamp())";
+
+#[tokio::test]
+async fn pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed() {
+    let org = id(50, 0);
+    let mut conn = acting_as("retail_producer", &org).await;
+    for (kind, n) in [("sale", 1), ("return", 2), ("refund", 3)] {
+        sqlx::query(COUNTED)
+            .bind(&org)
+            .bind(kind)
+            .bind(id(50, n))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let again = sqlx::query(COUNTED)
+        .bind(&org)
+        .bind("sale")
+        .bind(id(50, 1))
+        .execute(&mut conn)
+        .await;
+    assert_eq!(code(again).as_deref(), Some("23505"), "once");
+    let other_kind = sqlx::query(COUNTED)
+        .bind(&org)
+        .bind("invoice")
+        .bind(id(50, 4))
+        .execute(&mut conn)
+        .await;
+    assert_eq!(
+        code(other_kind).as_deref(),
+        Some("23514"),
+        "only the three kinds"
+    );
+    let update = sqlx::query("UPDATE retail.report_counted SET kind = 'return'")
+        .execute(&mut conn)
+        .await;
+    assert_eq!(code(update).as_deref(), Some("42501"));
+    let delete = sqlx::query("DELETE FROM retail.report_counted")
+        .execute(&mut conn)
+        .await;
+    assert_eq!(code(delete).as_deref(), Some("42501"));
+}
+
+#[tokio::test]
+async fn r08_another_organization_sees_no_report_marks() {
+    let (a, b) = (id(51, 0), id(52, 0));
+    sqlx::query(COUNTED)
+        .bind(&a)
+        .bind("sale")
+        .bind(id(51, 1))
+        .execute(&mut acting_as("retail_producer", &a).await)
+        .await
+        .unwrap();
+    let theirs: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.report_counted")
+        .fetch_one(&mut acting_as("retail_producer", &b).await)
+        .await
+        .unwrap();
+    assert_eq!(theirs, 0);
+    let foreign = sqlx::query(COUNTED)
+        .bind(&a)
+        .bind("sale")
+        .bind(id(52, 1))
+        .execute(&mut acting_as("retail_producer", &b).await)
+        .await;
+    assert_eq!(code(foreign).as_deref(), Some("42501"));
+}

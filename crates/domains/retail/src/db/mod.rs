@@ -22,7 +22,8 @@ pub use refund::{
     record_return, request_cash_refund,
 };
 pub use report::{
-    Counted, ReportPage, cashiers_report, count_in_reports, products_report, sales_report,
+    Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
+    sales_report,
 };
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, create_sale_with_customer,

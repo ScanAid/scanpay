@@ -8,7 +8,7 @@
 use common::*;
 use scanpay_retail::{
     db::{self, RunningExport, SaleLineRequest},
-    domain::{export::Export, report::ReportPeriod},
+    domain::{export::Export, report::ReportPeriod, tax::TaxRate},
 };
 use scanpay_tx::{CommandError, SignedIn, testing};
 use uuid::Uuid;
@@ -418,4 +418,42 @@ async fn u6_an_export_for_a_branch_that_is_not_the_organizations_is_refused() {
         succeeded, 0,
         "a refused export is not audited as one that happened"
     );
+}
+
+#[tokio::test]
+async fn v23_the_sales_and_returns_exports_carry_the_tax_part_once_a_sale() {
+    let shop = shop(900).await;
+    // A sale made before any rate has no breakdown: empty, not zero.
+    let before = sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    succeeded(
+        db::create_tax_rate(
+            &pool().await,
+            &shop.owner,
+            key(),
+            "req",
+            TaxRate::parse_percent("16").unwrap(),
+            None,
+        )
+        .await,
+    );
+    // K55.00 at 16%: 758.62, half up 759, on a sale of two lines.
+    let taxed = sell(&shop, &[(shop.soda, 2), (shop.bread, 1)], 5_500).await;
+    let returned = give_back(&shop, taxed, 1).await;
+
+    let period = recent().await;
+    let sales = records(&export(&shop.owner, Export::Sales(period), 50).await);
+    assert_eq!(sales.len(), 3);
+    assert_record!(sales[0], { "sale_id": before, "tax_rate_percent": "", "tax_minor": "" });
+    // The rate is on every line of the sale; the tax part only on its first,
+    // so a column's total is the tax and nothing is counted twice.
+    assert_record!(sales[1], { "sale_id": taxed, "line_no": 1, "tax_rate_percent": "16.00", "tax_minor": 759 });
+    assert_record!(sales[2], { "sale_id": taxed, "line_no": 2, "tax_rate_percent": "16.00", "tax_minor": "" });
+
+    // K15.00 back at 16%: 206.9, half up 207, as the reports have it.
+    let returns = records(&export(&shop.owner, Export::Returns(period), 50).await);
+    assert_eq!(returns.len(), 1);
+    assert_record!(returns[0], {
+        "return_id": returned, "amount_minor": 1_500,
+        "tax_rate_percent": "16.00", "tax_minor": 207,
+    });
 }

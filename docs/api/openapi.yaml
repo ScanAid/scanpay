@@ -3218,7 +3218,11 @@ paths:
             `product_name`, `quantity`, `unit_price_minor`, `line_total_minor`,
             `currency`, `tender_origin` (`cash`, `recorded_external` or `split`),
             `cash_minor` and `recorded_external_minor` (the sale's tenders by
-            origin, repeated on each of its lines) and `branch_id` (last).
+            origin, repeated on each of its lines), `tax_rate_percent` (the
+            rate the sale was made at, on every line; empty for a sale made
+            with no rate set), `tax_minor` (V23: the sale's tax part, rounded
+            half up, on its first line only so the column adds up; part of the
+            line totals, not added to them) and `branch_id` (last).
           headers:
             Content-Disposition:
               required: true
@@ -3306,7 +3310,11 @@ paths:
           description: |
             The file, streamed. Columns: `return_id`, `sale_id`, `receipt_number`, `authorized_at`,
             `authorized_by_user_id`, `line_no`, `product_id`, `product_name`,
-            `quantity`, `amount_minor`, `currency`, `reason`, `branch_id`.
+            `quantity`, `amount_minor`, `currency`, `reason`,
+            `tax_rate_percent` (the rate the returned sale was made at, on
+            every line; empty if it had none), `tax_minor` (V23: the return's
+            tax part at that rate, rounded half up, on its first line only;
+            part of `amount_minor`) and `branch_id` (last).
           headers:
             Content-Disposition:
               required: true
@@ -3567,6 +3575,58 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/rebuild:
+    post:
+      tags: [reports]
+      summary: Rebuild the organization's report totals from its records
+      description: |
+        Permission `report.rebuild` (Owner only), audited. The reports read
+        daily totals the worker keeps from sale, return and refund events; this
+        rewrites every total of the organization from the completed sales,
+        authorized returns and paid-out refunds themselves, so a missed or a
+        wrong total is put right. Everything is counted again in one
+        transaction while the worker's counting waits, and each item counted is
+        marked, so an event that arrives later adds nothing. Running it again
+        changes nothing. It takes no body. Days left with nothing on them stay
+        out of the reports.
+      operationId: rebuildReportTotals
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each rebuild. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Rebuilt. A retry with the same key returns the same answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rebuilt]
+                properties:
+                  rebuilt:
+                    type: object
+                    description: How many records were counted.
+                    required: [sales, returns, refunds]
+                    properties:
+                      sales: { type: integer, minimum: 0 }
+                      returns: { type: integer, minimum: 0 }
+                      refunds: { type: integer, minimum: 0 }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/cashiers:

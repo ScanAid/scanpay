@@ -789,6 +789,20 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
             .await;
         assert!(!body[rows].as_array().unwrap().is_empty(), "{body}");
     }
+    // The Owner rebuilds the totals from the records; the reports still hold
+    // the same figures after it.
+    let rebuilt = walk
+        .expect(200, "POST", "/v1/reports/rebuild", Some(owner_bearer), None)
+        .await;
+    assert!(
+        rebuilt["rebuilt"]["sales"].as_u64().unwrap() >= 1,
+        "{rebuilt}"
+    );
+    let uri = format!("/v1/reports/sales?{}", recent_days(&pool).await);
+    let body = walk
+        .expect(200, "GET", &uri, Some(owner_bearer), None)
+        .await;
+    assert!(!body["days"].as_array().unwrap().is_empty(), "{body}");
 
     // The exports of the same records, as CSV.
     let days = recent_days(&pool).await;
