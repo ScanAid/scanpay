@@ -632,6 +632,38 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     .await;
     walk.expect(200, "GET", "/v1/sales?limit=50", Some(owner_bearer), None)
         .await;
+    // A sale that names a customer (V24), and that customer's history.
+    let buyer = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/customers",
+            Some(owner_bearer),
+            Some(json!({ "name": "Chanda Phiri", "customer_informed": true })),
+        )
+        .await;
+    let buyer = text(&buyer, "customer_id");
+    let named = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sales",
+        Some(&pos),
+        Some(json!({
+            "sale_id": named,
+            "customer_id": buyer,
+            "lines": [{ "product_id": product, "quantity": 1 }]
+        })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/sales?customer_id={buyer}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
     walk.expect(
         200,
         "GET",

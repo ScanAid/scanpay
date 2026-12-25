@@ -24,8 +24,8 @@ pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, sales_report,
 };
 pub use sale::{
-    SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, list_sales, read_sale,
-    record_tender, tender_sale, void_sale,
+    SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, create_sale_with_customer,
+    list_sales, read_sale, record_tender, tender_sale, void_sale,
 };
 pub use stock::{
     StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,

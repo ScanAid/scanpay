@@ -900,6 +900,24 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_pos,
         )
         .await;
+    // V24: another organization's customer can't be named on a sale.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales",
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "customer_id": customer,
+                            "lines": [{"product_id": b_product, "quantity": 1}]})),
+            ),
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "customer_id": nobody(),
+                            "lines": [{"product_id": b_product, "quantity": 1}]})),
+            ),
+            &b_pos,
+        )
+        .await;
     let id_reused = client
         .send(
             Some("/v1/sales"),

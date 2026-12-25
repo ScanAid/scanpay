@@ -63,6 +63,14 @@ macro_rules! sale_json {
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
            'created_by_user_id', s.created_by_user_id, \
+           'customer_id', s.customer_ref, \
+           'customer_name', CASE WHEN s.customer_ref IS NOT NULL AND EXISTS ( \
+                              SELECT 1 FROM organization.member_permissions_v1 cp \
+                              WHERE cp.user_id = nullif(current_setting('app.user_id', true), '')::uuid \
+                                AND cp.membership_status = 'active' \
+                                AND cp.permission_code = 'customer.read') \
+                            THEN (SELECT c.display_name FROM commerce.customer_v1 c \
+                                  WHERE c.id = s.customer_ref) END, \
            'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'completed_at', to_char(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'void_reason', s.void_reason, \
@@ -150,6 +158,22 @@ pub async fn create_sale(
     sale_id: Uuid,
     lines: &[SaleLineRequest],
 ) -> Result<Completed, CommandError> {
+    create_sale_with_customer(pool, cashier, correlation_id, sale_id, lines, None).await
+}
+
+/// [`create_sale`] for a sale that may name a customer (V24, decided 24 Dec
+/// 2026). The customer is read through `commerce.customer_v1`: it must be
+/// this organization's (`customer_not_found`) and not erased
+/// (`customer_erased`). The sale keeps the id only and never changes it. A
+/// sale that names no customer is a walk-in sale, as before.
+pub async fn create_sale_with_customer(
+    pool: &PgPool,
+    cashier: &Cashier,
+    correlation_id: &str,
+    sale_id: Uuid,
+    lines: &[SaleLineRequest],
+    customer: Option<Uuid>,
+) -> Result<Completed, CommandError> {
     let quantities: Vec<u32> = lines.iter().map(|l| l.quantity).collect();
     check_lines(&quantities).map_err(|e| CommandError::Refused(e.code()))?;
     let key: IdempotencyKey = sale_id
@@ -159,6 +183,9 @@ pub async fn create_sale(
     let mut canonical = sale_id.to_string();
     for line in lines {
         canonical.push_str(&format!("\n{}:{}", line.product_id, line.quantity));
+    }
+    if let Some(customer) = customer {
+        canonical.push_str(&format!("\ncustomer:{customer}"));
     }
     let command = Command::new(
         "create_sale",
@@ -211,6 +238,20 @@ pub async fn create_sale(
                 }
                 let session_currency = currency(&session_currency)?;
 
+                if let Some(customer) = customer {
+                    let named: Option<(String,)> = tx
+                        .fetch_optional(
+                            sqlx::query_as("SELECT status FROM commerce.customer_v1 WHERE id = $1")
+                                .bind(customer),
+                        )
+                        .await?;
+                    match named.as_ref().map(|n| n.0.as_str()) {
+                        None => return refuse("customer_not_found"),
+                        Some("erased") => return refuse("customer_erased"),
+                        Some(_) => {}
+                    }
+                }
+
                 let ids: Vec<Uuid> = lines.iter().map(|l| l.product_id).collect();
                 let products: Vec<(Uuid, String, i64, String, bool)> = tx
                     .fetch_all(
@@ -253,8 +294,9 @@ pub async fn create_sale(
                     sqlx::query(
                         "INSERT INTO retail.pos_sales \
                      (id, organization_id, till_session_id, created_by_user_id, device_ref, \
-                      cashier_session_ref, state, currency, payable_minor, created_at, version) \
-                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1)",
+                      cashier_session_ref, state, currency, payable_minor, created_at, version, \
+                      customer_ref) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1, $9)",
                     )
                     .bind(sale_id)
                     .bind(tx.organization_id().as_uuid())
@@ -263,7 +305,8 @@ pub async fn create_sale(
                     .bind(device_id)
                     .bind(cashier_session)
                     .bind(session_currency.as_str())
-                    .bind(total.amount_minor()),
+                    .bind(total.amount_minor())
+                    .bind(customer),
                 )
                 .await?;
                 let mut line_nos = Vec::new();
@@ -831,6 +874,8 @@ pub struct SaleQuery {
     pub limit: u16,
     pub till_session_id: Option<Uuid>,
     pub state: Option<SaleState>,
+    /// Only the sales that name this customer (V24).
+    pub customer_id: Option<Uuid>,
 }
 
 /// One page of sale summaries.
@@ -842,7 +887,8 @@ pub struct SalePage {
 }
 
 /// Sale summaries, newest first (created time, then id), after the sale
-/// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit.
+/// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit, `$5` a
+/// customer.
 /// An unknown cursor matches nothing. RLS keeps it to the session
 /// organization.
 macro_rules! sale_summaries {
@@ -853,6 +899,7 @@ macro_rules! sale_summaries {
            'state', s.state, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'customer_id', s.customer_ref, \
            'receipt_number', (SELECT r.number FROM retail.receipts r \
                               WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
            'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
@@ -864,7 +911,8 @@ macro_rules! sale_summaries {
                 OR (s.created_at, s.id) < (SELECT c.created_at, c.id FROM retail.pos_sales c \
                                            WHERE c.id = $1)) \
            AND ($2::uuid IS NULL OR s.till_session_id = $2) \
-           AND ($3::text IS NULL OR s.state = $3)"
+           AND ($3::text IS NULL OR s.state = $3) \
+           AND ($5::uuid IS NULL OR s.customer_ref = $5)"
     };
 }
 
@@ -891,7 +939,8 @@ pub async fn list_sales(
                     .bind(query.after)
                     .bind(query.till_session_id)
                     .bind(state)
-                    .bind(fetch),
+                    .bind(fetch)
+                    .bind(query.customer_id),
                 )
                 .await?;
             tx.finish().await?;
@@ -904,18 +953,19 @@ pub async fn list_sales(
                     sqlx::query_as(concat!(
                         sale_summaries!(),
                         " AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 p \
-                           WHERE p.user_id = $5 AND p.membership_status = 'active' \
+                           WHERE p.user_id = $6 AND p.membership_status = 'active' \
                              AND (p.permission_code = 'sale.read' \
                                   OR (p.permission_code = 'sale.read_own' \
                                       AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
                                                   WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $5)))) \
+                                                    AND ts.opened_by_user_id = $6)))) \
                          ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
                     ))
                     .bind(query.after)
                     .bind(query.till_session_id)
                     .bind(state)
                     .bind(fetch)
+                    .bind(query.customer_id)
                     .bind(cashier.user_id()),
                 )
                 .await?;

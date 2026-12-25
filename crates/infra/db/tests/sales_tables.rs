@@ -895,3 +895,58 @@ async fn v25_a_days_recorded_tenders_are_totalled_apart_from_its_sales() {
     .await;
     assert_eq!(code(negative).as_deref(), Some("23514"));
 }
+
+#[tokio::test]
+async fn v24_a_sale_may_name_a_customer_that_never_changes_afterwards() {
+    let o = 40;
+    let org = seed(o).await;
+    let customer = id(o, 90);
+    let mut conn = producer(&org).await;
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO retail.pos_sales (id, organization_id, till_session_id, created_by_user_id, \
+           device_ref, cashier_session_ref, state, currency, payable_minor, created_at, version, \
+           customer_ref) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $4::uuid, $4::uuid, 'open', 'ZMW', 3000, \
+           clock_timestamp(), 1, $5::uuid)",
+    )
+    .bind(id(o, SALE))
+    .bind(&org)
+    .bind(id(o, SESSION))
+    .bind(id(o, TILL))
+    .bind(&customer)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    insert_line(&mut tx, &org, &id(o, SALE), o, 1, 2)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT customer_ref::text FROM retail.pos_sales WHERE id = $1::uuid")
+            .bind(id(o, SALE))
+            .fetch_one(&mut producer(&org).await)
+            .await
+            .unwrap();
+    assert_eq!(kept, Some(customer));
+
+    let change = sqlx::query("UPDATE retail.pos_sales SET customer_ref = NULL WHERE id = $1::uuid")
+        .bind(id(o, SALE))
+        .execute(&mut producer(&org).await)
+        .await;
+    assert_eq!(code(change).as_deref(), Some("42501"), "never re-pointed");
+}
+
+#[tokio::test]
+async fn v24_a_sale_without_a_customer_is_a_walk_in() {
+    let o = 41;
+    let org = seed(o).await;
+    let sale = open_sale(&org, o, SALE).await;
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT customer_ref::text FROM retail.pos_sales WHERE id = $1::uuid")
+            .bind(&sale)
+            .fetch_one(&mut producer(&org).await)
+            .await
+            .unwrap();
+    assert_eq!(kept, None);
+}

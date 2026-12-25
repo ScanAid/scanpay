@@ -84,6 +84,8 @@ struct LineBody {
 struct CreateBody {
     sale_id: Uuid,
     lines: Vec<LineBody>,
+    /// The customer the sale is for (V24); none is a walk-in sale.
+    customer_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +118,7 @@ struct ListQuery {
     limit: Option<u16>,
     till_session_id: Option<Uuid>,
     state: Option<String>,
+    customer_id: Option<Uuid>,
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -159,6 +162,11 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "a void reason can't contain control characters",
         ),
         "product_not_found" => (StatusCode::NOT_FOUND, "no such product here"),
+        "customer_not_found" => (StatusCode::NOT_FOUND, "no such customer here"),
+        "customer_erased" => (
+            StatusCode::CONFLICT,
+            "this customer record was erased and can't be named on a sale",
+        ),
         "product_inactive" => (
             StatusCode::CONFLICT,
             "a product on the sale is not sold any more",
@@ -290,8 +298,15 @@ async fn create(
             quantity: l.quantity,
         })
         .collect();
-    let created =
-        db::create_sale(&pool, &cashier, request_id(&headers), body.sale_id, &lines).await;
+    let created = db::create_sale_with_customer(
+        &pool,
+        &cashier,
+        request_id(&headers),
+        body.sale_id,
+        &lines,
+        body.customer_id,
+    )
+    .await;
     command_response(
         &headers,
         "create_sale",
@@ -447,6 +462,7 @@ async fn list(
         limit,
         till_session_id: query.till_session_id,
         state,
+        customer_id: query.customer_id,
     };
     let page = match &reader {
         Reader::Member(signed_in) => {
@@ -1540,5 +1556,145 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn customer_of(org: OrganizationId, name: &str, erased: bool) -> Uuid {
+        let id = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO commerce.customers \
+               (id, organization_id, display_name, status, customer_informed, \
+                created_by_user_id, created_at, version) \
+             VALUES ($1, $2, $3, 'active', true, $1, clock_timestamp(), 1)",
+        )
+        .bind(id)
+        .bind(org.as_uuid())
+        .bind(name)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        if erased {
+            sqlx::query(
+                "UPDATE commerce.customers SET display_name = 'Erased customer', \
+                   status = 'erased', erased_at = clock_timestamp(), erased_by_user_id = id, \
+                   version = 2 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        id
+    }
+
+    #[tokio::test]
+    async fn v24_a_sale_names_a_customer_and_the_list_filters_by_them() {
+        let router = router().await;
+        let owner = user(40).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 41, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        open_till(&cashier).await;
+        let mulenga = customer_of(shop.org, "Mulenga", false).await;
+
+        let named = Uuid::now_v7();
+        let mut body = one_soda(&shop, named, 1);
+        body["customer_id"] = json!(mulenga);
+        let response = create_sale(&router, &cashier, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = json_body(response).await;
+        assert_eq!(created["customer_id"], mulenga.to_string());
+        assert_eq!(created["customer_name"], "Mulenga");
+        // A retry with the same body replays it.
+        let again = create_sale(&router, &cashier, body).await;
+        assert_eq!(json_body(again).await, created);
+
+        let walk_in = Uuid::now_v7();
+        let response = create_sale(&router, &cashier, one_soda(&shop, walk_in, 1)).await;
+        let walk_in_sale = json_body(response).await;
+        assert_eq!(walk_in_sale["customer_id"], Value::Null);
+        assert_eq!(walk_in_sale["customer_name"], Value::Null);
+
+        let owner_token = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let read = send(
+            &router,
+            "GET",
+            &format!("/v1/sales/{named}"),
+            Some(&owner_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(json_body(read).await["customer_name"], "Mulenga");
+        let list = send(
+            &router,
+            "GET",
+            &format!("/v1/sales?customer_id={mulenga}"),
+            Some(&owner_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let page = json_body(list).await;
+        let sales = page["sales"].as_array().unwrap();
+        assert_eq!(sales.len(), 1);
+        assert_eq!(sales[0]["sale_id"], named.to_string());
+        assert_eq!(sales[0]["customer_id"], mulenga.to_string());
+        let bad = send(
+            &router,
+            "GET",
+            "/v1/sales?customer_id=not-a-uuid",
+            Some(&owner_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn v24_naming_a_customer_has_its_own_refusals() {
+        let router = router().await;
+        let owner = user(42).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 43, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        open_till(&cashier).await;
+        let other_owner = user(44).await;
+        let other = self::shop(&other_owner).await;
+        let erased = customer_of(shop.org, "Gone", true).await;
+        let theirs = customer_of(other.org, "Chanda", false).await;
+        let mulenga = customer_of(shop.org, "Mulenga", false).await;
+
+        for (customer, status, code) in [
+            (
+                json!(Uuid::now_v7()),
+                StatusCode::NOT_FOUND,
+                "customer_not_found",
+            ),
+            (json!(theirs), StatusCode::NOT_FOUND, "customer_not_found"),
+            (json!(erased), StatusCode::CONFLICT, "customer_erased"),
+            (json!("walk-in"), StatusCode::BAD_REQUEST, "invalid_request"),
+        ] {
+            let mut body = one_soda(&shop, Uuid::now_v7(), 1);
+            body["customer_id"] = customer;
+            let response = create_sale(&router, &cashier, body).await;
+            assert_eq!(refusal(response, status).await, code);
+        }
+
+        // The same sale id with another customer, or none, is a conflict.
+        let sale = Uuid::now_v7();
+        let mut body = one_soda(&shop, sale, 1);
+        body["customer_id"] = json!(mulenga);
+        assert_eq!(
+            create_sale(&router, &cashier, body).await.status(),
+            StatusCode::CREATED
+        );
+        let response = create_sale(&router, &cashier, one_soda(&shop, sale, 1)).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
     }
 }

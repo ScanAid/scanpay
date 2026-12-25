@@ -2179,6 +2179,11 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [open, completed, voided] }
+        - name: customer_id
+          in: query
+          required: false
+          description: Only the sales that name this customer (V24): that customer's purchase history. A customer with none, or another organization's, gives an empty page.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: One page.
@@ -2197,7 +2202,7 @@ paths:
                     nullable: true
                     description: "`null` on the last page."
         "400":
-          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id` or `state`, or an unknown parameter."
+          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id`, `state` or `customer_id`, or an unknown parameter."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first."
@@ -2220,7 +2225,11 @@ paths:
         server snapshots each product's name and price, computes the payable
         amount, and returns it. No receipt number until the sale is
         tendered. Same sale id and body returns the same sale; a different
-        body is `idempotency_conflict`.
+        body is `idempotency_conflict`. The sale may name a customer with
+        `customer_id` (V24, decided 24 Dec 2026): an active customer of this
+        organization, fixed once the sale exists. The sale keeps only the id;
+        the answer shows the customer's current name to a reader who may read
+        customers. Leave it out for a walk-in sale.
       operationId: createSale
       security: [{ cashier: [] }]
       requestBody:
@@ -2233,6 +2242,7 @@ paths:
               required: [sale_id, lines]
               properties:
                 sale_id: { type: string, format: uuid, description: A UUID v7 made by the device. }
+                customer_id: { type: string, format: uuid, description: "The customer the sale is for (V24). Optional; none is a walk-in sale." }
                 lines:
                   type: array
                   minItems: 1
@@ -2258,10 +2268,10 @@ paths:
           description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller didn't open the till session)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`product_not_found`, also for another organization's product (stored)."
+          description: "`product_not_found`, also for another organization's product, or `customer_not_found`, also for another organization's customer (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `idempotency_conflict`."
+          description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `customer_erased`: that customer record was erased (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}:
@@ -3834,7 +3844,7 @@ components:
         recorded_at: { type: string, format: date-time }
     Sale:
       type: object
-      required: [sale_id, till_session_id, state, currency, payable_minor, paid_minor, remaining_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
+      required: [sale_id, till_session_id, state, currency, payable_minor, paid_minor, remaining_minor, created_by_user_id, customer_id, customer_name, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
       properties:
         sale_id: { type: string, format: uuid }
         till_session_id: { type: string, format: uuid }
@@ -3844,6 +3854,8 @@ components:
         paid_minor: { type: integer, format: int64, description: "What its tenders cover so far, cash and recorded alike." }
         remaining_minor: { type: integer, format: int64, description: What is left to pay while the sale is open; 0 once it is completed or voided. }
         created_by_user_id: { type: string, format: uuid }
+        customer_id: { type: string, format: uuid, nullable: true, description: "The customer the sale names (V24), fixed at creation; `null` for a walk-in sale. It stays after the customer is erased." }
+        customer_name: { type: string, nullable: true, description: "The customer's current name, only for a reader who holds `customer.read` (not Finance); `Erased customer` once the record is erased. `null` for a walk-in sale or a reader who may not read customers." }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
         void_reason: { type: string, nullable: true }
@@ -3964,13 +3976,14 @@ components:
         refunds_minor: { type: integer, format: int64, minimum: 0 }
     SaleSummary:
       type: object
-      required: [sale_id, till_session_id, state, currency, payable_minor, receipt_number, created_at, completed_at, voided_at]
+      required: [sale_id, till_session_id, state, currency, payable_minor, customer_id, receipt_number, created_at, completed_at, voided_at]
       properties:
         sale_id: { type: string, format: uuid }
         till_session_id: { type: string, format: uuid }
         state: { type: string, enum: [open, completed, voided] }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500 }
+        customer_id: { type: string, format: uuid, nullable: true, description: "The customer the sale names (V24); `null` for a walk-in sale." }
         receipt_number: { type: string, nullable: true, example: B01-T03-000123 }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }

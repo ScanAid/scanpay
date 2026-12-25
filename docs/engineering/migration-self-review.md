@@ -30,7 +30,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261217000000`–`20261217000009`: one empty schema per domain
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: they don't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 
 | # | Evidence |
 | --- | --- |
@@ -43,11 +43,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision is involved. The ten domains and ADR-017 are decided |
 | 8 | New files; nothing earlier was merged |
 | 9 | ADR-017 (implementation status), `migrations/README.md` and `docs/runbooks/database-roles.md`. 04 lists the schemas by domain already |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261217000010`: shared organizations, audit records, outbox and `organization_v1`
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Also changes `ops/postgres/bootstrap.sql`:** each `<domain>_contract` role is granted to `scanpay_owner` `WITH INHERIT FALSE, SET TRUE`, so a migration can hand a view to it. Existing databases must run the role script again before this migration (runbook).
 
 | # | Evidence |
@@ -61,11 +61,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Built only what is decided: CR-2 adds no `verification_status`; ADR-019's safe default (INSERT only); status moves forward only, with no reinstatement (owner, 17 Dec 2026). Branches (U6), devices and cashier sessions (ADR-018), users and sessions, command keys, `processed_events` and jobs are not in it |
 | 8 | A new file; no earlier migration is changed |
 | 9 | 04 §8.0 (built note), ADR-017 implementation status, the runbook, the shared README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261217000011`: shared users, identifiers, credentials, sessions and OTP challenges
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026**, including the A2 refinement below (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026**, including the A2 refinement below (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Also changes `ops/postgres/bootstrap.sql`:** `shared_auth` is granted to `scanpay_owner` `WITH INHERIT FALSE, SET TRUE`, so a migration can hand the lookup functions to it. Existing databases run the role script again before this migration (runbook).
 - **Departs from ADR-017 A2's wording, approved with this self-review:** EXECUTE on the lookup functions goes to `shared_producer`, not `scanpay_app`. Calling a function in `shared` needs USAGE on the schema, and giving that to the login role would break the tested rule that a login role alone reaches no schema. The API calls the functions after `SET ROLE shared_producer`.
 
@@ -80,11 +80,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Built only what is decided: opaque access tokens, lookup-then-context and the auth-tables-only scope (owner, 17 Dec 2026); OTP rules from 05 §4 (single use, at most ten minutes, five attempts). PIN credentials (ADR-018), `user_holds` (Phase 2) and `user_identifiers_v1` (with invitations) are not in it. Token lifetimes are set by the server, not the schema |
 | 8 | A new file; no earlier migration is changed |
 | 9 | 04 §8.0 (built note and column changes), ADR-017 implementation status, the shared README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261217000012`: shared command keys
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Decided with it (Mwapsam, 17 Dec 2026):** one table with two scopes; `create_organization` keyed to the signed-in user (05 TX-7).
 
 | # | Evidence |
@@ -98,11 +98,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Built only what is decided: the two scopes (owner, 17 Dec 2026), insert first and stored refusals (05 TX-7, TX-8). Retention (N12) is not decided, so nothing deletes keys. The in-progress `202` of 05 §2 rule 4 is not needed: a key never commits without an outcome |
 | 8 | A new file; no earlier migration is changed |
 | 9 | 04 §8.0.2 `command_keys` row, 05 TX-11, the shared and transaction-crate READMEs, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261217000013`: shared policies and `organization_v1` read the context through `nullif`
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (asked for by Mwapsam, 17 Dec 2026):** on a pooled connection that once ran `SET LOCAL app.*`, the setting reads as `''`, and the bare `::uuid` casts in `20261217000010` and `20261217000011` raised `22P02` instead of matching nothing. Not reachable through `scanpay-tx`, which always sets both settings, but 05 TX-5 says a missing setting never raises.
 
 | # | Evidence |
@@ -116,11 +116,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision involved |
 | 8 | A new migration. `20261217000010` and `20261217000011` are approved but not merged; they are left as approved rather than edited, so the approvals stay true to the files |
 | 9 | 05 TX-5, the shared README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261217000014`: OTP limits per phone (`request_otp` replaces `issue_otp`)
 
-- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 17 Dec 2026 from the evidence below. **Approved by Mwapsam, 17 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (sign-in slice, scoped by Mwapsam 17 Dec 2026):** `issue_otp` from `20261217000011` had no limit, so a caller could send unlimited codes to one phone. 05 §4 Lockout values (Proposed): at most one code every 60 seconds and five per hour per phone.
 
 | # | Evidence |
@@ -134,11 +134,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Values are Proposed (05 §4), to confirm with security before G0 as 05 already requires. No Open decision is coded as decided: per-address limits stay at the edge proxy (owner, 17 Dec 2026) |
 | 8 | A new migration; `20261217000011` is left unchanged so its approval stays true to the file. Dropping `issue_otp` is safe: nothing is deployed and no code calls it |
 | 9 | 05 §4, 04 §8.0, the shared README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000000`: organization memberships, transitions, roles and permissions, command keys and `member_permissions_v1`
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam, 18 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is still to be completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam, 18 Dec 2026** (engineering approval under the solo-development rule; not independent assurance). Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (scoped by Mwapsam 18 Dec 2026):** a new organization has no members, so nothing can be selected or authorized. Organization Draft 0.4 §3 puts memberships in `organization`, and every other domain authorizes against its membership view (05 §4 TX-5). Decided with it: tables, view and the founding command only (invitations, delegable grants and `branch_scope` wait); one permission code per row of DEC-31's matrix (Proposed, 05 §2); roles keyed by their text code rather than a uuid (a departure from 0.4 §3.5).
 
 | # | Evidence |
@@ -152,11 +152,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | DEC-31 is decided; the codes that name its matrix are Proposed in 05 §2. U6 (branches) is Open, so there is no `branch_scope` column. Invitations wait for the CR-4 lookup; delegable grants wait for messaging. No other Open decision is used |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §1 and §8.0, 05 §2 (permission codes) and §4 (TX-1, `run_system`), the organization README, the tx README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000001`: outbox `next_attempt_at`
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (decided by Mwapsam 18 Dec 2026, with the worker's outbox dispatcher):** 04 §8.0.6 asks for exponential backoff between delivery attempts, but `outbox_events` had no column for when to try next, so a failing event would use up its attempts within seconds. Backoff values are Proposed: 1 s doubling, 10 attempts, then dead-lettered.
 
 | # | Evidence |
@@ -170,11 +170,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision. The backoff values are Proposed (04 §8.0.6) |
 | 8 | A new migration. It replaces the index `outbox_events_pending` from `20261217000010` (pending meant not published and not dead-lettered) with `outbox_events_undelivered` (not published), because the dispatcher must also see dead-lettered earlier versions, which hold back later events of the same aggregate. `20261217000010` itself is unchanged |
 | 9 | 04 §8.0.6, the shared README, the tx README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000002`: organization's own producer reads `member_permissions_v1`
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (decided by Mwapsam 18 Dec 2026, with member command authorization):** `CommandTx::run_member` authorizes every member command through `organization.member_permissions_v1` (05 TX-5). `20261218000000` granted the view to the seven other readers but not to `organization_producer`, so organization's own member commands (suspend, change role…) couldn't authorize.
 
 | # | Evidence |
@@ -188,11 +188,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision. Step-up (CR-5) isn't built: a permission that requires it is refused (`step_up_required`), proven by a test |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 05 §4 (TX-5), 04 §8.0.4, the tx and organization READMEs, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000003`: retail's command keys and tills
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 1, asked for by Mwapsam 18 Dec 2026):** tills come first in Phase 1 because device enrollment checks the till (04 §8.0.3) and every sale belongs to a till session. retail's first command needs retail's own command keys (05 TX-7).
 
 | # | Evidence |
@@ -206,11 +206,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | V4a is decided (retail; no product table here). U6 is Open: `branch_ref` is nullable and no branch table exists (safe default). The till code and name limits and the `retired` status value are Proposed (05 §2); nothing writes `retired` yet |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.4, 05 §2 (the tills row), the retail and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000004`: retail's `till_v1` contract view
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 2, device enrollment, asked for by Mwapsam 18 Dec 2026):** shared checks the till before it issues an enrollment code (04 §8.0.3), and reads other domains only through contract views.
 
 | # | Evidence |
@@ -224,11 +224,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0.2 and §8.4, the retail README, 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000005`: shared's device enrollment
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 2, asked for by Mwapsam 18 Dec 2026, who made the choices below the same day):** a till terminal must be enrolled before any cashier session or sale (04 §8.0.3; POS-24). Failures counted in the database per HMAC of the client address; many devices per till, one device per public key; the key proven by signing the code; codes keyed by `AUTH_HASH_KEY`.
 
 | # | Evidence |
@@ -242,11 +242,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | ADR-018 is Open: no PIN credential, no cashier sessions here. The 10-minute expiry, the 10-failure limit and the `active`/`revoked` statuses are Proposed (R-06 values; 05 §2). The till is checked at issue only; nothing can retire a till yet |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0.2–8.0.4, 05 §2 (the devices row), the shared README, `docs/api/`, `.env.example` (`API_TRUSTED_PROXY`), 06 decision log, `CLAUDE.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000006`: retail's till sessions
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** a cashier opens a till with a float and counts it at close (POS-01; 04 §8.4). A count with a variance holds the session in `counting` (DEC-37's safe default: every variance needs approval, and approval is Phase 2).
 
 | # | Evidence |
@@ -260,11 +260,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | DEC-37 is Open: its safe default is enforced (no closed session with a variance; approval not built). V28 untouched (`next_receipt_seq` unused). Cash movement kinds beyond `float_in` come with sales. The states and lifetimes are Proposed |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.4, 02 §6.1, 05 §2, the retail README, 06 decision log, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000007`: shared's cashier sessions
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 3, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** POS commands need to know which cashier is at which enrolled terminal (04 §8.0.1). The cashier signs in with their own token and the terminal signs a challenge (ADR-018 at its safe default: no PIN); the session's token is stored only as a hash; 12 hours or 2 idle hours (Proposed).
 
 | # | Evidence |
@@ -278,11 +278,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | ADR-018 is Open: no PIN, no `credential_locked` or PIN rate limit. The 12-hour and 2-hour lifetimes, the 2-minute challenge and the takeover rule are Proposed. Events `cashier_session.started`/`ended` aren't written (no consumer) |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0.3–8.0.4, 05 §2 and TX-5, 02 §6.1, the shared and tx READMEs, 06 decision log, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000008`: retail's product catalogue
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 4, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** sales price their lines from the catalogue (POS-10; 04 §8.4; V4a: the catalogue is retail's). Products are created, listed and updated, never deleted; a price is 1 to 100,000,000 ngwee; a SKU and a barcode are each unique within the organization, inactive products included; every price change is kept.
 
 | # | Evidence |
@@ -296,11 +296,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | V4a is decided (retail). The category model isn't designed, so there is no category column (04's contract has `category_ref` null in Phase 1; it comes with the model). V23 (tax) untouched: prices as entered. The name, SKU and barcode formats, the page size and the codes are Proposed |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.4, 05 §2, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000009`: retail's cash sales
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 5, asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** sales are created open with their lines, completed by one cash tender, or voided while open (POS-02 to POS-06; CR-V20). Decided: the completing tender issues the receipt number (`B01-<till code>-<sequence>`; B01 until U6); a line is a product and a quantity, its name and price snapshotted by the server; voids only at a terminal of the sale's till; a sale id is a UUID v7 at most 10 minutes old and 2 ahead.
 
 | # | Evidence |
@@ -314,11 +314,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 18 Dec 2026: receipt numbers at tender, product-and-quantity lines, voids at the till only, the sale-id window. Kept at safe defaults: U6 (fixed branch code B01), V28 (server-issued, unique in the organization, no gaps since the counter is taken under the till's lock and rolls back with a failed tender), V25 (cash only), V23 (no tax), V29 (one tender covering the payable amount exactly), DEC-37 (no rounding). Proposed: the line, quantity, payable and reason limits, and departing from 04 by keeping the receipt number only in `receipts` (no `pos_sales.receipt_number`). No events yet: nothing consumes `pos_sale.completed` while V27 means no posting |
 | 8 | A new migration; no merged migration is edited (the `cash_movements` CHECK is replaced by this one) |
 | 9 | 04 §8.4, 05 §2, 02 §6.1–6.3, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261218000010`: retail's receipt reprints
 
-- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 18 Dec 2026 from the evidence below. **Approved by Mwapsam on 18 Dec 2026.** Item 10 is closed: merged in PR #1 (19 Dec 2026).
 - **Why (Phase 1 slice 6, the last; asked for by Mwapsam 18 Dec 2026, who decided the choices below the same day):** a reprint is a recorded event that never creates a sale or a new number (POS-09). Decided: reprints are recorded at a till terminal with the device's till, by whoever may read the receipt and holds `receipt.reprint`; each reprint of a receipt takes the next number; receipts are read as sales are; the sales list returns summaries, newest first.
 
 | # | Evidence |
@@ -332,11 +332,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 18 Dec 2026: reprints at the till only, numbered per receipt; receipts read with `sale.read` or `sale.read_own` (correcting 05's endpoint row, which listed `receipt.reprint`'s holders); the sales list as summaries. Kept at safe defaults: V28 (reprints never renumber), U6, V23 (no tax lines on the receipt). Proposed: the list's page sizes (50, at most 200); a Cashier who may not read a receipt is refused `not_permitted` on a reprint (the reprint is a command at their own organization's till) but `receipt_not_found` on a read; 04's `printed_by_membership_ref` is recorded as the user id, with the device and cashier session, like every retail table so far |
 | 8 | A new migration; no merged migration is edited (a column and a trigger are added to `receipts`) |
 | 9 | 04 §8.4, 05 §2, 02 §6.4, 06 decision log, the retail README, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #1 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000000`: shared's cashier-session revocation and keyless system commands
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #2 (19 Dec 2026).
 - **Why (asked for by Mwapsam 19 Dec 2026, "complete all remaining phase 1 items"; choices decided the same day):** an Owner or Manager ends a cashier session (for example, a lost terminal), and a membership change that takes tills away ends the member's sessions. shared's system command for the second case is keyed by organization's event, with no user.
 
 | # | Evidence |
@@ -350,11 +350,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026: list and revoke with `till.manage`, sensitive; membership changes end sessions. Recorded deviation: the option said "the same transaction"; it is built through organization's events and a shared consumer, because writing shared's table from organization's transaction would need a definer function (no ADR). POS commands are refused at once regardless, because `run_pos` checks the membership in every transaction |
 | 8 | A new migration; no merged migration is edited |
 | 9 | 04 §8.0, 05 §2, 06 decision log, the shared README, `CLAUDE.md`, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #2 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000001`: shared's `user_identifiers_v1` contract view
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #2 (19 Dec 2026).
 - **Why:** an invitee finds and accepts invitations to their own verified phone (decided 19 Dec 2026: invite by phone, the invitee accepts). organization reads the phone through a shared contract view (CR-4), never shared's table.
 
 | # | Evidence |
@@ -368,11 +368,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision. Personal data: the view shows a user only their own verified phones |
 | 8 | A new migration |
 | 9 | 04 §8.0, the shared README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #2 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000002`: organization's invitations
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #2 (19 Dec 2026).
 - **Why:** the team (USR, TEAM; DEC-31; decided 19 Dec 2026): an Owner, or a Manager for a Cashier or Viewer, invites a phone with a role; the membership is active only once the invitee signs in and accepts.
 
 | # | Evidence |
@@ -386,11 +386,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026. Proposed: invitations last 7 days; an Owner or Finance invitation, or a change to those roles, is refused `approval_required` once the organization has a second member (a second Owner's approval isn't built; DEC-31) |
 | 8 | A new migration |
 | 9 | 04 §1 and the organization section, 05 §2, 02, 06 decision log, the organization README, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #2 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000003`: workflow's approval requests and command keys
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #2 (19 Dec 2026).
 - **Why:** a till session with a cash variance stayed in `counting` and blocked its till. Decided by Mwapsam 19 Dec 2026: a minimal workflow approval now, for cash-up variances only; DEC-37 stays at "every variance is approved".
 
 | # | Evidence |
@@ -404,11 +404,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026. DEC-37 kept at its safe default (every variance). R7: never the requester's own count, except while the organization has a single member (DEC-31's single-Owner case). Proposed: list page of 500 |
 | 8 | A new migration |
 | 9 | 04 (workflow), 05 §2, 02, 06 (workflow brought into Phase 1 for variances), the workflow README, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #2 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000004`: retail's variance approval reference
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #2 (19 Dec 2026).
 - **Why:** retail closes a session with a variance only on workflow's approval of its latest count, and records which approval.
 
 | # | Evidence |
@@ -422,11 +422,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | DEC-37's safe default; R4 (the approval authorizes the close, retail rechecks it) |
 | 8 | A new migration; `20261218000006` is not edited |
 | 9 | 04 §8.4, the retail README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #2 (19 Dec 2026), as CLAUDE.md records (CI result not checked by Claude) |
 
 ### `20261219000005`: organization's return and refund permissions
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** Phase 2's returns and cash refunds (POS-14, POS-15) need two permission codes DEC-31's matrix didn't have. Decided by Mwapsam 19 Dec 2026: Owner and Manager record returns; Owner, Manager and Cashier request refunds.
 
 | # | Evidence |
@@ -440,11 +440,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026 (Mwapsam). DEC-31's five roles are unchanged; only two codes are added |
 | 8 | A new migration; `20261218000000` is not edited |
 | 9 | 05 §2 permission table, 06 decision log, the organization README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261219000006`: retail's returns and cash refunds
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** POS-14 and POS-15 as three separately audited steps: a return names a completed sale's lines; a cash refund against one return is requested, decided by workflow's approval, then paid out of an open till session as a `refund_out` cash movement.
 
 | # | Evidence |
@@ -458,11 +458,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026 (Mwapsam): authorization through workflow approvals, no return window (refund policy stays Open), the till session's opener pays out. DEC-37's safe default: every refund needs approval. N1 safe default: a sole Owner can't approve their own refund. Not built (YAGNI): an `abandoned` state; no check that the till holds enough cash before a payout |
 | 8 | A new migration; `20261218000006` and `20261218000009` are not edited (the CHECK is replaced) |
 | 9 | 04 §8.4, 05 §2, 02 §6.5–6.6, 06, the retail README, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261219000007`: workflow's cash-refund approval kind
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below. **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** a refund request opens a workflow approval request of kind `cash_refund`, decided through the existing `/v1/approvals`.
 
 | # | Evidence |
@@ -476,11 +476,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided 19 Dec 2026 (Mwapsam): refunds are approved through workflow. R7: never the requester's own refund, with no single-member exception |
 | 8 | A new migration; `20261219000003` is not edited |
 | 9 | 04 (workflow), 05 §2, the workflow README, `docs/api/` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261219000008`: shared's step-up results
 
-- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below, revised the same day to Mwapsam's decision that step-up follows 04 §8.0 and CR-5 (bound to one command, consumed once). **Approved by Mwapsam on 19 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 19 Dec 2026 from the evidence below, revised the same day to Mwapsam's decision that step-up follows 04 §8.0 and CR-5 (bound to one command, consumed once). **Approved by Mwapsam on 19 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** TEAM-05's step-up: a fresh signature from the session's sign-in device key over a one-time server challenge, bound to the user, session, organization, command kind and that command's idempotency key, and consumed by that command once. The approval flow comes in a later migration.
 
 | # | Evidence |
@@ -494,11 +494,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 19 Dec 2026): device-signature step-up, bound to one command and its idempotency key, consumed once, 2 minutes. 05 §4's "authentication factors and recovery rules" stays Open for USR-04: no recovery is built. Other step-up uses (USR-06, payouts; DEC-29/30) stay Open |
 | 8 | A new migration; `20261217000011` is not edited (the constraint and policy are added) |
 | 9 | 04 §8.0 (`step_up_results`, `complete_step_up`, the function in place of `step_up_results_v1`, CR-5, DEC-29/30), 05 §2, §4 and §5, 01 TEAM-05, 02 §6, the shared README, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261219000009`: organization's role-change requests
 
-- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** TEAM-05's approval flow (decided by Mwapsam 19 Dec 2026): with two or more active Owners, changing another Owner's role and any change to or from Finance, invitations as Owner or Finance included, waits for an independent Owner's approval; a sole Owner acts alone with step-up and writes no request.
 
 | # | Evidence |
@@ -512,11 +512,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 19 Dec 2026): independent Owner approval with two or more Owners; the sole-Owner exception with step-up; promotions and invitations as Owner or Finance, demoting another Owner and changes off Finance. Not settled here and flagged: suspending or removing an Owner stays direct (no approval); 05 §5's "independent ops approval" for ownership changes is a G1 conflict for Mwapsam; pending requests have no expiry |
 | 8 | A new migration; `20261218000000` and `20261219000002` are not edited |
 | 9 | 01 TEAM-05, 02 §6, 04 §8.1, 05 §2 and §5, the organization README, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261219000010`: workflow's member role-change approvals
 
-- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is completed on the pull request.
+- **Status:** drafted by Claude on 20 Dec 2026 from the evidence below. **Approved by Mwapsam on 20 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** the approval half of TEAM-05: workflow opens a `member_role_change` request when it consumes `role_change.requested`, and an Owner who is neither the requester nor the member it changes decides it (`team.approve`), approving only with their action-bound step-up.
 
 | # | Evidence |
@@ -530,11 +530,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided as for `20261219000009` |
 | 8 | A new migration; `20261219000003` and `20261219000007` are not edited (the function is replaced whole) |
 | 9 | 04 §8.2, 05 §2, the workflow README, `docs/api/openapi.yaml` (`/v1/approvals`) |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261221000000`: retail's daily report totals
 
-- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** POS-17 and 05 §4: reports come from read models, never from scans of the live tables.
 
 | # | Evidence |
@@ -548,11 +548,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 21 Dec 2026): Lusaka calendar days; which day a sale, return and refund counts on; net sales as sales less returns, refunds shown beside them. Still Proposed: at most 366 days, page sizes. Readers are those with `sale.read`. No branch column (U6 Open), no tax (V23), cash only (V25), Retail only |
 | 8 | A new migration; no earlier one is edited. **No backfill:** sales, returns and refunds made before it are not counted. Only staging test data exists, and forced row-level security hides the rows from `scanpay_owner`, so a backfill would mean lifting it. **Deploy the worker with or before the API:** an older worker marks `pos_sale.completed` delivered without counting it |
 | 9 | 01 POS-17, 02 §6.6A, 04 §8.4, 05 §2, 06 decision log, the retail README, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261221000001`: organization's export permission
 
-- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** POS-18, decided by Mwapsam 21 Dec 2026: a bulk copy of the records is narrower than reading them (`sale.read`), so a Viewer may look but not export.
 
 | # | Evidence |
@@ -566,11 +566,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 21 Dec 2026): Owner, Manager and Finance. It takes effect for every existing organization as soon as it is applied |
 | 8 | A new migration; no earlier one is edited |
 | 9 | 01 POS-18, 05 §2 (matrix and endpoints), 06 decision log, the organization README, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261221000002`: retail's export indexes
 
-- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is completed on the pull request: it doesn't merge until CI is green there.
+- **Status:** drafted by Claude on 21 Dec 2026 from the evidence below. **Approved by Mwapsam on 21 Dec 2026.** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** an export reads the records that finished in a period, in that order, a page at a time. No existing index is in that order.
 
 | # | Evidence |
@@ -584,11 +584,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | No Open decision is settled. D-13 stays Open: nothing is stored |
 | 8 | A new migration; no earlier one is edited. `CREATE INDEX` blocks writes to its table while it builds: brief on staging's data. On a large live database it would need `CONCURRENTLY`, outside a transaction |
 | 9 | 04 §8.4, 06 decision log, the retail README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261221000003`: organization's stock permission
 
-- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** POS-13, decided by Mwapsam 21 Dec 2026: Owners and Managers change stock. Seeing a level needs only `catalogue.read`, which every role has.
 
 | # | Evidence |
@@ -602,11 +602,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 21 Dec 2026): Owner and Manager. It takes effect for every existing organization as soon as it is applied |
 | 8 | A new migration; no earlier one is edited |
 | 9 | 01 POS-13, 05 §2 (matrix and endpoints), the organization and retail READMEs, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261221000004`: retail's stock
 
-- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** POS-13 (V4b decided: retail). Stock is tracked product by product from an opening count; every change is a permanent movement, and the level is what its movements add up to.
 
 | # | Evidence |
@@ -620,11 +620,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | V4b decided (retail). Open and kept at their safe defaults: V3 (whole units only) and U6 (one level an organization, no branch column). Proposed: at most 1,000,000 units a movement |
 | 8 | A new migration; no earlier one is edited. `return_lines.restock` is added `NOT NULL DEFAULT false`, so a return recorded before stock existed puts nothing back. There is no backfill: no product is tracked until it has an opening count. The last trigger is a deferred constraint trigger, checked at commit |
 | 9 | 01 POS-13, 04 §8.4, 05 §2, the retail README, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261223000000`: retail's split and recorded tenders
 
-- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is still open: there is no pull request yet, and it doesn't merge until CI is green on one.
+- **Status:** drafted by Claude on 23 Dec 2026 from the evidence below. **Approved by Mwapsam on 23 Dec 2026**, on their instruction to Claude in that session (not independent assurance). Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** V25 (decided 23 Dec 2026; POS-19, POS-20). A sale takes several tenders, each its own command: cash, or `recorded_external`, the cashier's claim of a payment made outside Scanpay (never verified, never till cash). The sale stays open until its tenders cover it exactly, and the tender that covers it completes it. A partly paid sale holding only cash can be abandoned and its cash goes back out of the till; one holding a recorded tender never can.
 
 | # | Evidence |
@@ -638,11 +638,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | V25 decided (Mwapsam, 23 Dec 2026). Proposed here, not decided: at most 10 tenders a sale; the four methods; a reference of 1 to 64 characters; the `abandon_out` movement. Whether the API accepts any of it is a deployment setting (`POS_RECORDED_TENDERS`), off by default; the tables allow it either way. Open and kept at their safe defaults: V24, V23, U6 (no branch column), DEC-37 |
 | 8 | A new migration; no earlier one is edited. `method` and `reference` are nullable and existing rows are cash, so no backfill; `recorded_external_minor` is `NOT NULL DEFAULT 0`, true for every earlier day, which was all cash. The old deferred `sale_completed` trigger on `tenders` is dropped (a partly paid sale may be open at commit) and replaced by `sale_covered`, checked at commit; the one on `receipts` stays. Dropping two constraints and one trigger by name is safe only on a database that ran `20261218000009` |
 | 9 | 01 POS-19 and POS-20, 04 §8.4, 05 §2, the retail README, `docs/api/openapi.yaml`, CLAUDE.md |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261223000001`: organization's branch permission
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 (decided 23 Dec 2026): the Owner creates and renames branches. Seeing branches needs only an active membership, like tills.
 
 | # | Evidence |
@@ -656,11 +656,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided (Mwapsam, 23 Dec 2026): Owner only. It takes effect for every existing organization as soon as it is applied |
 | 8 | A new migration; no earlier one is edited |
 | 9 | 04 §8.0.2 and §8.0.4, 05 §2 (matrix and endpoints), 06 decision log, `docs/api/openapi.yaml` |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261223000002`: shared's branches
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Change after approval:** the backfill read `shared.organizations`, which is also under forced row-level security with no policy for the owner, so on a database that already held organizations it added no default branch and the next migration failed. It now lifts FORCE on `shared.organizations` too, around the one INSERT, and restores it. `upgrade_with_data.rs` reproduced the failure before the fix and passes after it.
 - **Why:** U6 (decided 23 Dec 2026): a minimal branch model. An organization has branches and always a default one; roles and stock stay organization-wide.
 
@@ -675,11 +675,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here, not decided: the code and name limits (1–8 letters or digits; 1–80 characters), the default's code `B01` and name `Main branch`, `closed` existing as a status though nothing closes a branch. Open and kept at their safe defaults: V24, V23, DEC-37 |
 | 8 | A new migration; no earlier one is edited. The trigger on `organizations` gives every new organization its default branch, including test seeds that insert as superuser; the backfill gives it to every existing one |
 | 9 | 01 TEAM-07 and the U6 row, 04 §8.0.2, §8.0.4 and §8.0.5, 05 §2, 06, the shared and organization READMEs, `docs/api/openapi.yaml`, CLAUDE.md |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261223000003`: retail's till branches
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 (decided 23 Dec 2026): tills are attributable to a branch, and a till moves while it has no open till session.
 
 | # | Evidence |
@@ -693,11 +693,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here: a till may move only with no session open or counting. Receipts keep `B01`; sales and till sessions do not yet record a branch |
 | 8 | A new migration; no earlier one is edited. Nine existing tests that insert tills directly now name a branch |
 | 9 | 01 TEAM-07, 04 §8.4, 05 §2, 06, the retail README, `docs/api/openapi.yaml`, CLAUDE.md |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000000`: retail's till session branch
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** **Changed after the first approval (24 Dec 2026, from a review finding) and re-approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Change after approval:** the backfill UPDATE fired the `transition` trigger on `till_sessions`, which refuses any change to a closed session and any update that does not move the state, so the migration failed on a database that already held a session. The trigger is now disabled for that one statement and enabled again straight after, in the same transaction. `upgrade_with_data.rs` reproduced the failure (an open and a closed session) before the fix, and checks the trigger is enabled again.
 - **Why:** U6 (decided 23 Dec 2026): a till session records its till's branch when it opens, so moving a till never moves history. Sales take their branch through their till session.
 
@@ -712,11 +712,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026). No Open decision is coded |
 | 8 | A new migration; no earlier one is edited. Seeds that insert sessions directly need no change, because the trigger fills the branch |
 | 9 | `docs/api/openapi.yaml`, CLAUDE.md |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000001`: retail's report totals by branch
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 (decided 23 Dec 2026): reports and exports can be read for one branch or for all of them.
 
 | # | Evidence |
@@ -730,11 +730,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026). Proposed here: a return counts in its sale's branch; a refund in the branch of the till session that paid it out; the catalogue export is not limited by branch |
 | 8 | A new migration; no earlier one is edited. Three test files that insert totals directly now name a branch |
 | 9 | `docs/api/openapi.yaml` (`branch_id` on the three reports and four period exports, a `branch_id` column last in those four files, a 404), CLAUDE.md, the retail README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000002`: organization's member home branch
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 (decided 23 Dec 2026): a member may have an optional home branch, informational only; roles stay organization-wide.
 
 | # | Evidence |
@@ -748,11 +748,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026): an optional home branch, set by an Owner, audited, informational. Proposed here: permission `team.manage` (Owner only; no new permission), only an active branch can be named, setting the same branch again is not refused, and `GET /v1/members?branch_id=` filters the list. **Not built:** reports by member home branch; the cashiers report still groups by the sales' branch |
 | 8 | A new migration; no earlier one is edited. `list_members` takes a branch filter and `Member` gains `home_branch_id` |
 | 9 | `docs/api/openapi.yaml` (`POST /v1/members/{id}/home-branch`, `home_branch_id` and `branch_id` on `GET /v1/members`), CLAUDE.md, the organization README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000003`: shared's closed branch is final
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 (decided 23 Dec 2026), closing a branch: a closed branch is never reopened or renamed, and the database says so.
 
 | # | Evidence |
@@ -766,11 +766,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | U6 decided (Mwapsam, 23 Dec 2026); closing decided by Mwapsam 24 Dec 2026: refuse while an active till is in the branch, leave members' home branch as it is, closing final. Proposed here: a closed branch can't be renamed |
 | 8 | A new migration; no earlier one is edited |
 | 9 | `docs/api/openapi.yaml` (`POST /v1/branches/{id}/close`, `branch_closed` on rename), CLAUDE.md, the shared README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000004`: retail's till view shows the branch
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** U6 closing a branch: shared must see which branch a till is in without reading retail's table, to refuse closing a branch that still has an active till.
 
 | # | Evidence |
@@ -784,11 +784,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Proposed here: `branch_ref` is exposed on the existing view, not a new view |
 | 8 | A new migration; no earlier one is edited |
 | 9 | CLAUDE.md, the retail README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000005`: organization's customer permissions
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026).
 - **Why:** V24 (decided by Mwapsam 24 Dec 2026): customer records need two permissions in DEC-31's matrix.
 
 | # | Evidence |
@@ -802,11 +802,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided by Mwapsam, 24 Dec 2026: Owner and Manager write, Cashier and Viewer read. Proposed here: Finance has neither |
 | 8 | A new migration; no earlier one is edited |
 | 9 | `docs/api/openapi.yaml`, CLAUDE.md, the organization README |
-| 10 | Pending: complete on the pull request |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
 
 ### `20261224000006`: commerce's customers
 
-- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet. commerce's first tables.
+- **Status:** drafted by Claude on 24 Dec 2026 from the evidence below. **Approved by Mwapsam on 24 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is closed: merged in PR #18 (25 Dec 2026). commerce's first tables.
 - **Why:** V24 (decided by Mwapsam 24 Dec 2026): commerce owns customer records; each holds a name, an optional phone and an optional note, and can be erased on request.
 
 | # | Evidence |
@@ -820,4 +820,40 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Decided by Mwapsam, 24 Dec 2026: commerce owns customers; fields are name, optional phone, optional note; informed flag, erase on request, audit, no marketing use. **The legal basis for holding the data is not settled here** and stays a pilot-entry item. Proposed here: Finance has no access; customers are read with a member token only (no till-terminal read); the name and note are limited to 80 and 200 characters |
 | 8 | A new migration; no earlier one is edited. **Known limits:** a command's fingerprint is a plain SHA-256 of the request, so a phone number inside it could be recovered by guessing from a stored hash (stored results and audit records hold only the customer id); two simultaneous edits that both take one phone resolve at the unique index and the loser gets an error rather than a stored refusal |
 | 9 | `docs/api/openapi.yaml` (`/v1/customers`, `/v1/customers/{id}`, `/v1/customers/{id}/erase`, schema `Customer`), CLAUDE.md, the commerce README |
+| 10 | Merged in PR #18 (25 Dec 2026), CI clean on the pull request, as Mwapsam told Claude in that session (not checked by Claude) |
+
+### `20261224000007`: commerce's customer view
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** V24, naming a customer on a sale (Mwapsam, 25 Dec 2026): retail must check that a customer is the organization's and active, and show their current name, without reading commerce's table.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000007_commerce_customer_view.sql`: a `contract_read` policy and SELECT for `commerce_contract` on `commerce.customers`, and the view `commerce.customer_v1`, modelled on `retail.till_v1` (`20261218000004`). No table or column changes |
+| 2 | Opens with the guard. No role created. The view is created by `scanpay_owner` and then owned by `commerce_contract`, `security_barrier`, filtered to the session organization. `GRANT CREATE ON SCHEMA commerce` goes to `commerce_contract` only, as for retail's contract role |
+| 3 | The view shows `id`, `organization_id`, `display_name` and `status` only: **never the phone or the note**. An erased customer shows as `Erased customer`, status `erased` |
+| 4 | `retail_producer` gets USAGE on schema `commerce` and SELECT on the view, and nothing else: it still cannot read the table (42501). No other role gets anything. `roles.rs` now lists this one new schema use |
+| 5 | No backfill, no lifting of row-level security |
+| 6 | `commerce_tables.rs` (3 new tests, seen failing first, then passing): retail sees its own organization's customers and not the table, the view's columns are exactly those four, no other producer reads it, an erased customer shows as erased, the view is owned by the contract role behind a barrier |
+| 7 | Proposed here, not decided: the view shows erased customers (status `erased`) rather than hiding them, so a sale can say `customer_erased` and keep showing `Erased customer`. Decided by Mwapsam, 25 Dec 2026: the sale keeps the link after an erase |
+| 8 | A new migration; no earlier one is edited |
+| 9 | CLAUDE.md, the commerce README |
+| 10 | Pending: complete on the pull request |
+
+### `20261224000008`: retail's sale names a customer
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** V24, naming a customer on a sale (Mwapsam, 25 Dec 2026): a sale may name a customer when it is created, and a customer's purchase history is their sales.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261224000008_retail_sale_customer.sql`: `retail.pos_sales.customer_ref uuid` (nullable) and a partial index `pos_sales_by_customer` on `(organization_id, customer_ref, created_at DESC, id DESC)`. Schema `retail` only |
+| 2 | Opens with the guard. No role created and no grant changed: `customer_ref` is in the producer's INSERT but **not** in its column-level UPDATE grant, so it can never change after creation (42501) |
+| 3 | **No foreign key across schemas** (04 §8.4): the command checks the customer through `commerce.customer_v1`. A sale holds the id only, never a name or phone |
+| 4 | No backfill: every existing sale is a walk-in sale (NULL). Nothing lifts row-level security. Adding a nullable column rewrites nothing |
+| 5 | `sales_tables.rs` (2 new tests, seen failing first, then passing): a sale may name a customer and cannot be re-pointed (42501); a sale without one reads NULL |
+| 6 | `retail/tests/sale_customer.rs` (5) and the API tests in `apps/api/src/sales.rs` were written before the code but **could not compile until it existed**, so were not seen failing at run time |
+| 7 | Decided by Mwapsam, 25 Dec 2026: named at creation only, by id; no new permission; the sale shows the customer's name to readers holding `customer.read` (Finance sees the id only); no name on receipts or exports; the link stays after an erase. Proposed here: the index is partial; a sale's customer is not shown on receipts, reports or exports |
+| 8 | A new migration; no earlier one is edited. A command naming a customer has a different fingerprint from the same sale without one (the customer id is added only when present, so earlier commands are unchanged) |
+| 9 | `docs/api/openapi.yaml` (`customer_id` on `POST /v1/sales` and `GET /v1/sales`, `customer_id` and `customer_name` on `Sale`, `customer_not_found` and `customer_erased`), CLAUDE.md, the retail and commerce READMEs |
 | 10 | Pending: complete on the pull request |
