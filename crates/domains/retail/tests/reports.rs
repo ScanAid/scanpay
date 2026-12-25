@@ -88,7 +88,8 @@ async fn pos17_a_completed_sale_publishes_its_event_and_an_open_or_voided_one_do
     assert_eq!(events[0].aggregate_id, sale);
     assert_eq!(
         events[0].payload,
-        json!({ "sale_id": sale, "currency": "ZMW", "amount_minor": 3_000 })
+        json!({ "sale_id": sale, "currency": "ZMW", "amount_minor": 3_000,
+                "cash_minor": 3_000, "recorded_external_minor": 0 })
     );
 }
 
@@ -103,14 +104,16 @@ async fn pos17_the_sales_report_adds_up_sales_returns_and_refunds_once_each() {
 
     let period = recent().await;
     assert!(
-        db::sales_report(&pool, &shop.owner, period)
+        db::sales_report(&pool, &shop.owner, period, None)
             .await
             .unwrap()
             .is_empty(),
         "nothing until the worker delivers the events"
     );
     deliver(shop.org).await;
-    let days = db::sales_report(&pool, &shop.owner, period).await.unwrap();
+    let days = db::sales_report(&pool, &shop.owner, period, None)
+        .await
+        .unwrap();
     for (field, expected) in [
         ("sales_count", 2),
         ("sales_minor", 7_000),
@@ -140,7 +143,7 @@ async fn pos17_a_sale_counts_on_its_lusaka_day_and_a_period_includes_both_ends()
     deliver(shop.org).await;
     let report = async |from: &str, to: &str| -> Vec<(String, i64)> {
         let period = ReportPeriod::parse(from, to).unwrap();
-        db::sales_report(&pool, &shop.owner, period)
+        db::sales_report(&pool, &shop.owner, period, None)
             .await
             .unwrap()
             .iter()
@@ -185,7 +188,7 @@ async fn pos17_the_products_report_ranks_products_and_pages() {
 
     let period = recent().await;
     let page = async |after, limit| {
-        db::products_report(&pool, &shop.owner, period, after, limit)
+        db::products_report(&pool, &shop.owner, period, None, after, limit)
             .await
             .unwrap()
     };
@@ -229,7 +232,7 @@ async fn pos17_the_cashiers_report_credits_each_member_with_what_they_did() {
     deliver(shop.org).await;
 
     let period = recent().await;
-    let all = db::cashiers_report(&pool, &shop.owner, period, None, 50)
+    let all = db::cashiers_report(&pool, &shop.owner, period, None, None, 50)
         .await
         .unwrap();
     assert_eq!(
@@ -237,17 +240,17 @@ async fn pos17_the_cashiers_report_credits_each_member_with_what_they_did() {
         [
             json!({ "user_id": shop.cashier_user.user_id, "currency": "ZMW", "sales_count": 1,
                     "sales_minor": 3_000, "returns_count": 0, "returns_minor": 0,
-                    "refunds_count": 1, "refunds_minor": 1_500 }),
+                    "refunds_count": 1, "refunds_minor": 1_500, "recorded_external_minor": 0 }),
             json!({ "user_id": shop.manager.user_id, "currency": "ZMW", "sales_count": 0,
                     "sales_minor": 0, "returns_count": 1, "returns_minor": 1_500,
-                    "refunds_count": 0, "refunds_minor": 0 }),
+                    "refunds_count": 0, "refunds_minor": 0, "recorded_external_minor": 0 }),
         ]
     );
-    let first = db::cashiers_report(&pool, &shop.owner, period, None, 1)
+    let first = db::cashiers_report(&pool, &shop.owner, period, None, None, 1)
         .await
         .unwrap();
     assert_eq!(first.next_cursor, Some(shop.cashier_user.user_id));
-    let second = db::cashiers_report(&pool, &shop.owner, period, first.next_cursor, 1)
+    let second = db::cashiers_report(&pool, &shop.owner, period, None, first.next_cursor, 1)
         .await
         .unwrap();
     assert_eq!(
@@ -268,7 +271,10 @@ async fn dec31_reports_need_sale_read_and_r08_show_only_ones_own_organization() 
         let who = member(shop.org, n, role).await;
         let who = signed_in(&pool, &who, shop.org).await;
         assert_eq!(
-            db::sales_report(&pool, &who, period).await.unwrap().len(),
+            db::sales_report(&pool, &who, period, None)
+                .await
+                .unwrap()
+                .len(),
             1,
             "{role}"
         );
@@ -280,14 +286,18 @@ async fn dec31_reports_need_sale_read_and_r08_show_only_ones_own_organization() 
             "{result:?}"
         );
     };
-    refused(db::sales_report(&pool, &cashier, period).await.map(|_| ()));
     refused(
-        db::products_report(&pool, &cashier, period, None, 50)
+        db::sales_report(&pool, &cashier, period, None)
             .await
             .map(|_| ()),
     );
     refused(
-        db::cashiers_report(&pool, &cashier, period, None, 50)
+        db::products_report(&pool, &cashier, period, None, None, 50)
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        db::cashiers_report(&pool, &cashier, period, None, None, 50)
             .await
             .map(|_| ()),
     );
@@ -297,15 +307,15 @@ async fn dec31_reports_need_sale_read_and_r08_show_only_ones_own_organization() 
         testing::seed_organization(&options().await, shop.owner_user.user_id, "active").await;
     let elsewhere = signed_in(&pool, &shop.owner_user, other).await;
     assert!(
-        db::sales_report(&pool, &elsewhere, period)
+        db::sales_report(&pool, &elsewhere, period, None)
             .await
             .unwrap()
             .is_empty()
     );
-    let products = db::products_report(&pool, &elsewhere, period, None, 50)
+    let products = db::products_report(&pool, &elsewhere, period, None, None, 50)
         .await
         .unwrap();
-    let cashiers = db::cashiers_report(&pool, &elsewhere, period, None, 50)
+    let cashiers = db::cashiers_report(&pool, &elsewhere, period, None, None, 50)
         .await
         .unwrap();
     assert!(products.rows.is_empty() && cashiers.rows.is_empty());
@@ -334,4 +344,74 @@ async fn pos17_an_event_that_names_no_completed_sale_is_never_counted_silently()
     // The failure stored nothing, so the real event still counts.
     event.payload = json!({ "sale_id": sale });
     consumers::count_in_reports(&worker, &event).await.unwrap();
+}
+
+#[tokio::test]
+async fn u6_reports_read_for_one_branch_or_for_all() {
+    let pool = pool().await;
+    let shop = shop(80).await;
+    let (first, second, there) = second_branch(&shop, 83).await;
+    sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    let sold_there = sell_there(&shop, &there, shop.bread, 2_500).await;
+    let returned = give_back(&shop, sold_there, 1).await;
+    refund(&shop, returned, 1_000).await;
+    deliver(shop.org).await;
+
+    let period = recent().await;
+    let all = db::sales_report(&pool, &shop.owner, period, None)
+        .await
+        .unwrap();
+    assert_eq!(sum(&all, "sales_minor"), 5_500, "{all:?}");
+    let one = db::sales_report(&pool, &shop.owner, period, Some(first))
+        .await
+        .unwrap();
+    assert_eq!(sum(&one, "sales_minor"), 3_000, "{one:?}");
+    assert_eq!(sum(&one, "returns_minor"), 0);
+    // The refund was paid out at the first branch's till, though the return
+    // belongs to the sale made in the second.
+    assert_eq!(sum(&one, "refunds_minor"), 1_000);
+    let two = db::sales_report(&pool, &shop.owner, period, Some(second))
+        .await
+        .unwrap();
+    assert_eq!(sum(&two, "sales_minor"), 2_500, "{two:?}");
+    assert_eq!(
+        sum(&two, "returns_minor"),
+        2_500,
+        "a return counts in its sale's branch"
+    );
+    assert_eq!(sum(&two, "refunds_minor"), 0);
+
+    let products = db::products_report(&pool, &shop.owner, period, Some(second), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(products.rows.len(), 1, "{products:?}");
+    assert_eq!(products.rows[0]["name"], "Bread");
+    let cashiers = db::cashiers_report(&pool, &shop.owner, period, Some(second), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(sum(&cashiers.rows, "sales_minor"), 2_500, "{cashiers:?}");
+}
+
+#[tokio::test]
+async fn u6_a_branch_that_is_not_the_organizations_is_refused() {
+    let pool = pool().await;
+    let shop = shop(90).await;
+    let period = recent().await;
+    let unknown = Some(Uuid::now_v7());
+    for refused in [
+        db::sales_report(&pool, &shop.owner, period, unknown)
+            .await
+            .err(),
+        db::products_report(&pool, &shop.owner, period, unknown, None, 50)
+            .await
+            .err(),
+        db::cashiers_report(&pool, &shop.owner, period, unknown, None, 50)
+            .await
+            .err(),
+    ] {
+        assert!(
+            matches!(refused, Some(CommandError::Refused("branch_not_found"))),
+            "{refused:?}"
+        );
+    }
 }

@@ -54,8 +54,8 @@ fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
 }
 
 const MEMBER: &str = "INSERT INTO retail.daily_member_totals \
-    (organization_id, day, currency, user_ref, sales_count, sales_minor) \
-    VALUES ($1::uuid, '2026-12-20', 'ZMW', $2::uuid, $3, $4)";
+    (organization_id, day, currency, branch_ref, user_ref, sales_count, sales_minor) \
+    VALUES ($1::uuid, '2026-12-20', 'ZMW', '0193b3a0-0000-7000-8000-0000000000b1'::uuid, $2::uuid, $3, $4)";
 
 async fn member_total(
     conn: &mut PgConnection,
@@ -75,8 +75,8 @@ async fn member_total(
 }
 
 const PRODUCT: &str = "INSERT INTO retail.daily_product_totals \
-    (organization_id, day, currency, product_ref, quantity_sold, sales_minor) \
-    VALUES ($1::uuid, '2026-12-20', 'ZMW', $2::uuid, $3, $4)";
+    (organization_id, day, currency, branch_ref, product_ref, quantity_sold, sales_minor) \
+    VALUES ($1::uuid, '2026-12-20', 'ZMW', '0193b3a0-0000-7000-8000-0000000000b1'::uuid, $2::uuid, $3, $4)";
 
 async fn product_total(
     conn: &mut PgConnection,
@@ -274,5 +274,60 @@ async fn pos18_finished_records_are_indexed_in_the_order_they_finished() {
         .await
         .unwrap();
         assert_eq!(found, Some(format!("CREATE INDEX {index} ON {columns}")));
+    }
+}
+
+/// U6 slice 3: the totals are kept per branch, so a report can be read for
+/// one branch or all of them.
+#[tokio::test]
+async fn u6_totals_are_kept_per_branch_and_the_branch_never_changes() {
+    let org = id(30, 0);
+    let user = id(30, 1);
+    let mut conn = acting_as("retail_producer", &org).await;
+    member_total(&mut conn, &org, &user, 1, 3_000)
+        .await
+        .unwrap();
+    // Same organization, day, currency and member in another branch: a row of its own.
+    sqlx::query(
+        "INSERT INTO retail.daily_member_totals \
+         (organization_id, day, currency, branch_ref, user_ref, sales_count, sales_minor) \
+         VALUES ($1::uuid, '2026-12-20', 'ZMW', $2::uuid, $3::uuid, 1, 500)",
+    )
+    .bind(&org)
+    .bind(id(30, 2))
+    .bind(&user)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.daily_member_totals")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+    for statement in [
+        "UPDATE retail.daily_member_totals SET branch_ref = gen_random_uuid()",
+        "UPDATE retail.daily_product_totals SET branch_ref = gen_random_uuid()",
+    ] {
+        assert_eq!(
+            code(sqlx::query(statement).execute(&mut conn).await).as_deref(),
+            Some("42501"),
+            "{statement}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn u6_every_total_has_a_branch() {
+    let mut conn = superuser().await;
+    for table in ["daily_member_totals", "daily_product_totals"] {
+        let nullable: String = sqlx::query_scalar(
+            "SELECT is_nullable FROM information_schema.columns \
+             WHERE table_schema = 'retail' AND table_name = $1 AND column_name = 'branch_ref'",
+        )
+        .bind(table)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(nullable, "NO", "{table}");
     }
 }

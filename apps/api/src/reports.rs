@@ -6,7 +6,8 @@
 //!
 //! Each covers `from` to `to`, whole days in Africa/Lusaka, both included.
 //! They read retail's daily totals, which the worker fills, so a report
-//! trails the till by the worker's delay. By branch waits for U6.
+//! trails the till by the worker's delay. `branch_id` (U6) limits a report to
+//! one branch; without it a report covers every branch.
 
 use axum::{
     Json, Router,
@@ -46,6 +47,7 @@ pub fn routes(api: Api) -> Router {
 struct SalesQuery {
     from: String,
     to: String,
+    branch_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +55,7 @@ struct SalesQuery {
 struct PagedQuery {
     from: String,
     to: String,
+    branch_id: Option<Uuid>,
     cursor: Option<Uuid>,
     limit: Option<u16>,
 }
@@ -74,13 +77,13 @@ async fn sales(
         Ok(signed_in) => signed_in,
         Err(response) => return *response,
     };
-    let Some(period) = query
+    let Some((period, branch)) = query
         .ok()
-        .and_then(|Query(q)| ReportPeriod::parse(&q.from, &q.to))
+        .and_then(|Query(q)| Some((ReportPeriod::parse(&q.from, &q.to)?, q.branch_id)))
     else {
         return invalid_request(&headers);
     };
-    match db::sales_report(&pool, &signed_in, period).await {
+    match db::sales_report(&pool, &signed_in, period, branch).await {
         Ok(days) => report(period, json!({ "days": days })),
         Err(err) => failure(&headers, err, "sales_report"),
     }
@@ -98,7 +101,16 @@ async fn products(
     let Some((query, (period, limit))) = paged(query) else {
         return invalid_request(&headers);
     };
-    match db::products_report(&pool, &signed_in, period, query.cursor, limit).await {
+    match db::products_report(
+        &pool,
+        &signed_in,
+        period,
+        query.branch_id,
+        query.cursor,
+        limit,
+    )
+    .await
+    {
         Ok(ReportPage { rows, next_cursor }) => report(
             period,
             json!({ "products": rows, "next_cursor": next_cursor }),
@@ -119,7 +131,16 @@ async fn cashiers(
     let Some((query, (period, limit))) = paged(query) else {
         return invalid_request(&headers);
     };
-    match db::cashiers_report(&pool, &signed_in, period, query.cursor, limit).await {
+    match db::cashiers_report(
+        &pool,
+        &signed_in,
+        period,
+        query.branch_id,
+        query.cursor,
+        limit,
+    )
+    .await
+    {
         Ok(ReportPage { rows, next_cursor }) => report(
             period,
             json!({ "cashiers": rows, "next_cursor": next_cursor }),
@@ -152,6 +173,14 @@ fn failure(headers: &HeaderMap, err: CommandError, what: &'static str) -> Respon
             return unauthenticated(headers);
         }
     };
+    if code == "branch_not_found" {
+        return refuse(
+            headers,
+            StatusCode::NOT_FOUND,
+            code,
+            "no such branch in this organization",
+        );
+    }
     let message = match code {
         "organization_not_selected" => "select an organization first",
         "membership_inactive" => "your membership here is not active",
@@ -239,10 +268,16 @@ mod tests {
             .unwrap();
         }
         sqlx::query(
-            "INSERT INTO retail.daily_member_totals VALUES \
-               ($1, '2026-03-09', 'ZMW', $2, 1, 1500, 0, 0, 0, 0), \
-               ($1, '2026-03-10', 'ZMW', $2, 1, 2500, 0, 0, 1, 1000), \
-               ($1, '2026-03-10', 'ZMW', $3, 0, 0, 1, 1500, 0, 0)",
+            "INSERT INTO retail.daily_member_totals \
+               (organization_id, day, currency, branch_ref, user_ref, sales_count, sales_minor, \
+                returns_count, returns_minor, refunds_count, refunds_minor) \
+             SELECT $1, v.day::date, 'ZMW', b.id, v.user_ref, v.a, v.b, v.c, v.d, v.e, v.f \
+             FROM shared.branches b, (VALUES \
+               ('2026-03-09', $2, 1, 1500, 0, 0, 0, 0), \
+               ('2026-03-10', $2, 1, 2500, 0, 0, 1, 1000), \
+               ('2026-03-10', $3, 0, 0, 1, 1500, 0, 0)) \
+               AS v(day, user_ref, a, b, c, d, e, f) \
+             WHERE b.organization_id = $1 AND b.is_default",
         )
         .bind(org.as_uuid())
         .bind(cashier.user_id)
@@ -251,10 +286,15 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO retail.daily_product_totals VALUES \
-               ($1, '2026-03-09', 'ZMW', $2, 1, 1500, 0, 0), \
-               ($1, '2026-03-10', 'ZMW', $2, 0, 0, 1, 1500), \
-               ($1, '2026-03-10', 'ZMW', $3, 1, 2500, 0, 0)",
+            "INSERT INTO retail.daily_product_totals \
+               (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
+                sales_minor, quantity_returned, returns_minor) \
+             SELECT $1, v.day::date, 'ZMW', b.id, v.product_ref, v.a, v.b, v.c, v.d \
+             FROM shared.branches b, (VALUES \
+               ('2026-03-09', $2, 1, 1500, 0, 0), \
+               ('2026-03-10', $2, 0, 0, 1, 1500), \
+               ('2026-03-10', $3, 1, 2500, 0, 0)) AS v(day, product_ref, a, b, c, d) \
+             WHERE b.organization_id = $1 AND b.is_default",
         )
         .bind(org.as_uuid())
         .bind(soda)
@@ -285,10 +325,12 @@ mod tests {
                 "from": "2026-03-01", "to": "2026-03-31", "time_zone": "Africa/Lusaka",
                 "days": [
                     { "date": "2026-03-09", "currency": "ZMW", "sales_count": 1,
-                      "sales_minor": 1500, "returns_count": 0, "returns_minor": 0,
+                      "sales_minor": 1500, "recorded_external_minor": 0,
+                      "returns_count": 0, "returns_minor": 0,
                       "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0 },
                     { "date": "2026-03-10", "currency": "ZMW", "sales_count": 1,
-                      "sales_minor": 2500, "returns_count": 1, "returns_minor": 1500,
+                      "sales_minor": 2500, "recorded_external_minor": 0,
+                      "returns_count": 1, "returns_minor": 1500,
                       "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000 },
                 ],
             })
@@ -391,5 +433,83 @@ mod tests {
                 assert_eq!((got, body["code"].as_str()), (status, Some(code)), "{uri}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn u6_a_report_can_be_read_for_one_branch() {
+        let shop = shop(40).await;
+        let options = options().await;
+        let bearer = testing::seed_bound_bearer(&options, &shop.owner, shop.org).await;
+        let second = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.branches \
+             (id, organization_id, code, name, status, is_default, created_by_user_id, \
+              created_at, version) \
+             VALUES ($1, $2, 'B02', 'Second', 'active', false, $2, clock_timestamp(), 1)",
+        )
+        .bind(second)
+        .bind(shop.org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO retail.daily_member_totals \
+               (organization_id, day, currency, branch_ref, user_ref, sales_count, sales_minor) \
+             VALUES ($1, '2026-03-10', 'ZMW', $2, $3, 1, 700)",
+        )
+        .bind(shop.org.as_uuid())
+        .bind(second)
+        .bind(shop.cashier.user_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO retail.daily_product_totals \
+               (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
+                sales_minor) \
+             VALUES ($1, '2026-03-10', 'ZMW', $2, $3, 1, 700)",
+        )
+        .bind(shop.org.as_uuid())
+        .bind(second)
+        .bind(shop.soda)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let (_, all) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(all["days"][1]["sales_minor"], 3_200, "{all}");
+        let (status, one) = get(
+            &format!("/v1/reports/sales?{MARCH}&branch_id={second}"),
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(one["days"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["days"][0]["sales_minor"], 700);
+        for (report, key) in [("products", "products"), ("cashiers", "cashiers")] {
+            let (status, body) = get(
+                &format!("/v1/reports/{report}?{MARCH}&branch_id={second}"),
+                Some(&bearer),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body[key].as_array().unwrap().len(), 1, "{report}: {body}");
+            assert_eq!(body[key][0]["sales_minor"], 700, "{report}: {body}");
+        }
+        // A branch that isn't this organization's is 404, not an empty report.
+        let (status, body) = get(
+            &format!("/v1/reports/sales?{MARCH}&branch_id={}", Uuid::now_v7()),
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "branch_not_found");
+        let (status, body) = get(
+            &format!("/v1/reports/sales?{MARCH}&branch_id=main"),
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 }

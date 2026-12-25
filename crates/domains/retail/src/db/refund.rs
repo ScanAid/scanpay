@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::db::{SaleReader, stock::put_back_returned, till_session::EXPECTED_CASH};
 use crate::domain::refund::{
-    RefundState, ReturnLine, check_return_lines, payable_from, refund_amount, refundable,
-    return_reason, returnable,
+    RefundState, ReturnLine, cash_refundable, check_return_lines, payable_from, refund_amount,
+    refundable, return_reason, returnable,
 };
 use crate::domain::sale::SaleState;
 
@@ -118,10 +118,9 @@ fn refund_state(text: &str) -> Result<RefundState, sqlx::Error> {
 /// `sale_not_found` (also another organization's), `sale_not_completed`,
 /// `line_not_found`, `exceeds_returnable` (counting earlier returns, with
 /// the sale locked). Each line is valued at the price sold; a line marked
-/// `restock` goes back in stock only if its sale took the product out and it is
-/// still tracked, and the line's stored `restock` says whether it did (POS-13).
-/// Publishes
-/// `return.authorized`.
+/// `restock` goes back in stock only if the product is tracked when the return
+/// is recorded, and the line's stored `restock` says whether it did (POS-13).
+/// Publishes `return.authorized`.
 pub async fn record_return(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -250,10 +249,10 @@ pub async fn record_return(
                 }
                 for (line, line_amount) in priced {
                     // `restock` is stored as what happens, not as asked: the
-                    // goods go back only if the sale took them out of stock
-                    // (it ran while the product was tracked) and the product
-                    // is still tracked. Otherwise the level was counted
-                    // without them, or isn't kept (POS-13).
+                    // goods go back only if the product is tracked now. When
+                    // the sale ran doesn't matter: a count taken since it was
+                    // taken while the customer had them, so goods back on the
+                    // shelf add to it (POS-13).
                     tx.execute(
                         sqlx::query(
                             "INSERT INTO retail.return_lines (organization_id, return_id, \
@@ -261,13 +260,9 @@ pub async fn record_return(
                              SELECT $1, $2, $3, $4, $5, $6, \
                                     $7 AND EXISTS ( \
                                       SELECT 1 FROM retail.sale_lines sl \
-                                      JOIN retail.stock_movements m \
-                                        ON m.organization_id = sl.organization_id \
-                                       AND m.product_id = sl.product_ref \
-                                       AND m.sale_id = sl.sale_id \
                                       JOIN retail.stock_levels lv \
-                                        ON lv.organization_id = m.organization_id \
-                                       AND lv.product_id = m.product_id AND lv.tracked \
+                                        ON lv.organization_id = sl.organization_id \
+                                       AND lv.product_id = sl.product_ref AND lv.tracked \
                                       WHERE sl.sale_id = $3 AND sl.line_no = $4)",
                         )
                         .bind(organization)
@@ -309,7 +304,8 @@ pub async fn record_return(
 /// `amount_invalid` (zero). Stored refusals: `return_not_found` (also
 /// another organization's), `currency_mismatch`, `exceeds_refundable`
 /// (with the sale locked; a requested, authorized or executed refund takes
-/// its amount, a rejected one doesn't). Publishes `cash_refund.requested`,
+/// its amount, a rejected one doesn't) and `exceeds_cash_paid` (V25: all
+/// the sale's cash refunds together stay within the cash its tenders kept). Publishes `cash_refund.requested`,
 /// which asks workflow for an approval (DEC-37's safe default: every refund
 /// is approved).
 pub async fn request_cash_refund(
@@ -376,6 +372,26 @@ pub async fn request_cash_refund(
                     )
                     .await?;
                 if let Err(e) = refundable(worth, taken, amount.amount_minor()) {
+                    return refuse(e.code());
+                }
+                // The sale's row is locked, so concurrent requests are
+                // counted in turn: cash back only up to the cash it kept.
+                let (kept, taken_on_sale): (i64, i64) = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT (SELECT coalesce(sum(t.amount_minor), 0)::bigint \
+                                       FROM retail.tenders t \
+                                      WHERE t.sale_id = $1 AND t.origin = 'cash'), \
+                                    (SELECT coalesce(sum(r.amount_minor), 0)::bigint \
+                                       FROM retail.cash_refunds r \
+                                       JOIN retail.returns rt ON rt.id = r.return_id \
+                                      WHERE rt.sale_id = $1 AND r.state <> 'rejected')",
+                        )
+                        .bind(sale_id),
+                    )
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                if let Err(e) = cash_refundable(kept, taken_on_sale, amount.amount_minor()) {
                     return refuse(e.code());
                 }
                 let refund_id = new_id();
@@ -508,7 +524,8 @@ pub async fn record_refund_decision(
 ///
 /// The session is locked `FOR UPDATE` before its expected cash is read, so
 /// payouts from one till take turns and never spend the same cash; sales
-/// lock it `FOR SHARE` and only ever add cash.
+/// lock it `FOR SHARE` and only add cash, except abandoning a partly paid
+/// sale, which hands cash back and locks it `FOR UPDATE` too.
 pub async fn execute_cash_refund(
     pool: &PgPool,
     cashier: &Cashier,

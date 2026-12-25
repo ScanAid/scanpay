@@ -3,8 +3,6 @@
 
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, postgres::PgConnectOptions};
 
-const BOOTSTRAP: &str = include_str!("../../../../../ops/postgres/bootstrap.sql");
-
 /// `SCANPAY_TEST_ADMIN_URL` from the environment (CI), else the workspace
 /// `.env` (local runs from any shell).
 pub fn admin_url() -> String {
@@ -26,6 +24,7 @@ fn admin_options() -> PgConnectOptions {
 /// Recreates `database`, bootstraps the roles (cluster-wide, idempotent) and
 /// applies the migrations as `scanpay_migrator` acting as `scanpay_owner`.
 /// Returns superuser options for it. Each test file uses its own database.
+#[allow(dead_code)]
 pub async fn migrated_database(database: &'static str) -> PgConnectOptions {
     let admin = admin_options();
     let mut conn = PgConnection::connect_with(&admin).await.unwrap();
@@ -42,9 +41,12 @@ pub async fn migrated_database(database: &'static str) -> PgConnectOptions {
     .unwrap();
     conn.close().await.unwrap();
 
-    let test_db = admin.database(database);
+    let test_db = admin.clone().database(database);
     let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
-    conn.execute(sqlx::raw_sql(BOOTSTRAP)).await.unwrap();
+    // Queued behind any other run of the cluster-wide role script.
+    scanpay_tx::testing::bootstrap_roles(&admin, &mut conn)
+        .await
+        .unwrap();
     // As scanpay_migrator logs in: its role default is scanpay_owner.
     conn.execute(sqlx::raw_sql(
         "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
@@ -54,4 +56,60 @@ pub async fn migrated_database(database: &'static str) -> PgConnectOptions {
     scanpay_db::MIGRATOR.run(&mut conn).await.unwrap();
     conn.close().await.unwrap();
     test_db
+}
+
+/// Like [`migrated_database`] but stops after the last migration older than
+/// `before`, so a test can put data into the old schema and then run the
+/// rest ([`migrate_rest`]), as `migrate` does on a database that already
+/// holds data.
+#[allow(dead_code)]
+pub async fn database_before(database: &'static str, before: i64) -> PgConnectOptions {
+    let admin = admin_options();
+    let mut conn = PgConnection::connect_with(&admin).await.unwrap();
+    conn.execute(sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
+    ))))
+    .await
+    .unwrap();
+    conn.execute(sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE DATABASE {database}"
+    ))))
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let test_db = admin.clone().database(database);
+    let mut conn = PgConnection::connect_with(&test_db).await.unwrap();
+    // Queued behind any other run of the cluster-wide role script.
+    scanpay_tx::testing::bootstrap_roles(&admin, &mut conn)
+        .await
+        .unwrap();
+    conn.execute(sqlx::raw_sql(
+        "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
+    ))
+    .await
+    .unwrap();
+    let last = scanpay_db::MIGRATOR
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| *v < before)
+        .max()
+        .unwrap();
+    scanpay_db::MIGRATOR.run_to(last, &mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    test_db
+}
+
+/// Applies every migration still pending, as `migrate` does.
+#[allow(dead_code)]
+pub async fn migrate_rest(options: &PgConnectOptions) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    conn.execute(sqlx::raw_sql(
+        "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
+    ))
+    .await
+    .unwrap();
+    let result = scanpay_db::MIGRATOR.run(&mut conn).await;
+    conn.close().await.unwrap();
+    result
 }

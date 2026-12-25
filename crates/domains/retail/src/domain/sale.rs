@@ -64,6 +64,20 @@ pub enum SaleRefusal {
     ReasonTooLong,
     #[error("a void reason can't contain control characters")]
     ReasonInvalid,
+    #[error("a tender can't be more than what is left to pay")]
+    AmountExceedsRemaining,
+    #[error("a tender amount must be more than zero")]
+    TenderAmountInvalid,
+    #[error("a sale takes at most 10 tenders")]
+    TooManyTenders,
+    #[error("a recorded tender's method is not one of the accepted ones")]
+    MethodInvalid,
+    #[error("a tender reference is 1 to 64 characters of plain text")]
+    ReferenceInvalid,
+    #[error("recorded and split tenders are not enabled")]
+    RecordedTendersDisabled,
+    #[error("a sale with a recorded tender can't be voided")]
+    SaleHasRecordedTender,
 }
 
 impl SaleRefusal {
@@ -85,6 +99,13 @@ impl SaleRefusal {
             Self::SaleIdInvalid => "sale_id_invalid",
             Self::ReasonTooLong => "reason_too_long",
             Self::ReasonInvalid => "reason_invalid",
+            Self::AmountExceedsRemaining => "amount_exceeds_remaining",
+            Self::TenderAmountInvalid => "tender_amount_invalid",
+            Self::TooManyTenders => "too_many_tenders",
+            Self::MethodInvalid => "method_invalid",
+            Self::ReferenceInvalid => "reference_invalid",
+            Self::RecordedTendersDisabled => "tender_kind_disabled",
+            Self::SaleHasRecordedTender => "sale_has_recorded_tender",
         }
     }
 }
@@ -185,7 +206,55 @@ fn line_total(line: &SaleLine) -> Result<Money, SaleRefusal> {
         .ok_or(SaleRefusal::AmountOutOfRange)
 }
 
-/// The single Phase 1 cash allocation (`tenders` row, origin `cash`).
+/// The most tenders one sale takes (V25, Proposed, 05 §2).
+pub const MAX_TENDERS: i64 = 10;
+/// The longest tender reference, in characters (V25, Proposed, 05 §2).
+pub const REFERENCE_MAX: usize = 64;
+
+/// How a cashier says a customer paid outside Scanpay (V25, decided 23 Dec
+/// 2026): a claim, never verified by Scanpay and never till cash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedMethod {
+    MobileMoney,
+    Card,
+    BankTransfer,
+    Other,
+}
+
+impl RecordedMethod {
+    pub fn parse(text: &str) -> Result<Self, SaleRefusal> {
+        match text {
+            "mobile_money" => Ok(Self::MobileMoney),
+            "card" => Ok(Self::Card),
+            "bank_transfer" => Ok(Self::BankTransfer),
+            "other" => Ok(Self::Other),
+            _ => Err(SaleRefusal::MethodInvalid),
+        }
+    }
+
+    /// The method as `tenders.method` stores it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MobileMoney => "mobile_money",
+            Self::Card => "card",
+            Self::BankTransfer => "bank_transfer",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A recorded tender's external reference: trimmed, 1 to 64 characters, no
+/// control characters.
+pub fn tender_reference(raw: &str) -> Result<String, SaleRefusal> {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().count() > REFERENCE_MAX || text.chars().any(char::is_control)
+    {
+        return Err(SaleRefusal::ReferenceInvalid);
+    }
+    Ok(text.to_owned())
+}
+
+/// Cash applied to an amount, with what was handed over and the change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CashTender {
     pub received: Money,
@@ -193,15 +262,7 @@ pub struct CashTender {
     pub change: Money,
 }
 
-impl CashTender {
-    /// Cash the till keeps: received − change − returned. Nothing is returned
-    /// in Phase 1 (no partial tenders), so this equals the applied amount.
-    pub fn net_retained(&self) -> Money {
-        self.applied
-    }
-}
-
-/// Applies cash to a payable amount. Overpayment is change, never applied.
+/// Applies cash to an amount. Overpayment is change, never applied.
 pub fn settle_cash(payable: Money, received: Money) -> Result<CashTender, SaleRefusal> {
     let change = received.checked_sub(payable)?;
     if change.amount_minor() < 0 {
@@ -214,7 +275,7 @@ pub fn settle_cash(payable: Money, received: Money) -> Result<CashTender, SaleRe
     })
 }
 
-/// The figures the client computed and sent with the tender.
+/// The figures the client computed and sent with a whole cash tender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientFigures {
     pub payable: Money,
@@ -222,32 +283,96 @@ pub struct ClientFigures {
     pub change: Money,
 }
 
-/// A sale the server accepts as completed.
+/// What the server knows of a sale, read under its lock: its state, what it
+/// charged, what its tenders already cover, and how many there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompletedSale {
+pub struct Balance {
+    pub state: SaleState,
     pub payable: Money,
-    pub tender: CashTender,
+    pub applied: Money,
+    pub tenders: i64,
 }
 
-/// Tenders an open sale in cash and completes it (Phase 1: one tender that
-/// covers the payable amount exactly). `payable` is the amount stored when
-/// the sale was created, never recomputed from current prices.
-pub fn tender_cash(
-    state: SaleState,
-    payable: Money,
-    client: ClientFigures,
-) -> Result<CompletedSale, SaleRefusal> {
-    if state != SaleState::Open {
+/// What a tender request asks for. `amount` is the part of the sale it
+/// covers; none means everything that is left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenderIntent {
+    /// The total the client believes it is paying, compared never trusted.
+    pub payable: Money,
+    pub amount: Option<Money>,
+    pub kind: TenderKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenderKind {
+    /// Cash the till takes: the client's received and change figures.
+    Cash { received: Money, change: Money },
+    /// A payment the cashier records as made outside Scanpay.
+    Recorded {
+        method: RecordedMethod,
+        reference: Option<String>,
+    },
+}
+
+/// A tender the server accepts. `received` and `change` are cash figures
+/// and zero for a recorded tender, which never enters till cash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settlement {
+    pub applied: Money,
+    pub received: Money,
+    pub change: Money,
+    /// True when this tender covers everything left, so the sale completes.
+    pub completes: bool,
+}
+
+/// Settles one tender against an open sale (V25; POS-03, POS-04, POS-20).
+/// Overpaying a sale is never allowed: cash over the amount is change, and
+/// an amount over what is left is refused. With `split_enabled` off, only
+/// today's call is accepted: one cash tender for the whole amount.
+/// `balance` is read after the sale row is locked, so it is current.
+pub fn settle_tender(
+    balance: Balance,
+    intent: TenderIntent,
+    split_enabled: bool,
+) -> Result<Settlement, SaleRefusal> {
+    if balance.state != SaleState::Open {
         return Err(SaleRefusal::SaleNotOpen);
     }
-    if client.payable != payable {
+    if intent.payable != balance.payable {
         return Err(SaleRefusal::TotalMismatch);
     }
-    let tender = settle_cash(payable, client.cash_received)?;
-    if client.change != tender.change {
-        return Err(SaleRefusal::ChangeMismatch);
+    let remaining = balance.payable.checked_sub(balance.applied)?;
+    let amount = intent.amount.unwrap_or(remaining);
+    if amount.amount_minor() <= 0 {
+        return Err(SaleRefusal::TenderAmountInvalid);
     }
-    Ok(CompletedSale { payable, tender })
+    let whole = amount == remaining;
+    if !split_enabled && !(whole && matches!(intent.kind, TenderKind::Cash { .. })) {
+        return Err(SaleRefusal::RecordedTendersDisabled);
+    }
+    if amount.amount_minor() > remaining.amount_minor() {
+        return Err(SaleRefusal::AmountExceedsRemaining);
+    }
+    if balance.tenders >= MAX_TENDERS {
+        return Err(SaleRefusal::TooManyTenders);
+    }
+    let zero = Money::new(0, balance.payable.currency());
+    let (received, change) = match intent.kind {
+        TenderKind::Cash { received, change } => {
+            let cash = settle_cash(amount, received)?;
+            if change != cash.change {
+                return Err(SaleRefusal::ChangeMismatch);
+            }
+            (cash.received, cash.change)
+        }
+        TenderKind::Recorded { .. } => (zero, zero),
+    };
+    Ok(Settlement {
+        applied: amount,
+        received,
+        change,
+        completes: whole,
+    })
 }
 
 /// Sale states (04 §8.4 `pos_sales.state`).
@@ -269,13 +394,20 @@ impl SaleState {
     }
 }
 
-/// Voids an open sale with no tender (V20, CR-V20). The reason is free text
+/// Voids an open sale (V20, CR-V20; V25). A completed sale is never voided,
+/// and a sale holding a recorded tender isn't either: Scanpay can't hand that
+/// payment back, so it is completed or returned, never abandoned. One holding
+/// only cash can be abandoned (its cash goes back). The reason is free text
 /// until a code list is needed; it must not be blank.
-pub fn void(state: SaleState, has_tender: bool, reason: &str) -> Result<SaleState, SaleRefusal> {
+pub fn void(
+    state: SaleState,
+    has_recorded_tender: bool,
+    reason: &str,
+) -> Result<SaleState, SaleRefusal> {
     match state {
         SaleState::Completed => Err(SaleRefusal::SaleHasTender),
         SaleState::Voided => Err(SaleRefusal::SaleNotOpen),
-        SaleState::Open if has_tender => Err(SaleRefusal::SaleHasTender),
+        SaleState::Open if has_recorded_tender => Err(SaleRefusal::SaleHasRecordedTender),
         SaleState::Open if reason.trim().is_empty() => Err(SaleRefusal::ReasonRequired),
         SaleState::Open => Ok(SaleState::Voided),
     }
@@ -289,6 +421,246 @@ mod tests {
 
     fn k(ngwee: i64) -> Money {
         Money::new(ngwee, Currency::Zmw)
+    }
+
+    /// The Phase 1 call: one cash tender for the whole amount, the split
+    /// setting off.
+    fn tender_cash(
+        state: SaleState,
+        payable: Money,
+        client: ClientFigures,
+    ) -> Result<Settlement, SaleRefusal> {
+        settle_tender(
+            Balance {
+                state,
+                payable,
+                applied: k(0),
+                tenders: 0,
+            },
+            TenderIntent {
+                payable: client.payable,
+                amount: None,
+                kind: TenderKind::Cash {
+                    received: client.cash_received,
+                    change: client.change,
+                },
+            },
+            false,
+        )
+    }
+
+    fn open(payable: i64, applied: i64, tenders: i64) -> Balance {
+        Balance {
+            state: SaleState::Open,
+            payable: k(payable),
+            applied: k(applied),
+            tenders,
+        }
+    }
+
+    fn cash(payable: i64, amount: Option<i64>, received: i64, change: i64) -> TenderIntent {
+        TenderIntent {
+            payable: k(payable),
+            amount: amount.map(k),
+            kind: TenderKind::Cash {
+                received: k(received),
+                change: k(change),
+            },
+        }
+    }
+
+    fn recorded(payable: i64, amount: Option<i64>) -> TenderIntent {
+        TenderIntent {
+            payable: k(payable),
+            amount: amount.map(k),
+            kind: TenderKind::Recorded {
+                method: RecordedMethod::MobileMoney,
+                reference: Some("MM123".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn v25_a_partial_cash_tender_leaves_the_sale_open() {
+        let s = settle_tender(
+            open(10_000, 0, 0),
+            cash(10_000, Some(4_000), 5_000, 1_000),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (s.applied, s.received, s.change),
+            (k(4_000), k(5_000), k(1_000))
+        );
+        assert!(!s.completes);
+    }
+
+    #[test]
+    fn v25_the_tender_that_covers_the_rest_completes_the_sale() {
+        let s = settle_tender(
+            open(10_000, 4_000, 1),
+            cash(10_000, None, 7_000, 1_000),
+            true,
+        )
+        .unwrap();
+        assert_eq!((s.applied, s.change), (k(6_000), k(1_000)));
+        assert!(s.completes);
+    }
+
+    #[test]
+    fn v25_change_is_worked_out_on_the_cash_part_only() {
+        // K100 sale: K40 recorded, then the K60 left paid with K100 cash.
+        let first = settle_tender(open(10_000, 0, 0), recorded(10_000, Some(4_000)), true).unwrap();
+        assert_eq!(
+            (first.applied, first.received, first.change),
+            (k(4_000), k(0), k(0))
+        );
+        let last = settle_tender(
+            open(10_000, 4_000, 1),
+            cash(10_000, None, 10_000, 4_000),
+            true,
+        )
+        .unwrap();
+        assert_eq!((last.applied, last.change), (k(6_000), k(4_000)));
+    }
+
+    #[test]
+    fn v25_a_recorded_tender_never_has_cash_figures() {
+        let s = settle_tender(open(10_000, 0, 0), recorded(10_000, None), true).unwrap();
+        assert_eq!((s.applied, s.received, s.change), (k(10_000), k(0), k(0)));
+        assert!(s.completes);
+    }
+
+    #[test]
+    fn v25_a_tender_over_what_is_left_is_refused_not_turned_into_change() {
+        for intent in [
+            recorded(10_000, Some(6_001)),
+            cash(10_000, Some(6_001), 7_000, 999),
+        ] {
+            assert_eq!(
+                settle_tender(open(10_000, 4_000, 1), intent, true),
+                Err(SaleRefusal::AmountExceedsRemaining)
+            );
+        }
+    }
+
+    #[test]
+    fn v25_a_tender_amount_is_positive() {
+        for amount in [0, -1] {
+            assert_eq!(
+                settle_tender(open(10_000, 0, 0), recorded(10_000, Some(amount)), true),
+                Err(SaleRefusal::TenderAmountInvalid)
+            );
+        }
+    }
+
+    #[test]
+    fn v25_a_sale_takes_at_most_ten_tenders() {
+        assert!(settle_tender(open(10_000, 900, 9), recorded(10_000, Some(100)), true).is_ok());
+        assert_eq!(
+            settle_tender(open(10_000, 1_000, 10), recorded(10_000, Some(100)), true),
+            Err(SaleRefusal::TooManyTenders)
+        );
+    }
+
+    #[test]
+    fn v25_cash_still_needs_enough_cash_and_the_right_change() {
+        assert_eq!(
+            settle_tender(
+                open(10_000, 0, 0),
+                cash(10_000, Some(4_000), 3_999, 0),
+                true
+            ),
+            Err(SaleRefusal::Underpaid)
+        );
+        assert_eq!(
+            settle_tender(
+                open(10_000, 0, 0),
+                cash(10_000, Some(4_000), 5_000, 0),
+                true
+            ),
+            Err(SaleRefusal::ChangeMismatch)
+        );
+    }
+
+    #[test]
+    fn v25_the_client_total_is_still_compared_on_every_tender() {
+        assert_eq!(
+            settle_tender(open(10_000, 4_000, 1), recorded(9_999, None), true),
+            Err(SaleRefusal::TotalMismatch)
+        );
+    }
+
+    #[test]
+    fn v25_with_the_setting_off_only_the_whole_cash_tender_is_accepted() {
+        for intent in [recorded(10_000, None), cash(10_000, Some(4_000), 4_000, 0)] {
+            assert_eq!(
+                settle_tender(open(10_000, 0, 0), intent, false),
+                Err(SaleRefusal::RecordedTendersDisabled)
+            );
+        }
+        // An amount spelled out that equals the whole sale is the same call.
+        assert!(
+            settle_tender(
+                open(10_000, 0, 0),
+                cash(10_000, Some(10_000), 10_000, 0),
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn v25_a_tender_on_a_sale_that_is_not_open_is_refused_first() {
+        for state in [SaleState::Completed, SaleState::Voided] {
+            let balance = Balance {
+                state,
+                ..open(10_000, 0, 0)
+            };
+            assert_eq!(
+                settle_tender(balance, recorded(1, Some(0)), true),
+                Err(SaleRefusal::SaleNotOpen)
+            );
+        }
+    }
+
+    #[test]
+    fn v25_a_method_is_one_of_four_and_a_reference_is_short_plain_text() {
+        for (text, method) in [
+            ("mobile_money", RecordedMethod::MobileMoney),
+            ("card", RecordedMethod::Card),
+            ("bank_transfer", RecordedMethod::BankTransfer),
+            ("other", RecordedMethod::Other),
+        ] {
+            assert_eq!(RecordedMethod::parse(text), Ok(method));
+            assert_eq!(method.as_str(), text);
+        }
+        assert_eq!(
+            RecordedMethod::parse("cash"),
+            Err(SaleRefusal::MethodInvalid)
+        );
+        assert_eq!(RecordedMethod::parse(""), Err(SaleRefusal::MethodInvalid));
+        assert_eq!(tender_reference("  MM-123 "), Ok("MM-123".to_string()));
+        for bad in ["", "   ", "a\nb", "x\u{7f}", &"r".repeat(65)] {
+            assert_eq!(
+                tender_reference(bad),
+                Err(SaleRefusal::ReferenceInvalid),
+                "{bad:?}"
+            );
+        }
+        assert!(tender_reference(&"r".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn v25_a_sale_with_a_recorded_tender_cannot_be_voided_but_cash_only_can() {
+        assert_eq!(
+            void(SaleState::Open, true, "customer left"),
+            Err(SaleRefusal::SaleHasRecordedTender)
+        );
+        assert_eq!(
+            void(SaleState::Open, false, "customer left"),
+            Ok(SaleState::Voided)
+        );
     }
 
     #[test]
@@ -360,7 +732,6 @@ mod tests {
         assert_eq!(tender.applied, k(8_500));
         assert_eq!(tender.change, k(1_500));
         assert_eq!(tender.received, k(10_000));
-        assert_eq!(tender.net_retained(), k(8_500));
     }
 
     #[test]
@@ -377,9 +748,9 @@ mod tests {
     #[test]
     fn pos_04_tender_completes_when_client_figures_match() {
         let sale = tender_cash(SaleState::Open, k(8_500), client(8_500, 10_000, 1_500)).unwrap();
-        assert_eq!(sale.payable, k(8_500));
-        assert_eq!(sale.tender.applied, k(8_500));
-        assert_eq!(sale.tender.change, k(1_500));
+        assert_eq!(sale.applied, k(8_500));
+        assert_eq!(sale.change, k(1_500));
+        assert!(sale.completes);
     }
 
     #[test]
@@ -443,10 +814,6 @@ mod tests {
     #[test]
     fn p05_void_after_tender_is_refused() {
         assert_eq!(
-            void(SaleState::Open, true, "customer left"),
-            Err(SaleRefusal::SaleHasTender)
-        );
-        assert_eq!(
             void(SaleState::Completed, true, "customer left"),
             Err(SaleRefusal::SaleHasTender)
         );
@@ -488,6 +855,19 @@ mod tests {
             (SaleRefusal::SaleIdInvalid, "sale_id_invalid"),
             (SaleRefusal::ReasonTooLong, "reason_too_long"),
             (SaleRefusal::ReasonInvalid, "reason_invalid"),
+            (
+                SaleRefusal::AmountExceedsRemaining,
+                "amount_exceeds_remaining",
+            ),
+            (SaleRefusal::TenderAmountInvalid, "tender_amount_invalid"),
+            (SaleRefusal::TooManyTenders, "too_many_tenders"),
+            (SaleRefusal::MethodInvalid, "method_invalid"),
+            (SaleRefusal::ReferenceInvalid, "reference_invalid"),
+            (SaleRefusal::RecordedTendersDisabled, "tender_kind_disabled"),
+            (
+                SaleRefusal::SaleHasRecordedTender,
+                "sale_has_recorded_tender",
+            ),
         ];
         for (refusal, code) in expected {
             assert_eq!(refusal.code(), code);

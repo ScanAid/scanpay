@@ -43,6 +43,15 @@ tags:
       Approving or rejecting a cash-up variance, with a reason, never on one's
       own count. An approval moves no money; the worker closes the till session.
   - name: tills
+  - name: branches
+    description: U6 (decided 23 Dec 2026). Branches attribute and filter; roles stay organization-wide and stock stays organization-wide.
+  - name: customers
+    description: |
+      Customer records (V24, decided 24 Dec 2026). A record is a name, an
+      optional phone and an optional note, and nothing else, taken only with the
+      customer told it is kept. Owners and Managers write; Owners, Managers,
+      Cashiers and Viewers look up. Erasing blanks the record and keeps the row.
+      Personal data, never logged and never in an audit record.
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
   - name: stock
@@ -687,9 +696,14 @@ paths:
     get:
       tags: [team]
       summary: The organization's live members
-      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder).
+      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder). `home_branch_id` is the member's home branch (U6), informational only, null when none; `branch_id` limits the list to the members whose home branch it is.
       operationId: listMembers
       security: [{ bearer: [] }]
+      parameters:
+        - name: branch_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The members.
@@ -703,7 +717,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164]
+                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164, home_branch_id]
                       properties:
                         membership_id: { type: string, format: uuid }
                         user_id: { type: string, format: uuid }
@@ -712,11 +726,74 @@ paths:
                         founding: { type: boolean }
                         joined_at: { type: string, format: date-time }
                         phone_e164: { type: [string, "null"] }
+                        home_branch_id: { type: [string, "null"], format: uuid }
+        "400":
+          description: "`invalid_request`: `branch_id` is not a UUID, or another parameter was sent."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/members/{id}/home-branch:
+    post:
+      tags: [team]
+      summary: Set, change or clear a member's home branch
+      description: >-
+        Permission `team.manage` (Owner); audited. The home branch is
+        informational (U6, decided 23 Dec 2026): it shows on the member and
+        filters the member list, and never limits what the member may do or
+        see; roles stay organization-wide. `branch_id` must be present;
+        `null` clears it. Setting the branch a member already has changes
+        nothing.
+      operationId: setMemberHomeBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [branch_id]
+              additionalProperties: false
+              properties:
+                branch_id: { type: [string, "null"], format: uuid }
+      responses:
+        "200":
+          description: Done. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id, home_branch_id]
+                properties:
+                  membership_id: { type: string, format: uuid }
+                  home_branch_id: { type: [string, "null"], format: uuid }
+        "400":
+          description: "`invalid_request` or `invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found` (also another organization's or an ended membership) or `branch_not_found` (not an active branch of this organization). Stored: a retry gets the same answer."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/role:
@@ -1206,6 +1283,8 @@ paths:
         Permission `till.manage` (Owner, Manager). The till starts `active`.
         The code is trimmed and upper-cased, so `t01` and `T01` are one code;
         it appears in receipt numbers. The organization comes from the session.
+        The till belongs to `branch_id`, or to the organization's default
+        branch when none is sent (U6).
       operationId: createTill
       security: [{ bearer: [] }]
       parameters:
@@ -1225,6 +1304,7 @@ paths:
               properties:
                 code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: T01 }
                 name: { type: string, minLength: 1, maxLength: 80, example: Front counter }
+                branch_id: { type: string, format: uuid, description: "An active branch of the organization. Defaults to the default branch." }
       responses:
         "201":
           description: Created. A retry with the same key and body returns the same till.
@@ -1238,8 +1318,463 @@ paths:
         "403":
           description: "`organization_not_selected` (call `POST /v1/sessions/organization` first), `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such active branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/tills/{id}:
+    patch:
+      tags: [tills]
+      summary: Move a till to another branch
+      description: |
+        Permission `till.manage` (Owner, Manager). A till with a till session
+        open or being counted stays where it is: close the session first. Sales
+        and till sessions keep the branch they were made in, so a move never
+        changes recorded history. Moving a till to the branch it is already in
+        succeeds.
+      operationId: moveTill
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each move. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [branch_id]
+              properties:
+                branch_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Moved. A retry with the same key and body returns the same till.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Till" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`till_not_found` or `branch_not_found` (the branch must be an active branch of this organization). Stored: a retry gets the same answer."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`till_session_open`: the till has a session open or being counted (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches:
+    get:
+      tags: [branches]
+      summary: List the session organization's branches, the default first
+      description: |
+        Any active member, every role (05 §2). At most 500 branches, unpaged.
+      operationId: listBranches
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The branches.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [branches]
+                properties:
+                  branches:
+                    type: array
+                    items: { $ref: "#/components/schemas/Branch" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [branches]
+      summary: Create a branch in the session organization
+      description: |
+        Permission `branch.manage` (Owner). Every organization already has a
+        default branch, `B01`; a new branch is never the default. The code is
+        trimmed and upper-cased. The organization comes from the session.
+      operationId: createBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each branch. The same key and body returns the same branch; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", example: KW1 }
+                name: { type: string, minLength: 1, maxLength: 80, example: Kitwe }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `branch_code_invalid`, `branch_name_required`, `branch_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_code_taken`: another branch here uses the code, the default branch's `B01` included (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches/{id}:
+    patch:
+      tags: [branches]
+      summary: Rename a branch
+      description: |
+        Permission `branch.manage` (Owner). The default branch may be renamed;
+        a closed branch may not (`branch_closed`). A branch's code never
+        changes, and there is no delete: a branch is kept for the sales and
+        till sessions that name it.
+      operationId: renameBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each rename. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, example: Kitwe central }
+      responses:
+        "200":
+          description: Renamed. A retry with the same key and body returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `branch_name_required`, `branch_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_closed`: a closed branch can't change (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches/{id}/close:
+    post:
+      tags: [branches]
+      summary: Close a branch
+      description: |
+        Permission `branch.manage` (Owner); audited. Closing is final: a closed
+        branch is never reopened and never renamed, and it can't be named for a
+        new till, a till move or a member's home branch. Its history (sales,
+        till sessions, totals) stays under it. The default branch can't be
+        closed, and nor can a branch while an active till is still in it: move
+        the till (`PATCH /v1/tills/{id}`) first. A member whose home branch it
+        was keeps it as shown until an Owner changes or clears it.
+      operationId: closeBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each close. The same key and branch returns the same answer; the same key for another branch is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Closed. A retry with the same key returns the same branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_closed` (already closed), `branch_is_default` or `branch_has_tills` (stored: a retry gets the same answer; use a new key once the till has moved), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers:
+    get:
+      tags: [customers]
+      summary: Look up the session organization's customers, by id, a page at a time
+      description: |
+        Permission `customer.read` (Owner, Manager, Cashier, Viewer; Finance
+        has none). Only active customers are listed: an erased one is not. Pages
+        run in creation order; pass `next_cursor` back as `cursor` until it is
+        `null`. `q` and `phone` narrow the list and may be combined. Needs a
+        member's token bound to the organization.
+      operationId: listCustomers
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Customers per page, 1 to 500 (default 100; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: q
+          in: query
+          required: false
+          description: Part of a name, any case (at most 80 characters). `%` and `_` are ordinary characters. A blank `q` is no search.
+          schema: { type: string, maxLength: 80 }
+        - name: phone
+          in: query
+          required: false
+          description: The customer with exactly this phone, as E.164 or a Zambian local number.
+          schema: { type: string, example: "0971234567" }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customers, next_cursor]
+                properties:
+                  customers:
+                    type: array
+                    items: { $ref: "#/components/schemas/Customer" }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: The last customer's id when more follow; otherwise `null`.
+        "400":
+          description: "`invalid_request` (a bad cursor, a limit outside 1 to 500 or an unknown parameter), `invalid_phone`, `customer_name_too_long` or `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [customers]
+      summary: Take a customer record
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited. A record holds a
+        name, an optional phone (E.164, or a Zambian local number, which is
+        normalised) and an optional note, and nothing else.
+        `customer_informed` must be `true`: the customer was told the record is
+        kept; it is stored with who took the record and when. A phone is unique
+        among an organization's customers. The answer is the customer's current
+        record, so a retry after an erase shows the blank record. The
+        organization comes from the session.
+      operationId: createCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each customer. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, customer_informed]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, example: Mulenga Banda }
+                phone: { type: string, example: "0971234567" }
+                note: { type: string, maxLength: 200, example: prefers SMS receipts }
+                customer_informed: { type: boolean, description: "Must be `true`." }
+      responses:
+        "201":
+          description: Created. A retry with the same key and request returns the customer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `customer_name_required`, `customer_name_too_long`, `name_has_control_character`, `invalid_phone`, `customer_note_too_long`, `note_has_control_character` or `customer_not_informed`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`customer_phone_taken`: another customer here has this phone (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different request."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers/{id}:
+    get:
+      tags: [customers]
+      summary: Read one customer
+      description: |
+        Permission `customer.read` (Owner, Manager, Cashier, Viewer). An erased
+        customer is returned as its blank record, with `status` `erased`.
+      operationId: getCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The customer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    patch:
+      tags: [customers]
+      summary: Edit a customer record
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited. Send the
+        `version` you last read and at least one field. A field left out keeps
+        its value; `phone` or `note` sent as `null` is cleared. A change that
+        changes nothing keeps the version. An erased customer can't be edited.
+      operationId: updateCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each edit. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1, description: The version you last read. }
+                name: { type: string, minLength: 1, maxLength: 80 }
+                phone: { type: [string, "null"], description: "`null` clears it." }
+                note: { type: [string, "null"], maxLength: 200, description: "`null` clears it." }
+      responses:
+        "200":
+          description: Edited. A retry with the same key and request returns the customer as it is now.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `version_invalid`, `nothing_to_change`, `customer_name_required`, `customer_name_too_long`, `name_has_control_character`, `invalid_phone`, `customer_note_too_long` or `note_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`: the customer changed since you read it. `customer_erased`. `customer_phone_taken`: another customer here has this phone. (These three are stored: a retry gets the same answer.) `idempotency_conflict`: this key was used with a different request."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/customers/{id}/erase:
+    post:
+      tags: [customers]
+      summary: Erase a customer
+      description: |
+        Permission `customer.manage` (Owner, Manager); audited, and a refusal is
+        audited too. Blanks the name (to `Erased customer`), phone and note and
+        keeps the record, so sales and other records that name the customer
+        still add up. The phone is free again. Final: an erased customer is
+        never edited or restored.
+      operationId: eraseCustomer
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each erase. The same key and request returns the same answer; the same key with a different request is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Erased. A retry with the same key returns the blank record.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Customer" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`customer_not_found`: no such customer in this organization (stored: a retry gets the same answer)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`customer_erased`: already erased (stored: a retry gets the same answer). `idempotency_conflict`: this key was used for another customer."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
@@ -1763,18 +2298,45 @@ paths:
   /v1/sales/{id}/tenders:
     post:
       tags: [sales]
-      summary: Tender an open sale in cash; completes it and issues its receipt number
+      summary: Tender an open sale; the tender that covers it completes it and issues its receipt number
       description: |
         Permission `sale.create`, with the cashier token, by the till
-        session's opener on its till. Phase 1 takes one cash tender, which
-        must cover the payable amount stored when the sale was created
-        (never today's prices). Send the figures the till shows; the server
-        computes its own and compares them, so a difference is refused and
-        nothing is recorded. Overpayment is change. On success the sale is
-        `completed`, its receipt number is issued (`B01-<till code>-<6+
-        digit sequence>`, unique in the organization; B01 until branches are
-        decided), and the till's expected cash rises by the cash received
-        less the change.
+        session's opener on its till. One tender of an open sale, in cash
+        (`origin` `cash`, the default) or a payment the cashier records as
+        made outside Scanpay (`recorded_external`). Scanpay never verifies a
+        recorded tender and it never counts as till cash: it has no cash
+        figures and writes no cash movement, and receipts and reports label
+        it "recorded by cashier" (`recorded_by_cashier`) and total it apart.
+
+        Send `amount_minor` for the part of the sale this tender covers, or
+        leave it out for everything that is left. The sale stays `open`,
+        with `paid_minor` and `remaining_minor`, until its tenders add up to
+        the payable amount stored when it was created (never today's
+        prices); the tender that covers it completes it, issues its receipt
+        number (`B01-<till code>-<6+ digit sequence>`, unique in the
+        organization; B01 until branches are built) and takes its tracked
+        products out of stock, in the same transaction. A sale takes at most
+        10 tenders. A tender over what is left is refused, never turned
+        into change; only cash has change, worked out on the cash part
+        alone.
+
+        Send the figures the till shows; the server computes its own and
+        compares them, so a difference is refused and nothing is recorded.
+        A cash tender sends `cash_received_minor` and `change_minor` and no
+        `method` or `reference`; a recorded tender sends a `method`
+        (`mobile_money`, `card`, `bank_transfer` or `other`), optionally a
+        `reference` (1 to 64 characters of plain text), and no cash figures.
+        Anything but one cash tender for the whole amount is accepted only
+        when the deployment enables it (`POS_RECORDED_TENDERS`, off by
+        default); until then it is refused `tender_kind_disabled` and
+        the endpoint behaves as it always has.
+
+        Each tender needs its own Idempotency-Key. A retry with the same key
+        and body returns the stored answer, as first given, and never
+        records a second tender; the same key with another body is
+        `idempotency_conflict`. A new key is a new tender, which can still
+        only cover what is left. A recorded tender is audited as
+        `record_external_tender`, a cash one as `tender_sale`.
       operationId: tenderSale
       security: [{ cashier: [] }]
       parameters:
@@ -1794,18 +2356,22 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [currency, payable_minor, cash_received_minor, change_minor]
+              required: [currency, payable_minor]
               properties:
                 currency: { type: string, enum: [ZMW] }
                 payable_minor: { type: integer, format: int64, minimum: 0, example: 8500, description: The payable amount the sale was created with. }
-                cash_received_minor: { type: integer, format: int64, minimum: 0, example: 10000 }
-                change_minor: { type: integer, format: int64, minimum: 0, example: 1500 }
+                origin: { type: string, enum: [cash, recorded_external], default: cash }
+                amount_minor: { type: integer, format: int64, example: 4000, description: "The part of the sale this tender covers; more than zero and no more than what is left. Omitted: everything that is left." }
+                cash_received_minor: { type: integer, format: int64, minimum: 0, example: 10000, description: Cash tenders only; required for them. }
+                change_minor: { type: integer, format: int64, minimum: 0, example: 1500, description: Cash tenders only; required for them. }
+                method: { type: string, enum: [mobile_money, card, bank_transfer, other], description: Recorded tenders only; required for them. }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Recorded tenders only; optional. The cashier's note of the outside payment, for example a mobile money transaction id." }
       responses:
         "200":
-          description: Completed, with its tender and receipt number. A retry with the same key and body returns the same.
+          description: The sale with this tender on it, `open` or, if it covered the rest, `completed` with its receipt number. A retry with the same key and body returns the same.
           content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch`."
+          description: "`invalid_request` (including fields of the other origin), `invalid_idempotency_key`, `amount_negative`, `unsupported_currency`, `currency_mismatch`, `tender_amount_invalid`, `method_invalid` or `reference_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`."
@@ -1817,10 +2383,10 @@ paths:
           description: "`sale_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`total_mismatch` or `change_mismatch`: the till's figures differ from the server's (stored; nothing recorded). `sale_not_open`: already completed or voided (stored). `idempotency_conflict`."
+          description: "`total_mismatch` or `change_mismatch`: the till's figures differ from the server's (stored; nothing recorded). `sale_not_open`: already completed or voided (stored). `too_many_tenders`: the sale already has 10 (stored). `session_closed`. `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
-          description: "`underpaid`: less cash than the payable amount (stored; nothing recorded; the sale stays open for a new tender with a new key)."
+          description: "`underpaid`: less cash than this tender's amount (stored; nothing recorded; the sale stays open for a new tender with a new key). `amount_exceeds_remaining`: more than what is left to pay (stored). `tender_kind_disabled`: not enabled here (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}/void:
@@ -1832,9 +2398,12 @@ paths:
         with `sale.void` (Owner, Manager) voids any open sale there, also in
         an R-10 takeover, so a till whose cashier left can be cleared and
         closed; a Cashier with `sale.void_own` voids only sales they created
-        in the till session they hold. Only before any tender. The sale and
-        its lines are kept, marked `voided`, and never get a receipt number.
-        Audited.
+        in the till session they hold. Only while the sale is open. A sale
+        that already has cash tenders (a partly paid sale) is abandoned, and
+        its cash goes back out of the till's expected cash. A sale holding a
+        recorded tender is never voided: Scanpay can't hand that payment back,
+        so complete it or return the goods. The sale and its lines are kept,
+        marked `voided`, and never get a receipt number. Audited.
       operationId: voidSale
       security: [{ cashier: [] }]
       parameters:
@@ -1873,7 +2442,7 @@ paths:
           description: "`sale_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`sale_has_tender`: a tendered sale can't be voided; returns come in Phase 2 (stored). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          description: "`sale_has_tender`: a completed sale can't be voided; use a return (stored). `sale_has_recorded_tender`: a sale holding a recorded tender can't be voided (stored). `insufficient_cash`: the sale is partly paid in cash and the till session no longer holds that cash (stored; retry with a new key once it does). `sale_not_open`: already voided (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/receipts/{number}:
@@ -2380,10 +2949,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [till_session_id, till_id, state, currency, float_minor, opened_at]
+                required: [till_session_id, till_id, branch_id, state, currency, float_minor, opened_at]
                 properties:
                   till_session_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
+                  branch_id: { type: string, format: uuid, description: "The branch of the till when the session opened; it never changes." }
                   state: { type: string, enum: [open] }
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
@@ -2488,10 +3058,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [till_session_id, till_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
+                required: [till_session_id, till_id, branch_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
                 properties:
                   till_session_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
+                  branch_id: { type: string, format: uuid }
                   state: { type: string, enum: [open, counting] }
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
@@ -2531,13 +3102,20 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `sale_id`, `receipt_number`, `completed_at`, `completed_by_user_id`,
             `till_code`, `till_session_id`, `line_no`, `product_id`,
             `product_name`, `quantity`, `unit_price_minor`, `line_total_minor`,
-            `currency`, `tender_origin`.
+            `currency`, `tender_origin` (`cash`, `recorded_external` or `split`),
+            `cash_minor` and `recorded_external_minor` (the sale's tenders by
+            origin, repeated on each of its lines) and `branch_id` (last).
           headers:
             Content-Disposition:
               required: true
@@ -2554,6 +3132,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/products:
@@ -2612,12 +3193,17 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `return_id`, `sale_id`, `receipt_number`, `authorized_at`,
             `authorized_by_user_id`, `line_no`, `product_id`, `product_name`,
-            `quantity`, `amount_minor`, `currency`, `reason`.
+            `quantity`, `amount_minor`, `currency`, `reason`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2634,6 +3220,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/cash-refunds:
@@ -2658,13 +3247,18 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `refund_id`, `return_id`, `sale_id`, `receipt_number`,
             `requested_at`, `requested_by_user_id`, `approval_id`, `paid_at`,
             `paid_by_user_id`, `till_code`, `till_session_id`, `amount_minor`,
-            `currency`.
+            `currency`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2681,6 +3275,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/till-sessions:
@@ -2706,12 +3303,17 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the records made in this branch; without it, every branch. A sale and a till session belong to the branch of their till session, a return to the branch of its sale, a refund to the branch of the till session that paid it out.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: |
             The file, streamed. Columns: `till_session_id`, `till_code`, `opened_at`, `opened_by_user_id`,
             `closed_at`, `closed_by_user_id`, `float_minor`, `expected_cash_minor`,
-            `counted_cash_minor`, `variance_minor`, `variance_approval_id`, `currency`.
+            `counted_cash_minor`, `variance_minor`, `variance_approval_id`, `currency`, `branch_id`.
           headers:
             Content-Disposition:
               required: true
@@ -2728,6 +3330,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `data.export`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/sales:
@@ -2757,6 +3362,11 @@ paths:
           required: true
           description: The last day, included. At most 366 days in all (Proposed).
           schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report.
@@ -2780,6 +3390,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/products:
@@ -2815,6 +3428,11 @@ paths:
           required: false
           description: Rows per page, 1 to 200 (default 50; Proposed).
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report, one page.
@@ -2843,6 +3461,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/cashiers:
@@ -2878,6 +3499,11 @@ paths:
           required: false
           description: Rows per page, 1 to 200 (default 50; Proposed).
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Reads the report for this branch only; without it the report covers every branch. A sale counts in the branch of its till session, a return in the branch of its sale, a refund in the branch of the till session that paid it out. Figures from before branches existed count in the default branch.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The report, one page.
@@ -2906,6 +3532,9 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/returns:
@@ -2949,7 +3578,7 @@ paths:
                     properties:
                       line_no: { type: integer, minimum: 1, description: The sale line; each at most once. }
                       quantity: { type: integer, minimum: 1, maximum: 9999 }
-                      restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Honoured only if the sale took these goods out of stock (it ran while the product's stock was tracked) and the stock is still tracked; otherwise nothing moves, and the returned line's `restock` says false. It is part of what the Idempotency-Key stands for." }
+                      restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Honoured only if the product's stock is tracked when the return is recorded, whenever the sale ran (a sale made before tracking began or before a new count was counted without these goods, so they add to it); otherwise nothing moves, and the returned line's `restock` says false. It is part of what the Idempotency-Key stands for." }
                 reason: { type: string, minLength: 1, maxLength: 200, example: damaged, description: Trimmed; no control characters. }
       responses:
         "201":
@@ -3047,7 +3676,7 @@ paths:
           description: "`return_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`exceeds_refundable`: more than the return is worth, counting its other refunds (stored). `idempotency_conflict`."
+          description: "`exceeds_refundable`: more than the return is worth, counting its other refunds (stored). `exceeds_cash_paid`: cash refunds on the sale would pass the cash its tenders kept, counting every earlier one (V25; the part paid by a recorded tender is refunded outside Scanpay; stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/cash-refunds/{id}:
@@ -3205,13 +3834,15 @@ components:
         recorded_at: { type: string, format: date-time }
     Sale:
       type: object
-      required: [sale_id, till_session_id, state, currency, payable_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender]
+      required: [sale_id, till_session_id, state, currency, payable_minor, paid_minor, remaining_minor, created_by_user_id, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
       properties:
         sale_id: { type: string, format: uuid }
         till_session_id: { type: string, format: uuid }
         state: { type: string, enum: [open, completed, voided] }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500, description: Computed by the server when the sale was created; never changes. }
+        paid_minor: { type: integer, format: int64, description: "What its tenders cover so far, cash and recorded alike." }
+        remaining_minor: { type: integer, format: int64, description: What is left to pay while the sale is open; 0 once it is completed or voided. }
         created_by_user_id: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
@@ -3233,13 +3864,28 @@ components:
         tender:
           type: object
           nullable: true
-          description: The cash tender; null until the sale is completed.
+          description: "Deprecated. The sale's only tender, as before V25; null when it has none or several. Read `tenders`."
           required: [origin, amount_minor, cash_received_minor, change_minor]
           properties:
-            origin: { type: string, enum: [cash] }
+            origin: { type: string, enum: [cash, recorded_external] }
             amount_minor: { type: integer, format: int64, description: Applied to the sale. }
             cash_received_minor: { type: integer, format: int64 }
             change_minor: { type: integer, format: int64 }
+        tenders:
+          type: array
+          description: Every tender on the sale, in the order recorded.
+          items: { $ref: "#/components/schemas/Tender" }
+    Tender:
+      type: object
+      required: [origin, amount_minor, cash_received_minor, change_minor, method, reference, label]
+      properties:
+        origin: { type: string, enum: [cash, recorded_external] }
+        amount_minor: { type: integer, format: int64, description: Applied to the sale. }
+        cash_received_minor: { type: integer, format: int64, description: Cash tenders; 0 for a recorded one. }
+        change_minor: { type: integer, format: int64, description: Cash tenders; 0 for a recorded one. }
+        method: { type: string, nullable: true, enum: [mobile_money, card, bank_transfer, other], description: Recorded tenders only. }
+        reference: { type: string, nullable: true, description: "Recorded tenders only: the cashier's note." }
+        label: { type: string, nullable: true, enum: [recorded_by_cashier], description: "`recorded_by_cashier` on a recorded tender: Scanpay never verified it and it is not till cash. Null on cash." }
     Return:
       type: object
       required: [return_id, sale_id, currency, amount_minor, reason, authorized_by_user_id, authorized_at, lines]
@@ -3260,7 +3906,7 @@ components:
               line_no: { type: integer }
               quantity: { type: integer }
               amount_minor: { type: integer, format: int64 }
-              restock: { type: boolean, description: "Whether these goods were put back on the shelf (POS-13). False when not asked for, and also when it was asked for but the sale ran before the product's stock was tracked or tracking has stopped: it records what happened, not what was asked." }
+              restock: { type: boolean, description: "Whether these goods were put back on the shelf (POS-13). False when not asked for, and also when it was asked for but the product's stock wasn't tracked when the return was recorded: it records what happened, not what was asked." }
     CashRefund:
       type: object
       required: [refund_id, return_id, currency, amount_minor, state, requested_by_user_id, requested_at, approval_id, decided_at, executed_by_user_id, executed_at, till_session_id]
@@ -3279,12 +3925,13 @@ components:
         till_session_id: { type: string, format: uuid, nullable: true, description: The till session the cash was paid out of. }
     ReportDay:
       type: object
-      required: [date, currency, sales_count, sales_minor, returns_count, returns_minor, net_sales_minor, refunds_count, refunds_minor]
+      required: [date, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, net_sales_minor, refunds_count, refunds_minor]
       properties:
         date: { type: string, format: date }
         currency: { type: string, example: ZMW }
         sales_count: { type: integer, format: int64, minimum: 0 }
-        sales_minor: { type: integer, format: int64, minimum: 0 }
+        sales_minor: { type: integer, format: int64, minimum: 0, description: "Completed sales in full, however they were paid." }
+        recorded_external_minor: { type: integer, format: int64, minimum: 0, description: "The part of `sales_minor` cashiers recorded as paid outside Scanpay (V25). Never verified; the rest was cash." }
         returns_count: { type: integer, format: int64, minimum: 0 }
         returns_minor: { type: integer, format: int64, minimum: 0 }
         net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
@@ -3304,12 +3951,13 @@ components:
         net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
     ReportCashier:
       type: object
-      required: [user_id, currency, sales_count, sales_minor, returns_count, returns_minor, refunds_count, refunds_minor]
+      required: [user_id, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, refunds_count, refunds_minor]
       properties:
         user_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         sales_count: { type: integer, format: int64, minimum: 0 }
         sales_minor: { type: integer, format: int64, minimum: 0 }
+        recorded_external_minor: { type: integer, format: int64, minimum: 0, description: "The part of `sales_minor` recorded as paid outside Scanpay (V25); never verified." }
         returns_count: { type: integer, format: int64, minimum: 0 }
         returns_minor: { type: integer, format: int64, minimum: 0 }
         refunds_count: { type: integer, format: int64, minimum: 0 }
@@ -3329,7 +3977,7 @@ components:
         voided_at: { type: string, format: date-time, nullable: true }
     Receipt:
       type: object
-      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, lines, tender, reprint_count, reprint]
+      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, lines, tender, tenders, reprint_count, reprint]
       properties:
         receipt_number: { type: string, example: B01-T03-000123 }
         issued_at: { type: string, format: date-time }
@@ -3359,12 +4007,18 @@ components:
               line_total_minor: { type: integer, format: int64 }
         tender:
           type: object
+          nullable: true
+          description: "Deprecated. The sale's only tender, as before V25; null when it had several. Print `tenders`."
           required: [origin, amount_minor, cash_received_minor, change_minor]
           properties:
-            origin: { type: string, enum: [cash] }
+            origin: { type: string, enum: [cash, recorded_external] }
             amount_minor: { type: integer, format: int64 }
             cash_received_minor: { type: integer, format: int64 }
             change_minor: { type: integer, format: int64 }
+        tenders:
+          type: array
+          description: "Every tender, in the order recorded. Print a recorded one as \"recorded by cashier\" (`label`): Scanpay never verified it."
+          items: { $ref: "#/components/schemas/Tender" }
         reprint_count: { type: integer, description: How many reprints have been recorded. }
         reprint:
           type: object
@@ -3378,12 +4032,32 @@ components:
             till_code: { type: string, example: T03 }
     Till:
       type: object
-      required: [till_id, code, name, status]
+      required: [till_id, code, name, status, branch_id]
       properties:
         till_id: { type: string, format: uuid }
         code: { type: string, example: T01 }
         name: { type: string }
         status: { type: string, enum: [active, retired] }
+        branch_id: { type: string, format: uuid, description: The branch the till is in (U6). }
+    Branch:
+      type: object
+      required: [branch_id, code, name, status, is_default]
+      properties:
+        branch_id: { type: string, format: uuid }
+        code: { type: string, example: B01 }
+        name: { type: string }
+        status: { type: string, enum: [active, closed], description: "A closed branch is final: never reopened, never renamed." }
+        is_default: { type: boolean, description: "Every organization has exactly one default branch, B01 until renamed." }
+    Customer:
+      type: object
+      required: [customer_id, name, phone, note, status, version]
+      properties:
+        customer_id: { type: string, format: uuid }
+        name: { type: string, description: "`Erased customer` once erased." }
+        phone: { type: [string, "null"], description: "E.164; `null` when none, or once erased.", example: "+260971234567" }
+        note: { type: [string, "null"], description: "`null` when none, or once erased." }
+        status: { type: string, enum: [active, erased] }
+        version: { type: integer, description: Pass it back when editing. }
     Tokens:
       type: object
       required: [user_id, access_token, access_expires_in, refresh_token, refresh_expires_in]

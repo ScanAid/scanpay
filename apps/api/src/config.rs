@@ -32,6 +32,11 @@ pub struct ApiConfig {
     /// none by default, so callers can't choose the address that sign-in and
     /// enrollment failures are counted against (`crate::client`).
     pub trusted_proxies: TrustedProxies,
+    /// `POS_RECORDED_TENDERS` (`true` or `false`; off when unset): whether
+    /// the tender endpoint accepts anything but one cash tender for the
+    /// whole amount (V25, decided 23 Dec 2026: recorded and split tenders).
+    /// Off until G1's configuration record turns it on.
+    pub recorded_tenders: bool,
 }
 
 impl ApiConfig {
@@ -54,6 +59,7 @@ impl ApiConfig {
         let local_otp_code = errors.absorb(local_otp_code(env));
         let sms = errors.absorb(sms_account(env));
         let trusted_proxies = errors.absorb(trusted_proxies(env));
+        let recorded_tenders = errors.absorb(recorded_tenders(env));
         if let (Some(Some(_)), Some(Some(_))) = (&local_otp_code, &sms) {
             errors.push("set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY");
             return Err(errors);
@@ -65,6 +71,7 @@ impl ApiConfig {
             local_otp_code,
             sms,
             trusted_proxies,
+            recorded_tenders,
         ) {
             (
                 Some(db),
@@ -73,6 +80,7 @@ impl ApiConfig {
                 Some(local_otp_code),
                 Some(sms),
                 Some(trusted_proxies),
+                Some(recorded_tenders),
             ) => Ok(Self {
                 db,
                 bind_addr,
@@ -81,6 +89,7 @@ impl ApiConfig {
                 sms,
                 serve_docs: serve_docs(env),
                 trusted_proxies,
+                recorded_tenders,
             }),
             _ => Err(errors),
         }
@@ -111,6 +120,17 @@ fn local_otp_code(env: &impl Env) -> Result<Option<OtpCode>, ConfigError> {
         .parse()
         .map(Some)
         .map_err(|_| ConfigError::new("AUTH_LOCAL_OTP_CODE must be six digits"))
+}
+
+fn recorded_tenders(env: &impl Env) -> Result<bool, ConfigError> {
+    match env.var("POS_RECORDED_TENDERS")?.as_deref().map(str::trim) {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(ConfigError::new(
+            "POS_RECORDED_TENDERS must be true or false",
+        )),
+    }
 }
 
 fn trusted_proxies(env: &impl Env) -> Result<TrustedProxies, ConfigError> {
@@ -280,6 +300,24 @@ mod tests {
         );
         let err = ApiConfig::from_env(&env(&[("API_TRUSTED_PROXIES", "proxy.local")])).unwrap_err();
         assert!(err.to_string().contains("API_TRUSTED_PROXIES"), "{err}");
+    }
+
+    #[test]
+    fn v25_recorded_and_split_tenders_are_off_unless_switched_on() {
+        let off = ApiConfig::from_env(&env(&[])).unwrap();
+        assert!(!off.recorded_tenders);
+        for (value, expected) in [("true", true), ("false", false), (" true ", true)] {
+            let config = ApiConfig::from_env(&env(&[("POS_RECORDED_TENDERS", value)])).unwrap();
+            assert_eq!(config.recorded_tenders, expected, "{value:?}");
+        }
+        // Nothing but the two words counts: a typo never turns it on or off.
+        for value in ["1", "yes", "on", "TRUE"] {
+            let err = ApiConfig::from_env(&env(&[("POS_RECORDED_TENDERS", value)])).unwrap_err();
+            assert!(
+                err.to_string().contains("POS_RECORDED_TENDERS"),
+                "{value:?}: {err}"
+            );
+        }
     }
 
     #[test]

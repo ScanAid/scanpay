@@ -6,7 +6,7 @@
 
 **Owns:** Payment intents, provider attempts, evidence, escalations, refunds, provider reversals, receipts, QR codes, limit reservations.
 
-**Open decisions and what they block (OPEN-CODE):** V25 blocks recorded tenders. Phase 5 only: SM, DEC-18, V6–V16, V18, V19 (`docs/findings/2026-12-15-payment-settlement-design-notes.md`); C1, C2, C5, C6, N13; DEC-27, 34, 35; N4, N8, N10, N11.
+**Open decisions and what they block (OPEN-CODE):** V25 is decided (23 Dec 2026: recorded and split tenders, labelled recorded by cashier, never verified); nothing is built yet, and where the tender tables live is settled when its slice is designed. Phase 5 only: SM, DEC-18, V6–V16, V18, V19 (`docs/findings/2026-12-15-payment-settlement-design-notes.md`); C1, C2, C5, C6, N13; DEC-27, 34, 35; N4, N8, N10, N11.
 
 ## Rules
 

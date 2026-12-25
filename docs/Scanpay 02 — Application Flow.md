@@ -428,11 +428,13 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 
 ### 6.7 Split tenders and recorded non-cash tenders (Phase 2, only after V25)
 
-1. While V25 is Open, the API refuses non-cash allocations with `tender_kind_disabled`.
-2. Once V25 is enabled:
+1. Unless the deployment enables recorded and split tenders (`POS_RECORDED_TENDERS`, off by default), the API refuses non-cash allocations, and any cash tender short of the whole amount, with `tender_kind_disabled`.
+2. Once it is enabled (V25, decided 23 Dec 2026):
    - A non-cash allocation is recorded with origin `recorded_external` and labelled "recorded by cashier". It is never counted as verified.
    - A sale with partial allocations stays **open**.
-   - An abandoned partial sale records the cash returned to the customer.
+   - An abandoned partial sale records the cash returned to the customer (`abandon_out`). A sale holding a recorded tender can't be abandoned: the cashier completes it or the goods are returned (`sale_has_recorded_tender`).
+   - Each tender is its own request with its own key. A tender over what is left is refused (`amount_exceeds_remaining`), never turned into change; change is worked out on the cash part alone.
+   - Cash refunds stop at the cash the sale kept (`exceeds_cash_paid`); the part paid by a recorded tender is refunded outside Scanpay.
 
 ### 6.8 Offline sync (Phase 3, V17 and V28 decided first)
 
@@ -452,7 +454,7 @@ V1 as amended on 17 Dec 2026: each organization runs one product, and each produ
 **Every product:**
 - Each command is refused with `product_not_enabled` if the organization runs a different product. Branches inherit the organization's product, and changing the product waits for V30.
 - Tills and till sessions, cash movements, tenders and receipts are shared infrastructure. Each product decides when a tender may attach to its own transaction.
-- Non-cash tenders are refused with `tender_kind_disabled` until V25 is decided, as in §6.7.
+- Non-cash tenders are refused with `tender_kind_disabled` unless the deployment enables them, as in §6.7.
 
 **Restaurant (V5):** open a table or order, add items with modifiers, send kitchen tickets, produce a bill, split it if needed, take tenders against the bill or its parts, then close. A bill is the Restaurant lifecycle's own record, not a retail sale.
 

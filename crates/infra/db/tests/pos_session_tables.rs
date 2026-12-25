@@ -56,9 +56,9 @@ fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
 /// A till `n` in `org`, as superuser.
 async fn seed_till(org: &str, n: u32) {
     sqlx::query(
-        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+        "INSERT INTO retail.tills (id, organization_id, branch_ref, code, name, status, next_receipt_seq, \
          created_by_user_id, created_at, version) \
-         VALUES ($1::uuid, $2::uuid, 'T' || $3::text, 'Till', 'active', 1, $1::uuid, \
+         VALUES ($1::uuid, $2::uuid, gen_random_uuid(), 'T' || $3::text, 'Till', 'active', 1, $1::uuid, \
                  clock_timestamp(), 1)",
     )
     .bind(id(n))

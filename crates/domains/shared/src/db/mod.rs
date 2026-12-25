@@ -2,6 +2,7 @@
 //! always through a `scanpay-tx` handle.
 
 pub mod auth;
+pub mod branch;
 pub mod cashier;
 pub mod device;
 pub mod outbox;

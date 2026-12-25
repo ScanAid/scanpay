@@ -661,28 +661,38 @@ pub struct Member {
     pub founding: bool,
     pub joined_at: String,
     pub phone_e164: Option<String>,
+    /// The member's home branch (U6): informational, never a limit.
+    pub home_branch_id: Option<Uuid>,
 }
 
 /// The organization's live (active and suspended) members, oldest first
-/// (permission `team.manage_staff`). At most 500, unpaged.
+/// (permission `team.manage_staff`), those whose home branch is `branch`
+/// when one is given. At most 500, unpaged.
 pub async fn list_members(
     pool: &PgPool,
     signed_in: &SignedIn,
+    branch: Option<Uuid>,
 ) -> Result<Vec<Member>, CommandError> {
     let mut tx =
         ReadTx::<Organization>::begin_member(pool, signed_in, Some("team.manage_staff")).await?;
     let rows = tx
-        .fetch_all(sqlx::query_as(
-            "SELECT m.id AS membership_id, m.user_id, m.role_code, m.status, m.founding, \
-                    to_char(m.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-                        AS joined_at, \
-                    i.phone_e164 \
-             FROM organization.memberships m \
-             LEFT JOIN organization.invitations i \
-                    ON i.membership_id = m.id AND i.organization_id = m.organization_id \
-             WHERE m.status IN ('active', 'suspended') \
-             ORDER BY m.joined_at, m.id LIMIT 500",
-        ))
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT m.id AS membership_id, m.user_id, m.role_code, m.status, m.founding, \
+                        to_char(m.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS joined_at, \
+                        i.phone_e164, h.branch_ref AS home_branch_id \
+                 FROM organization.memberships m \
+                 LEFT JOIN organization.invitations i \
+                        ON i.membership_id = m.id AND i.organization_id = m.organization_id \
+                 LEFT JOIN organization.member_home_branches h \
+                        ON h.membership_id = m.id AND h.organization_id = m.organization_id \
+                 WHERE m.status IN ('active', 'suspended') \
+                   AND ($1::uuid IS NULL OR h.branch_ref = $1) \
+                 ORDER BY m.joined_at, m.id LIMIT 500",
+            )
+            .bind(branch),
+        )
         .await?;
     tx.finish().await?;
     Ok(rows)
@@ -1321,6 +1331,123 @@ pub async fn change_member_status(
                             "to_status": to,
                         }),
                     )],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// A branch id for an audit reason, or `none`.
+fn shown(branch: Option<Uuid>) -> String {
+    branch.map_or_else(|| "none".to_owned(), |id| id.to_string())
+}
+
+/// `set_home_branch` (U6, decided by Mwapsam 23 Dec 2026): set, change or
+/// clear (`None`) a live member's home branch; permission `team.manage`
+/// (Owner); audited. The home branch is informational: it attributes and
+/// filters, and never changes the member's role, status or permissions, so
+/// no history row, no event and no access-head bump; the audit record's
+/// reason says which branch it went from and to. Stored refusals:
+/// `member_not_found` (no live membership, also another organization's),
+/// `branch_not_found` (not an active branch of this organization).
+pub async fn set_home_branch(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    membership_id: Uuid,
+    branch: Option<Uuid>,
+) -> Result<Completed, CommandError> {
+    let mut canonical = membership_id.as_bytes().to_vec();
+    canonical.extend_from_slice(branch.unwrap_or_default().as_bytes());
+    let command = Command::new(
+        "set_home_branch",
+        key,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    )
+    .sensitive()
+    .target("membership", membership_id);
+    let caller = signed_in.user_id();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        "team.manage",
+        command,
+        move |tx: &mut CommandTx<Organization>| {
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                if lock_target(tx, membership_id).await?.is_none() {
+                    return Ok(Decision::Refuse {
+                        code: "member_not_found",
+                    });
+                }
+                // The row is overwritten or deleted, so the audit record says
+                // where the member was and is.
+                let was: Option<Uuid> = tx
+                    .fetch_optional(
+                        sqlx::query_as::<_, (Uuid,)>(
+                            "SELECT branch_ref FROM organization.member_home_branches \
+                             WHERE membership_id = $1",
+                        )
+                        .bind(membership_id),
+                    )
+                    .await?
+                    .map(|(branch,)| branch);
+                match branch {
+                    Some(branch) => {
+                        let known = tx
+                            .fetch_optional(
+                                sqlx::query_as::<_, (Uuid,)>(
+                                    "SELECT id FROM shared.branch_v1 \
+                                     WHERE id = $1 AND status = 'active'",
+                                )
+                                .bind(branch),
+                            )
+                            .await?;
+                        if known.is_none() {
+                            return Ok(Decision::Refuse {
+                                code: "branch_not_found",
+                            });
+                        }
+                        tx.execute(
+                            sqlx::query(
+                                "INSERT INTO organization.member_home_branches \
+                                 (membership_id, organization_id, branch_ref, \
+                                  set_by_user_id, set_at) \
+                                 VALUES ($1, $2, $3, $4, clock_timestamp()) \
+                                 ON CONFLICT (membership_id) DO UPDATE SET \
+                                 branch_ref = EXCLUDED.branch_ref, \
+                                 set_by_user_id = EXCLUDED.set_by_user_id, \
+                                 set_at = EXCLUDED.set_at",
+                            )
+                            .bind(membership_id)
+                            .bind(org)
+                            .bind(branch)
+                            .bind(caller),
+                        )
+                        .await?;
+                    }
+                    None => {
+                        tx.execute(
+                            sqlx::query(
+                                "DELETE FROM organization.member_home_branches \
+                                 WHERE membership_id = $1",
+                            )
+                            .bind(membership_id),
+                        )
+                        .await?;
+                    }
+                }
+                Ok(Decision::Commit {
+                    result: json!({
+                        "membership_id": membership_id,
+                        "home_branch_id": branch,
+                    }),
+                    audit: Audit::new("set_home_branch", "membership", membership_id)
+                        .reason(format!("from {} to {}", shown(was), shown(branch))),
+                    events: vec![],
                 })
             })
         },

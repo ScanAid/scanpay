@@ -63,9 +63,9 @@ async fn bound(pool: &PgPool, user: &SeededUser, org: OrganizationId) -> SignedI
 async fn till(org: OrganizationId) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+        "INSERT INTO retail.tills (id, organization_id, branch_ref, code, name, status, next_receipt_seq, \
          created_by_user_id, created_at, version) \
-         VALUES ($1, $2, 'T01', 'Front', 'active', 1, $1, clock_timestamp(), 1)",
+         VALUES ($1, $2, (SELECT id FROM shared.branches WHERE organization_id = $2 AND is_default), 'T01', 'Front', 'active', 1, $1, clock_timestamp(), 1)",
     )
     .bind(id)
     .bind(org.as_uuid())

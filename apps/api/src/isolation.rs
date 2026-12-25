@@ -330,6 +330,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         crate::client::TrustedProxies::default(),
         crate::limits::Limits::unlimited(),
         crate::limits::SignInLimits::unlimited(),
+        true,
     );
     let mut client = Client {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),
@@ -359,6 +360,29 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .unwrap()
         .to_owned();
     let till_id: Uuid = till.parse().unwrap();
+    let branch = client
+        .own(
+            "POST",
+            "/v1/branches",
+            &a_bearer,
+            Some(json!({"code": "KW1", "name": "Kitwe"})),
+        )
+        .await["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let customer = client
+        .own(
+            "POST",
+            "/v1/customers",
+            &a_bearer,
+            Some(json!({"name": "Mulenga Banda", "phone": "0971110302",
+                        "customer_informed": true})),
+        )
+        .await["customer_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let product = client
         .own(
             "POST",
@@ -541,6 +565,8 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &invitation,
         &a_member,
         &role_request,
+        &branch,
+        &customer,
     ];
 
     // Tills.
@@ -562,6 +588,120 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         "{}",
         code_reused.text()
     );
+
+    // Branches: B has its own default branch, but none of A's.
+    client
+        .lists_none("/v1/branches", "/v1/branches", &b_bearer, &theirs)
+        .await;
+    let code_reused = client
+        .send(
+            Some("/v1/branches"),
+            "POST",
+            "/v1/branches",
+            &b_bearer,
+            Some(json!({"code": "KW1", "name": "Kitwe"})),
+        )
+        .await;
+    assert_eq!(
+        code_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        code_reused.text()
+    );
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/branches/{id}",
+            (
+                &format!("/v1/branches/{branch}"),
+                Some(json!({"name": "Mine now"})),
+            ),
+            (
+                &format!("/v1/branches/{}", nobody()),
+                Some(json!({"name": "Mine now"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/branches/{id}/close",
+            (&format!("/v1/branches/{branch}/close"), None),
+            (&format!("/v1/branches/{}/close", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/tills/{id}",
+            (
+                &format!("/v1/tills/{till}"),
+                Some(json!({"branch_id": nobody()})),
+            ),
+            (
+                &format!("/v1/tills/{}", nobody()),
+                Some(json!({"branch_id": nobody()})),
+            ),
+            &b_bearer,
+        )
+        .await;
+
+    // Customers: B sees none of A's, may hold the same phone, and can't read,
+    // edit or erase one.
+    client
+        .lists_none("/v1/customers", "/v1/customers", &b_bearer, &theirs)
+        .await;
+    let phone_reused = client
+        .send(
+            Some("/v1/customers"),
+            "POST",
+            "/v1/customers",
+            &b_bearer,
+            Some(json!({"name": "Mulenga Banda", "phone": "0971110302",
+                        "customer_informed": true})),
+        )
+        .await;
+    assert_eq!(
+        phone_reused.status,
+        StatusCode::CREATED,
+        "{}",
+        phone_reused.text()
+    );
+    client
+        .as_unknown(
+            "GET",
+            "/v1/customers/{id}",
+            (&format!("/v1/customers/{customer}"), None),
+            (&format!("/v1/customers/{}", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/customers/{id}",
+            (
+                &format!("/v1/customers/{customer}"),
+                Some(json!({"version": 1, "name": "Mine now"})),
+            ),
+            (
+                &format!("/v1/customers/{}", nobody()),
+                Some(json!({"version": 1, "name": "Mine now"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/customers/{id}/erase",
+            (&format!("/v1/customers/{customer}/erase"), None),
+            (&format!("/v1/customers/{}/erase", nobody()), None),
+            &b_bearer,
+        )
+        .await;
 
     // Devices and enrollment.
     client
@@ -849,6 +989,18 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_pos,
         )
         .await;
+    // A recorded tender is held to the same wall as a cash one.
+    let recorded = json!({"currency": "ZMW", "payable_minor": 1500, "origin": "recorded_external",
+                          "method": "card"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales/{id}/tenders",
+            (&format!("/v1/sales/{sold}/tenders"), Some(recorded.clone())),
+            (&format!("/v1/sales/{fresh}/tenders"), Some(recorded)),
+            &b_pos,
+        )
+        .await;
     let void = json!({"reason": "test"});
     client
         .as_unknown(
@@ -999,6 +1151,19 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/members/{id}/role",
             (&format!("/v1/members/{a_member}/role"), Some(role.clone())),
             (&format!("/v1/members/{}/role", nobody()), Some(role)),
+            &b_bearer,
+        )
+        .await;
+    let home = json!({"branch_id": null});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/members/{id}/home-branch",
+            (
+                &format!("/v1/members/{a_member}/home-branch"),
+                Some(home.clone()),
+            ),
+            (&format!("/v1/members/{}/home-branch", nobody()), Some(home)),
             &b_bearer,
         )
         .await;

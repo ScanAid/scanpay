@@ -60,7 +60,7 @@ async fn create(
     n: u32,
     request: &NewTill,
 ) -> Result<Completed, CommandError> {
-    db::create_till(pool, caller, key(n), "req-tills", request).await
+    db::create_till(pool, caller, key(n), "req-tills", request, None).await
 }
 
 fn succeeded(done: &Completed) -> &serde_json::Value {

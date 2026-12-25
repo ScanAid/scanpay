@@ -203,7 +203,7 @@ async fn team_01_an_owner_invites_a_phone_and_its_holder_accepts_once() {
         ("member", "invitation_accepted")
     );
 
-    let members = team::list_members(&pool, &as_owner).await.unwrap();
+    let members = team::list_members(&pool, &as_owner, None).await.unwrap();
     let row = members
         .iter()
         .find(|m| m.membership_id == membership)
@@ -550,11 +550,11 @@ async fn r08_members_of_another_organization_are_out_of_reach() {
         ),
         "member_not_found"
     );
-    let theirs = team::list_members(&pool, &as_other).await.unwrap();
+    let theirs = team::list_members(&pool, &as_other, None).await.unwrap();
     assert_eq!(theirs.len(), 1, "only their own Owner");
     let as_cashier = bound(&pool, &cashier, org).await;
     assert!(matches!(
-        team::list_members(&pool, &as_cashier).await,
+        team::list_members(&pool, &as_cashier, None).await,
         Err(CommandError::Refused("not_permitted"))
     ));
 }

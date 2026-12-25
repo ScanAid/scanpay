@@ -260,7 +260,7 @@ async fn restocked(who: &SignedIn, return_id: Uuid) -> Value {
 }
 
 #[tokio::test]
-async fn pos13_a_return_puts_back_only_what_its_sale_took_out_and_says_so() {
+async fn pos13_a_return_restocks_when_the_product_is_tracked_now_and_says_whether_it_did() {
     let shop = shop(110).await;
     let line = ReturnLine {
         line_no: 1,
@@ -278,18 +278,22 @@ async fn pos13_a_return_puts_back_only_what_its_sale_took_out_and_says_so() {
     assert_eq!(restocked(&shop.owner, returned).await, false);
     assert_eq!(history(&shop.owner, shop.bread).await.len(), 1);
 
-    // Sold before tracking began: the count already left those units out, so
-    // putting them back would overstate the level.
+    // Sold before tracking began: the count was taken while the customer had
+    // them, so goods coming back on the shelf add to it.
     let sale = sell(&shop, &[(shop.soda, 5)], 7_500).await;
     succeeded(track(&shop.owner, shop.soda, 10).await);
     let returned = return_lines(&shop, sale, &[line]).await;
-    assert_eq!(restocked(&shop.owner, returned).await, false);
-    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(10));
-    assert_eq!(history(&shop.owner, shop.soda).await.len(), 1);
+    assert_eq!(restocked(&shop.owner, returned).await, true);
+    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(12));
+    assert_eq!(
+        history(&shop.owner, shop.soda).await[0],
+        step("return", 2, 12)
+    );
 
-    // Sold while tracked, but tracking has since stopped.
+    // Sold while tracked, but tracking has since stopped: nothing moves, and
+    // the return says so; the next count starts afresh.
     let sale = sell(&shop, &[(shop.soda, 3)], 4_500).await;
-    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(7));
+    assert_eq!(on_hand(&shop.owner, shop.soda).await, Some(9));
     let stopped =
         db::stop_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda).await;
     succeeded(stopped);
@@ -298,6 +302,22 @@ async fn pos13_a_return_puts_back_only_what_its_sale_took_out_and_says_so() {
     let restarted = succeeded(track(&shop.owner, shop.soda, 4).await);
     assert_eq!(restarted["stock_on_hand"], 4);
     assert_eq!(history(&shop.owner, shop.soda).await[0].0, "opening_count");
+
+    // Sold while tracked, then stopped and restarted with a new count before
+    // the return: the new count left them out too, so they add to it.
+    let sale = sell(&shop, &[(shop.bread, 3)], 7_500).await;
+    assert_eq!(on_hand(&shop.owner, shop.bread).await, Some(4));
+    let stopped =
+        db::stop_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.bread).await;
+    succeeded(stopped);
+    succeeded(track(&shop.owner, shop.bread, 6).await);
+    let returned = return_lines(&shop, sale, &[line]).await;
+    assert_eq!(restocked(&shop.owner, returned).await, true);
+    assert_eq!(on_hand(&shop.owner, shop.bread).await, Some(8));
+    assert_eq!(
+        history(&shop.owner, shop.bread).await[0],
+        step("return", 2, 8)
+    );
 }
 
 #[tokio::test]

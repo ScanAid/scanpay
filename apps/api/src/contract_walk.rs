@@ -264,6 +264,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         TrustedProxies::default(),
         Limits::unlimited(),
         SignInLimits::unlimited(),
+        true,
     )
     .merge(crate::docs::routes());
     let mut walk = Walk {
@@ -371,6 +372,97 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", "/v1/tills", Some(owner_bearer), None)
         .await;
 
+    // Branches (U6): the default exists; add one, rename it, move the till.
+    let branch = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/branches",
+            Some(owner_bearer),
+            Some(json!({ "code": "KW1", "name": "Kitwe" })),
+        )
+        .await;
+    let branch = text(&branch, "branch_id");
+    walk.expect(200, "GET", "/v1/branches", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/branches/{branch}"),
+        Some(owner_bearer),
+        Some(json!({ "name": "Kitwe central" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/tills/{till}"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": branch })),
+    )
+    .await;
+    // A branch with no till closes for good.
+    let spare_branch = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/branches",
+            Some(owner_bearer),
+            Some(json!({ "code": "LS2", "name": "Lusaka 2" })),
+        )
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/branches/{}/close", text(&spare_branch, "branch_id")),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+
+    // Customers (V24): take one, look it up, edit it, erase it.
+    let customer = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/customers",
+            Some(owner_bearer),
+            Some(json!({
+                "name": "Mulenga Banda",
+                "phone": "0971110301",
+                "note": "prefers SMS receipts",
+                "customer_informed": true
+            })),
+        )
+        .await;
+    let customer = text(&customer, "customer_id");
+    walk.expect(200, "GET", "/v1/customers", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/customers/{customer}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/customers/{customer}"),
+        Some(owner_bearer),
+        Some(json!({ "version": 1, "name": "Mulenga B", "note": null })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/customers/{customer}/erase"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+
     // Terminals.
     let terminal = Key::new(42);
     let device = enroll(&mut walk, owner_bearer, &till, &terminal).await;
@@ -474,6 +566,45 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let receipt = text(&tendered, "receipt_number");
+    // V25: a sale paid by two recorded tenders (no till cash, so cash-up below
+    // is unchanged): open after the first, completed by the second.
+    let split = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sales",
+        Some(&pos),
+        Some(json!({ "sale_id": split, "lines": [{ "product_id": product, "quantity": 1 }] })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sales/{split}/tenders"),
+        Some(&pos),
+        Some(json!({
+            "currency": "ZMW",
+            "payable_minor": 1200,
+            "origin": "recorded_external",
+            "amount_minor": 700,
+            "method": "mobile_money",
+            "reference": "MM-4471",
+        })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sales/{split}/tenders"),
+        Some(&pos),
+        Some(json!({
+            "currency": "ZMW",
+            "payable_minor": 1200,
+            "origin": "recorded_external",
+            "method": "card",
+        })),
+    )
+    .await;
     let other = Uuid::now_v7();
     walk.expect(
         201,
@@ -778,6 +909,31 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("{member}/role"),
         Some(owner_bearer),
         Some(json!({ "role_code": "viewer" })),
+    )
+    .await;
+    // U6: a member's home branch is set, then listed by it and cleared.
+    walk.expect(
+        200,
+        "POST",
+        &format!("{member}/home-branch"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": branch })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/members?branch_id={branch}"),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("{member}/home-branch"),
+        Some(owner_bearer),
+        Some(json!({ "branch_id": null })),
     )
     .await;
     for change in ["suspend", "reinstate", "remove"] {

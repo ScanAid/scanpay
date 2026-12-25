@@ -65,9 +65,9 @@ async fn seed(o: u32) -> String {
     let mut conn = superuser().await;
     let mut tx = conn.begin().await.unwrap();
     for statement in [
-        "INSERT INTO retail.tills (id, organization_id, code, name, status, next_receipt_seq, \
+        "INSERT INTO retail.tills (id, organization_id, branch_ref, code, name, status, next_receipt_seq, \
            created_by_user_id, created_at, version) \
-         VALUES ($2::uuid, $1::uuid, 'T03', 'Till', 'active', 2, $2::uuid, clock_timestamp(), 1)",
+         VALUES ($2::uuid, $1::uuid, gen_random_uuid(), 'T03', 'Till', 'active', 2, $2::uuid, clock_timestamp(), 1)",
         "INSERT INTO retail.till_sessions (id, organization_id, till_id, device_ref, \
            cashier_session_ref, opened_by_user_id, currency, float_minor, state, opened_at, \
            version) \

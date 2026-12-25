@@ -1,6 +1,7 @@
 //! Pure domain logic for `shared`: types, state machines, policy rules. No I/O.
 
 pub mod auth;
+pub mod branch;
 pub mod cashier;
 pub mod device;
 pub mod outbox;

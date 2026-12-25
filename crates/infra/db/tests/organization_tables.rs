@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 19] = [
+const MATRIX: [(&str, &[&str]); 22] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -191,6 +191,13 @@ const MATRIX: [(&str, &[&str]); 19] = [
     ("data.export", &["owner", "manager", "finance"]),
     // POS-13: changing stock (Mwapsam, 21 Dec 2026).
     ("stock.manage", &["owner", "manager"]),
+    // U6: creating and renaming branches (Mwapsam, 23 Dec 2026).
+    ("branch.manage", &["owner"]),
+    // V24: customer records (Mwapsam, 24 Dec 2026). Owner and Manager write;
+    // every role that serves or reviews sales looks them up; Finance has no
+    // need yet (Open).
+    ("customer.manage", &["owner", "manager"]),
+    ("customer.read", &["owner", "manager", "cashier", "viewer"]),
 ];
 
 #[tokio::test]
@@ -671,6 +678,7 @@ async fn every_organization_tenant_table_forces_row_level_security() {
         [
             "command_keys",
             "invitations",
+            "member_home_branches",
             "membership_transitions",
             "memberships",
             "org_access_heads",

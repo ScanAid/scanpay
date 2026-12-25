@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Cashier, Domain, SignedIn, TRANSACTION_TIMEOUT,
-    domain::{Organization, Retail, Shared, Workflow},
+    domain::{Commerce, Organization, Retail, Shared, Workflow},
     sealed::Sealed,
 };
 
@@ -816,6 +816,21 @@ impl KeyTable for Workflow {
     const SUCCEEDED: &'static str = "UPDATE workflow.command_keys \
          SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
     const REFUSED: &'static str = "UPDATE workflow.command_keys \
+         SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
+}
+
+impl KeyTable for Commerce {
+    const INSERT_KEY: &'static str = "INSERT INTO commerce.command_keys \
+         (id, organization_id, actor_user_id, command_kind, key, fingerprint_version, \
+          fingerprint, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp()) \
+         ON CONFLICT (organization_id, command_kind, key) DO NOTHING";
+    const STORED: &'static str = "SELECT fingerprint_version, fingerprint, outcome, refusal_code, \
+         result FROM commerce.command_keys \
+         WHERE organization_id = $1 AND command_kind = $2 AND key = $3";
+    const SUCCEEDED: &'static str = "UPDATE commerce.command_keys \
+         SET outcome = 'succeeded', result = $2, completed_at = clock_timestamp() WHERE id = $1";
+    const REFUSED: &'static str = "UPDATE commerce.command_keys \
          SET outcome = 'refused', refusal_code = $2, completed_at = clock_timestamp() WHERE id = $1";
 }
 

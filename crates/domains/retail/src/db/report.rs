@@ -53,34 +53,50 @@ impl Counted {
         match self {
             Self::Sale(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
-                   (organization_id, day, currency, user_ref, sales_count, sales_minor) \
+                   (organization_id, day, currency, branch_ref, user_ref, sales_count, \
+                    sales_minor, recorded_external_minor) \
                  SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        s.currency, t.recorded_by_user_id, 1, s.payable_minor \
+                        s.currency, ts.branch_ref, s.created_by_user_id, 1, s.payable_minor, \
+                        (SELECT coalesce(sum(t.amount_minor), 0)::bigint FROM retail.tenders t \
+                          WHERE t.organization_id = s.organization_id AND t.sale_id = s.id \
+                            AND t.origin = 'recorded_external') \
                  FROM retail.pos_sales s \
-                 JOIN retail.tenders t \
-                   ON t.organization_id = s.organization_id AND t.sale_id = s.id \
+                 JOIN retail.till_sessions ts \
+                   ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
                  WHERE s.id = $1 AND s.state = 'completed' \
-                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                 ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
                  SET sales_count = d.sales_count + excluded.sales_count, \
-                     sales_minor = d.sales_minor + excluded.sales_minor"
+                     sales_minor = d.sales_minor + excluded.sales_minor, \
+                     recorded_external_minor = d.recorded_external_minor \
+                                               + excluded.recorded_external_minor"
             }
             Self::Return(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
-                   (organization_id, day, currency, user_ref, returns_count, returns_minor) \
+                   (organization_id, day, currency, branch_ref, user_ref, returns_count, \
+                    returns_minor) \
                  SELECT r.organization_id, (r.authorized_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        r.currency, r.authorized_by_user_id, 1, r.amount_minor \
-                 FROM retail.returns r WHERE r.id = $1 \
-                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                        r.currency, ts.branch_ref, r.authorized_by_user_id, 1, r.amount_minor \
+                 FROM retail.returns r \
+                 JOIN retail.pos_sales s \
+                   ON s.organization_id = r.organization_id AND s.id = r.sale_id \
+                 JOIN retail.till_sessions ts \
+                   ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
+                 WHERE r.id = $1 \
+                 ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
                  SET returns_count = d.returns_count + excluded.returns_count, \
                      returns_minor = d.returns_minor + excluded.returns_minor"
             }
             Self::Refund(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
-                   (organization_id, day, currency, user_ref, refunds_count, refunds_minor) \
+                   (organization_id, day, currency, branch_ref, user_ref, refunds_count, \
+                    refunds_minor) \
                  SELECT f.organization_id, (f.executed_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        f.currency, f.executed_by_user_id, 1, f.amount_minor \
-                 FROM retail.cash_refunds f WHERE f.id = $1 AND f.state = 'executed' \
-                 ON CONFLICT (organization_id, day, currency, user_ref) DO UPDATE \
+                        f.currency, ts.branch_ref, f.executed_by_user_id, 1, f.amount_minor \
+                 FROM retail.cash_refunds f \
+                 JOIN retail.till_sessions ts \
+                   ON ts.organization_id = f.organization_id AND ts.id = f.till_session_id \
+                 WHERE f.id = $1 AND f.state = 'executed' \
+                 ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
                  SET refunds_count = d.refunds_count + excluded.refunds_count, \
                      refunds_minor = d.refunds_minor + excluded.refunds_minor"
             }
@@ -93,35 +109,44 @@ impl Counted {
         match self {
             Self::Sale(_) => Some(
                 "INSERT INTO retail.daily_product_totals AS d \
-                   (organization_id, day, currency, product_ref, quantity_sold, sales_minor) \
+                   (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
+                    sales_minor) \
                  SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        s.currency, l.product_ref, sum(l.quantity), \
+                        s.currency, ts.branch_ref, l.product_ref, sum(l.quantity), \
                         sum(l.line_total_minor)::bigint \
                  FROM retail.pos_sales s \
+                 JOIN retail.till_sessions ts \
+                   ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
                  JOIN retail.sale_lines l \
                    ON l.organization_id = s.organization_id AND l.sale_id = s.id \
                  WHERE s.id = $1 AND s.state = 'completed' \
-                 GROUP BY 1, 2, 3, 4 ORDER BY 4 \
-                 ON CONFLICT (organization_id, day, currency, product_ref) DO UPDATE \
+                 GROUP BY 1, 2, 3, 4, 5 ORDER BY 5 \
+                 ON CONFLICT (organization_id, day, currency, branch_ref, product_ref) \
+                     DO UPDATE \
                  SET quantity_sold = d.quantity_sold + excluded.quantity_sold, \
                      sales_minor = d.sales_minor + excluded.sales_minor",
             ),
             Self::Return(_) => Some(
                 "INSERT INTO retail.daily_product_totals AS d \
-                   (organization_id, day, currency, product_ref, quantity_returned, \
-                    returns_minor) \
+                   (organization_id, day, currency, branch_ref, product_ref, \
+                    quantity_returned, returns_minor) \
                  SELECT r.organization_id, (r.authorized_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        r.currency, l.product_ref, sum(rl.quantity), \
+                        r.currency, ts.branch_ref, l.product_ref, sum(rl.quantity), \
                         sum(rl.amount_minor)::bigint \
                  FROM retail.returns r \
+                 JOIN retail.pos_sales s \
+                   ON s.organization_id = r.organization_id AND s.id = r.sale_id \
+                 JOIN retail.till_sessions ts \
+                   ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
                  JOIN retail.return_lines rl \
                    ON rl.organization_id = r.organization_id AND rl.return_id = r.id \
                  JOIN retail.sale_lines l \
                    ON l.organization_id = rl.organization_id AND l.sale_id = rl.sale_id \
                   AND l.line_no = rl.line_no \
                  WHERE r.id = $1 \
-                 GROUP BY 1, 2, 3, 4 ORDER BY 4 \
-                 ON CONFLICT (organization_id, day, currency, product_ref) DO UPDATE \
+                 GROUP BY 1, 2, 3, 4, 5 ORDER BY 5 \
+                 ON CONFLICT (organization_id, day, currency, branch_ref, product_ref) \
+                     DO UPDATE \
                  SET quantity_returned = d.quantity_returned + excluded.quantity_returned, \
                      returns_minor = d.returns_minor + excluded.returns_minor",
             ),
@@ -183,8 +208,10 @@ pub async fn sales_report(
     pool: &PgPool,
     signed_in: &SignedIn,
     period: ReportPeriod,
+    branch: Option<Uuid>,
 ) -> Result<Vec<Value>, CommandError> {
     let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
+    known_branch(&mut tx, branch).await?;
     let rows: Vec<(String,)> = tx
         .fetch_all(
             sqlx::query_as(
@@ -193,6 +220,7 @@ pub async fn sales_report(
                    'currency', d.currency, \
                    'sales_count', sum(d.sales_count), \
                    'sales_minor', sum(d.sales_minor), \
+                   'recorded_external_minor', sum(d.recorded_external_minor), \
                    'returns_count', sum(d.returns_count), \
                    'returns_minor', sum(d.returns_minor), \
                    'net_sales_minor', sum(d.sales_minor) - sum(d.returns_minor), \
@@ -200,10 +228,12 @@ pub async fn sales_report(
                    'refunds_minor', sum(d.refunds_minor))::text \
                  FROM retail.daily_member_totals d \
                  WHERE d.day BETWEEN $1::date AND $2::date \
+                   AND ($3::uuid IS NULL OR d.branch_ref = $3) \
                  GROUP BY d.day, d.currency ORDER BY d.day, d.currency",
             )
             .bind(period.from())
-            .bind(period.to()),
+            .bind(period.to())
+            .bind(branch),
         )
         .await?;
     tx.finish().await?;
@@ -225,6 +255,7 @@ pub async fn products_report(
     pool: &PgPool,
     signed_in: &SignedIn,
     period: ReportPeriod,
+    branch: Option<Uuid>,
     after: Option<Uuid>,
     limit: u16,
 ) -> Result<ReportPage, CommandError> {
@@ -236,7 +267,8 @@ pub async fn products_report(
                   sum(d.sales_minor) AS sales, sum(d.quantity_returned) AS quantity_returned, \
                   sum(d.returns_minor) AS returns \
            FROM retail.daily_product_totals d \
-           WHERE d.day BETWEEN $1::date AND $2::date GROUP BY 1, 2) \
+           WHERE d.day BETWEEN $1::date AND $2::date \
+             AND ($5::uuid IS NULL OR d.branch_ref = $5) GROUP BY 1, 2) \
          SELECT t.id, json_build_object( \
            'product_id', t.id, 'name', p.name, 'currency', t.currency, \
            'quantity_sold', t.quantity_sold, 'sales_minor', t.sales, \
@@ -246,6 +278,7 @@ pub async fn products_report(
          WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
          ORDER BY t.sales DESC, t.id DESC LIMIT $4",
         period,
+        branch,
         after,
         limit,
     )
@@ -259,6 +292,7 @@ pub async fn cashiers_report(
     pool: &PgPool,
     signed_in: &SignedIn,
     period: ReportPeriod,
+    branch: Option<Uuid>,
     after: Option<Uuid>,
     limit: u16,
 ) -> Result<ReportPage, CommandError> {
@@ -269,18 +303,22 @@ pub async fn cashiers_report(
            SELECT d.user_ref AS id, d.currency, sum(d.sales_count) AS sales_count, \
                   sum(d.sales_minor) AS sales, sum(d.returns_count) AS returns_count, \
                   sum(d.returns_minor) AS returns, sum(d.refunds_count) AS refunds_count, \
-                  sum(d.refunds_minor) AS refunds \
+                  sum(d.refunds_minor) AS refunds, \
+                  sum(d.recorded_external_minor) AS recorded \
            FROM retail.daily_member_totals d \
-           WHERE d.day BETWEEN $1::date AND $2::date GROUP BY 1, 2) \
+           WHERE d.day BETWEEN $1::date AND $2::date \
+             AND ($5::uuid IS NULL OR d.branch_ref = $5) GROUP BY 1, 2) \
          SELECT t.id, json_build_object( \
            'user_id', t.id, 'currency', t.currency, \
            'sales_count', t.sales_count, 'sales_minor', t.sales, \
            'returns_count', t.returns_count, 'returns_minor', t.returns, \
-           'refunds_count', t.refunds_count, 'refunds_minor', t.refunds)::text \
+           'refunds_count', t.refunds_count, 'refunds_minor', t.refunds, \
+           'recorded_external_minor', t.recorded)::text \
          FROM t \
          WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
          ORDER BY t.sales DESC, t.id DESC LIMIT $4",
         period,
+        branch,
         after,
         limit,
     )
@@ -296,17 +334,20 @@ async fn page(
     signed_in: &SignedIn,
     query: &'static str,
     period: ReportPeriod,
+    branch: Option<Uuid>,
     after: Option<Uuid>,
     limit: u16,
 ) -> Result<ReportPage, CommandError> {
     let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
+    known_branch(&mut tx, branch).await?;
     let mut found: Vec<(Uuid, String)> = tx
         .fetch_all(
             sqlx::query_as(query)
                 .bind(period.from())
                 .bind(period.to())
                 .bind(after)
-                .bind(i64::from(limit) + 1),
+                .bind(i64::from(limit) + 1)
+                .bind(branch),
         )
         .await?;
     tx.finish().await?;
@@ -319,6 +360,26 @@ async fn page(
             .map(|(_, text)| value(text))
             .collect::<Result<_, _>>()?,
     })
+}
+
+/// A branch named to read for must be one of the organization's (closed or
+/// not), else `branch_not_found`: a typo or another organization's branch
+/// must not read as an empty report.
+pub(crate) async fn known_branch(
+    tx: &mut ReadTx<Retail>,
+    branch: Option<Uuid>,
+) -> Result<(), CommandError> {
+    let Some(branch) = branch else {
+        return Ok(());
+    };
+    let found: Option<(Uuid,)> = tx
+        .fetch_optional(
+            sqlx::query_as("SELECT id FROM shared.branch_v1 WHERE id = $1").bind(branch),
+        )
+        .await?;
+    found
+        .map(|_| ())
+        .ok_or(CommandError::Refused("branch_not_found"))
 }
 
 fn value(text: &str) -> Result<Value, CommandError> {

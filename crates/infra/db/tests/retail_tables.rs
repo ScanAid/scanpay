@@ -54,9 +54,9 @@ fn code(result: Result<impl Sized, sqlx::Error>) -> Option<String> {
 }
 
 const INSERT_TILL: &str = "INSERT INTO retail.tills \
-     (id, organization_id, code, name, status, next_receipt_seq, created_by_user_id, created_at, \
-      version) \
-     VALUES ($1::uuid, $2::uuid, $3, $4, 'active', 1, $1::uuid, clock_timestamp(), 1)";
+     (id, organization_id, branch_ref, code, name, status, next_receipt_seq, \
+      created_by_user_id, created_at, version) \
+     VALUES ($1::uuid, $2::uuid, gen_random_uuid(), $3, $4, 'active', 1, $1::uuid, clock_timestamp(), 1)";
 
 async fn insert_till(
     conn: &mut PgConnection,

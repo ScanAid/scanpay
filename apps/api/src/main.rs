@@ -1,8 +1,10 @@
 mod approvals;
 mod bearer;
+mod branches;
 mod caller;
 mod client;
 mod config;
+mod customers;
 mod devices;
 mod docs;
 mod error;
@@ -184,6 +186,7 @@ fn api_routes(
     trusted_proxies: TrustedProxies,
     limits: Limits,
     sign_in_limits: SignInLimits,
+    recorded_tenders: bool,
 ) -> Router {
     let api = Api {
         pool: pool.clone(),
@@ -198,12 +201,14 @@ fn api_routes(
     })
     .merge(organizations::routes(api.clone()))
     .merge(sessions::routes(api.clone()))
+    .merge(branches::routes(api.clone()))
+    .merge(customers::routes(api.clone()))
     .merge(tills::routes(api.clone()))
     .merge(team::routes(api.clone()))
     .merge(approvals::routes(api.clone()))
     .merge(products::routes(api.clone()))
     .merge(stock::routes(api.clone()))
-    .merge(sales::routes(api.clone()))
+    .merge(sales::routes(api.clone(), recorded_tenders))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone()))
     .merge(reports::routes(api.clone()))
@@ -233,6 +238,7 @@ async fn run(config: ApiConfig) -> ExitCode {
     let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
     let serve_docs = config.serve_docs;
     let trusted_proxies = config.trusted_proxies;
+    let recorded_tenders = config.recorded_tenders;
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -282,6 +288,7 @@ async fn run(config: ApiConfig) -> ExitCode {
             trusted_proxies,
             Limits::default(),
             SignInLimits::default(),
+            recorded_tenders,
         );
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");

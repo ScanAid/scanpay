@@ -48,6 +48,9 @@ impl Export {
                 "line_total_minor",
                 "currency",
                 "tender_origin",
+                "cash_minor",
+                "recorded_external_minor",
+                "branch_id",
             ],
             Self::Products => &[
                 "product_id",
@@ -73,6 +76,7 @@ impl Export {
                 "amount_minor",
                 "currency",
                 "reason",
+                "branch_id",
             ],
             Self::CashRefunds(_) => &[
                 "refund_id",
@@ -88,6 +92,7 @@ impl Export {
                 "till_session_id",
                 "amount_minor",
                 "currency",
+                "branch_id",
             ],
             Self::TillSessions(_) => &[
                 "till_session_id",
@@ -102,6 +107,7 @@ impl Export {
                 "variance_minor",
                 "variance_approval_id",
                 "currency",
+                "branch_id",
             ],
         }
     }
