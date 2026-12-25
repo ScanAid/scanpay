@@ -914,7 +914,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261225000003`: organization's report rebuild permission
 
-- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** POS-17 (Mwapsam, 25 Dec 2026): the Owner may rebuild a day's report totals from its records.
 
 | # | Evidence |
@@ -932,7 +932,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261225000004`: retail's marks of what the report totals count
 
-- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** POS-17 (Mwapsam, 25 Dec 2026): a rebuild and the worker's counting both write the totals, so each needs to know what the other has counted, or a late event would count a sale twice.
 
 | # | Evidence |

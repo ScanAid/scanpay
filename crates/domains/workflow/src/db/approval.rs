@@ -418,7 +418,8 @@ impl Verdict {
 /// `approve_request` / `reject_request`: permission `cash.approve`,
 /// sensitive, with a reason. Stored refusals: `approval_not_found` (also
 /// another organization's), `approval_not_pending`, `self_approval` (the
-/// requester decides their own request, R7; for a variance only, the
+/// requester decides their own request, R7; a role change's own member too,
+/// unless there are exactly two Owners; for a variance only, the
 /// organization's only member may, DEC-31; never for a cash refund, N1's
 /// safe default). Publishes `approval.decided`; the decision moves no money
 /// (R4).
@@ -493,7 +494,30 @@ pub async fn decide_approval(
                             code: "not_permitted",
                         });
                     }
-                    if requester == approver || subject_user == Some(approver) {
+                    // R7: never the requester. The member the change is about
+                    // may not approve it either, except that with exactly two
+                    // Owners nobody else could (TEAM-05, Mwapsam 25 Dec 2026):
+                    // then the Owner being changed may approve their own
+                    // demotion, with their own step-up below.
+                    let subject_approves = if subject_user == Some(approver) {
+                        let owners: i64 = tx
+                            .fetch_scalar(
+                                sqlx::query_scalar(
+                                    "SELECT count(DISTINCT user_id) \
+                                     FROM organization.member_permissions_v1 \
+                                     WHERE permission_code = $1 \
+                                       AND membership_status = 'active'",
+                                )
+                                .bind(TEAM_APPROVE),
+                            )
+                            .await?;
+                        owners == 2
+                    } else {
+                        false
+                    };
+                    if requester == approver
+                        || (subject_user == Some(approver) && !subject_approves)
+                    {
                         return Ok(Decision::Refuse {
                             code: "self_approval",
                         });
