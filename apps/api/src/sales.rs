@@ -1590,9 +1590,9 @@ mod tests {
     #[tokio::test]
     async fn v24_a_sale_names_a_customer_and_the_list_filters_by_them() {
         let router = router().await;
-        let owner = user(40).await;
+        let owner = user(90).await;
         let shop = shop(&owner).await;
-        let cashier_user = member(shop.org, 41, "cashier").await;
+        let cashier_user = member(shop.org, 91, "cashier").await;
         let cashier = at_till(&cashier_user, shop.org, shop.till).await;
         open_till(&cashier).await;
         let mulenga = customer_of(shop.org, "Mulenga", false).await;
@@ -1604,7 +1604,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CREATED);
         let created = json_body(response).await;
         assert_eq!(created["customer_id"], mulenga.to_string());
-        assert_eq!(created["customer_name"], "Mulenga");
+        assert_eq!(
+            created["customer_name"],
+            Value::Null,
+            "the stored answer holds the id only; read the sale for the name"
+        );
         // A retry with the same body replays it.
         let again = create_sale(&router, &cashier, body).await;
         assert_eq!(json_body(again).await, created);
@@ -1656,12 +1660,12 @@ mod tests {
     #[tokio::test]
     async fn v24_naming_a_customer_has_its_own_refusals() {
         let router = router().await;
-        let owner = user(42).await;
+        let owner = user(92).await;
         let shop = shop(&owner).await;
-        let cashier_user = member(shop.org, 43, "cashier").await;
+        let cashier_user = member(shop.org, 93, "cashier").await;
         let cashier = at_till(&cashier_user, shop.org, shop.till).await;
         open_till(&cashier).await;
-        let other_owner = user(44).await;
+        let other_owner = user(94).await;
         let other = self::shop(&other_owner).await;
         let erased = customer_of(shop.org, "Gone", true).await;
         let theirs = customer_of(other.org, "Chanda", false).await;

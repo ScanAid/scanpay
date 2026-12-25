@@ -52,6 +52,14 @@ tags:
       customer told it is kept. Owners and Managers write; Owners, Managers,
       Cashiers and Viewers look up. Erasing blanks the record and keeps the row.
       Personal data, never logged and never in an audit record.
+  - name: tax
+    description: |
+      Sales tax (V23, decided 25 Dec 2026). Prices include tax. An organization
+      has one percentage rate at a time, set by the Owner with a start time and
+      changeable; each change is a new row. A sale keeps the rate in force when
+      it was created and the tax part of what was paid, rounded half up, and the
+      receipt shows it. With no rate set there is no breakdown. Scanpay supplies
+      no rate.
   - name: catalogue
     description: Products and prices. Reading also takes a till terminal's cashier token.
   - name: stock
@@ -1777,6 +1785,89 @@ paths:
           description: "`customer_erased`: already erased (stored: a retry gets the same answer). `idempotency_conflict`: this key was used for another customer."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/tax-rates:
+    get:
+      tags: [tax]
+      summary: The organization's sales tax rate in force, and the history
+      description: |
+        Permission `tax.read` (Owner, Manager, Finance). `current` is the rate
+        in force now, or `null` when none has started; `rates` lists every rate
+        newest created first (a rate that starts later is listed, but not
+        `current`). Pass `next_cursor` back as `cursor` until it is `null`.
+      operationId: listTaxRates
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page (a rate id).
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rates per page, 1 to 100 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TaxRatePage" } } }
+        "400":
+          description: "`invalid_request`: a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [tax]
+      summary: Set the organization's sales tax rate
+      description: |
+        Permission `tax.manage` (Owner only), audited, with no second approval.
+        The rate is a percentage written as text (`16`, `16.5`, `7.25`: at most
+        two decimals, 0 to 100); zero is a rate, with no tax in it. It starts
+        at `effective_from` or, when that is left out, now. A change is a new
+        rate: nothing is edited, a later row wins a tie, and sales already made
+        keep the rate they were made at. A start in the past is refused. Prices
+        include tax, so the amount a customer pays never changes with the rate.
+      operationId: createTaxRate
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each rate. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rate_percent]
+              properties:
+                rate_percent: { type: string, pattern: "^[0-9]{1,3}(\\.[0-9]{1,2})?$", example: "16" }
+                effective_from: { type: string, format: date-time, description: "A whole UTC instant such as `2027-01-01T00:00:00Z`, 2000 to 2100. Omit it to start now." }
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same rate.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TaxRate" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `rate_invalid` or `effective_from_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`effective_from_in_past` (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
     get:
       tags: [catalogue]
@@ -2182,7 +2273,7 @@ paths:
         - name: customer_id
           in: query
           required: false
-          description: Only the sales that name this customer (V24): that customer's purchase history. A customer with none, or another organization's, gives an empty page.
+          description: "Only the sales that name this customer (V24), that is, the customer's purchase history. A customer with none, or another organization's, gives an empty page."
           schema: { type: string, format: uuid }
       responses:
         "200":
@@ -2227,9 +2318,11 @@ paths:
         tendered. Same sale id and body returns the same sale; a different
         body is `idempotency_conflict`. The sale may name a customer with
         `customer_id` (V24, decided 24 Dec 2026): an active customer of this
-        organization, fixed once the sale exists. The sale keeps only the id;
-        the answer shows the customer's current name to a reader who may read
-        customers. Leave it out for a walk-in sale.
+        organization, fixed once the sale exists. The sale keeps only the id.
+        This answer, like every stored command answer, carries `customer_id`
+        and a `null` `customer_name`: the name is shown only by
+        `GET /v1/sales/{id}`, to a reader who may read customers. Leave
+        `customer_id` out for a walk-in sale.
       operationId: createSale
       security: [{ cashier: [] }]
       requestBody:
@@ -3844,18 +3937,19 @@ components:
         recorded_at: { type: string, format: date-time }
     Sale:
       type: object
-      required: [sale_id, till_session_id, state, currency, payable_minor, paid_minor, remaining_minor, created_by_user_id, customer_id, customer_name, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
+      required: [sale_id, till_session_id, state, currency, payable_minor, tax, paid_minor, remaining_minor, created_by_user_id, customer_id, customer_name, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
       properties:
         sale_id: { type: string, format: uuid }
         till_session_id: { type: string, format: uuid }
         state: { type: string, enum: [open, completed, voided] }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500, description: Computed by the server when the sale was created; never changes. }
+        tax: { type: object, nullable: true, description: "The tax part of what was paid (V23): the rate the sale was made at, the tax part rounded half up, and the rest. `null` for a sale made with no rate set. Prices include tax, so the payable amount is the sum of the two.", required: [rate_percent, tax_minor, net_minor], properties: { rate_percent: { type: string, example: "16.00" }, tax_minor: { type: integer, format: int64, example: 1379 }, net_minor: { type: integer, format: int64, example: 8621 } } }
         paid_minor: { type: integer, format: int64, description: "What its tenders cover so far, cash and recorded alike." }
         remaining_minor: { type: integer, format: int64, description: What is left to pay while the sale is open; 0 once it is completed or voided. }
         created_by_user_id: { type: string, format: uuid }
         customer_id: { type: string, format: uuid, nullable: true, description: "The customer the sale names (V24), fixed at creation; `null` for a walk-in sale. It stays after the customer is erased." }
-        customer_name: { type: string, nullable: true, description: "The customer's current name, only for a reader who holds `customer.read` (not Finance); `Erased customer` once the record is erased. `null` for a walk-in sale or a reader who may not read customers." }
+        customer_name: { type: string, nullable: true, description: "The customer's current name, only on `GET /v1/sales/{id}` and only for a reader who holds `customer.read` (not Finance); `Erased customer` once the record is erased. Always `null` in the answers to `POST /v1/sales`, a tender and a void, which are stored and replayed, and for a walk-in sale." }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
         void_reason: { type: string, nullable: true }
@@ -3988,9 +4082,30 @@ components:
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
         voided_at: { type: string, format: date-time, nullable: true }
+    TaxRate:
+      type: object
+      required: [tax_rate_id, rate_percent, effective_from, created_at, created_by_user_id]
+      properties:
+        tax_rate_id: { type: string, format: uuid }
+        rate_percent: { type: string, example: "16.00", description: "Always two decimals." }
+        effective_from: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        created_by_user_id: { type: string, format: uuid }
+    TaxRatePage:
+      type: object
+      required: [current, rates, next_cursor]
+      properties:
+        current:
+          nullable: true
+          description: The rate in force now; `null` when none has started.
+          allOf: [{ $ref: "#/components/schemas/TaxRate" }]
+        rates:
+          type: array
+          items: { $ref: "#/components/schemas/TaxRate" }
+        next_cursor: { type: string, format: uuid, nullable: true, description: "`null` on the last page." }
     Receipt:
       type: object
-      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, lines, tender, tenders, reprint_count, reprint]
+      required: [receipt_number, issued_at, organization_name, till, sale_id, currency, payable_minor, tax, lines, tender, tenders, reprint_count, reprint]
       properties:
         receipt_number: { type: string, example: B01-T03-000123 }
         issued_at: { type: string, format: date-time }
@@ -4006,6 +4121,7 @@ components:
         sale_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500 }
+        tax: { type: object, nullable: true, description: "The tax part of what was paid (V23): the rate the sale was made at, the tax part rounded half up, and the rest. `null` for a sale made with no rate set. Prices include tax, so the payable amount is the sum of the two.", required: [rate_percent, tax_minor, net_minor], properties: { rate_percent: { type: string, example: "16.00" }, tax_minor: { type: integer, format: int64, example: 1379 }, net_minor: { type: integer, format: int64, example: 8621 } } }
         lines:
           type: array
           items:

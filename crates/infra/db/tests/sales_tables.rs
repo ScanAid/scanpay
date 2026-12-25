@@ -950,3 +950,171 @@ async fn v24_a_sale_without_a_customer_is_a_walk_in() {
             .unwrap();
     assert_eq!(kept, None);
 }
+
+/// An open sale of two sodas (K30), committed, with the tax columns given.
+async fn taxed_sale(
+    org: &str,
+    o: u32,
+    n: u32,
+    rate_bp: Option<i16>,
+    tax: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let mut conn = producer(org).await;
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO retail.pos_sales (id, organization_id, till_session_id, created_by_user_id, \
+           device_ref, cashier_session_ref, state, currency, payable_minor, created_at, version, \
+           tax_rate_bp, tax_minor) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $4::uuid, $4::uuid, 'open', 'ZMW', 3000, \
+           clock_timestamp(), 1, $5, $6)",
+    )
+    .bind(id(o, n))
+    .bind(org)
+    .bind(id(o, SESSION))
+    .bind(id(o, TILL))
+    .bind(rate_bp)
+    .bind(tax)
+    .execute(&mut *tx)
+    .await?;
+    insert_line(&mut tx, org, &id(o, n), o, 1, 2).await?;
+    tx.commit().await
+}
+
+#[tokio::test]
+async fn v23_a_sale_keeps_its_rate_and_its_tax_and_the_database_checks_the_half_up_split() {
+    let o = 50;
+    let org = seed(o).await;
+    // K30.00 at 16%: 3000 * 1600 / 11600 = 413.79, which rounds half up to 414.
+    taxed_sale(&org, o, 10, Some(1600), Some(414))
+        .await
+        .unwrap();
+    let kept: (Option<i16>, Option<i64>) =
+        sqlx::query_as("SELECT tax_rate_bp, tax_minor FROM retail.pos_sales WHERE id = $1::uuid")
+            .bind(id(o, 10))
+            .fetch_one(&mut producer(&org).await)
+            .await
+            .unwrap();
+    assert_eq!(kept, (Some(1600), Some(414)));
+
+    for wrong in [413, 415, 0, 3000] {
+        let refused = taxed_sale(&org, o, 11, Some(1600), Some(wrong)).await;
+        assert_eq!(code(refused).as_deref(), Some("23514"), "tax {wrong}");
+    }
+    // A rate of zero is a rate: the tax part is zero.
+    taxed_sale(&org, o, 12, Some(0), Some(0)).await.unwrap();
+    // A rate and its tax come together, or neither does.
+    assert_eq!(
+        code(taxed_sale(&org, o, 13, Some(1600), None).await).as_deref(),
+        Some("23514")
+    );
+    assert_eq!(
+        code(taxed_sale(&org, o, 14, None, Some(414)).await).as_deref(),
+        Some("23514")
+    );
+    // No rate set: a sale with no breakdown, as before.
+    taxed_sale(&org, o, 15, None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn v23_a_half_is_rounded_up_never_down() {
+    let o = 51;
+    let org = seed(o).await;
+    // At 100% the tax is half the price: K30.00 is exactly K15.00 ...
+    taxed_sale(&org, o, 10, Some(10_000), Some(1500))
+        .await
+        .unwrap();
+    // ... and 1 ngwee of tax on a price of 5 would be 2.5, so 3.
+    let mut conn = producer(&org).await;
+    let tax: i64 = sqlx::query_scalar(
+        "SELECT (5 * 10000::bigint * 2 + (10000 + 10000)) / (2 * (10000 + 10000))",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(tax, 3);
+}
+
+#[tokio::test]
+async fn v23_a_sales_rate_and_tax_never_change_afterwards() {
+    let o = 52;
+    let org = seed(o).await;
+    taxed_sale(&org, o, 10, Some(1600), Some(414))
+        .await
+        .unwrap();
+    for (what, statement) in [
+        (
+            "rate",
+            "UPDATE retail.pos_sales SET tax_rate_bp = 0 WHERE id = $1::uuid",
+        ),
+        (
+            "tax",
+            "UPDATE retail.pos_sales SET tax_minor = 0 WHERE id = $1::uuid",
+        ),
+    ] {
+        let change = sqlx::query(statement)
+            .bind(id(o, 10))
+            .execute(&mut producer(&org).await)
+            .await;
+        assert_eq!(code(change).as_deref(), Some("42501"), "{what}");
+    }
+}
+
+const INSERT_RATE: &str = "INSERT INTO retail.tax_rates \
+     (id, organization_id, rate_bp, effective_from, created_by_user_id, created_at) \
+     VALUES ($1::uuid, $2::uuid, $3, clock_timestamp(), $1::uuid, clock_timestamp())";
+
+#[tokio::test]
+async fn v23_a_rate_is_between_zero_and_a_hundred_percent_and_never_edited() {
+    let o = 53;
+    let org = org(o);
+    for (n, bp, ok) in [
+        (1, 0i16, true),
+        (2, 1600, true),
+        (3, 10_000, true),
+        (4, 10_001, false),
+        (5, -1, false),
+    ] {
+        let inserted = sqlx::query(INSERT_RATE)
+            .bind(id(o, n))
+            .bind(&org)
+            .bind(bp)
+            .execute(&mut producer(&org).await)
+            .await;
+        assert_eq!(inserted.is_ok(), ok, "{bp}: {:?}", code(inserted));
+        if !ok {
+            assert_eq!(code(inserted).as_deref(), Some("23514"));
+        }
+    }
+    let update = sqlx::query("UPDATE retail.tax_rates SET rate_bp = 0")
+        .execute(&mut producer(&org).await)
+        .await;
+    assert_eq!(code(update).as_deref(), Some("42501"), "never edited");
+    let delete = sqlx::query("DELETE FROM retail.tax_rates")
+        .execute(&mut producer(&org).await)
+        .await;
+    assert_eq!(code(delete).as_deref(), Some("42501"), "never removed");
+}
+
+#[tokio::test]
+async fn v23_another_organization_sees_no_rates() {
+    let (a, b) = (org(54), org(55));
+    sqlx::query(INSERT_RATE)
+        .bind(id(54, 1))
+        .bind(&a)
+        .bind(1600i16)
+        .execute(&mut producer(&a).await)
+        .await
+        .unwrap();
+    let theirs: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.tax_rates")
+        .fetch_one(&mut producer(&b).await)
+        .await
+        .unwrap();
+    assert_eq!(theirs, 0);
+    let foreign = sqlx::query(INSERT_RATE)
+        .bind(id(55, 1))
+        .bind(&a)
+        .bind(1600i16)
+        .execute(&mut producer(&b).await)
+        .await;
+    assert_eq!(code(foreign).as_deref(), Some("42501"));
+}

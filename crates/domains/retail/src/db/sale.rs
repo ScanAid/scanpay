@@ -27,6 +27,7 @@ use crate::domain::sale::{
     Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
     check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
 };
+use crate::domain::tax::{self, TaxRate};
 
 /// DEC-31: Owner, Manager and Cashier submit and tender sales.
 const CREATE: &str = "sale.create";
@@ -53,7 +54,10 @@ pub enum SaleReader<'a> {
 
 /// A sale as the API shows it: its lines, its tender and its receipt number
 /// (null until completed; a voided sale never gets one). `$1` is the sale id;
-/// RLS keeps it to the session organization.
+/// RLS keeps it to the session organization. `$2` is the reader's user id: the
+/// customer's name is shown only to a reader holding `customer.read`, and a
+/// command's stored answer passes none, so a name never sits in a replayed
+/// result after an erase.
 macro_rules! sale_json {
     () => {
         "SELECT json_build_object( \
@@ -62,11 +66,15 @@ macro_rules! sale_json {
            'state', s.state, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'tax', CASE WHEN s.tax_rate_bp IS NULL THEN NULL ELSE json_build_object( \
+                         'rate_percent', to_char(s.tax_rate_bp / 100.0, 'FM990.00'), \
+                         'tax_minor', s.tax_minor, \
+                         'net_minor', s.payable_minor - s.tax_minor) END, \
            'created_by_user_id', s.created_by_user_id, \
            'customer_id', s.customer_ref, \
            'customer_name', CASE WHEN s.customer_ref IS NOT NULL AND EXISTS ( \
                               SELECT 1 FROM organization.member_permissions_v1 cp \
-                              WHERE cp.user_id = nullif(current_setting('app.user_id', true), '')::uuid \
+                              WHERE cp.user_id = $2::uuid \
                                 AND cp.membership_status = 'active' \
                                 AND cp.permission_code = 'customer.read') \
                             THEN (SELECT c.display_name FROM commerce.customer_v1 c \
@@ -117,7 +125,11 @@ macro_rules! sale_json {
 
 async fn sale_json(tx: &mut CommandTx<Retail>, sale_id: Uuid) -> Result<Value, sqlx::Error> {
     let text: String = tx
-        .fetch_scalar(sqlx::query_scalar(sale_json!()).bind(sale_id))
+        .fetch_scalar(
+            sqlx::query_scalar(sale_json!())
+                .bind(sale_id)
+                .bind(None::<Uuid>),
+        )
         .await?;
     serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
@@ -290,13 +302,37 @@ pub async fn create_sale_with_customer(
                     Err(e) => return refuse(e.code()),
                 };
 
+                // V23: the rate in force when the sale is made, and the tax part
+                // of its payable amount (prices include tax), kept for good.
+                let rate: Option<(i16,)> = tx
+                    .fetch_optional(sqlx::query_as(
+                        "SELECT rate_bp FROM retail.tax_rates \
+                         WHERE effective_from <= clock_timestamp() \
+                         ORDER BY effective_from DESC, created_at DESC, id DESC LIMIT 1",
+                    ))
+                    .await?;
+                let (tax_rate_bp, tax_minor) = match rate {
+                    None => (None, None),
+                    Some((bp,)) => {
+                        let rate = u16::try_from(bp)
+                            .ok()
+                            .and_then(TaxRate::from_basis_points)
+                            .ok_or_else(|| sqlx::Error::Protocol("tax rate out of range".into()))?;
+                        (
+                            Some(bp),
+                            Some(tax::split(total.amount_minor(), rate).tax_minor),
+                        )
+                    }
+                };
+
                 tx.execute(
                     sqlx::query(
                         "INSERT INTO retail.pos_sales \
                      (id, organization_id, till_session_id, created_by_user_id, device_ref, \
                       cashier_session_ref, state, currency, payable_minor, created_at, version, \
-                      customer_ref) \
-                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1, $9)",
+                      customer_ref, tax_rate_bp, tax_minor) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1, $9, \
+                             $10, $11)",
                     )
                     .bind(sale_id)
                     .bind(tx.organization_id().as_uuid())
@@ -306,7 +342,9 @@ pub async fn create_sale_with_customer(
                     .bind(cashier_session)
                     .bind(session_currency.as_str())
                     .bind(total.amount_minor())
-                    .bind(customer),
+                    .bind(customer)
+                    .bind(tax_rate_bp)
+                    .bind(tax_minor),
                 )
                 .await?;
                 let mut line_nos = Vec::new();
@@ -834,7 +872,11 @@ pub async fn read_sale(
         SaleReader::Member(signed_in) => {
             let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
             let text = tx
-                .fetch_optional(sqlx::query_as(sale_json!()).bind(sale_id))
+                .fetch_optional(
+                    sqlx::query_as(sale_json!())
+                        .bind(sale_id)
+                        .bind(signed_in.user_id()),
+                )
                 .await?;
             tx.finish().await?;
             text

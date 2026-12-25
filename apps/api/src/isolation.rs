@@ -383,6 +383,17 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    let tax_rate = client
+        .own(
+            "POST",
+            "/v1/tax-rates",
+            &a_bearer,
+            Some(json!({"rate_percent": "16"})),
+        )
+        .await["tax_rate_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let product = client
         .own(
             "POST",
@@ -647,6 +658,33 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_bearer,
         )
         .await;
+
+    // Tax rates: B sees none of A's.
+    client
+        .lists_none("/v1/tax-rates", "/v1/tax-rates", &b_bearer, &[&tax_rate])
+        .await;
+
+    // B sets a rate of its own, and it changes nothing for A.
+    let own_rate = client
+        .send(
+            Some("/v1/tax-rates"),
+            "POST",
+            "/v1/tax-rates",
+            &b_bearer,
+            Some(json!({"rate_percent": "7.5"})),
+        )
+        .await;
+    assert_eq!(own_rate.status, StatusCode::CREATED, "{}", own_rate.text());
+    let a_rates = client
+        .send(
+            Some("/v1/tax-rates"),
+            "GET",
+            "/v1/tax-rates",
+            &a_bearer,
+            None,
+        )
+        .await;
+    assert!(a_rates.text().contains("16.00") && !a_rates.text().contains("7.50"));
 
     // Customers: B sees none of A's, may hold the same phone, and can't read,
     // edit or erase one.

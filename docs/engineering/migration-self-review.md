@@ -824,7 +824,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261224000007`: commerce's customer view
 
-- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam on 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** V24, naming a customer on a sale (Mwapsam, 25 Dec 2026): retail must check that a customer is the organization's and active, and show their current name, without reading commerce's table.
 
 | # | Evidence |
@@ -842,7 +842,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261224000008`: retail's sale names a customer
 
-- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam on 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
 - **Why:** V24, naming a customer on a sale (Mwapsam, 25 Dec 2026): a sale may name a customer when it is created, and a customer's purchase history is their sales.
 
 | # | Evidence |
@@ -853,7 +853,43 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 4 | No backfill: every existing sale is a walk-in sale (NULL). Nothing lifts row-level security. Adding a nullable column rewrites nothing |
 | 5 | `sales_tables.rs` (2 new tests, seen failing first, then passing): a sale may name a customer and cannot be re-pointed (42501); a sale without one reads NULL |
 | 6 | `retail/tests/sale_customer.rs` (5) and the API tests in `apps/api/src/sales.rs` were written before the code but **could not compile until it existed**, so were not seen failing at run time |
-| 7 | Decided by Mwapsam, 25 Dec 2026: named at creation only, by id; no new permission; the sale shows the customer's name to readers holding `customer.read` (Finance sees the id only); no name on receipts or exports; the link stays after an erase. Proposed here: the index is partial; a sale's customer is not shown on receipts, reports or exports |
+| 7 | Decided by Mwapsam, 25 Dec 2026: named at creation only, by id; no new permission; the sale shows the customer's name to readers holding `customer.read` (Finance sees the id only); no name on receipts or exports; the link stays after an erase. Proposed here: the index is partial; a sale's customer is not shown on receipts, reports or exports; the customer's name is looked up fresh on each read and never stored in a command's answer (those are replayed), so an erase takes effect at once |
 | 8 | A new migration; no earlier one is edited. A command naming a customer has a different fingerprint from the same sale without one (the customer id is added only when present, so earlier commands are unchanged) |
 | 9 | `docs/api/openapi.yaml` (`customer_id` on `POST /v1/sales` and `GET /v1/sales`, `customer_id` and `customer_name` on `Sale`, `customer_not_found` and `customer_erased`), CLAUDE.md, the retail and commerce READMEs |
+| 10 | Pending: complete on the pull request |
+
+### `20261225000000`: organization's tax permissions
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam on 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** V23 (decided by Mwapsam 25 Dec 2026): the Owner sets the sales tax rate; Owner, Manager and Finance read it.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261225000000_organization_tax_permissions.sql`: two rows in `organization.permissions` and four in `organization.role_permissions`. Schema `organization` only; reference data, no table or column |
+| 2 | Opens with the guard. No role created, no grant added or widened |
+| 3 | `tax.manage`: Owner. `tax.read`: Owner, Manager, Finance. Cashier and Viewer hold neither (proposed here: a sale takes the rate on the server and the receipt shows the tax part, so neither needs to read it) |
+| 4 | No backfill, no lifting of row-level security. Existing Owners, Managers and Finance members gain the permissions through their roles at once, but no endpoint used them before this slice |
+| 5 | `organization_tables.rs` (the permission matrix, now 24 entries) and the founding test (an Owner holds 22) fail if a role gains or loses a permission silently |
+| 6 | The API tests in `apps/api/src/tax.rs` check each role's refusal and access; written before the handler and seen failing first only as a compile error |
+| 7 | Decided by Mwapsam, 25 Dec 2026: Owner only, audited, no second approval. Proposed here: Manager and Finance may read the rate and its history |
+| 8 | A new migration; no earlier one is edited |
+| 9 | `docs/api/openapi.yaml`, CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261225000001`: retail's tax rates and the tax a sale keeps
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam on 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** V23 (decided by Mwapsam 25 Dec 2026, half-up rounding the same day): prices include tax; an organization has one percentage rate, set by the Owner, changeable; a sale keeps the rate it was made at and the tax part of what was paid.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261225000001_retail_tax_rates.sql`: the table `retail.tax_rates` and two columns on `retail.pos_sales`, `tax_rate_bp` and `tax_minor`, with the CHECK `pos_sales_tax_split`. Schema `retail` only |
+| 2 | Opens with the guard. No role created. `retail_producer` gets SELECT and INSERT on `tax_rates` and nothing else: **no UPDATE and no DELETE**, so a rate is never edited or removed. Row-level security enabled and forced, one policy `own_organization` with a check on both sides |
+| 3 | `pos_sales` gets no new grant: the two columns are in the producer's INSERT but **not** in its column-level UPDATE grant, so a sale's rate and tax never change after it is created (42501) |
+| 4 | The CHECK makes the database prove the split. Both columns are NULL together or set together; a rate is 0 to 10,000 basis points; and `tax_minor = (payable * bp * 2 + (10000 + bp)) / (2 * (10000 + bp))`, integer arithmetic, which is the payable amount's tax part rounded half up. At most 10^9 x 10^4 x 2 = 2 x 10^13, inside a bigint |
+| 5 | **No backfill:** every sale before this migration keeps NULL (no breakdown). Adding nullable columns rewrites nothing. No row-level security is lifted |
+| 6 | `sales_tables.rs` (5 new tests, seen failing first, then passing): the split is checked at 16% (413.79 is 414; 413, 415, 0 and 3,000 are refused), zero is a rate, a half rounds up, both columns or neither, never updated, rates are 0 to 100% and never edited or removed, another organization sees none. `retail_tables.rs` lists the new table. Retail tests (`tests/tax.rs`, 10) and the 7 unit tests for the arithmetic and parsing were written before the code but **could not compile until it existed** |
+| 7 | Decided by Mwapsam, 25 Dec 2026: half-up rounding; prices include tax; one rate per organization, start-dated, changeable. Proposed here: the rate is held in basis points; the rate in force is the row with the latest start that has passed, a later-created row winning a tie; a start in the past is refused; the tax part is worked out once on the whole payable amount, not per line. **Not built, not decided:** exempt or zero-rated items, a rate per product, tax in reports and exports, a way to cancel a scheduled rate (a mistaken future rate is corrected by a new row) |
+| 8 | A new migration; no earlier one is edited. A sale made before a rate exists has no breakdown, and a later rate never reaches back to it |
+| 9 | `docs/api/openapi.yaml` (`GET` and `POST /v1/tax-rates`, `tax` on `Sale` and `Receipt`), CLAUDE.md, the retail README |
 | 10 | Pending: complete on the pull request |

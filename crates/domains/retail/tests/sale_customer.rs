@@ -74,7 +74,10 @@ async fn v24_a_sale_names_a_customer_and_shows_their_name() {
     let sale = Uuid::now_v7();
     let created = succeeded(create(&shop, sale, Some(mulenga)).await);
     assert_eq!(created["customer_id"], mulenga.to_string());
-    assert_eq!(created["customer_name"], "Mulenga");
+    assert!(
+        created["customer_name"].is_null(),
+        "a command's stored answer never holds the name"
+    );
 
     let walk_in = succeeded(create(&shop, Uuid::now_v7(), None).await);
     assert!(walk_in["customer_id"].is_null());

@@ -103,6 +103,7 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
             "sale_lines",
             "stock_levels",
             "stock_movements",
+            "tax_rates",
             "tenders",
             "till_session_counts",
             "till_sessions",

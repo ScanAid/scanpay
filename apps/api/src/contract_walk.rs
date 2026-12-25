@@ -542,6 +542,18 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     let session = text(&session, "till_session_id");
     walk.expect(200, "GET", "/v1/till-sessions/current", Some(&pos), None)
         .await;
+    // V23: the Owner sets the rate; the sale below keeps it and the receipt
+    // shows the tax part.
+    walk.expect(
+        201,
+        "POST",
+        "/v1/tax-rates",
+        Some(owner_bearer),
+        Some(json!({ "rate_percent": "16" })),
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/tax-rates", Some(owner_bearer), None)
+        .await;
     let sale = Uuid::now_v7();
     walk.expect(
         201,
@@ -662,6 +674,15 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("/v1/sales?customer_id={buyer}"),
         Some(owner_bearer),
         None,
+    )
+    .await;
+    // Left open it would stop the till session closing.
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sales/{named}/void"),
+        Some(&pos),
+        Some(json!({ "reason": "customer left" })),
     )
     .await;
     walk.expect(
