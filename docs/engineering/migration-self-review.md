@@ -911,3 +911,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. Existing report fields are unchanged; five fields are added to the sales report and four to the cashiers report |
 | 9 | `docs/api/openapi.yaml` (`ReportDay`, `ReportCashier`), CLAUDE.md, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261225000003`: organization's report rebuild permission
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** POS-17 (Mwapsam, 25 Dec 2026): the Owner may rebuild a day's report totals from its records.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261225000003_organization_report_rebuild_permission.sql`: one row in `organization.permissions` and one in `organization.role_permissions`. Schema `organization` only; reference data |
+| 2 | Opens with the guard. No role created, no grant added or widened |
+| 3 | `report.rebuild`: Owner only. Nobody else may rewrite what every report reads |
+| 4 | No backfill, no lifting of row-level security. Existing Owners gain it at once through their role |
+| 5 | `organization_tables.rs` (the matrix, now 25 entries) and the founding test (an Owner holds 23) fail if a role gains or loses a permission silently. Both were changed with the migration and **not run before it existed**, so not seen failing first |
+| 6 | Retail `tests/reports.rs` refuses the Manager a rebuild and the API test refuses the Cashier. Written before the code, but **not run before it** (they could not compile until it existed) |
+| 7 | Decided by Mwapsam, 25 Dec 2026: an audited Owner-only rebuild |
+| 8 | A new migration; no earlier one is edited |
+| 9 | `docs/api/openapi.yaml`, CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261225000004`: retail's marks of what the report totals count
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request yet.
+- **Why:** POS-17 (Mwapsam, 25 Dec 2026): a rebuild and the worker's counting both write the totals, so each needs to know what the other has counted, or a late event would count a sale twice.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261225000004_retail_report_counted.sql`: the table `retail.report_counted` (`organization_id`, `kind` of `sale`, `return` or `refund`, `item_id`, `counted_at`; key `(organization_id, kind, item_id)`). Schema `retail` only; no foreign key |
+| 2 | Opens with the guard. No role created. `retail_producer` gets SELECT and INSERT and nothing else: **no UPDATE and no DELETE**, so a mark is never changed or removed. Row-level security enabled and forced, one policy `own_organization` with a check on both sides |
+| 3 | The worker's consumer and the rebuild take the organization's advisory lock (`pg_advisory_xact_lock` and `pg_try_advisory_xact_lock` on a hash of `report_totals:` and the organization id, passed as a parameter). A rebuild waits for the lock; **the worker only tries it**, and when a rebuild holds it the event goes back to be retried, so one organization's rebuild never holds up the worker's delivery for the others. Each marks an item before counting it and adds nothing for a marked one |
+| 4 | **No backfill and no lifting of row-level security:** items counted before this migration were counted by events, each delivered once by its command key; a rebuild of a day marks what it counts |
+| 5 | **Deploy order is a requirement** (`docs/runbooks/deploy-order.md`, in the migration's header): a worker built before this migration takes no lock and reads no marks, so no old worker may still be running when a rebuild runs. Stop every worker, migrate, start the new workers, then the API. No code can check it, and **the order is not rehearsed**, which is G1 evidence still owed |
+| 6 | `report_tables.rs` (2 new tests): a mark is once only, of three kinds only, never updated or deleted (23505, 23514, 42501), and another organization sees none. Written with the migration and **not run before it existed**. Retail `tests/reports.rs` (9 new, all written before the code but not run before it): a rebuild counts what the worker has not and late events add nothing, puts a wrong total right and can be repeated, leaves out open and voided sales, is one day and leaves other days alone, needs a real day, is the Owner's alone and touches only its own organization, replays and is audited, runs at most once a minute, and the worker does not wait for it |
+| 7 | **A rebuild is one Africa/Lusaka day at a time**, so its single transaction stays inside the transaction time limit (5 s): it zeroes that day's totals and counts that day's sales, returns and refunds again. A longer stretch is repaired one day after another. **Not tested at volume**: there is no test with the many thousands of sales a busy day could hold, so whether one day fits in 5 s for the largest shop is unmeasured. At most one rebuild a minute per organization (`rebuild_too_soon`, stored), so the lock is not held back to back |
+| 8 | The counting SQL was rewritten to take a list of ids and sum per day, so a rebuild is a few statements, not one per record; the existing report tests pass unchanged. The reports now leave out days with nothing on them, since a rebuild leaves emptied rows behind (rows are never deleted) |
+| 9 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (`POST /v1/reports/rebuild`), CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |

@@ -54,13 +54,21 @@ impl TaxRate {
         {
             return Err(TaxError::RateInvalid);
         }
-        let whole: u16 = whole.parse().map_err(|_| TaxError::RateInvalid)?;
-        let hundredths: u16 = match fraction.len() {
+        // Above 100 first, and the sum in a wider type: three digits can
+        // reach 999, and 999 * 100 does not fit in 16 bits.
+        let whole: u32 = whole.parse().map_err(|_| TaxError::RateInvalid)?;
+        if whole > u32::from(MAX_BASIS_POINTS) / 100 {
+            return Err(TaxError::RateInvalid);
+        }
+        let hundredths: u32 = match fraction.len() {
             0 => 0,
-            1 => fraction.parse::<u16>().map_err(|_| TaxError::RateInvalid)? * 10,
+            1 => fraction.parse::<u32>().map_err(|_| TaxError::RateInvalid)? * 10,
             _ => fraction.parse().map_err(|_| TaxError::RateInvalid)?,
         };
-        Self::from_basis_points(whole * 100 + hundredths).ok_or(TaxError::RateInvalid)
+        u16::try_from(whole * 100 + hundredths)
+            .ok()
+            .and_then(Self::from_basis_points)
+            .ok_or(TaxError::RateInvalid)
     }
 
     pub fn basis_points(self) -> u16 {
@@ -158,6 +166,8 @@ mod tests {
         for text in [
             "", ".", "16.", ".5", "-1", "+16", "16%", " 16", "16 ", "1e1", "16.123", "100.01",
             "101", "1000", "abc", "1,5", "16..5", "٣",
+            // Three digits that a 16-bit sum would wrap into a small rate.
+            "656", "670", "999", "655.36", "700.5",
         ] {
             assert_eq!(
                 TaxRate::parse_percent(text),

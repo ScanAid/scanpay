@@ -1009,7 +1009,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "POST",
             "/v1/reports/rebuild",
             &b_bearer,
-            None,
+            Some(json!({"date": crate::contract_walk::today(&pool).await})),
         )
         .await;
     assert_eq!(rebuilt.status, StatusCode::OK, "{}", rebuilt.text());

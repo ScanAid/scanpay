@@ -7,6 +7,10 @@
 -- No backfill: items counted before this migration were counted by events, and
 -- an event is still delivered once (its command key); the first rebuild marks
 -- them all.
+-- DEPLOY ORDER: a worker built before this migration neither takes the lock nor
+-- reads the marks, so it must not still be running when a rebuild runs: stop
+-- every worker, migrate, start the new workers, then the API
+-- (docs/runbooks/deploy-order.md).
 -- Tested by crates/infra/db/tests/report_tables.rs.
 -- Runs as scanpay_migrator, whose sessions act as scanpay_owner.
 

@@ -190,6 +190,10 @@ const RETURNS_BY_PRODUCT: &str = "INSERT INTO retail.daily_product_totals AS d \
 const REPORT_LOCK: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('report_totals:' || $1::text, 0))";
 
+/// The same lock, taken only if it is free: the worker's way in.
+const TRY_REPORT_LOCK: &str =
+    "SELECT pg_try_advisory_xact_lock(hashtextextended('report_totals:' || $1::text, 0))";
+
 /// Marks `$2` (ids of kind `$1`) of organization `$3` as counted; the rows it
 /// returns are the ones that were not counted already.
 const MARK_COUNTED: &str = "INSERT INTO retail.report_counted \
@@ -225,8 +229,19 @@ pub async fn count_in_reports(
             Box::pin(async move {
                 let id = counted.id();
                 let organization = tx.organization_id().as_uuid();
-                tx.execute(sqlx::query(REPORT_LOCK).bind(organization.to_string()))
+                // The worker delivers one event at a time for every
+                // organization, so it never waits for a rebuild: the event goes
+                // back to be tried again, and the others go on.
+                let free: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(TRY_REPORT_LOCK).bind(organization.to_string()),
+                    )
                     .await?;
+                if !free {
+                    return Err(sqlx::Error::Protocol(
+                        "report totals are being rebuilt; try again".into(),
+                    ));
+                }
                 // A rebuild may have counted it already: then there is nothing
                 // to add, and the event is done.
                 let fresh: Vec<(Uuid,)> = tx
@@ -261,23 +276,31 @@ pub async fn count_in_reports(
 }
 
 /// `rebuild_report_totals` (POS-17; Mwapsam, 25 Dec 2026): permission
-/// `report.rebuild` (Owner). Rewrites every report total of the organization
-/// from the completed sales, authorized returns and paid-out refunds
-/// themselves: the totals are set to zero and everything is counted again, in
-/// one transaction, while the worker's counting waits on the same lock. Every
-/// item it counts is marked, so an event that arrives later adds nothing. It
-/// repairs a missed or a wrong total, and running it twice changes nothing.
-/// Audited, sensitive; the answer holds the numbers counted.
+/// `report.rebuild` (Owner). Rewrites the report totals of one Africa/Lusaka
+/// `day` of the organization from the completed sales, authorized returns and
+/// paid-out refunds of that day themselves: the day's totals are set to zero
+/// and everything of the day is counted again, in one transaction, while the
+/// worker's counting for the organization steps aside. A day bounds the
+/// work, which has to fit the transaction's time limit. Every item it counts
+/// is marked, so an event that arrives later adds nothing. It repairs a
+/// missed or a wrong total, and running it again changes nothing. At most one
+/// rebuild a minute for an organization (`rebuild_too_soon`, stored). Audited,
+/// sensitive; the answer holds the day and the numbers counted. A `day` that
+/// isn't a real day is refused `invalid_request` before the transaction.
 pub async fn rebuild_report_totals(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
+    day: &str,
 ) -> Result<Completed, CommandError> {
+    let day = ReportPeriod::parse(day, day)
+        .ok_or(CommandError::Refused("invalid_request"))?
+        .from();
     let command = Command::new(
         "rebuild_report_totals",
         key,
-        Fingerprint::new(1, b"rebuild"),
+        Fingerprint::new(1, day.as_bytes()),
         correlation_id,
     )
     .sensitive();
@@ -287,38 +310,52 @@ pub async fn rebuild_report_totals(
         REBUILD,
         command,
         |tx: &mut CommandTx<Retail>| {
+            let day = day.clone();
             Box::pin(async move {
                 let organization = tx.organization_id().as_uuid();
                 tx.execute(sqlx::query(REPORT_LOCK).bind(organization.to_string()))
                     .await?;
-                tx.execute(sqlx::query(
-                    "UPDATE retail.daily_member_totals SET sales_count = 0, sales_minor = 0, \
-                       returns_count = 0, returns_minor = 0, refunds_count = 0, refunds_minor = 0, \
-                       recorded_external_minor = 0, taxed_sales_minor = 0, tax_minor = 0, \
-                       taxed_returns_minor = 0, returns_tax_minor = 0",
-                ))
+                let recently: bool = tx
+                    .fetch_scalar(sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM retail.command_keys \
+                         WHERE command_kind = 'rebuild_report_totals' \
+                           AND outcome = 'succeeded' \
+                           AND created_at > clock_timestamp() - interval '1 minute')",
+                    ))
+                    .await?;
+                if recently {
+                    return Ok(Decision::Refuse {
+                        code: "rebuild_too_soon",
+                    });
+                }
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.daily_member_totals SET sales_count = 0, sales_minor = 0, \
+                           returns_count = 0, returns_minor = 0, refunds_count = 0, \
+                           refunds_minor = 0, recorded_external_minor = 0, taxed_sales_minor = 0, \
+                           tax_minor = 0, taxed_returns_minor = 0, returns_tax_minor = 0 \
+                         WHERE day = $1::date",
+                    )
+                    .bind(&day),
+                )
                 .await?;
-                tx.execute(sqlx::query(
-                    "UPDATE retail.daily_product_totals SET quantity_sold = 0, sales_minor = 0, \
-                       quantity_returned = 0, returns_minor = 0",
-                ))
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.daily_product_totals SET quantity_sold = 0, \
+                           sales_minor = 0, quantity_returned = 0, returns_minor = 0 \
+                         WHERE day = $1::date",
+                    )
+                    .bind(&day),
+                )
                 .await?;
                 let mut counts = Vec::with_capacity(3);
                 for (counted, ids_sql) in [
-                    (
-                        Counted::Sale(Uuid::nil()),
-                        "SELECT id FROM retail.pos_sales WHERE state = 'completed'",
-                    ),
-                    (
-                        Counted::Return(Uuid::nil()),
-                        "SELECT id FROM retail.returns",
-                    ),
-                    (
-                        Counted::Refund(Uuid::nil()),
-                        "SELECT id FROM retail.cash_refunds WHERE state = 'executed'",
-                    ),
+                    (Counted::Sale(Uuid::nil()), SALES_OF_DAY),
+                    (Counted::Return(Uuid::nil()), RETURNS_OF_DAY),
+                    (Counted::Refund(Uuid::nil()), REFUNDS_OF_DAY),
                 ] {
-                    let ids: Vec<(Uuid,)> = tx.fetch_all(sqlx::query_as(ids_sql)).await?;
+                    let ids: Vec<(Uuid,)> =
+                        tx.fetch_all(sqlx::query_as(ids_sql).bind(&day)).await?;
                     let ids: Vec<Uuid> = ids.into_iter().map(|(id,)| id).collect();
                     tx.execute(sqlx::query(counted.member_total()).bind(&ids))
                         .await?;
@@ -336,6 +373,7 @@ pub async fn rebuild_report_totals(
                 }
                 Ok(Decision::Commit {
                     result: json!({ "rebuilt": {
+                        "date": day,
                         "sales": counts[0], "returns": counts[1], "refunds": counts[2],
                     } }),
                     audit: Audit::new("rebuild_report_totals", "report_totals", new_id()),
@@ -346,6 +384,18 @@ pub async fn rebuild_report_totals(
     )
     .await
 }
+
+/// The ids of what one Africa/Lusaka day (`$1`) holds, as the totals count
+/// each on the day it was completed, authorized or paid out.
+const SALES_OF_DAY: &str = "SELECT id FROM retail.pos_sales WHERE state = 'completed' \
+       AND completed_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND completed_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";
+const RETURNS_OF_DAY: &str = "SELECT id FROM retail.returns \
+     WHERE authorized_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND authorized_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";
+const REFUNDS_OF_DAY: &str = "SELECT id FROM retail.cash_refunds WHERE state = 'executed' \
+       AND executed_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND executed_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";
 
 /// The sales report (`sale.read`): one row per day and currency with
 /// anything on it, oldest first. At most a period's days, so not paged.

@@ -509,8 +509,35 @@ async fn v23_the_cashiers_report_credits_the_tax_to_the_member_who_sold() {
     );
 }
 
+/// Today in Africa/Lusaka, as the totals count it.
+async fn today() -> String {
+    sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date::text")
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+/// A rebuild is allowed once a minute; the tests that run one after another
+/// take the last one's key away, as if the minute had passed. (A key's time
+/// can't be changed, which is the point of it.)
+async fn forget_the_last_rebuild(shop: &Shop) {
+    sqlx::query(
+        "DELETE FROM retail.command_keys \
+         WHERE organization_id = $1 AND command_kind = 'rebuild_report_totals'",
+    )
+    .bind(shop.org.as_uuid())
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+}
+
+async fn rebuild_day(shop: &Shop, day: &str) -> Result<scanpay_tx::Completed, CommandError> {
+    forget_the_last_rebuild(shop).await;
+    db::rebuild_report_totals(&pool().await, &shop.owner, key(), "req", day).await
+}
+
 async fn rebuild(shop: &Shop) -> Result<scanpay_tx::Completed, CommandError> {
-    db::rebuild_report_totals(&pool().await, &shop.owner, key(), "req").await
+    rebuild_day(shop, &today().await).await
 }
 
 async fn report(shop: &Shop) -> Vec<Value> {
@@ -531,7 +558,7 @@ async fn pos17_a_rebuild_counts_what_the_worker_has_not_yet_and_the_late_events_
     let done = succeeded(rebuild(&shop).await);
     assert_eq!(
         done["rebuilt"],
-        json!({ "sales": 1, "returns": 1, "refunds": 1 })
+        json!({ "date": today().await, "sales": 1, "returns": 1, "refunds": 1 })
     );
     let days = report(&shop).await;
     for (field, expected) in [
@@ -593,7 +620,7 @@ async fn pos17_a_rebuild_leaves_out_what_was_never_completed() {
     let done = succeeded(rebuild(&shop).await);
     assert_eq!(
         done["rebuilt"],
-        json!({ "sales": 0, "returns": 0, "refunds": 0 })
+        json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0 })
     );
     assert!(report(&shop).await.is_empty());
 }
@@ -616,7 +643,7 @@ async fn dec31_only_the_owner_rebuilds_and_r08_only_their_own_organization() {
 
     for who in [&shop.manager_in] {
         assert!(matches!(
-            db::rebuild_report_totals(&pool().await, who, key(), "req").await,
+            db::rebuild_report_totals(&pool().await, who, key(), "req", &today().await).await,
             Err(CommandError::Refused("not_permitted"))
         ));
     }
@@ -635,8 +662,9 @@ async fn pos17_a_rebuild_retry_replays_and_is_audited() {
     sell(&shop, &[(shop.soda, 1)], 1_500).await;
     let k = key();
     let pool = pool().await;
-    let first = succeeded(db::rebuild_report_totals(&pool, &shop.owner, k, "req").await);
-    let again = db::rebuild_report_totals(&pool, &shop.owner, k, "req")
+    let day = today().await;
+    let first = succeeded(db::rebuild_report_totals(&pool, &shop.owner, k, "req", &day).await);
+    let again = db::rebuild_report_totals(&pool, &shop.owner, k, "req", &day)
         .await
         .unwrap();
     assert!(again.replayed);
@@ -653,4 +681,113 @@ async fn pos17_a_rebuild_retry_replays_and_is_audited() {
     .await
     .unwrap();
     assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn pos17_a_rebuild_is_one_day_and_leaves_the_other_days_alone() {
+    let shop = shop(460).await;
+    sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    deliver(shop.org).await;
+    let right = report(&shop).await;
+    sqlx::query("UPDATE retail.daily_member_totals SET sales_minor = 5 WHERE organization_id = $1")
+        .bind(shop.org.as_uuid())
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+    let broken = report(&shop).await;
+    // Another day's rebuild does not touch today.
+    let yesterday: String = sqlx::query_scalar(
+        "SELECT ((clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date - 1)::text",
+    )
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    succeeded(rebuild_day(&shop, &yesterday).await);
+    assert_eq!(report(&shop).await, broken);
+    succeeded(rebuild(&shop).await);
+    assert_eq!(report(&shop).await, right);
+}
+
+#[tokio::test]
+async fn pos17_a_rebuild_needs_a_real_day() {
+    let shop = shop(470).await;
+    for day in [
+        "",
+        "today",
+        "2026-13-01",
+        "2026-02-30",
+        "1999-12-31",
+        "2026-03-01 ",
+    ] {
+        assert!(
+            matches!(
+                db::rebuild_report_totals(&pool().await, &shop.owner, key(), "req", day).await,
+                Err(CommandError::Refused("invalid_request"))
+            ),
+            "{day:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pos17_a_rebuild_may_run_once_a_minute() {
+    let shop = shop(480).await;
+    let pool = pool().await;
+    let day = today().await;
+    succeeded(db::rebuild_report_totals(&pool, &shop.owner, key(), "req", &day).await);
+    let soon = db::rebuild_report_totals(&pool, &shop.owner, key(), "req", &day).await;
+    assert_eq!(refused(soon), "rebuild_too_soon");
+    // Once the minute has passed a new key goes through.
+    forget_the_last_rebuild(&shop).await;
+    succeeded(db::rebuild_report_totals(&pool, &shop.owner, key(), "req", &day).await);
+}
+
+#[tokio::test]
+async fn pos17_the_worker_never_waits_for_a_rebuild_it_tries_again_later() {
+    let shop = shop(490).await;
+    let pool = pool().await;
+    let sale = sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    // A rebuild holds the organization's lock.
+    let mut holder = superuser().await;
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended('report_totals:' || $1::text, 0))")
+        .bind(shop.org.as_uuid().to_string())
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let began = std::time::Instant::now();
+    let counted = db::count_in_reports(
+        &pool,
+        shop.org,
+        Uuid::now_v7(),
+        "req",
+        db::Counted::Sale(sale),
+    )
+    .await;
+    assert!(
+        matches!(counted, Err(CommandError::Database(_))),
+        "the event goes back to be retried: {counted:?}"
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(3),
+        "it did not wait for the lock: {:?}",
+        began.elapsed()
+    );
+    assert!(report(&shop).await.is_empty(), "and counted nothing");
+
+    sqlx::query("SELECT pg_advisory_unlock(hashtextextended('report_totals:' || $1::text, 0))")
+        .bind(shop.org.as_uuid().to_string())
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    succeeded(
+        db::count_in_reports(
+            &pool,
+            shop.org,
+            Uuid::now_v7(),
+            "req",
+            db::Counted::Sale(sale),
+        )
+        .await,
+    );
+    assert_eq!(sum(&report(&shop).await, "sales_count"), 1);
 }

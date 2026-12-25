@@ -431,6 +431,10 @@ mod tests {
             (1, json!({ "rate_percent": "16%" }), "rate_invalid"),
             (2, json!({ "rate_percent": "abc" }), "rate_invalid"),
             (3, json!({ "rate_percent": "100.01" }), "rate_invalid"),
+            // Three digits a 16-bit sum would wrap into a small rate.
+            (21, json!({ "rate_percent": "656" }), "rate_invalid"),
+            (22, json!({ "rate_percent": "670" }), "rate_invalid"),
+            (23, json!({ "rate_percent": "999" }), "rate_invalid"),
             (4, json!({ "rate_percent": "-1" }), "rate_invalid"),
             (5, json!({ "rate_percent": "" }), "rate_invalid"),
             (

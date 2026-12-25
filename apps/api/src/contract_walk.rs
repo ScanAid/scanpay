@@ -111,6 +111,14 @@ impl Walk {
 
 /// A report period around today in Lusaka, whichever side of midnight a
 /// test runs.
+/// Today in Africa/Lusaka, `YYYY-MM-DD`.
+pub async fn today(pool: &PgPool) -> String {
+    sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date::text")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 pub async fn recent_days(pool: &PgPool) -> String {
     sqlx::query_scalar(
         "SELECT 'from=' || (at - 1)::text || '&to=' || (at + 1)::text \
@@ -791,8 +799,19 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     }
     // The Owner rebuilds the totals from the records; the reports still hold
     // the same figures after it.
+    let today: String =
+        sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let rebuilt = walk
-        .expect(200, "POST", "/v1/reports/rebuild", Some(owner_bearer), None)
+        .expect(
+            200,
+            "POST",
+            "/v1/reports/rebuild",
+            Some(owner_bearer),
+            Some(json!({ "date": today })),
+        )
         .await;
     assert!(
         rebuilt["rebuilt"]["sales"].as_u64().unwrap() >= 1,
