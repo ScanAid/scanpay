@@ -893,3 +893,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | A new migration; no earlier one is edited. A sale made before a rate exists has no breakdown, and a later rate never reaches back to it |
 | 9 | `docs/api/openapi.yaml` (`GET` and `POST /v1/tax-rates`, `tax` on `Sale` and `Receipt`), CLAUDE.md, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261225000002`: retail's report totals keep the tax part
+
+- **Status:** drafted by Claude on 25 Dec 2026 from the evidence below. **Approved by Mwapsam on 25 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** V23 (decided by Mwapsam 25 Dec 2026): the reports show the tax part of sales and returns.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261225000002_retail_report_tax.sql`: four columns on `retail.daily_member_totals` (`taxed_sales_minor`, `tax_minor`, `taxed_returns_minor`, `returns_tax_minor`, each `bigint NOT NULL DEFAULT 0 CHECK (>= 0)`) and two CHECKs. Schema `retail` only; the product totals gain nothing |
+| 2 | Opens with the guard. No role created. The producer's column-level UPDATE grant gains exactly the four new columns; the row key is untouched, and rows are still never deleted |
+| 3 | The CHECKs tie each figure to what it is part of: `tax_minor <= taxed_sales_minor <= sales_minor` and `returns_tax_minor <= taxed_returns_minor <= returns_minor`, so a total can never claim more tax than it has sales |
+| 4 | **No backfill and no lifting of row-level security:** what is untaxed is derived (sales less taxed sales, returns less taxed returns), and every total that exists before this migration is of sales made before any rate, so it reads as untaxed with the defaults. Adding defaulted columns rewrites no data of ours |
+| 5 | `report_tables.rs` (1 new test, seen failing first, then passing): the figures are kept apart and each CHECK refuses what it should (23514). Retail `tests/reports.rs` (3 new) and the API report tests were written before the code but the retail ones were seen failing first, then passing |
+| 6 | The worker's consumers add the tax once per event, with the existing once-only guard: a sale adds its payable amount and tax to the taxed figures when it carries a rate; a return adds its value and its tax part, worked out half up at the rate **its sale** was made at, so a rate set later never reaches back. Refunds change nothing (the return already counted) |
+| 7 | Decided by Mwapsam, 25 Dec 2026 (V23): reports show the tax part. Proposed here: the sales and cashiers reports carry it and the products report does not (tax is worked out on a whole sale, not on lines); a sale made with no rate is shown as untaxed rather than as zero tax; a return's tax is rounded on the return's own value, so a sale's returns may differ from its tax by a rounding ngwee. **Not built:** tax in exports, and a way to rebuild totals |
+| 8 | A new migration; no earlier one is edited. Existing report fields are unchanged; five fields are added to the sales report and four to the cashiers report |
+| 9 | `docs/api/openapi.yaml` (`ReportDay`, `ReportCashier`), CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |

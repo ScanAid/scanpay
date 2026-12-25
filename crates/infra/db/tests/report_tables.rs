@@ -331,3 +331,58 @@ async fn u6_every_total_has_a_branch() {
         assert_eq!(nullable, "NO", "{table}");
     }
 }
+
+#[tokio::test]
+async fn v23_a_days_tax_is_kept_apart_and_never_exceeds_what_it_is_part_of() {
+    let org = id(40, 0);
+    let user = id(40, 1);
+    let mut conn = acting_as("retail_producer", &org).await;
+    member_total(&mut conn, &org, &user, 2, 4_500)
+        .await
+        .unwrap();
+    // 3,000 of the 4,500 was sold with a rate set; 414 of it is tax.
+    sqlx::query(
+        "UPDATE retail.daily_member_totals SET taxed_sales_minor = 3000, tax_minor = 414, \
+           returns_minor = 1500, taxed_returns_minor = 1500, returns_tax_minor = 207 \
+         WHERE user_ref = $1::uuid",
+    )
+    .bind(&user)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let row: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT taxed_sales_minor, tax_minor, taxed_returns_minor, returns_tax_minor \
+         FROM retail.daily_member_totals WHERE user_ref = $1::uuid",
+    )
+    .bind(&user)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(row, (3_000, 414, 1_500, 207));
+
+    for (what, statement) in [
+        (
+            "tax above the sales it is part of",
+            "UPDATE retail.daily_member_totals SET tax_minor = 3001 WHERE user_ref = $1::uuid",
+        ),
+        (
+            "taxed sales above all sales",
+            "UPDATE retail.daily_member_totals SET taxed_sales_minor = 4501 WHERE user_ref = $1::uuid",
+        ),
+        (
+            "tax on returns above the returns it is part of",
+            "UPDATE retail.daily_member_totals SET returns_tax_minor = 1501 WHERE user_ref = $1::uuid",
+        ),
+        (
+            "taxed returns above all returns",
+            "UPDATE retail.daily_member_totals SET taxed_returns_minor = 1501 WHERE user_ref = $1::uuid",
+        ),
+        (
+            "negative tax",
+            "UPDATE retail.daily_member_totals SET tax_minor = -1 WHERE user_ref = $1::uuid",
+        ),
+    ] {
+        let refused = sqlx::query(statement).bind(&user).execute(&mut conn).await;
+        assert_eq!(code(refused).as_deref(), Some("23514"), "{what}");
+    }
+}

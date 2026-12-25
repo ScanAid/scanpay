@@ -54,12 +54,14 @@ impl Counted {
             Self::Sale(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
                    (organization_id, day, currency, branch_ref, user_ref, sales_count, \
-                    sales_minor, recorded_external_minor) \
+                    sales_minor, recorded_external_minor, taxed_sales_minor, tax_minor) \
                  SELECT s.organization_id, (s.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
                         s.currency, ts.branch_ref, s.created_by_user_id, 1, s.payable_minor, \
                         (SELECT coalesce(sum(t.amount_minor), 0)::bigint FROM retail.tenders t \
                           WHERE t.organization_id = s.organization_id AND t.sale_id = s.id \
-                            AND t.origin = 'recorded_external') \
+                            AND t.origin = 'recorded_external'), \
+                        CASE WHEN s.tax_rate_bp IS NULL THEN 0 ELSE s.payable_minor END, \
+                        coalesce(s.tax_minor, 0) \
                  FROM retail.pos_sales s \
                  JOIN retail.till_sessions ts \
                    ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
@@ -68,14 +70,20 @@ impl Counted {
                  SET sales_count = d.sales_count + excluded.sales_count, \
                      sales_minor = d.sales_minor + excluded.sales_minor, \
                      recorded_external_minor = d.recorded_external_minor \
-                                               + excluded.recorded_external_minor"
+                                               + excluded.recorded_external_minor, \
+                     taxed_sales_minor = d.taxed_sales_minor + excluded.taxed_sales_minor, \
+                     tax_minor = d.tax_minor + excluded.tax_minor"
             }
             Self::Return(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
                    (organization_id, day, currency, branch_ref, user_ref, returns_count, \
-                    returns_minor) \
+                    returns_minor, taxed_returns_minor, returns_tax_minor) \
                  SELECT r.organization_id, (r.authorized_at AT TIME ZONE 'Africa/Lusaka')::date, \
-                        r.currency, ts.branch_ref, r.authorized_by_user_id, 1, r.amount_minor \
+                        r.currency, ts.branch_ref, r.authorized_by_user_id, 1, r.amount_minor, \
+                        CASE WHEN s.tax_rate_bp IS NULL THEN 0 ELSE r.amount_minor END, \
+                        CASE WHEN s.tax_rate_bp IS NULL THEN 0 \
+                             ELSE (r.amount_minor * s.tax_rate_bp * 2 + (10000 + s.tax_rate_bp)) \
+                                  / (2 * (10000 + s.tax_rate_bp)) END \
                  FROM retail.returns r \
                  JOIN retail.pos_sales s \
                    ON s.organization_id = r.organization_id AND s.id = r.sale_id \
@@ -84,7 +92,9 @@ impl Counted {
                  WHERE r.id = $1 \
                  ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
                  SET returns_count = d.returns_count + excluded.returns_count, \
-                     returns_minor = d.returns_minor + excluded.returns_minor"
+                     returns_minor = d.returns_minor + excluded.returns_minor, \
+                     taxed_returns_minor = d.taxed_returns_minor + excluded.taxed_returns_minor, \
+                     returns_tax_minor = d.returns_tax_minor + excluded.returns_tax_minor"
             }
             Self::Refund(_) => {
                 "INSERT INTO retail.daily_member_totals AS d \
@@ -225,7 +235,13 @@ pub async fn sales_report(
                    'returns_minor', sum(d.returns_minor), \
                    'net_sales_minor', sum(d.sales_minor) - sum(d.returns_minor), \
                    'refunds_count', sum(d.refunds_count), \
-                   'refunds_minor', sum(d.refunds_minor))::text \
+                   'refunds_minor', sum(d.refunds_minor), \
+                   'tax_minor', sum(d.tax_minor), \
+                   'returns_tax_minor', sum(d.returns_tax_minor), \
+                   'net_tax_minor', sum(d.tax_minor) - sum(d.returns_tax_minor), \
+                   'untaxed_sales_minor', sum(d.sales_minor) - sum(d.taxed_sales_minor), \
+                   'untaxed_returns_minor', sum(d.returns_minor) - sum(d.taxed_returns_minor) \
+                 )::text \
                  FROM retail.daily_member_totals d \
                  WHERE d.day BETWEEN $1::date AND $2::date \
                    AND ($3::uuid IS NULL OR d.branch_ref = $3) \
@@ -304,7 +320,10 @@ pub async fn cashiers_report(
                   sum(d.sales_minor) AS sales, sum(d.returns_count) AS returns_count, \
                   sum(d.returns_minor) AS returns, sum(d.refunds_count) AS refunds_count, \
                   sum(d.refunds_minor) AS refunds, \
-                  sum(d.recorded_external_minor) AS recorded \
+                  sum(d.recorded_external_minor) AS recorded, \
+                  sum(d.tax_minor) AS tax, sum(d.returns_tax_minor) AS returns_tax, \
+                  sum(d.sales_minor) - sum(d.taxed_sales_minor) AS untaxed_sales, \
+                  sum(d.returns_minor) - sum(d.taxed_returns_minor) AS untaxed_returns \
            FROM retail.daily_member_totals d \
            WHERE d.day BETWEEN $1::date AND $2::date \
              AND ($5::uuid IS NULL OR d.branch_ref = $5) GROUP BY 1, 2) \
@@ -313,7 +332,10 @@ pub async fn cashiers_report(
            'sales_count', t.sales_count, 'sales_minor', t.sales, \
            'returns_count', t.returns_count, 'returns_minor', t.returns, \
            'refunds_count', t.refunds_count, 'refunds_minor', t.refunds, \
-           'recorded_external_minor', t.recorded)::text \
+           'recorded_external_minor', t.recorded, \
+           'tax_minor', t.tax, 'returns_tax_minor', t.returns_tax, \
+           'untaxed_sales_minor', t.untaxed_sales, \
+           'untaxed_returns_minor', t.untaxed_returns)::text \
          FROM t \
          WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
          ORDER BY t.sales DESC, t.id DESC LIMIT $4",

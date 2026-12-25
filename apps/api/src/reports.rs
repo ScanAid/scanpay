@@ -285,6 +285,26 @@ mod tests {
         .execute(&mut conn)
         .await
         .unwrap();
+        // V23: the 10th's sale was made with a rate set (K25.00 at 16% holds
+        // K3.45 of tax) and so was the sale the owner took back (K15.00: K2.07).
+        for (user, statement) in [
+            (
+                cashier.user_id,
+                "UPDATE retail.daily_member_totals SET taxed_sales_minor = 2500, \
+                   tax_minor = 345 WHERE user_ref = $1 AND day = '2026-03-10'",
+            ),
+            (
+                owner.user_id,
+                "UPDATE retail.daily_member_totals SET taxed_returns_minor = 1500, \
+                   returns_tax_minor = 207 WHERE user_ref = $1 AND day = '2026-03-10'",
+            ),
+        ] {
+            sqlx::query(statement)
+                .bind(user)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "INSERT INTO retail.daily_product_totals \
                (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
@@ -327,11 +347,15 @@ mod tests {
                     { "date": "2026-03-09", "currency": "ZMW", "sales_count": 1,
                       "sales_minor": 1500, "recorded_external_minor": 0,
                       "returns_count": 0, "returns_minor": 0,
-                      "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0 },
+                      "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0,
+                      "tax_minor": 0, "returns_tax_minor": 0, "net_tax_minor": 0,
+                      "untaxed_sales_minor": 1500, "untaxed_returns_minor": 0 },
                     { "date": "2026-03-10", "currency": "ZMW", "sales_count": 1,
                       "sales_minor": 2500, "recorded_external_minor": 0,
                       "returns_count": 1, "returns_minor": 1500,
-                      "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000 },
+                      "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000,
+                      "tax_minor": 345, "returns_tax_minor": 207, "net_tax_minor": 138,
+                      "untaxed_sales_minor": 0, "untaxed_returns_minor": 0 },
                 ],
             })
         );

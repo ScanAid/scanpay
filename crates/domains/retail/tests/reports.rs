@@ -11,7 +11,7 @@ use common::*;
 use scanpay_retail::{
     consumers,
     db::{self, SaleLineRequest},
-    domain::report::ReportPeriod,
+    domain::{report::ReportPeriod, tax::TaxRate},
 };
 use scanpay_tx::{CommandError, ConsumeError, OutboxEvent, testing};
 use scanpay_types::OrganizationId;
@@ -240,10 +240,14 @@ async fn pos17_the_cashiers_report_credits_each_member_with_what_they_did() {
         [
             json!({ "user_id": shop.cashier_user.user_id, "currency": "ZMW", "sales_count": 1,
                     "sales_minor": 3_000, "returns_count": 0, "returns_minor": 0,
-                    "refunds_count": 1, "refunds_minor": 1_500, "recorded_external_minor": 0 }),
+                    "refunds_count": 1, "refunds_minor": 1_500, "recorded_external_minor": 0,
+                    "tax_minor": 0, "returns_tax_minor": 0, "untaxed_sales_minor": 3_000,
+                    "untaxed_returns_minor": 0 }),
             json!({ "user_id": shop.manager.user_id, "currency": "ZMW", "sales_count": 0,
                     "sales_minor": 0, "returns_count": 1, "returns_minor": 1_500,
-                    "refunds_count": 0, "refunds_minor": 0, "recorded_external_minor": 0 }),
+                    "refunds_count": 0, "refunds_minor": 0, "recorded_external_minor": 0,
+                    "tax_minor": 0, "returns_tax_minor": 0, "untaxed_sales_minor": 0,
+                    "untaxed_returns_minor": 1_500 }),
         ]
     );
     let first = db::cashiers_report(&pool, &shop.owner, period, None, None, 1)
@@ -414,4 +418,93 @@ async fn u6_a_branch_that_is_not_the_organizations_is_refused() {
             "{refused:?}"
         );
     }
+}
+
+async fn set_rate(shop: &Shop, percent: &str) {
+    succeeded(
+        db::create_tax_rate(
+            &pool().await,
+            &shop.owner,
+            key(),
+            "req",
+            TaxRate::parse_percent(percent).unwrap(),
+            None,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn v23_the_sales_report_shows_the_tax_part_of_sales_and_returns() {
+    let pool = pool().await;
+    let shop = shop(300).await;
+    // Before any rate: a sale with no breakdown.
+    let before = sell(&shop, &[(shop.soda, 1)], 1_500).await;
+    set_rate(&shop, "16").await;
+    // K30.00 at 16%: tax 414. One soda back (K15.00): 206.9, half up 207.
+    let taxed = sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    give_back(&shop, taxed, 1).await;
+    // A return of the sale made before the rate has no tax part, even though
+    // a rate is set now: the sale's own rate decides.
+    give_back(&shop, before, 1).await;
+    deliver(shop.org).await;
+
+    let days = db::sales_report(&pool, &shop.owner, recent().await, None)
+        .await
+        .unwrap();
+    for (field, expected) in [
+        ("sales_minor", 4_500),
+        ("tax_minor", 414),
+        ("untaxed_sales_minor", 1_500),
+        ("returns_minor", 3_000),
+        ("returns_tax_minor", 207),
+        ("untaxed_returns_minor", 1_500),
+        ("net_tax_minor", 207),
+    ] {
+        assert_eq!(sum(&days, field), expected, "{field}: {days:?}");
+    }
+}
+
+#[tokio::test]
+async fn v23_a_report_with_no_rate_ever_set_shows_all_of_it_as_untaxed() {
+    let pool = pool().await;
+    let shop = shop(310).await;
+    sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    deliver(shop.org).await;
+    let days = db::sales_report(&pool, &shop.owner, recent().await, None)
+        .await
+        .unwrap();
+    assert_eq!(sum(&days, "tax_minor"), 0);
+    assert_eq!(sum(&days, "untaxed_sales_minor"), 3_000);
+    assert_eq!(sum(&days, "net_tax_minor"), 0);
+}
+
+#[tokio::test]
+async fn v23_the_cashiers_report_credits_the_tax_to_the_member_who_sold() {
+    let pool = pool().await;
+    let shop = shop(320).await;
+    set_rate(&shop, "16").await;
+    let sale = sell(&shop, &[(shop.soda, 2)], 3_000).await;
+    give_back(&shop, sale, 1).await;
+    deliver(shop.org).await;
+    let rows = db::cashiers_report(&pool, &shop.owner, recent().await, None, None, 50)
+        .await
+        .unwrap()
+        .rows;
+    let of = |user: Uuid| {
+        rows.iter()
+            .find(|r| r["user_id"] == user.to_string())
+            .unwrap()
+            .clone()
+    };
+    let cashier = of(shop.cashier_user.user_id);
+    assert_eq!(
+        (&cashier["tax_minor"], &cashier["returns_tax_minor"]),
+        (&json!(414), &json!(0))
+    );
+    let manager = of(shop.manager.user_id);
+    assert_eq!(
+        (&manager["tax_minor"], &manager["returns_tax_minor"]),
+        (&json!(0), &json!(207))
+    );
 }

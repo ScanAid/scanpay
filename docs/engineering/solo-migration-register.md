@@ -69,6 +69,7 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20261224000008` | retail: `pos_sales.customer_ref` (nullable, set once at creation, never updatable) and an index by customer (Phase 2; V24; no backfill) | [Approved](migration-self-review.md#20261224000008-retails-sale-names-a-customer) (item 10 open: no PR yet) | 25 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261225000000` | organization: permissions `tax.manage` (Owner) and `tax.read` (Owner, Manager, Finance) as reference data (Phase 2; V23 decided) | [Approved](migration-self-review.md#20261225000000-organizations-tax-permissions) (item 10 open: no PR yet) | 25 Dec 2026 | Not yet | Pending (due before G1) |
 | `20261225000001` | retail: `tax_rates` (insert-only) and `pos_sales.tax_rate_bp` and `tax_minor` (set once at creation, CHECK proves the half-up split; Phase 2; V23; no backfill) | [Approved](migration-self-review.md#20261225000001-retails-tax-rates-and-the-tax-a-sale-keeps) (item 10 open: no PR yet) | 25 Dec 2026 | Not yet | Pending (due before G1) |
+| `20261225000002` | retail: report totals keep the tax part (four columns on `daily_member_totals`, two CHECKs, UPDATE on those columns; Phase 2; V23; no backfill) | [Approved](migration-self-review.md#20261225000002-retails-report-totals-keep-the-tax-part) (item 10 open: no PR yet) | 25 Dec 2026 | Not yet | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

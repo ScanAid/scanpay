@@ -4031,7 +4031,7 @@ components:
         till_session_id: { type: string, format: uuid, nullable: true, description: The till session the cash was paid out of. }
     ReportDay:
       type: object
-      required: [date, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, net_sales_minor, refunds_count, refunds_minor]
+      required: [date, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, net_sales_minor, refunds_count, refunds_minor, tax_minor, returns_tax_minor, net_tax_minor, untaxed_sales_minor, untaxed_returns_minor]
       properties:
         date: { type: string, format: date }
         currency: { type: string, example: ZMW }
@@ -4043,6 +4043,11 @@ components:
         net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
         refunds_count: { type: integer, format: int64, minimum: 0 }
         refunds_minor: { type: integer, format: int64, minimum: 0 }
+        tax_minor: { type: integer, format: int64, minimum: 0, description: "The tax part of the day's sales that were made with a rate set, as each sale kept it (V23): prices include tax, so it is part of `sales_minor`, not added to it." }
+        returns_tax_minor: { type: integer, format: int64, minimum: 0, description: "The tax part of the day's returns of those sales, rounded half up at the rate each sale was made at; part of `returns_minor`." }
+        net_tax_minor: { type: integer, format: int64, description: "`tax_minor` less `returns_tax_minor`; can be negative." }
+        untaxed_sales_minor: { type: integer, format: int64, minimum: 0, description: "The part of `sales_minor` made with no rate set: no tax breakdown, so none of it is in `tax_minor`." }
+        untaxed_returns_minor: { type: integer, format: int64, minimum: 0, description: "The part of `returns_minor` that returns such sales." }
     ReportProduct:
       type: object
       required: [product_id, name, currency, quantity_sold, sales_minor, quantity_returned, returns_minor, net_sales_minor]
@@ -4057,7 +4062,7 @@ components:
         net_sales_minor: { type: integer, format: int64, description: Sales less returns; can be negative. }
     ReportCashier:
       type: object
-      required: [user_id, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, refunds_count, refunds_minor]
+      required: [user_id, currency, sales_count, sales_minor, recorded_external_minor, returns_count, returns_minor, refunds_count, refunds_minor, tax_minor, returns_tax_minor, untaxed_sales_minor, untaxed_returns_minor]
       properties:
         user_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
@@ -4068,6 +4073,10 @@ components:
         returns_minor: { type: integer, format: int64, minimum: 0 }
         refunds_count: { type: integer, format: int64, minimum: 0 }
         refunds_minor: { type: integer, format: int64, minimum: 0 }
+        tax_minor: { type: integer, format: int64, minimum: 0, description: "The tax part of the sales this member made with a rate set (V23); part of `sales_minor`." }
+        returns_tax_minor: { type: integer, format: int64, minimum: 0, description: "The tax part of the returns this member recorded, at the rate each sale was made at; part of `returns_minor`." }
+        untaxed_sales_minor: { type: integer, format: int64, minimum: 0, description: "The part of `sales_minor` made with no rate set." }
+        untaxed_returns_minor: { type: integer, format: int64, minimum: 0, description: "The part of `returns_minor` that returns such sales." }
     SaleSummary:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, customer_id, receipt_number, created_at, completed_at, voided_at]
