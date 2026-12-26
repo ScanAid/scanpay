@@ -374,3 +374,99 @@ async fn team_05_a_member_role_change_is_a_kind_of_approval_request_with_no_amou
         "no runtime role may change the subject user"
     );
 }
+
+/// A request of `kind` with `ends_membership` as given, as workflow's
+/// producer opens one.
+async fn ending_request(
+    conn: &mut PgConnection,
+    org: &str,
+    n: u32,
+    kind: &str,
+    ends_membership: Option<bool>,
+) -> Result<(), sqlx::Error> {
+    let money = kind == "cash_refund";
+    sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          subject_user_id, ends_membership, requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3, $1::uuid, $1::uuid, $4, $5, $6::uuid, \
+                 coalesce($7, false), $8::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(n))
+    .bind(org)
+    .bind(kind)
+    .bind(money.then_some("ZMW"))
+    .bind(money.then_some(100_i64))
+    .bind((!money).then(|| id(n + 1)))
+    .bind(ends_membership)
+    .bind(id(9_999))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn team_05_ends_membership_is_set_when_the_request_opens_and_never_changes() {
+    let a = org(51);
+    let mut workflow = acting_as("workflow_producer", &a).await;
+    ending_request(&mut workflow, &a, 5200, "member_role_change", Some(true))
+        .await
+        .unwrap();
+    ending_request(&mut workflow, &a, 5210, "member_role_change", None)
+        .await
+        .unwrap();
+    let default: bool = sqlx::query_scalar(
+        "SELECT ends_membership FROM workflow.approval_requests WHERE id = $1::uuid",
+    )
+    .bind(id(5210))
+    .fetch_one(&mut workflow)
+    .await
+    .unwrap();
+    assert!(!default, "false unless the request ends a membership");
+    assert_eq!(
+        code(ending_request(&mut workflow, &a, 5220, "cash_refund", Some(true)).await).as_deref(),
+        Some("23514"),
+        "only a member role change can end a membership"
+    );
+
+    // The producer may not even try: its UPDATE reaches the decision columns.
+    let by_producer = sqlx::query(
+        "UPDATE workflow.approval_requests SET ends_membership = false WHERE id = $1::uuid",
+    )
+    .bind(id(5200))
+    .execute(&mut workflow)
+    .await;
+    assert_eq!(code(by_producer).as_deref(), Some("42501"));
+
+    // The trigger holds even for the owner, deciding the request in the same
+    // statement: the decision alone goes through, the flag never moves.
+    let mut admin = superuser().await;
+    for (n, flip_to) in [(5200, false), (5210, true)] {
+        let flipped = sqlx::query(
+            "UPDATE workflow.approval_requests SET ends_membership = $2, status = 'rejected', \
+             decided_by_user_id = id, decided_at = clock_timestamp(), reason = 'x', version = 2 \
+             WHERE id = $1::uuid",
+        )
+        .bind(id(n))
+        .bind(flip_to)
+        .execute(&mut admin)
+        .await;
+        assert_eq!(
+            code(flipped).as_deref(),
+            Some("23514"),
+            "request {n}: the flag never changes after it opens"
+        );
+    }
+    let decided = sqlx::query(
+        "UPDATE workflow.approval_requests SET status = 'rejected', \
+         decided_by_user_id = id, decided_at = clock_timestamp(), reason = 'x', version = 2 \
+         WHERE id = $1::uuid",
+    )
+    .bind(id(5200))
+    .execute(&mut admin)
+    .await;
+    assert!(
+        decided.is_ok(),
+        "the same decision, flag untouched, is fine"
+    );
+}

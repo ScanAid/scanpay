@@ -66,6 +66,23 @@ pub fn check_provisional_reference(reference: &str, till_code: &str) -> Result<(
     }
 }
 
+/// Whether text has the shape of a provisional reference, `P-<till code>-
+/// <device counter>` (V28): for looking one up, where the till is not known.
+pub fn is_provisional_reference(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("P-") else {
+        return false;
+    };
+    let Some((code, counter)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    (1..=8).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && (1..=9).contains(&counter.len())
+        && counter.bytes().all(|b| b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +165,29 @@ mod tests {
                 Err(OfflineRefusal::ProvisionalReferenceInvalid),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn a_provisional_reference_has_a_till_code_and_a_counter() {
+        for good in ["P-T01-000001", "P-A-1", "P-T20D2D0B-123456789"] {
+            assert!(is_provisional_reference(good), "{good}");
+        }
+        for bad in [
+            "",
+            "P-",
+            "P-T01",
+            "P-T01-",
+            "P--000001",
+            "p-T01-000001",
+            "B01-T01-000001",
+            "P-T01-0000000001",
+            "P-T0 1-000001",
+            "P-t01-000001",
+            "P-TOOLONGCODE-1",
+            "P-T01-1a",
+        ] {
+            assert!(!is_provisional_reference(bad), "{bad}");
         }
     }
 }

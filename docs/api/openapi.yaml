@@ -2301,6 +2301,11 @@ paths:
           required: false
           description: "Only the sales that name this customer (V24), that is, the customer's purchase history. A customer with none, or another organization's, gives an empty page."
           schema: { type: string, format: uuid }
+        - name: provisional_reference
+          in: query
+          required: false
+          description: "Only the sales an offline device made under this provisional reference (POS-23; V28), found from the number printed on its provisional receipt. Each row carries the final `receipt_number`. A reference is unique per device, not per organization, so more than one sale can match, and a sale still held for review is not a sale: look for it in `GET /v1/sync/held`. A value that is not shaped `P-<till code>-<counter>` is `invalid_request`."
+          schema: { type: string, pattern: '^P-[A-Z0-9]{1,8}-[0-9]{1,9}$' }
       responses:
         "200":
           description: One page.
@@ -2429,7 +2434,10 @@ paths:
         cash or stock. An Owner or Manager accepts it (at the price paid,
         flagged) or rejects it; see `/v1/sync/held`. A sale whose id an online
         sale already uses is held as `sale_exists`, never overwriting that
-        sale. A revoked device is refused first (`device_revoked`): it holds
+        sale. A sale made before the latest opening count of a tracked product
+        it sells is held as `stock_count_unclear`: the count is stamped with
+        when it was recorded, so whether it already holds the sale is for a
+        reviewer to say, and its stock is untouched until then. A revoked device is refused first (`device_revoked`): it holds
         nothing, and its unsynced sales are not recovered automatically. The cash
         figures are checked against the prices the device charged, held or
         not. A provisional reference names one sale of one device, held or
@@ -2509,6 +2517,11 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [held, accepted, rejected] }
+        - name: provisional_reference
+          in: query
+          required: false
+          description: "Only the held sales made under this provisional reference (POS-23; V28), whatever their status: the number printed on the customer's provisional receipt. A reference is unique per device, not per organization, so more than one can match. A value that is not shaped `P-<till code>-<counter>` is `invalid_request`."
+          schema: { type: string, pattern: '^P-[A-Z0-9]{1,8}-[0-9]{1,9}$' }
         - name: cursor
           in: query
           required: false
@@ -2555,6 +2568,17 @@ paths:
         till's session open now: with none open the answer is
         `session_closed` and the sale stays held. Not the member who synced
         it (`self_review`). Send an `Idempotency-Key`; a retry replays.
+
+        **Stock (V17, decided 26 Dec 2026).** A product's opening count is
+        stamped with when it was *recorded*, not when the shelf was counted.
+        If a product the sale sells is tracked and its latest opening count
+        was recorded after the sale was made, the count may already hold the
+        sale, so the reviewer says: `stock: "skip"` (the count already holds
+        its units: they are not taken out again, and the reviewer is kept) or
+        `stock: "deduct"` (take them out). Without it the answer is
+        `stock_decision_required`, stored: send the decision with a new
+        `Idempotency-Key`. A sale no count came after needs none, and a
+        decision sent anyway changes nothing.
       operationId: acceptHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -2563,12 +2587,22 @@ paths:
           required: true
           description: The held sale's id (the device's sale id).
           schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stock]
+              properties:
+                stock: { type: string, enum: [deduct, skip], description: Whether the product's latest opening count already holds this sale. }
       responses:
         "200":
           description: The sale, completed, with `provisional_reference`, `made_at_ms` and `review_flags`.
           content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
         "400":
-          description: "`invalid_idempotency_key`."
+          description: "`invalid_request` (a body that is not `{\"stock\": \"deduct\" or \"skip\"}`) or `invalid_idempotency_key`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first."
@@ -2580,7 +2614,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`held_sale_not_open` (already accepted or rejected), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
+          description: "`held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sync/held/{id}/reject:
@@ -2624,7 +2658,7 @@ paths:
                   status: { type: string, enum: [rejected] }
                   reject_reason: { type: string }
                   provisional_reference: { type: string }
-                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
         "400":
           description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -2639,6 +2673,79 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`held_sale_not_open` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sync/held/{id}/resolve:
+    post:
+      tags: [sales]
+      summary: Settle an offline sale held because an online sale already uses its id
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token;
+        sensitive and audited (POS-22; V17, decided 26 Dec 2026). For a held
+        sale whose `reasons` include `sale_exists` only (`not_a_collision`
+        otherwise: accept or reject it). Not the member who synced it
+        (`self_review`). A reason of 1 to 200 characters is required. Decided
+        once: two reviewers at once, the second gets `held_sale_not_open`.
+        Send an `Idempotency-Key`; a retry replays. **No resolution voids or
+        changes a paid sale**, and none records payment or stock twice.
+
+        - `duplicate`: the existing sale is completed and is the same
+          transaction (same products and quantities, same total). The hold is
+          closed with the reason (status `rejected`); nothing else changes.
+        - `reconcile`: the existing sale is open and is the same transaction.
+          It is completed with the device's cash and linked to the device's
+          provisional reference, taking its stock out once. Answers the sale.
+        - `new_sale`: a different transaction. It is accepted as a sale under
+          **a new id the server issues**, at the prices the device charged, on
+          the till's open session (`session_closed` if none), flagged with its
+          other reasons. The held record keeps the original id; the response
+          carries both ids. The existing sale is left as it is.
+      operationId: resolveHeldSale
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [resolution, reason]
+              properties:
+                resolution: { type: string, enum: [duplicate, reconcile, new_sale] }
+                reason: { type: string, minLength: 1, maxLength: 200, description: Why; no control characters. }
+                stock: { type: string, enum: [deduct, skip], description: "For `reconcile` and `new_sale` when a product's opening count was recorded after the sale was made: whether that count already holds it. Without it, `stock_decision_required` (stored; send it with a new `Idempotency-Key`). Ignored otherwise." }
+      responses:
+        "200":
+          description: "The record (`duplicate`) or the completed sale (`reconcile`, `new_sale`), with how it was resolved. `sale_id` is the sale's own id: the original for the first two, the new one for `new_sale`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sale_id, resolution, original_sale_id, resolved_sale_id]
+                properties:
+                  sale_id: { type: string, format: uuid }
+                  resolution: { type: string, enum: [duplicate, reconciled, new_sale] }
+                  original_sale_id: { type: string, format: uuid, description: The id the device used and the held record keeps. }
+                  resolved_sale_id: { type: string, format: uuid, description: The sale the hold was settled against or became. }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`held_sale_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`held_sale_not_open`, `not_a_collision`, `not_same_transaction`, `stock_decision_required`, `existing_sale_not_completed` (`duplicate`), `existing_sale_not_open` (`reconcile`), `session_closed` (`new_sale`, or `reconcile` if the sale's session is closed), `total_mismatch` or `change_mismatch` (all stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}:
@@ -4292,16 +4399,16 @@ components:
       properties:
         status: { type: string, enum: [held_for_review] }
         sale_id: { type: string, format: uuid }
-        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string, example: P-T03-000017 }
         made_at_ms: { type: integer, format: int64 }
     HeldSale:
       type: object
-      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason]
+      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
       properties:
         sale_id: { type: string, format: uuid }
         status: { type: string, enum: [held, accepted, rejected] }
-        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string }
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
@@ -4323,6 +4430,8 @@ components:
         resolved_by_user_id: { type: string, format: uuid, nullable: true }
         resolved_at: { type: string, format: date-time, nullable: true }
         reject_reason: { type: string, nullable: true }
+        resolution: { type: string, nullable: true, enum: [duplicate, reconciled, new_sale, null], description: "How a `sale_exists` hold was settled; `null` for a sale accepted or rejected the ordinary way." }
+        resolved_sale_id: { type: string, format: uuid, nullable: true, description: The sale it was settled against or became. }
     Sale:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, tax, paid_minor, remaining_minor, created_by_user_id, customer_id, customer_name, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
@@ -4345,7 +4454,7 @@ components:
         receipt_number: { type: string, nullable: true, example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
         provisional_reference: { type: string, nullable: true, example: P-T03-000017, description: "A sale synced from a device that made it offline: the device's provisional receipt reference, linked to the final receipt_number; otherwise null or absent." }
         made_at_ms: { type: integer, format: int64, nullable: true, description: "A sale synced from a device that made it offline: when the device says it made it, in Unix milliseconds; otherwise null or absent." }
-        review_flags: { type: array, nullable: true, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
+        review_flags: { type: array, nullable: true, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, stock_count_unclear] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
         lines:
           type: array
           items:
@@ -4470,7 +4579,7 @@ components:
         untaxed_returns_minor: { type: integer, format: int64, minimum: 0, description: "The part of `returns_minor` that returns such sales." }
     SaleSummary:
       type: object
-      required: [sale_id, till_session_id, state, currency, payable_minor, customer_id, receipt_number, created_at, completed_at, voided_at]
+      required: [sale_id, till_session_id, state, currency, payable_minor, customer_id, receipt_number, provisional_reference, created_at, completed_at, voided_at]
       properties:
         sale_id: { type: string, format: uuid }
         till_session_id: { type: string, format: uuid }
@@ -4479,6 +4588,7 @@ components:
         payable_minor: { type: integer, format: int64, example: 8500 }
         customer_id: { type: string, format: uuid, nullable: true, description: "The customer the sale names (V24); `null` for a walk-in sale." }
         receipt_number: { type: string, nullable: true, example: B01-T03-000123 }
+        provisional_reference: { type: string, nullable: true, example: P-T03-000045, description: "The provisional reference a device printed for a sale it made offline (V28), linked to `receipt_number`; `null` for an online sale." }
         created_at: { type: string, format: date-time }
         completed_at: { type: string, format: date-time, nullable: true }
         voided_at: { type: string, format: date-time, nullable: true }

@@ -995,6 +995,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     client
         .lists_none("/v1/sync/held", "/v1/sync/held", &b_bearer, &[&held_a])
         .await;
+    // POS-23: nor find it by the reference printed on its provisional receipt.
+    client
+        .lists_none(
+            "/v1/sync/held",
+            "/v1/sync/held?provisional_reference=P-T01-000001",
+            &b_bearer,
+            &[&held_a],
+        )
+        .await;
     client
         .as_unknown(
             "POST",
@@ -1015,6 +1024,22 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             (
                 &format!("/v1/sync/held/{}/reject", nobody()),
                 Some(json!({"reason": "no"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    // V17: B's Owner can't resolve A's held sale either.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/held/{id}/resolve",
+            (
+                &format!("/v1/sync/held/{held_a}/resolve"),
+                Some(json!({"resolution": "new_sale", "reason": "no"})),
+            ),
+            (
+                &format!("/v1/sync/held/{}/resolve", nobody()),
+                Some(json!({"resolution": "new_sale", "reason": "no"})),
             ),
             &b_bearer,
         )
