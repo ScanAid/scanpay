@@ -302,7 +302,9 @@ async fn adr017_each_producer_uses_its_own_schema_and_shared_and_creates_nothing
                     || domain == "shared"
                     || (domain == "organization" && MEMBERSHIP_READERS.contains(&producer_domain))
                     // shared checks a till through retail.till_v1 (04 §8.0.3).
-                    || (domain == "retail" && producer_domain == "shared"),
+                    || (domain == "retail" && producer_domain == "shared")
+                    // retail names a customer on a sale through commerce.customer_v1 (V24).
+                    || (domain == "commerce" && producer_domain == "retail"),
                 "{producer} USAGE on {domain}"
             );
             assert!(

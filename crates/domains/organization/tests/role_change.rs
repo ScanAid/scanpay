@@ -424,9 +424,12 @@ async fn team_05_a_rejected_request_or_one_that_fails_its_recheck_changes_nothin
         &succeeded(role_change(&pool, &as_a, 75, finance_m, Role::Viewer).await)["request_id"],
     );
     let (a_m, _) = membership_of(org, a.user_id).await;
-    succeeded(
-        team::change_member_status(&pool, &as_b, key(76), "req", a_m, StatusChange::Suspend).await,
-    );
+    // With two Owners the one changed may approve their own demotion, so A
+    // stops being an Owner before B's decision on A's request arrives.
+    step_up(&as_b, org, "change_member_role", 76).await;
+    let demotion =
+        uuid(&succeeded(role_change(&pool, &as_b, 76, a_m, Role::Manager).await)["request_id"]);
+    succeeded(decide(&pool, org, 78, demotion, true, a.user_id).await);
     assert_eq!(
         succeeded(decide(&pool, org, 77, orphan, true, b.user_id).await)["status"],
         "lapsed"
@@ -533,4 +536,206 @@ async fn r08_another_organizations_request_is_out_of_reach() {
         "request_not_found"
     );
     assert_eq!(request(request_id).await.0, "pending");
+}
+
+async fn status(
+    pool: &PgPool,
+    caller: &SignedIn,
+    n: u32,
+    membership: Uuid,
+    change: StatusChange,
+) -> Result<Completed, CommandError> {
+    team::change_member_status(pool, caller, key(n), "req-team-05", membership, change).await
+}
+
+async fn membership_status(membership: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM organization.memberships WHERE id = $1")
+        .bind(membership)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+async fn active_owners(org: OrganizationId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM organization.memberships \
+         WHERE organization_id = $1 AND status = 'active' AND role_code = 'owner'",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn team_05_suspending_or_removing_an_owner_opens_a_request_for_a_third_owner() {
+    let pool = pool().await;
+    let a = user(300).await;
+    let org = shop(&a).await;
+    let b = member(org, 301, "owner").await;
+    let c = member(org, 302, "owner").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (b_m, _) = membership_of(org, b.user_id).await;
+
+    assert_eq!(
+        refused(status(&pool, &as_a, 300, b_m, StatusChange::Suspend).await),
+        "step_up_required"
+    );
+    step_up(&as_a, org, "change_member_status", 301).await;
+    let pending = succeeded(status(&pool, &as_a, 301, b_m, StatusChange::Suspend).await);
+    assert_eq!(pending["status"], "pending_approval");
+    let request_id = uuid(&pending["request_id"]);
+    assert_eq!(
+        membership_status(b_m).await,
+        "active",
+        "nothing changes before the approval"
+    );
+    let requested = events(org, "role_change.requested").await;
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["kind"], "suspend");
+    assert_eq!(requested[0]["subject_user_id"], b.user_id.to_string());
+    assert_eq!(requested[0]["requested_by_user_id"], a.user_id.to_string());
+
+    step_up(&as_a, org, "change_member_status", 302).await;
+    assert_eq!(
+        refused(status(&pool, &as_a, 302, b_m, StatusChange::Remove).await),
+        "role_change_pending",
+        "one pending request per member"
+    );
+
+    let applied = succeeded(decide(&pool, org, 303, request_id, true, c.user_id).await);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(membership_status(b_m).await, "suspended");
+    let (status_now, approval, _) = request(request_id).await;
+    assert_eq!(status_now, "applied");
+    assert!(approval.is_some());
+    let (actor, approval_ref, reason): (String, Option<Uuid>, String) = sqlx::query_as(
+        "SELECT actor_kind, approval_request_ref, reason_code \
+         FROM organization.membership_transitions \
+         WHERE membership_id = $1 AND transition_type = 'status_changed'",
+    )
+    .bind(b_m)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (actor.as_str(), approval_ref, reason.as_str()),
+        ("system", approval, "suspended")
+    );
+    let changed = events(org, "membership.status_changed").await;
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["to_status"], "suspended");
+    assert_eq!(changed[0]["role_code"], "owner");
+
+    // A suspended Owner is removed the same way, by one of the other two.
+    step_up(&as_a, org, "change_member_status", 304).await;
+    let removal =
+        uuid(&succeeded(status(&pool, &as_a, 304, b_m, StatusChange::Remove).await)["request_id"]);
+    assert_eq!(
+        succeeded(decide(&pool, org, 305, removal, true, c.user_id).await)["status"],
+        "applied"
+    );
+    assert_eq!(membership_status(b_m).await, "revoked");
+    assert_eq!(active_owners(org).await, 2);
+}
+
+#[tokio::test]
+async fn team_05_the_owner_concerned_cannot_approve_their_own_suspension() {
+    let pool = pool().await;
+    let a = user(310).await;
+    let org = shop(&a).await;
+    let b = member(org, 311, "owner").await;
+    member(org, 312, "owner").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (b_m, _) = membership_of(org, b.user_id).await;
+
+    step_up(&as_a, org, "change_member_status", 310).await;
+    let request_id =
+        uuid(&succeeded(status(&pool, &as_a, 310, b_m, StatusChange::Suspend).await)["request_id"]);
+    let lapsed = succeeded(decide(&pool, org, 311, request_id, true, b.user_id).await);
+    assert_eq!(lapsed["status"], "lapsed");
+    let (ended, _, why) = request(request_id).await;
+    assert_eq!(
+        (ended.as_str(), why.as_deref()),
+        ("lapsed", Some("subject_approved"))
+    );
+    assert_eq!(membership_status(b_m).await, "active");
+}
+
+#[tokio::test]
+async fn team_05_with_exactly_two_owners_neither_can_suspend_or_remove_the_other() {
+    let pool = pool().await;
+    let a = user(320).await;
+    let org = shop(&a).await;
+    let b = member(org, 321, "owner").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (b_m, _) = membership_of(org, b.user_id).await;
+
+    for (n, change) in [(320, StatusChange::Suspend), (321, StatusChange::Remove)] {
+        assert_eq!(
+            refused(status(&pool, &as_a, n, b_m, change).await),
+            "no_independent_owner",
+            "{change:?}: no third Owner could approve"
+        );
+    }
+    assert_eq!(membership_status(b_m).await, "active");
+    assert!(events(org, "role_change.requested").await.is_empty());
+}
+
+#[tokio::test]
+async fn team_05_an_owner_removes_themselves_with_step_up_while_another_remains() {
+    let pool = pool().await;
+    let a = user(330).await;
+    let org = shop(&a).await;
+    let b = member(org, 331, "owner").await;
+    let as_a = bound(&pool, &a, org).await;
+    let as_b = bound(&pool, &b, org).await;
+    let (a_m, _) = membership_of(org, a.user_id).await;
+    let (b_m, _) = membership_of(org, b.user_id).await;
+
+    assert_eq!(
+        refused(status(&pool, &as_a, 330, a_m, StatusChange::Suspend).await),
+        "own_membership",
+        "an Owner doesn't suspend themselves"
+    );
+    assert_eq!(
+        refused(status(&pool, &as_a, 331, a_m, StatusChange::Remove).await),
+        "step_up_required"
+    );
+    step_up(&as_a, org, "change_member_status", 332).await;
+    let removed = succeeded(status(&pool, &as_a, 332, a_m, StatusChange::Remove).await);
+    assert_eq!(removed["status"], "revoked");
+    assert_eq!(membership_status(a_m).await, "revoked");
+    assert_eq!(active_owners(org).await, 1);
+
+    for (n, change) in [(333, StatusChange::Remove), (334, StatusChange::Suspend)] {
+        step_up(&as_b, org, "change_member_status", n).await;
+        assert_eq!(
+            refused(status(&pool, &as_b, n, b_m, change).await),
+            "own_membership",
+            "{change:?}: the sole Owner can't be suspended or removed"
+        );
+    }
+    assert_eq!(membership_status(b_m).await, "active");
+}
+
+#[tokio::test]
+async fn team_05_the_sole_owner_removes_a_suspended_owner_alone_with_step_up() {
+    let pool = pool().await;
+    let a = user(340).await;
+    let org = shop(&a).await;
+    let b = user(341).await;
+    testing::seed_member(&options().await, org, b.user_id, "owner", "suspended").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (b_m, _) = membership_of(org, b.user_id).await;
+
+    assert_eq!(
+        refused(status(&pool, &as_a, 340, b_m, StatusChange::Remove).await),
+        "step_up_required"
+    );
+    step_up(&as_a, org, "change_member_status", 341).await;
+    let removed = succeeded(status(&pool, &as_a, 341, b_m, StatusChange::Remove).await);
+    assert_eq!(removed["status"], "revoked");
+    assert!(events(org, "role_change.requested").await.is_empty());
+    assert_eq!(active_owners(org).await, 1);
 }

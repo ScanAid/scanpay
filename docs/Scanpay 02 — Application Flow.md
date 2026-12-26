@@ -443,7 +443,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
    - **Duplicate sale id:** idempotent.
    - **Price changed while offline:** accepted at the price paid and flagged.
    - **Product deactivated while offline:** accepted and flagged.
-   - **Older than the maximum age, from a revoked device or a closed session:** goes to the review queue.
+   - **Older than the maximum age, or from a closed session:** goes to the review queue. **From a revoked device:** refused (`device_revoked`); nothing is held, and the unsynced sales are not recovered automatically (a future, owner-authorized recovery; Mwapsam, 26 Dec 2026).
    - Nothing is silently dropped.
 3. The offline receipt's provisional reference (device code + sequence) is linked to the final number assigned at sync.
 

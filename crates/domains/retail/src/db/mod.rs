@@ -2,16 +2,22 @@
 //! always through a `scanpay-tx` handle.
 
 mod export;
+mod offline;
 mod product;
 mod receipt;
 mod refund;
 mod report;
 mod sale;
 mod stock;
+mod tax;
 mod till;
 mod till_session;
 
 pub use export::RunningExport;
+pub use offline::{
+    HeldPage, OfflineLine, OfflineSale, accept_held_sale, list_held_sales, reject_held_sale,
+    sync_sale, sync_sale_at,
+};
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };
@@ -21,16 +27,18 @@ pub use refund::{
     record_return, request_cash_refund,
 };
 pub use report::{
-    Counted, ReportPage, cashiers_report, count_in_reports, products_report, sales_report,
+    Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
+    sales_report,
 };
 pub use sale::{
-    SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, list_sales, read_sale,
-    record_tender, tender_sale, void_sale,
+    SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, create_sale_with_customer,
+    list_sales, read_sale, record_tender, tender_sale, void_sale,
 };
 pub use stock::{
     StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,
     stop_stock_tracking,
 };
+pub use tax::{TaxRatePage, create_tax_rate, list_tax_rates};
 pub use till::{Till, create_till, list_tills, move_till};
 pub use till_session::{
     ApprovedVariance, TillSession, close_approved_variance, close_till_session,

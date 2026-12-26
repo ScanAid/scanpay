@@ -36,6 +36,9 @@ pub enum StepUpAction {
     InviteMember,
     /// Deciding a request to promote or invite as Owner or Finance (TEAM-05).
     DecideApproval,
+    /// Suspending or removing an Owner, or an Owner removing themselves
+    /// (TEAM-05, decided by Mwapsam 25 Dec 2026).
+    ChangeMemberStatus,
 }
 
 impl StepUpAction {
@@ -44,6 +47,7 @@ impl StepUpAction {
             Self::ChangeMemberRole => "change_member_role",
             Self::InviteMember => "invite_member",
             Self::DecideApproval => "decide_approval",
+            Self::ChangeMemberStatus => "change_member_status",
         }
     }
 
@@ -52,6 +56,7 @@ impl StepUpAction {
             Self::ChangeMemberRole,
             Self::InviteMember,
             Self::DecideApproval,
+            Self::ChangeMemberStatus,
         ]
         .into_iter()
         .find(|action| action.as_str() == value)
@@ -207,6 +212,7 @@ mod tests {
             (StepUpAction::ChangeMemberRole, "change_member_role"),
             (StepUpAction::InviteMember, "invite_member"),
             (StepUpAction::DecideApproval, "decide_approval"),
+            (StepUpAction::ChangeMemberStatus, "change_member_status"),
         ] {
             assert_eq!(action.as_str(), kind);
             assert_eq!(StepUpAction::parse(kind), Some(action));

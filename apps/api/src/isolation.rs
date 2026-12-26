@@ -383,6 +383,17 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    let tax_rate = client
+        .own(
+            "POST",
+            "/v1/tax-rates",
+            &a_bearer,
+            Some(json!({"rate_percent": "16"})),
+        )
+        .await["tax_rate_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let product = client
         .own(
             "POST",
@@ -419,6 +430,30 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             Some(json!({"sale_id": open_sale, "lines": line})),
         )
         .await;
+    // POS-22: a sale held for review in A's queue.
+    let held_a = {
+        let made = i64::try_from(Uuid::now_v7().as_u128() >> 80).unwrap() - 80 * 60 * 60 * 1000;
+        let id = Uuid::from_u128(
+            (u128::try_from(made).unwrap() << 80)
+                | (0x7u128 << 76)
+                | (0x2u128 << 62)
+                | (Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff),
+        );
+        let held = client
+            .own(
+                "POST",
+                "/v1/sync/sales",
+                &a_pos,
+                Some(json!({"sale_id": id, "made_at_ms": made,
+                            "provisional_reference": "P-T01-000001",
+                            "lines": [{"product_id": product, "quantity": 1, "unit_price_minor": 1500}],
+                            "currency": "ZMW", "payable_minor": 1500,
+                            "cash_received_minor": 1500, "change_minor": 0})),
+            )
+            .await;
+        assert_eq!(held["status"], "held_for_review");
+        id.to_string()
+    };
     let sold = Uuid::now_v7().to_string();
     client
         .own(
@@ -647,6 +682,33 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_bearer,
         )
         .await;
+
+    // Tax rates: B sees none of A's.
+    client
+        .lists_none("/v1/tax-rates", "/v1/tax-rates", &b_bearer, &[&tax_rate])
+        .await;
+
+    // B sets a rate of its own, and it changes nothing for A.
+    let own_rate = client
+        .send(
+            Some("/v1/tax-rates"),
+            "POST",
+            "/v1/tax-rates",
+            &b_bearer,
+            Some(json!({"rate_percent": "7.5"})),
+        )
+        .await;
+    assert_eq!(own_rate.status, StatusCode::CREATED, "{}", own_rate.text());
+    let a_rates = client
+        .send(
+            Some("/v1/tax-rates"),
+            "GET",
+            "/v1/tax-rates",
+            &a_bearer,
+            None,
+        )
+        .await;
+    assert!(a_rates.text().contains("16.00") && !a_rates.text().contains("7.50"));
 
     // Customers: B sees none of A's, may hold the same phone, and can't read,
     // edit or erase one.
@@ -900,6 +962,81 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_pos,
         )
         .await;
+    // POS-21: another organization's product can't be synced in an offline sale.
+    let b_code: String = {
+        let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT code FROM retail.tills WHERE id = $1")
+            .bind(b_till)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    };
+    let offline = |product_id: &str, counter: u32| {
+        let sale = Uuid::now_v7();
+        let made = i64::try_from(sale.as_u128() >> 80).unwrap();
+        json!({"sale_id": sale, "made_at_ms": made,
+               "provisional_reference": format!("P-{b_code}-{counter:06}"),
+               "lines": [{"product_id": product_id, "quantity": 1, "unit_price_minor": 1500}],
+               "currency": "ZMW", "payable_minor": 1500,
+               "cash_received_minor": 1500, "change_minor": 0})
+    };
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/sales",
+            ("/v1/sync/sales", Some(offline(&product, 1))),
+            ("/v1/sync/sales", Some(offline(&nobody(), 2))),
+            &b_pos,
+        )
+        .await;
+    // POS-22: B's Owner can't see or decide A's held sale.
+    client
+        .lists_none("/v1/sync/held", "/v1/sync/held", &b_bearer, &[&held_a])
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/held/{id}/accept",
+            (&format!("/v1/sync/held/{held_a}/accept"), None),
+            (&format!("/v1/sync/held/{}/accept", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/held/{id}/reject",
+            (
+                &format!("/v1/sync/held/{held_a}/reject"),
+                Some(json!({"reason": "no"})),
+            ),
+            (
+                &format!("/v1/sync/held/{}/reject", nobody()),
+                Some(json!({"reason": "no"})),
+            ),
+            &b_bearer,
+        )
+        .await;
+    // V24: another organization's customer can't be named on a sale.
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sales",
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "customer_id": customer,
+                            "lines": [{"product_id": b_product, "quantity": 1}]})),
+            ),
+            (
+                "/v1/sales",
+                Some(json!({"sale_id": nobody(), "customer_id": nobody(),
+                            "lines": [{"product_id": b_product, "quantity": 1}]})),
+            ),
+            &b_pos,
+        )
+        .await;
     let id_reused = client
         .send(
             Some("/v1/sales"),
@@ -946,6 +1083,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
     }
+    // B rebuilding its totals leaves A's alone.
+    let rebuilt = client
+        .send(
+            Some("/v1/reports/rebuild"),
+            "POST",
+            "/v1/reports/rebuild",
+            &b_bearer,
+            Some(json!({"date": crate::contract_walk::today(&pool).await})),
+        )
+        .await;
+    assert_eq!(rebuilt.status, StatusCode::OK, "{}", rebuilt.text());
+    let uri = format!("/v1/reports/sales?{days}");
+    let own = client.own("GET", &uri, &a_bearer, None).await.to_string();
+    assert!(own.contains("\"sales_minor\":1500"), "{own}");
     // The exports, which hold A's records and none of them for B.
     let periodic = |export: &str| format!("/v1/exports/{export}?{days}");
     for (operation, uri, theirs) in [

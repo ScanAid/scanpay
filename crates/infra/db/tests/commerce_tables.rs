@@ -389,3 +389,110 @@ async fn no_other_domain_reads_the_customers_table() {
         assert_eq!(code(result).as_deref(), Some("42501"), "{role}");
     }
 }
+
+/// Logs in as `scanpay_app`, acts as `role` with `org` as the tenant context.
+async fn acting_as(role: &str, org: &str) -> PgConnection {
+    let mut conn = superuser().await;
+    conn.execute(sqlx::raw_sql("SET SESSION AUTHORIZATION scanpay_app"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT set_config('role', $1, false), set_config('app.organization_id', $2, false)",
+    )
+    .bind(role)
+    .bind(org)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn v24_customer_v1_shows_retail_the_organizations_customers_without_phone_or_note() {
+    let (a, b) = (org(20), org(21));
+    insert_customer(
+        &mut producer(&a).await,
+        &id(70),
+        &a,
+        "Mulenga",
+        Some("+260971230070"),
+    )
+    .await
+    .unwrap();
+    insert_customer(&mut producer(&b).await, &id(71), &b, "Chanda", None)
+        .await
+        .unwrap();
+
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT id::text, organization_id::text, display_name, status FROM commerce.customer_v1",
+    )
+    .fetch_all(&mut acting_as("retail_producer", &a).await)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [(id(70), a.clone(), "Mulenga".into(), "active".into())]
+    );
+
+    let columns: Vec<(String,)> = sqlx::query_as(
+        "SELECT attname::text FROM pg_attribute \
+         WHERE attrelid = 'commerce.customer_v1'::regclass AND attnum > 0 ORDER BY attnum",
+    )
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    let columns: Vec<&str> = columns.iter().map(|c| c.0.as_str()).collect();
+    assert_eq!(columns, ["id", "organization_id", "display_name", "status"]);
+
+    let base = sqlx::query("SELECT 1 FROM commerce.customers")
+        .execute(&mut acting_as("retail_producer", &a).await)
+        .await;
+    assert_eq!(code(base).as_deref(), Some("42501"), "only the view");
+    for other in ["shared_producer", "organization_producer"] {
+        let view = sqlx::query("SELECT 1 FROM commerce.customer_v1")
+            .execute(&mut acting_as(other, &a).await)
+            .await;
+        assert_eq!(code(view).as_deref(), Some("42501"), "{other}");
+    }
+}
+
+#[tokio::test]
+async fn v24_customer_v1_shows_an_erased_customer_as_erased() {
+    let a = org(22);
+    insert_customer(&mut producer(&a).await, &id(72), &a, "Mulenga", None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE commerce.customers SET display_name = 'Erased customer', phone_e164 = NULL, \
+           note = NULL, status = 'erased', erased_at = clock_timestamp(), \
+           erased_by_user_id = id, version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(72))
+    .execute(&mut producer(&a).await)
+    .await
+    .unwrap();
+    let row: (String, String) =
+        sqlx::query_as("SELECT display_name, status FROM commerce.customer_v1 WHERE id = $1::uuid")
+            .bind(id(72))
+            .fetch_one(&mut acting_as("retail_producer", &a).await)
+            .await
+            .unwrap();
+    assert_eq!(row, ("Erased customer".into(), "erased".into()));
+}
+
+#[tokio::test]
+async fn v24_customer_v1_is_owned_by_the_contract_role_behind_a_barrier() {
+    let (owner, options): (String, Option<Vec<String>>) = sqlx::query_as(
+        "SELECT pg_get_userbyid(relowner)::text, reloptions::text[] FROM pg_class \
+         WHERE oid = 'commerce.customer_v1'::regclass",
+    )
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(owner, "commerce_contract");
+    assert!(
+        options
+            .unwrap_or_default()
+            .contains(&"security_barrier=true".to_owned())
+    );
+}

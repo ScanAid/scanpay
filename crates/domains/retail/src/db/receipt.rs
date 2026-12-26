@@ -26,9 +26,9 @@ const READ: &str = "sale.read";
 /// A receipt as the API shows it: number, issue time, the organization's
 /// trading name (else its legal name, from shared's `organization_v1`), the
 /// till that issued it, the sale's lines and cash tender, and how often it
-/// has been reprinted. `reprint` is null here; a reprint fills it in. No tax
-/// lines (V23). `$1` is the number; RLS keeps it to the session
-/// organization.
+/// has been reprinted. `reprint` is null here; a reprint fills it in. `tax` is
+/// the sale's own rate and tax part (V23), null for a sale made with no rate
+/// set. `$1` is the number; RLS keeps it to the session organization.
 macro_rules! receipt_json {
     () => {
         "SELECT json_build_object( \
@@ -40,6 +40,10 @@ macro_rules! receipt_json {
            'sale_id', s.id, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'tax', CASE WHEN s.tax_rate_bp IS NULL THEN NULL ELSE json_build_object( \
+                         'rate_percent', to_char(s.tax_rate_bp / 100.0, 'FM990.00'), \
+                         'tax_minor', s.tax_minor, \
+                         'net_minor', s.payable_minor - s.tax_minor) END, \
            'lines', (SELECT json_agg(json_build_object( \
                        'line_no', l.line_no, 'product_id', l.product_ref, \
                        'product_name', l.product_name, 'quantity', l.quantity, \

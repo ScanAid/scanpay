@@ -145,14 +145,56 @@ pub(super) async fn take_out_sold(
     sale_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Lock the sale's levels first, in product order, so the tracked flag and
+    // the latest opening count read below cannot change under this sale (a
+    // recount that commits first is seen; one that comes later waits).
+    tx.execute(
+        sqlx::query(
+            "SELECT s.product_id FROM retail.stock_levels s \
+             WHERE s.product_id IN (SELECT l.product_ref FROM retail.sale_lines l \
+                                    WHERE l.sale_id = $1) \
+             ORDER BY s.product_id FOR UPDATE",
+        )
+        .bind(sale_id),
+    )
+    .await?;
+    // An offline sale made before a product's latest opening count is already
+    // in that count: its units are not taken out again, and the decision is
+    // kept in `stock_skips`. Every other sale takes its units out.
     let sold: Vec<(Uuid, i64)> = tx
         .fetch_all(
             sqlx::query_as(
-                "SELECT l.product_ref, -sum(l.quantity)::bigint \
-                 FROM retail.sale_lines l \
-                 JOIN retail.stock_levels s ON s.organization_id = l.organization_id \
-                                           AND s.product_id = l.product_ref AND s.tracked \
-                 WHERE l.sale_id = $1 GROUP BY l.product_ref",
+                "WITH sold AS ( \
+                   SELECT l.organization_id, l.product_ref AS product_id, \
+                          sum(l.quantity)::bigint AS units \
+                   FROM retail.sale_lines l \
+                   JOIN retail.stock_levels s ON s.organization_id = l.organization_id \
+                                             AND s.product_id = l.product_ref AND s.tracked \
+                   WHERE l.sale_id = $1 GROUP BY l.organization_id, l.product_ref \
+                 ), covered AS ( \
+                   SELECT sold.organization_id, sold.product_id, sold.units, \
+                          o.made_at, m.recorded_at AS counted_at \
+                   FROM sold \
+                   JOIN retail.offline_sales o ON o.organization_id = sold.organization_id \
+                                              AND o.sale_id = $1 \
+                   JOIN retail.stock_movements m \
+                     ON m.organization_id = sold.organization_id \
+                    AND m.product_id = sold.product_id AND m.kind = 'opening_count' \
+                    AND m.seq = (SELECT max(x.seq) FROM retail.stock_movements x \
+                                 WHERE x.organization_id = sold.organization_id \
+                                   AND x.product_id = sold.product_id \
+                                   AND x.kind = 'opening_count') \
+                   WHERE m.recorded_at > o.made_at \
+                 ), skipped AS ( \
+                   INSERT INTO retail.stock_skips \
+                     (organization_id, sale_id, product_id, quantity, made_at, counted_at, \
+                      recorded_at) \
+                   SELECT organization_id, $1, product_id, units, made_at, counted_at, \
+                          clock_timestamp() \
+                   FROM covered RETURNING product_id \
+                 ) \
+                 SELECT product_id, -units FROM sold \
+                 WHERE product_id NOT IN (SELECT product_id FROM skipped)",
             )
             .bind(sale_id),
         )

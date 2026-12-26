@@ -500,22 +500,24 @@ async fn team_02_roles_change_and_members_are_suspended_reinstated_and_removed()
     );
     assert!(membership_of(org, cashier.user_id).await.is_none());
 
-    let removed = succeeded(
-        team::change_member_status(
-            &pool,
-            &as_owner,
-            key(52),
-            "req",
-            second_m,
-            StatusChange::Remove,
-        )
-        .await,
+    assert_eq!(
+        refused(
+            team::change_member_status(
+                &pool,
+                &as_owner,
+                key(52),
+                "req",
+                second_m,
+                StatusChange::Remove,
+            )
+            .await
+        ),
+        "no_independent_owner",
+        "with two Owners nobody could approve removing the other (TEAM-05, tests/role_change.rs)"
     );
-    assert_eq!(removed["status"], "revoked");
     let status_events = events(org, "membership.status_changed").await;
-    assert_eq!(status_events.len(), 4);
+    assert_eq!(status_events.len(), 3);
     assert_eq!(status_events[0]["to_status"], "suspended");
-    assert_eq!(status_events[3]["role_code"], "owner");
 }
 
 #[tokio::test]
@@ -673,42 +675,54 @@ async fn team_04_a_manager_cannot_demote_suspend_or_remove_an_owner() {
     assert_eq!(active_owners(org).await, 1);
 }
 
-/// Two Owners suspend or remove each other in the same instant. (Demoting
-/// another Owner of two opens a role-change request instead: TEAM-05,
-/// tests/role_change.rs.)
-/// Each command checks its caller only after taking the organization's
-/// access lock, so the second sees the first's change and is refused; the
-/// commit-time check is the guard behind it. Either way one Owner remains.
+/// Two Owners remove themselves in the same instant (TEAM-05 lets an Owner
+/// leave while another remains; suspending or removing the other needs a
+/// third Owner, tests/role_change.rs). Each command counts the Owners only
+/// after taking the organization's access lock, so the second sees the
+/// first's removal and is refused; the commit-time check is the guard
+/// behind it. Either way one Owner remains.
 #[tokio::test]
-async fn team_04_two_owners_changing_each_other_at_once_leave_one_active_owner() {
+async fn team_04_two_owners_removing_themselves_at_once_leave_one_active_owner() {
     let pool = testing::app_pool(&options().await, 4).await;
     let mut n = 200;
-    for kind in [Change::Suspend, Change::Remove] {
-        for _ in 0..5 {
-            let a = user(n).await;
-            let org = shop(&a).await;
-            let b = member(org, n + 1, "owner").await;
-            let (as_a, as_b) = (bound(&pool, &a, org).await, bound(&pool, &b, org).await);
-            let (a_membership, ..) = membership_of(org, a.user_id).await.unwrap();
-            let (b_membership, ..) = membership_of(org, b.user_id).await.unwrap();
-            let (by_a, by_b) = tokio::join!(
-                change(&pool, &as_a, 2000 + n, b_membership, kind),
-                change(&pool, &as_b, 2001 + n, a_membership, kind),
-            );
-            let outcomes = [by_a, by_b].map(|result| match result {
-                Ok(Completed {
-                    outcome: Outcome::Succeeded(_),
-                    ..
-                }) => "succeeded".to_owned(),
-                other => format!("refused: {}", refused(other)),
-            });
-            assert_eq!(
-                outcomes.iter().filter(|o| *o == "succeeded").count(),
-                1,
-                "{kind:?}: exactly one change goes through: {outcomes:?}"
-            );
-            assert_eq!(active_owners(org).await, 1, "{kind:?}: {outcomes:?}");
-            n += 2;
-        }
+    for _ in 0..5 {
+        let a = user(n).await;
+        let org = shop(&a).await;
+        let b = member(org, n + 1, "owner").await;
+        let (as_a, as_b) = (bound(&pool, &a, org).await, bound(&pool, &b, org).await);
+        let (a_membership, ..) = membership_of(org, a.user_id).await.unwrap();
+        let (b_membership, ..) = membership_of(org, b.user_id).await.unwrap();
+        testing::seed_step_up(
+            &options().await,
+            &as_a,
+            "change_member_status",
+            key(2000 + n),
+        )
+        .await;
+        testing::seed_step_up(
+            &options().await,
+            &as_b,
+            "change_member_status",
+            key(2001 + n),
+        )
+        .await;
+        let (by_a, by_b) = tokio::join!(
+            change(&pool, &as_a, 2000 + n, a_membership, Change::Remove),
+            change(&pool, &as_b, 2001 + n, b_membership, Change::Remove),
+        );
+        let outcomes = [by_a, by_b].map(|result| match result {
+            Ok(Completed {
+                outcome: Outcome::Succeeded(_),
+                ..
+            }) => "succeeded".to_owned(),
+            other => format!("refused: {}", refused(other)),
+        });
+        assert_eq!(
+            outcomes.iter().filter(|o| *o == "succeeded").count(),
+            1,
+            "exactly one removal goes through: {outcomes:?}"
+        );
+        assert_eq!(active_owners(org).await, 1, "{outcomes:?}");
+        n += 2;
     }
 }

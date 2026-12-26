@@ -79,6 +79,46 @@ pub fn gate(from: Option<Role>, to: Role, active_owners: i64) -> Gate {
     }
 }
 
+/// What suspending or removing an Owner needs (TEAM-05, decided by Mwapsam
+/// 25 Dec 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerEndingGate {
+    /// The caller acts alone, with an action-bound step-up.
+    StepUp,
+    /// Another Owner, independent of the caller and of the member, approves
+    /// with step-up; the caller steps up to ask.
+    OwnerApproval,
+    /// Refused, with this stored code.
+    Refuse(&'static str),
+}
+
+/// The gate for suspending or removing an Owner, while the organization has
+/// `active_owners` active Owners (the caller among them).
+/// `own` is whether the caller is the member; `active` whether the member is
+/// an active Owner (a suspended one holds no vote and no seat).
+///
+/// An Owner may remove themselves, with step-up, while another Owner
+/// remains; the sole Owner can't be removed. Another Owner needs a third
+/// to approve, so with exactly two nobody can end the other against their
+/// will (`no_independent_owner`).
+pub fn owner_ending_gate(own: bool, active: bool, active_owners: i64) -> OwnerEndingGate {
+    if own {
+        return if active_owners >= 2 {
+            OwnerEndingGate::StepUp
+        } else {
+            OwnerEndingGate::Refuse("own_membership")
+        };
+    }
+    let independent = active_owners - if active { 2 } else { 1 };
+    if independent >= 1 {
+        OwnerEndingGate::OwnerApproval
+    } else if active {
+        OwnerEndingGate::Refuse("no_independent_owner")
+    } else {
+        OwnerEndingGate::StepUp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +188,41 @@ mod tests {
                 assert_eq!(gate(from, to, owners), Gate::Direct, "{from:?} to {to:?}");
             }
         }
+    }
+
+    #[test]
+    fn team_05_an_owner_ending_another_owner_needs_a_third_owner_to_approve() {
+        // Three active Owners: the caller, the member and one to approve.
+        assert_eq!(
+            owner_ending_gate(false, true, 3),
+            OwnerEndingGate::OwnerApproval
+        );
+        assert_eq!(
+            owner_ending_gate(false, true, 5),
+            OwnerEndingGate::OwnerApproval
+        );
+        // Two: nobody independent could approve, so the request is not made.
+        assert_eq!(
+            owner_ending_gate(false, true, 2),
+            OwnerEndingGate::Refuse("no_independent_owner")
+        );
+        // A suspended Owner no longer counts: the caller and one more can act.
+        assert_eq!(
+            owner_ending_gate(false, false, 2),
+            OwnerEndingGate::OwnerApproval
+        );
+        // The sole active Owner removes a suspended Owner alone, with step-up.
+        assert_eq!(owner_ending_gate(false, false, 1), OwnerEndingGate::StepUp);
+    }
+
+    #[test]
+    fn team_05_an_owner_may_remove_themselves_with_step_up_while_another_remains() {
+        assert_eq!(owner_ending_gate(true, true, 2), OwnerEndingGate::StepUp);
+        assert_eq!(owner_ending_gate(true, true, 4), OwnerEndingGate::StepUp);
+        assert_eq!(
+            owner_ending_gate(true, true, 1),
+            OwnerEndingGate::Refuse("own_membership"),
+            "the sole Owner can't be removed"
+        );
     }
 }

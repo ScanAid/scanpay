@@ -235,6 +235,9 @@ pub struct RequestedRoleChange {
     pub request_id: Uuid,
     pub requested_by_user_id: Uuid,
     pub subject_user_id: Option<Uuid>,
+    /// The request suspends or removes its subject: the subject never decides
+    /// it, whatever the number of Owners.
+    pub ends_membership: bool,
 }
 
 /// `request_role_change_approval`: a system command keyed by the
@@ -270,15 +273,17 @@ pub async fn request_role_change_approval(
                     sqlx::query(
                         "INSERT INTO workflow.approval_requests \
                          (id, organization_id, kind, subject_id, subject_ref, \
-                          subject_user_id, requested_by_user_id, status, created_at, version) \
-                         VALUES ($1, $2, 'member_role_change', $3, $3, $4, $5, 'pending', \
+                          subject_user_id, ends_membership, requested_by_user_id, status, \
+                          created_at, version) \
+                         VALUES ($1, $2, 'member_role_change', $3, $3, $4, $6, $5, 'pending', \
                                  clock_timestamp(), 1)",
                     )
                     .bind(id)
                     .bind(tx.organization_id().as_uuid())
                     .bind(requested.request_id)
                     .bind(requested.subject_user_id)
-                    .bind(requested.requested_by_user_id),
+                    .bind(requested.requested_by_user_id)
+                    .bind(requested.ends_membership),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -390,7 +395,7 @@ pub async fn list_approvals(
 
 /// A request as `decide_approval` locks it: status, kind, subject id and
 /// ref, requester, subject user and version.
-type Pending = (String, String, Uuid, Uuid, Uuid, Option<Uuid>, i32);
+type Pending = (String, String, Uuid, Uuid, Uuid, Option<Uuid>, bool, i32);
 
 /// What an approver decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,7 +423,8 @@ impl Verdict {
 /// `approve_request` / `reject_request`: permission `cash.approve`,
 /// sensitive, with a reason. Stored refusals: `approval_not_found` (also
 /// another organization's), `approval_not_pending`, `self_approval` (the
-/// requester decides their own request, R7; for a variance only, the
+/// requester decides their own request, R7; a role change's own member too,
+/// unless there are exactly two Owners; for a variance only, the
 /// organization's only member may, DEC-31; never for a cash refund, N1's
 /// safe default). Publishes `approval.decided`; the decision moves no money
 /// (R4).
@@ -458,14 +464,22 @@ pub async fn decide_approval(
                     .fetch_optional(
                         sqlx::query_as(
                             "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
-                                    subject_user_id, version \
+                                    subject_user_id, ends_membership, version \
                              FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
                         )
                         .bind(approval_id),
                     )
                     .await?;
-                let Some((status, kind, subject_id, subject_ref, requester, subject_user, version)) =
-                    request
+                let Some((
+                    status,
+                    kind,
+                    subject_id,
+                    subject_ref,
+                    requester,
+                    subject_user,
+                    ends_membership,
+                    version,
+                )) = request
                 else {
                     return Ok(Decision::Refuse {
                         code: "approval_not_found",
@@ -493,7 +507,31 @@ pub async fn decide_approval(
                             code: "not_permitted",
                         });
                     }
-                    if requester == approver || subject_user == Some(approver) {
+                    // R7: never the requester. The member the change is about
+                    // may not approve it either, except that with exactly two
+                    // Owners nobody else could (TEAM-05, Mwapsam 25 Dec 2026):
+                    // then the Owner being changed may approve their own
+                    // demotion, with their own step-up below. Never a
+                    // suspension or a removal: the member never decides those.
+                    let subject_approves = if subject_user == Some(approver) && !ends_membership {
+                        let owners: i64 = tx
+                            .fetch_scalar(
+                                sqlx::query_scalar(
+                                    "SELECT count(DISTINCT user_id) \
+                                     FROM organization.member_permissions_v1 \
+                                     WHERE permission_code = $1 \
+                                       AND membership_status = 'active'",
+                                )
+                                .bind(TEAM_APPROVE),
+                            )
+                            .await?;
+                        owners == 2
+                    } else {
+                        false
+                    };
+                    if requester == approver
+                        || (subject_user == Some(approver) && !subject_approves)
+                    {
                         return Ok(Decision::Refuse {
                             code: "self_approval",
                         });

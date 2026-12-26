@@ -27,6 +27,7 @@ use crate::domain::sale::{
     Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
     check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
 };
+use crate::domain::tax::{self, TaxRate};
 
 /// DEC-31: Owner, Manager and Cashier submit and tender sales.
 const CREATE: &str = "sale.create";
@@ -53,7 +54,10 @@ pub enum SaleReader<'a> {
 
 /// A sale as the API shows it: its lines, its tender and its receipt number
 /// (null until completed; a voided sale never gets one). `$1` is the sale id;
-/// RLS keeps it to the session organization.
+/// RLS keeps it to the session organization. `$2` is the reader's user id: the
+/// customer's name is shown only to a reader holding `customer.read`, and a
+/// command's stored answer passes none, so a name never sits in a replayed
+/// result after an erase.
 macro_rules! sale_json {
     () => {
         "SELECT json_build_object( \
@@ -62,13 +66,34 @@ macro_rules! sale_json {
            'state', s.state, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'tax', CASE WHEN s.tax_rate_bp IS NULL THEN NULL ELSE json_build_object( \
+                         'rate_percent', to_char(s.tax_rate_bp / 100.0, 'FM990.00'), \
+                         'tax_minor', s.tax_minor, \
+                         'net_minor', s.payable_minor - s.tax_minor) END, \
            'created_by_user_id', s.created_by_user_id, \
+           'customer_id', s.customer_ref, \
+           'customer_name', CASE WHEN s.customer_ref IS NOT NULL AND EXISTS ( \
+                              SELECT 1 FROM organization.member_permissions_v1 cp \
+                              WHERE cp.user_id = $2::uuid \
+                                AND cp.membership_status = 'active' \
+                                AND cp.permission_code = 'customer.read') \
+                            THEN (SELECT c.display_name FROM commerce.customer_v1 c \
+                                  WHERE c.id = s.customer_ref) END, \
            'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'completed_at', to_char(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'void_reason', s.void_reason, \
            'voided_at', to_char(s.voided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'receipt_number', (SELECT r.number FROM retail.receipts r \
                               WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
+           'provisional_reference', (SELECT o.provisional_ref FROM retail.offline_sales o \
+                              WHERE o.organization_id = s.organization_id AND o.sale_id = s.id), \
+           'made_at_ms', (SELECT (extract(epoch FROM o.made_at) * 1000)::bigint \
+                              FROM retail.offline_sales o \
+                              WHERE o.organization_id = s.organization_id AND o.sale_id = s.id), \
+           'review_flags', (SELECT CASE WHEN cardinality(o.flags) = 0 THEN NULL \
+                                        ELSE to_json(o.flags) END \
+                              FROM retail.offline_sales o \
+                              WHERE o.organization_id = s.organization_id AND o.sale_id = s.id), \
            'lines', (SELECT json_agg(json_build_object( \
                        'line_no', l.line_no, 'product_id', l.product_ref, \
                        'product_name', l.product_name, 'quantity', l.quantity, \
@@ -107,18 +132,25 @@ macro_rules! sale_json {
     };
 }
 
-async fn sale_json(tx: &mut CommandTx<Retail>, sale_id: Uuid) -> Result<Value, sqlx::Error> {
+pub(super) async fn sale_json(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+) -> Result<Value, sqlx::Error> {
     let text: String = tx
-        .fetch_scalar(sqlx::query_scalar(sale_json!()).bind(sale_id))
+        .fetch_scalar(
+            sqlx::query_scalar(sale_json!())
+                .bind(sale_id)
+                .bind(None::<Uuid>),
+        )
         .await?;
     serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
 
-fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
+pub(super) fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
     Ok(Decision::Refuse { code })
 }
 
-fn currency(text: &str) -> Result<Currency, sqlx::Error> {
+pub(super) fn currency(text: &str) -> Result<Currency, sqlx::Error> {
     text.trim()
         .parse()
         .map_err(|_| sqlx::Error::Protocol("unsupported currency in retail".into()))
@@ -150,6 +182,22 @@ pub async fn create_sale(
     sale_id: Uuid,
     lines: &[SaleLineRequest],
 ) -> Result<Completed, CommandError> {
+    create_sale_with_customer(pool, cashier, correlation_id, sale_id, lines, None).await
+}
+
+/// [`create_sale`] for a sale that may name a customer (V24, decided 24 Dec
+/// 2026). The customer is read through `commerce.customer_v1`: it must be
+/// this organization's (`customer_not_found`) and not erased
+/// (`customer_erased`). The sale keeps the id only and never changes it. A
+/// sale that names no customer is a walk-in sale, as before.
+pub async fn create_sale_with_customer(
+    pool: &PgPool,
+    cashier: &Cashier,
+    correlation_id: &str,
+    sale_id: Uuid,
+    lines: &[SaleLineRequest],
+    customer: Option<Uuid>,
+) -> Result<Completed, CommandError> {
     let quantities: Vec<u32> = lines.iter().map(|l| l.quantity).collect();
     check_lines(&quantities).map_err(|e| CommandError::Refused(e.code()))?;
     let key: IdempotencyKey = sale_id
@@ -159,6 +207,9 @@ pub async fn create_sale(
     let mut canonical = sale_id.to_string();
     for line in lines {
         canonical.push_str(&format!("\n{}:{}", line.product_id, line.quantity));
+    }
+    if let Some(customer) = customer {
+        canonical.push_str(&format!("\ncustomer:{customer}"));
     }
     let command = Command::new(
         "create_sale",
@@ -211,96 +262,40 @@ pub async fn create_sale(
                 }
                 let session_currency = currency(&session_currency)?;
 
-                let ids: Vec<Uuid> = lines.iter().map(|l| l.product_id).collect();
-                let products: Vec<(Uuid, String, i64, String, bool)> = tx
-                    .fetch_all(
-                        sqlx::query_as(
-                            "SELECT id, name, unit_price_minor, currency::text, active \
-                         FROM retail.products WHERE id = ANY($1)",
+                if let Some(customer) = customer {
+                    let named: Option<(String,)> = tx
+                        .fetch_optional(
+                            sqlx::query_as("SELECT status FROM commerce.customer_v1 WHERE id = $1")
+                                .bind(customer),
                         )
-                        .bind(&ids),
-                    )
-                    .await?;
-                let mut priced = Vec::with_capacity(lines.len());
-                for line in &lines {
-                    let Some((_, name, price, product_currency, active)) =
-                        products.iter().find(|p| p.0 == line.product_id)
-                    else {
-                        return refuse("product_not_found");
-                    };
-                    if !active {
-                        return refuse("product_inactive");
+                        .await?;
+                    match named.as_ref().map(|n| n.0.as_str()) {
+                        None => return refuse("customer_not_found"),
+                        Some("erased") => return refuse("customer_erased"),
+                        Some(_) => {}
                     }
-                    if currency(product_currency)? != session_currency {
-                        return refuse("currency_mismatch");
-                    }
-                    priced.push((
-                        line,
-                        name.clone(),
-                        SaleLine {
-                            quantity: line.quantity,
-                            unit_price: Money::new(*price, session_currency),
-                        },
-                    ));
                 }
-                let amounts: Vec<SaleLine> = priced.iter().map(|p| p.2).collect();
-                let total = match payable(&amounts) {
-                    Ok(total) => total,
-                    Err(e) => return refuse(e.code()),
-                };
 
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.pos_sales \
-                     (id, organization_id, till_session_id, created_by_user_id, device_ref, \
-                      cashier_session_ref, state, currency, payable_minor, created_at, version) \
-                     VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1)",
-                    )
-                    .bind(sale_id)
-                    .bind(tx.organization_id().as_uuid())
-                    .bind(session_id)
-                    .bind(user_id)
-                    .bind(device_id)
-                    .bind(cashier_session)
-                    .bind(session_currency.as_str())
-                    .bind(total.amount_minor()),
-                )
-                .await?;
-                let mut line_nos = Vec::new();
-                let mut refs = Vec::new();
-                let mut names = Vec::new();
-                let mut quantities = Vec::new();
-                let mut prices = Vec::new();
-                let mut totals = Vec::new();
-                for (n, (line, name, amount)) in (1i16..).zip(priced) {
-                    let price = amount.unit_price.amount_minor();
-                    line_nos.push(n);
-                    refs.push(line.product_id);
-                    names.push(name);
-                    quantities.push(i32::try_from(line.quantity).unwrap_or(i32::MAX));
-                    prices.push(price);
-                    totals.push(price * i64::from(line.quantity));
+                // A sale id names one sale: another path (an offline sale
+                // synced or held under it) may already hold it.
+                if sale_id_in_use(tx, sale_id).await? {
+                    return refuse("sale_exists");
                 }
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.sale_lines \
-                     (organization_id, sale_id, line_no, product_ref, product_name, quantity, \
-                      unit_price_minor, line_total_minor) \
-                     SELECT $1, $2, x.n, x.product, x.name, x.quantity, x.price, x.total \
-                     FROM unnest($3::smallint[], $4::uuid[], $5::text[], $6::integer[], \
-                                 $7::bigint[], $8::bigint[]) \
-                          AS x(n, product, name, quantity, price, total)",
-                    )
-                    .bind(tx.organization_id().as_uuid())
-                    .bind(sale_id)
-                    .bind(&line_nos)
-                    .bind(&refs)
-                    .bind(&names)
-                    .bind(&quantities)
-                    .bind(&prices)
-                    .bind(&totals),
-                )
-                .await?;
+                let priced = match price_lines(tx, &lines, session_currency, false).await? {
+                    Ok(priced) => priced,
+                    Err(code) => return refuse(code),
+                };
+                let context = SaleContext {
+                    sale_id,
+                    session_id,
+                    user_id,
+                    device_id,
+                    cashier_session,
+                    currency: session_currency,
+                };
+                if let Err(code) = insert_sale(tx, context, priced, customer, None).await? {
+                    return refuse(code);
+                }
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
                     audit: Audit::new("create_sale", "pos_sale", sale_id),
@@ -312,11 +307,215 @@ pub async fn create_sale(
     .await
 }
 
+/// What a new sale is made of besides its lines: who sells it, where and in
+/// which currency. Shared by an online sale and a synced offline one.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SaleContext {
+    pub(super) sale_id: Uuid,
+    pub(super) session_id: Uuid,
+    pub(super) user_id: Uuid,
+    pub(super) device_id: Uuid,
+    pub(super) cashier_session: Uuid,
+    pub(super) currency: Currency,
+}
+
+/// A line with its product's name and the unit price it is sold at.
+pub(super) type Priced = Vec<(SaleLineRequest, String, SaleLine)>;
+
+/// Reads each line's product (this organization's, active, in the session's
+/// currency) and prices it from the catalogue; a product no longer sold is
+/// refused unless `allow_inactive` (a held offline sale is judged by a
+/// person). `Err(code)` is a business
+/// refusal: `product_not_found`, `product_inactive`, `currency_mismatch`.
+pub(super) async fn price_lines(
+    tx: &mut CommandTx<Retail>,
+    lines: &[SaleLineRequest],
+    session_currency: Currency,
+    allow_inactive: bool,
+) -> Result<Result<Priced, &'static str>, sqlx::Error> {
+    let ids: Vec<Uuid> = lines.iter().map(|l| l.product_id).collect();
+    let products: Vec<(Uuid, String, i64, String, bool)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT id, name, unit_price_minor, currency::text, active \
+             FROM retail.products WHERE id = ANY($1)",
+            )
+            .bind(&ids),
+        )
+        .await?;
+    let mut priced = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some((_, name, price, product_currency, active)) =
+            products.iter().find(|p| p.0 == line.product_id)
+        else {
+            return Ok(Err("product_not_found"));
+        };
+        if !active && !allow_inactive {
+            return Ok(Err("product_inactive"));
+        }
+        if currency(product_currency)? != session_currency {
+            return Ok(Err("currency_mismatch"));
+        }
+        priced.push((
+            *line,
+            name.clone(),
+            SaleLine {
+                quantity: line.quantity,
+                unit_price: Money::new(*price, session_currency),
+            },
+        ));
+    }
+    Ok(Ok(priced))
+}
+
+/// Takes the transaction-scoped lock of a sale id.
+pub(super) async fn lock_sale_id(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    tx.execute(
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("sale:{sale_id}")),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Takes the sale id's lock, then says whether a sale or
+/// a held offline sale already uses it. Every path that creates a sale takes
+/// this lock first, so two requests for one id are serialized.
+pub(super) async fn sale_id_in_use(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    lock_sale_id(tx, sale_id).await?;
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM retail.pos_sales WHERE id = $1) \
+                 OR EXISTS (SELECT 1 FROM retail.held_sales WHERE sale_id = $1)",
+        )
+        .bind(sale_id),
+    )
+    .await
+}
+
+/// Inserts an open sale and its lines at the prices given: its payable
+/// amount, and the tax rate in force and the tax part of it (V23), kept for
+/// good. `Err(code)` is a business refusal from the amount (`amount_out_of_range`).
+pub(super) async fn insert_sale(
+    tx: &mut CommandTx<Retail>,
+    context: SaleContext,
+    priced: Priced,
+    customer: Option<Uuid>,
+    made_at_ms: Option<i64>,
+) -> Result<Result<(), &'static str>, sqlx::Error> {
+    let SaleContext {
+        sale_id,
+        session_id,
+        user_id,
+        device_id,
+        cashier_session,
+        currency: session_currency,
+    } = context;
+    let amounts: Vec<SaleLine> = priced.iter().map(|p| p.2).collect();
+    let total = match payable(&amounts) {
+        Ok(total) => total,
+        Err(e) => return Ok(Err(e.code())),
+    };
+
+    // V23: the rate in force when the sale is made (for an offline sale, when
+    // the device made it), and the tax part of its payable amount (prices
+    // include tax), kept for good.
+    let rate: Option<(i16,)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT rate_bp FROM retail.tax_rates \
+                 WHERE effective_from <= COALESCE(\
+                   to_timestamp($1::double precision / 1000.0), clock_timestamp()) \
+                 ORDER BY effective_from DESC, created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(made_at_ms),
+        )
+        .await?;
+    let (tax_rate_bp, tax_minor) = match rate {
+        None => (None, None),
+        Some((bp,)) => {
+            let rate = u16::try_from(bp)
+                .ok()
+                .and_then(TaxRate::from_basis_points)
+                .ok_or_else(|| sqlx::Error::Protocol("tax rate out of range".into()))?;
+            (
+                Some(bp),
+                Some(tax::split(total.amount_minor(), rate).tax_minor),
+            )
+        }
+    };
+
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.pos_sales \
+         (id, organization_id, till_session_id, created_by_user_id, device_ref, \
+          cashier_session_ref, state, currency, payable_minor, created_at, version, \
+          customer_ref, tax_rate_bp, tax_minor) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, clock_timestamp(), 1, $9, \
+                 $10, $11)",
+        )
+        .bind(sale_id)
+        .bind(tx.organization_id().as_uuid())
+        .bind(session_id)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(cashier_session)
+        .bind(session_currency.as_str())
+        .bind(total.amount_minor())
+        .bind(customer)
+        .bind(tax_rate_bp)
+        .bind(tax_minor),
+    )
+    .await?;
+    let mut line_nos = Vec::new();
+    let mut refs = Vec::new();
+    let mut names = Vec::new();
+    let mut quantities = Vec::new();
+    let mut prices = Vec::new();
+    let mut totals = Vec::new();
+    for (n, (line, name, amount)) in (1i16..).zip(priced) {
+        let price = amount.unit_price.amount_minor();
+        line_nos.push(n);
+        refs.push(line.product_id);
+        names.push(name);
+        quantities.push(i32::try_from(line.quantity).unwrap_or(i32::MAX));
+        prices.push(price);
+        totals.push(price * i64::from(line.quantity));
+    }
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.sale_lines \
+         (organization_id, sale_id, line_no, product_ref, product_name, quantity, \
+          unit_price_minor, line_total_minor) \
+         SELECT $1, $2, x.n, x.product, x.name, x.quantity, x.price, x.total \
+         FROM unnest($3::smallint[], $4::uuid[], $5::text[], $6::integer[], \
+                     $7::bigint[], $8::bigint[]) \
+              AS x(n, product, name, quantity, price, total)",
+        )
+        .bind(tx.organization_id().as_uuid())
+        .bind(sale_id)
+        .bind(&line_nos)
+        .bind(&refs)
+        .bind(&names)
+        .bind(&quantities)
+        .bind(&prices)
+        .bind(&totals),
+    )
+    .await?;
+    Ok(Ok(()))
+}
+
 /// Locks the sale's till session `FOR SHARE`, then the sale `FOR UPDATE`
 /// (the lock order), and returns the session's till, state and opener and
 /// the sale's state, payable amount, currency and creator. `None` when the
 /// sale isn't this organization's.
-async fn lock_sale(
+pub(super) async fn lock_sale(
     tx: &mut CommandTx<Retail>,
     sale_id: Uuid,
 ) -> Result<Option<LockedSale>, sqlx::Error> {
@@ -360,14 +559,14 @@ async fn lock_sale(
     }))
 }
 
-struct LockedSale {
-    session_id: Uuid,
-    till_id: Uuid,
-    session_open: bool,
-    opener: Uuid,
-    state: SaleState,
-    payable: Money,
-    creator: Uuid,
+pub(super) struct LockedSale {
+    pub(super) session_id: Uuid,
+    pub(super) till_id: Uuid,
+    pub(super) session_open: bool,
+    pub(super) opener: Uuid,
+    pub(super) state: SaleState,
+    pub(super) payable: Money,
+    pub(super) creator: Uuid,
 }
 
 /// `tender_sale` (04 §8.4; POS-03, POS-04; V29 safe defaults): the Phase 1
@@ -486,170 +685,185 @@ pub async fn record_tender(
                 if sale.till_id != device_till || sale.opener != user_id {
                     return refuse("not_permitted");
                 }
-                let (applied, tenders): (i64, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT coalesce(sum(amount_minor), 0)::bigint, count(*) \
-                             FROM retail.tenders WHERE sale_id = $1",
-                        )
-                        .bind(sale_id),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
-                let balance = Balance {
-                    state: sale.state,
-                    payable: sale.payable,
-                    applied: Money::new(applied, sale.payable.currency()),
-                    tenders,
-                };
-                let settlement = match settle_tender(balance, intent.clone(), split_enabled) {
-                    Ok(settlement) => settlement,
-                    Err(e) => return refuse(e.code()),
-                };
-                if !sale.session_open {
-                    return refuse("session_closed");
-                }
-
-                let organization = tx.organization_id().as_uuid();
-                let (origin, method, reference) = match &intent.kind {
-                    TenderKind::Cash { .. } => ("cash", None, None),
-                    TenderKind::Recorded { method, reference } => (
-                        "recorded_external",
-                        Some(method.as_str()),
-                        reference.as_deref(),
-                    ),
-                };
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.tenders \
-                     (id, organization_id, sale_id, origin, currency, amount_minor, \
-                      cash_received_minor, change_minor, cash_returned_minor, method, reference, \
-                      recorded_by_user_id, recorded_at) \
-                     VALUES ($1, $2, $3, $9, $4, $5, $6, $7, 0, $10, $11, $8, clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(organization)
-                    .bind(sale_id)
-                    .bind(settlement.applied.currency().as_str())
-                    .bind(settlement.applied.amount_minor())
-                    .bind(settlement.received.amount_minor())
-                    .bind(settlement.change.amount_minor())
-                    .bind(user_id)
-                    .bind(origin)
-                    .bind(method)
-                    .bind(reference),
-                )
-                .await?;
-                for (kind, amount) in [
-                    ("sale_in", settlement.received.amount_minor()),
-                    ("change_out", settlement.change.amount_minor()),
-                ] {
-                    if amount > 0 {
-                        tx.execute(
-                            sqlx::query(
-                                "INSERT INTO retail.cash_movements \
-                             (id, organization_id, till_session_id, kind, amount_minor, \
-                              source_ref, occurred_at) \
-                             VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())",
-                            )
-                            .bind(new_id())
-                            .bind(organization)
-                            .bind(sale.session_id)
-                            .bind(kind)
-                            .bind(amount)
-                            .bind(sale_id),
-                        )
-                        .await?;
-                    }
-                }
-                let audit = Audit::new(action, "pos_sale", sale_id);
-                if !settlement.completes {
-                    return Ok(Decision::Commit {
-                        result: sale_json(tx, sale_id).await?,
-                        audit,
-                        events: vec![],
-                    });
-                }
-
-                let (till_code, seq): (String, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT code, next_receipt_seq FROM retail.tills \
-                             WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(sale.till_id),
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        sqlx::Error::Protocol("a till session's till is missing".into())
-                    })?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-                     WHERE id = $1",
-                    )
-                    .bind(sale.till_id),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.receipts \
-                     (id, organization_id, sale_id, till_id, number, issued_at) \
-                     VALUES ($1, $2, $3, $4, $5, clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(organization)
-                    .bind(sale_id)
-                    .bind(sale.till_id)
-                    .bind(receipt_number(&till_code, seq)),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.pos_sales SET state = 'completed', \
-                     completed_at = clock_timestamp(), version = version + 1 WHERE id = $1",
-                    )
-                    .bind(sale_id),
-                )
-                .await?;
-                take_out_sold(tx, sale_id, user_id).await?;
-                let (cash_minor, recorded_minor): (i64, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
-                                             0)::bigint, \
-                                    coalesce(sum(amount_minor) FILTER \
-                                             (WHERE origin = 'recorded_external'), 0)::bigint \
-                             FROM retail.tenders WHERE sale_id = $1",
-                        )
-                        .bind(sale_id),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
-                Ok(Decision::Commit {
-                    result: sale_json(tx, sale_id).await?,
-                    audit,
-                    // An open sale is version 1; completing it is its only
-                    // other version, however many tenders it took.
-                    events: vec![Event::new(
-                        "pos_sale.completed",
-                        1,
-                        "pos_sale",
-                        sale_id,
-                        2,
-                        json!({
-                            "sale_id": sale_id,
-                            "currency": settlement.applied.currency().as_str(),
-                            "amount_minor": sale.payable.amount_minor(),
-                            "cash_minor": cash_minor,
-                            "recorded_external_minor": recorded_minor,
-                        }),
-                    )],
-                })
+                apply_tender(tx, sale_id, sale, intent, split_enabled, user_id, action).await
             })
         },
     )
     .await
+}
+
+/// Records one tender of a locked sale and, when it covers the payable
+/// amount, completes the sale, issues its receipt number and takes its
+/// tracked products out of stock, all in the caller's transaction. Shared by
+/// `record_tender` and the offline sync. The caller has already checked who
+/// may tender; `action` is the audit action.
+pub(super) async fn apply_tender(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+    sale: LockedSale,
+    intent: TenderIntent,
+    split_enabled: bool,
+    user_id: Uuid,
+    action: &'static str,
+) -> Result<Decision, sqlx::Error> {
+    let (applied, tenders): (i64, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT coalesce(sum(amount_minor), 0)::bigint, count(*) \
+                 FROM retail.tenders WHERE sale_id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let balance = Balance {
+        state: sale.state,
+        payable: sale.payable,
+        applied: Money::new(applied, sale.payable.currency()),
+        tenders,
+    };
+    let settlement = match settle_tender(balance, intent.clone(), split_enabled) {
+        Ok(settlement) => settlement,
+        Err(e) => return refuse(e.code()),
+    };
+    if !sale.session_open {
+        return refuse("session_closed");
+    }
+
+    let organization = tx.organization_id().as_uuid();
+    let (origin, method, reference) = match &intent.kind {
+        TenderKind::Cash { .. } => ("cash", None, None),
+        TenderKind::Recorded { method, reference } => (
+            "recorded_external",
+            Some(method.as_str()),
+            reference.as_deref(),
+        ),
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.tenders \
+         (id, organization_id, sale_id, origin, currency, amount_minor, \
+          cash_received_minor, change_minor, cash_returned_minor, method, reference, \
+          recorded_by_user_id, recorded_at) \
+         VALUES ($1, $2, $3, $9, $4, $5, $6, $7, 0, $10, $11, $8, clock_timestamp())",
+        )
+        .bind(new_id())
+        .bind(organization)
+        .bind(sale_id)
+        .bind(settlement.applied.currency().as_str())
+        .bind(settlement.applied.amount_minor())
+        .bind(settlement.received.amount_minor())
+        .bind(settlement.change.amount_minor())
+        .bind(user_id)
+        .bind(origin)
+        .bind(method)
+        .bind(reference),
+    )
+    .await?;
+    for (kind, amount) in [
+        ("sale_in", settlement.received.amount_minor()),
+        ("change_out", settlement.change.amount_minor()),
+    ] {
+        if amount > 0 {
+            tx.execute(
+                sqlx::query(
+                    "INSERT INTO retail.cash_movements \
+                 (id, organization_id, till_session_id, kind, amount_minor, \
+                  source_ref, occurred_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())",
+                )
+                .bind(new_id())
+                .bind(organization)
+                .bind(sale.session_id)
+                .bind(kind)
+                .bind(amount)
+                .bind(sale_id),
+            )
+            .await?;
+        }
+    }
+    let audit = Audit::new(action, "pos_sale", sale_id);
+    if !settlement.completes {
+        return Ok(Decision::Commit {
+            result: sale_json(tx, sale_id).await?,
+            audit,
+            events: vec![],
+        });
+    }
+
+    let (till_code, seq): (String, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT code, next_receipt_seq FROM retail.tills \
+                 WHERE id = $1 FOR UPDATE",
+            )
+            .bind(sale.till_id),
+        )
+        .await?
+        .ok_or_else(|| sqlx::Error::Protocol("a till session's till is missing".into()))?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
+         WHERE id = $1",
+        )
+        .bind(sale.till_id),
+    )
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.receipts \
+         (id, organization_id, sale_id, till_id, number, issued_at) \
+         VALUES ($1, $2, $3, $4, $5, clock_timestamp())",
+        )
+        .bind(new_id())
+        .bind(organization)
+        .bind(sale_id)
+        .bind(sale.till_id)
+        .bind(receipt_number(&till_code, seq)),
+    )
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.pos_sales SET state = 'completed', \
+         completed_at = clock_timestamp(), version = version + 1 WHERE id = $1",
+        )
+        .bind(sale_id),
+    )
+    .await?;
+    take_out_sold(tx, sale_id, user_id).await?;
+    let (cash_minor, recorded_minor): (i64, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
+                                 0)::bigint, \
+                        coalesce(sum(amount_minor) FILTER \
+                                 (WHERE origin = 'recorded_external'), 0)::bigint \
+                 FROM retail.tenders WHERE sale_id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    Ok(Decision::Commit {
+        result: sale_json(tx, sale_id).await?,
+        audit,
+        // An open sale is version 1; completing it is its only
+        // other version, however many tenders it took.
+        events: vec![Event::new(
+            "pos_sale.completed",
+            1,
+            "pos_sale",
+            sale_id,
+            2,
+            json!({
+                "sale_id": sale_id,
+                "currency": settlement.applied.currency().as_str(),
+                "amount_minor": sale.payable.amount_minor(),
+                "cash_minor": cash_minor,
+                "recorded_external_minor": recorded_minor,
+            }),
+        )],
+    })
 }
 
 /// `void_sale` (04 §8.4; POS-06; V20, CR-V20; V25): at a terminal of the sale's
@@ -791,7 +1005,11 @@ pub async fn read_sale(
         SaleReader::Member(signed_in) => {
             let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
             let text = tx
-                .fetch_optional(sqlx::query_as(sale_json!()).bind(sale_id))
+                .fetch_optional(
+                    sqlx::query_as(sale_json!())
+                        .bind(sale_id)
+                        .bind(signed_in.user_id()),
+                )
                 .await?;
             tx.finish().await?;
             text
@@ -831,6 +1049,8 @@ pub struct SaleQuery {
     pub limit: u16,
     pub till_session_id: Option<Uuid>,
     pub state: Option<SaleState>,
+    /// Only the sales that name this customer (V24).
+    pub customer_id: Option<Uuid>,
 }
 
 /// One page of sale summaries.
@@ -842,7 +1062,8 @@ pub struct SalePage {
 }
 
 /// Sale summaries, newest first (created time, then id), after the sale
-/// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit.
+/// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit, `$5` a
+/// customer.
 /// An unknown cursor matches nothing. RLS keeps it to the session
 /// organization.
 macro_rules! sale_summaries {
@@ -853,6 +1074,7 @@ macro_rules! sale_summaries {
            'state', s.state, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'customer_id', s.customer_ref, \
            'receipt_number', (SELECT r.number FROM retail.receipts r \
                               WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
            'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
@@ -864,7 +1086,8 @@ macro_rules! sale_summaries {
                 OR (s.created_at, s.id) < (SELECT c.created_at, c.id FROM retail.pos_sales c \
                                            WHERE c.id = $1)) \
            AND ($2::uuid IS NULL OR s.till_session_id = $2) \
-           AND ($3::text IS NULL OR s.state = $3)"
+           AND ($3::text IS NULL OR s.state = $3) \
+           AND ($5::uuid IS NULL OR s.customer_ref = $5)"
     };
 }
 
@@ -891,7 +1114,8 @@ pub async fn list_sales(
                     .bind(query.after)
                     .bind(query.till_session_id)
                     .bind(state)
-                    .bind(fetch),
+                    .bind(fetch)
+                    .bind(query.customer_id),
                 )
                 .await?;
             tx.finish().await?;
@@ -904,18 +1128,19 @@ pub async fn list_sales(
                     sqlx::query_as(concat!(
                         sale_summaries!(),
                         " AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 p \
-                           WHERE p.user_id = $5 AND p.membership_status = 'active' \
+                           WHERE p.user_id = $6 AND p.membership_status = 'active' \
                              AND (p.permission_code = 'sale.read' \
                                   OR (p.permission_code = 'sale.read_own' \
                                       AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
                                                   WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $5)))) \
+                                                    AND ts.opened_by_user_id = $6)))) \
                          ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
                     ))
                     .bind(query.after)
                     .bind(query.till_session_id)
                     .bind(state)
                     .bind(fetch)
+                    .bind(query.customer_id)
                     .bind(cashier.user_id()),
                 )
                 .await?;

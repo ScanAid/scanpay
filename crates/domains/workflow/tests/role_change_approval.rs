@@ -111,6 +111,23 @@ async fn open_request(
     requester: Uuid,
     subject: Option<Uuid>,
 ) -> (Uuid, Uuid) {
+    let kind = if subject.is_some() {
+        "role_change"
+    } else {
+        "invitation"
+    };
+    open_request_of(pool, org, requester, subject, kind).await
+}
+
+/// As [`open_request`], for a request of the given kind (`role_change`,
+/// `invitation`, `suspend` or `remove`).
+async fn open_request_of(
+    pool: &PgPool,
+    org: OrganizationId,
+    requester: Uuid,
+    subject: Option<Uuid>,
+    kind: &str,
+) -> (Uuid, Uuid) {
     let request = Uuid::now_v7();
     let requested = event(
         org,
@@ -118,7 +135,7 @@ async fn open_request(
         request,
         json!({
             "request_id": request,
-            "kind": if subject.is_some() { "role_change" } else { "invitation" },
+            "kind": kind,
             "membership_id": subject.map(|_| Uuid::now_v7()),
             "subject_user_id": subject,
             "from_role_code": subject.map(|_| "manager"),
@@ -266,6 +283,71 @@ async fn team_05_neither_the_requester_nor_the_member_approves_and_a_rejection_n
 }
 
 #[tokio::test]
+async fn team_05_with_exactly_two_owners_the_member_changed_may_approve_their_own_demotion() {
+    let pool = pool().await;
+    let a = user(30).await;
+    let org = testing::seed_organization(&options().await, a.user_id, "active").await;
+    let b = member(org, 31, "owner").await;
+    let as_a = bound(&pool, &a, org).await;
+    let as_b = bound(&pool, &b, org).await;
+
+    // a asks to demote b; with only two Owners nobody else could approve.
+    let (approval, _) = open_request(&pool, org, a.user_id, Some(b.user_id)).await;
+    let k = key();
+    testing::seed_step_up(&options().await, &as_a, "decide_approval", k).await;
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &as_a,
+                k,
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        "self_approval",
+        "R7: the requester never approves their own request"
+    );
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &as_b,
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        "step_up_required",
+        "the member changed steps up too"
+    );
+    let k = key();
+    testing::seed_step_up(&options().await, &as_b, "decide_approval", k).await;
+    assert_eq!(
+        succeeded(
+            db::decide_approval(
+                &pool,
+                &as_b,
+                k,
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        )["status"],
+        "approved"
+    );
+    assert_eq!(decided_events(org).await.len(), 1);
+}
+
+#[tokio::test]
 async fn team_05_a_withdrawn_request_is_superseded_and_cannot_be_decided() {
     let pool = pool().await;
     let a = user(20).await;
@@ -306,4 +388,54 @@ async fn team_05_a_withdrawn_request_is_superseded_and_cannot_be_decided() {
         ),
         "approval_not_pending"
     );
+}
+
+#[tokio::test]
+async fn team_05_the_member_being_suspended_or_removed_never_decides_it_even_with_two_owners() {
+    let pool = pool().await;
+    for (n, kind) in [(40, "suspend"), (50, "remove")] {
+        let a = user(n).await;
+        let org = testing::seed_organization(&options().await, a.user_id, "active").await;
+        let b = member(org, n + 1, "owner").await;
+        let as_b = bound(&pool, &b, org).await;
+
+        // Two Owners remain; a asks to end b's membership. The rule that lets
+        // the member approve their own demotion does not reach this.
+        let (approval, _) = open_request_of(&pool, org, a.user_id, Some(b.user_id), kind).await;
+        let k = key();
+        testing::seed_step_up(&options().await, &as_b, "decide_approval", k).await;
+        assert_eq!(
+            refused(
+                db::decide_approval(
+                    &pool,
+                    &as_b,
+                    k,
+                    "req",
+                    approval,
+                    Verdict::Approve,
+                    &reason()
+                )
+                .await
+            ),
+            "self_approval",
+            "{kind}: the member never approves"
+        );
+        assert_eq!(
+            refused(
+                db::decide_approval(
+                    &pool,
+                    &as_b,
+                    key(),
+                    "req",
+                    approval,
+                    Verdict::Reject,
+                    &reason()
+                )
+                .await
+            ),
+            "self_approval",
+            "{kind}: nor rejects"
+        );
+        assert!(decided_events(org).await.is_empty());
+    }
 }

@@ -166,6 +166,10 @@ pub fn role_change_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Co
             request_id: uuid_field(payload, "request_id")?,
             requested_by_user_id: uuid_field(payload, "requested_by_user_id")?,
             subject_user_id,
+            ends_membership: matches!(
+                payload.get("kind").and_then(Value::as_str),
+                Some("suspend" | "remove")
+            ),
         };
         let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
         let result = approval::request_role_change_approval(

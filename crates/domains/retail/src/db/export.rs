@@ -56,7 +56,9 @@ const SALES: &str = concat!(
        l.line_total_minor::text, s.currency, \
        CASE WHEN t.recorded = 0 THEN 'cash' \
             WHEN t.cash = 0 THEN 'recorded_external' ELSE 'split' END, \
-       t.cash::text, t.recorded::text, ts.branch_ref::text] \
+       t.cash::text, t.recorded::text, \
+       to_char(s.tax_rate_bp / 100.0, 'FM990.00'), \
+       CASE WHEN l.line_no = 1 THEN s.tax_minor::text END, ts.branch_ref::text] \
      FROM retail.pos_sales s \
      JOIN retail.till_sessions ts \
        ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
@@ -81,7 +83,14 @@ const RETURNS: &str = concat!(
        r.id::text, r.sale_id::text, n.number, ",
     lusaka!("r.authorized_at"),
     ", r.authorized_by_user_id::text, rl.line_no::text, l.product_ref::text, l.product_name, \
-       rl.quantity::text, rl.amount_minor::text, r.currency, r.reason, ts.branch_ref::text] \
+       rl.quantity::text, rl.amount_minor::text, r.currency, r.reason, \
+       to_char(ps.tax_rate_bp / 100.0, 'FM990.00'), \
+       CASE WHEN ps.tax_rate_bp IS NOT NULL \
+             AND rl.line_no = (SELECT min(m.line_no) FROM retail.return_lines m \
+                               WHERE m.organization_id = r.organization_id \
+                                 AND m.return_id = r.id) \
+            THEN ((r.amount_minor * ps.tax_rate_bp * 2 + (10000 + ps.tax_rate_bp)) \
+                  / (2 * (10000 + ps.tax_rate_bp)))::text END, ts.branch_ref::text] \
      FROM retail.returns r \
      JOIN retail.pos_sales ps ON ps.organization_id = r.organization_id AND ps.id = r.sale_id \
      JOIN retail.till_sessions ts \

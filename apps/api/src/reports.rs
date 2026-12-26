@@ -11,23 +11,28 @@
 
 use axum::{
     Json, Router,
-    extract::{Query, State, rejection::QueryRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use scanpay_retail::{
     db::{self, ReportPage},
     domain::report::ReportPeriod,
 };
-use scanpay_tx::CommandError;
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::{
+    bearer::idempotency_key,
     caller::{Api, signed_in},
-    error::{self, invalid_request, refuse, unauthenticated},
+    error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
 /// Rows a page (Proposed, as the sales list).
@@ -39,6 +44,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/reports/sales", get(sales))
         .route("/v1/reports/products", get(products))
         .route("/v1/reports/cashiers", get(cashiers))
+        .route("/v1/reports/rebuild", post(rebuild))
         .with_state(api)
 }
 
@@ -146,6 +152,91 @@ async fn cashiers(
             json!({ "cashiers": rows, "next_cursor": next_cursor }),
         ),
         Err(err) => failure(&headers, err, "cashiers_report"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RebuildBody {
+    /// The Africa/Lusaka day to rebuild, `YYYY-MM-DD`.
+    date: String,
+}
+
+/// `POST /v1/reports/rebuild` (Owner, `report.rebuild`): rewrites one day's
+/// report totals of the organization from its sales, returns and refunds.
+/// Takes an `Idempotency-Key` and a `date`.
+async fn rebuild(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    body: Result<Json<RebuildBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return refuse(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "send an Idempotency-Key header: a lower-case UUID",
+        );
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    match db::rebuild_report_totals(&pool, &signed_in, key, request_id(&headers), &body.date).await
+    {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(
+                command_key = "rebuild_report_totals",
+                outcome = "succeeded",
+                replayed
+            );
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) if code == "rebuild_too_soon" => {
+            info!(
+                command_key = "rebuild_report_totals",
+                refusal = code.as_str()
+            );
+            refuse(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rebuild_too_soon",
+                "a rebuild ran a moment ago; wait a minute",
+            )
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            error!(
+                command_key = "rebuild_report_totals",
+                refusal = code.as_str(),
+                "unexpected stored refusal"
+            );
+            refuse(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "something went wrong; try again",
+            )
+        }
+        Err(CommandError::IdempotencyConflict) => refuse(
+            &headers,
+            StatusCode::CONFLICT,
+            "idempotency_conflict",
+            "this Idempotency-Key was used for a different request",
+        ),
+        Err(CommandError::Refused("invalid_request")) => invalid_request(&headers),
+        Err(err) => failure(&headers, err, "rebuild_report_totals"),
     }
 }
 
@@ -285,6 +376,26 @@ mod tests {
         .execute(&mut conn)
         .await
         .unwrap();
+        // V23: the 10th's sale was made with a rate set (K25.00 at 16% holds
+        // K3.45 of tax) and so was the sale the owner took back (K15.00: K2.07).
+        for (user, statement) in [
+            (
+                cashier.user_id,
+                "UPDATE retail.daily_member_totals SET taxed_sales_minor = 2500, \
+                   tax_minor = 345 WHERE user_ref = $1 AND day = '2026-03-10'",
+            ),
+            (
+                owner.user_id,
+                "UPDATE retail.daily_member_totals SET taxed_returns_minor = 1500, \
+                   returns_tax_minor = 207 WHERE user_ref = $1 AND day = '2026-03-10'",
+            ),
+        ] {
+            sqlx::query(statement)
+                .bind(user)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "INSERT INTO retail.daily_product_totals \
                (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
@@ -327,11 +438,15 @@ mod tests {
                     { "date": "2026-03-09", "currency": "ZMW", "sales_count": 1,
                       "sales_minor": 1500, "recorded_external_minor": 0,
                       "returns_count": 0, "returns_minor": 0,
-                      "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0 },
+                      "net_sales_minor": 1500, "refunds_count": 0, "refunds_minor": 0,
+                      "tax_minor": 0, "returns_tax_minor": 0, "net_tax_minor": 0,
+                      "untaxed_sales_minor": 1500, "untaxed_returns_minor": 0 },
                     { "date": "2026-03-10", "currency": "ZMW", "sales_count": 1,
                       "sales_minor": 2500, "recorded_external_minor": 0,
                       "returns_count": 1, "returns_minor": 1500,
-                      "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000 },
+                      "net_sales_minor": 1000, "refunds_count": 1, "refunds_minor": 1000,
+                      "tax_minor": 345, "returns_tax_minor": 207, "net_tax_minor": 138,
+                      "untaxed_sales_minor": 0, "untaxed_returns_minor": 0 },
                 ],
             })
         );
@@ -511,5 +626,147 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    async fn post(
+        uri: &str,
+        bearer: Option<&str>,
+        key: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let pool = testing::app_pool(&options().await, 1).await;
+        let router = crate::app(routes(Api::for_tests(pool)));
+        let mut request = Request::builder().method("POST").uri(uri);
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", bearer);
+        }
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = router.oneshot(request.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn pos17_the_owner_rebuilds_the_totals_from_the_records_and_a_retry_replays() {
+        let shop = shop(70).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &shop.owner, shop.org).await;
+        let (status, before) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before["days"].as_array().unwrap().len(), 2, "seeded totals");
+
+        let key = Uuid::now_v7().to_string();
+        let day = Some(json!({ "date": "2026-03-10" }));
+        let (status, done) = post(
+            "/v1/reports/rebuild",
+            Some(&bearer),
+            Some(&key),
+            day.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        // The seeded totals name no sale, return or refund, so that day comes
+        // out as the records say: nothing. The 9th is another day.
+        assert_eq!(
+            done,
+            json!({ "rebuilt": { "date": "2026-03-10", "sales": 0, "returns": 0, "refunds": 0 } })
+        );
+        let (_, after) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
+        assert_eq!(after["days"].as_array().unwrap().len(), 1, "{after}");
+        assert_eq!(after["days"][0]["date"], "2026-03-09");
+        let (status, again) = post(
+            "/v1/reports/rebuild",
+            Some(&bearer),
+            Some(&key),
+            day.clone(),
+        )
+        .await;
+        assert_eq!((status, again), (StatusCode::OK, done), "a retry replays");
+        // A second rebuild with a new key, so soon, is too soon.
+        let (status, body) = post(
+            "/v1/reports/rebuild",
+            Some(&bearer),
+            Some(&Uuid::now_v7().to_string()),
+            Some(json!({ "date": "2026-03-09" })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, Some("rebuild_too_soon"))
+        );
+    }
+
+    #[tokio::test]
+    async fn dec31_a_rebuild_needs_the_owner_a_key_and_a_session() {
+        let shop = shop(80).await;
+        let options = options().await;
+        let owner = testing::seed_bound_bearer(&options, &shop.owner, shop.org).await;
+        let cashier = testing::seed_bound_bearer(&options, &shop.cashier, shop.org).await;
+        let key = Uuid::now_v7().to_string();
+        let day = Some(json!({ "date": "2026-03-10" }));
+        let (status, body) = post(
+            "/v1/reports/rebuild",
+            Some(&cashier),
+            Some(&key),
+            day.clone(),
+        )
+        .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("not_permitted"))
+        );
+        let (status, body) = post("/v1/reports/rebuild", Some(&owner), None, day.clone()).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_idempotency_key"))
+        );
+        let (status, body) = post(
+            "/v1/reports/rebuild",
+            Some(&owner),
+            Some("not-a-key"),
+            day.clone(),
+        )
+        .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_idempotency_key"))
+        );
+        let (status, body) = post("/v1/reports/rebuild", None, Some(&key), day).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("unauthenticated"))
+        );
+        // A body that is not a real day, or has more in it, is refused.
+        for bad in [
+            None,
+            Some(json!({})),
+            Some(json!({ "date": "" })),
+            Some(json!({ "date": "tomorrow" })),
+            Some(json!({ "date": "2026-02-30" })),
+            Some(json!({ "date": 20260310 })),
+            Some(json!({ "date": "2026-03-10", "all": true })),
+        ] {
+            let (status, body) = post(
+                "/v1/reports/rebuild",
+                Some(&owner),
+                Some(&Uuid::now_v7().to_string()),
+                bad.clone(),
+            )
+            .await;
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("invalid_request")),
+                "{bad:?}"
+            );
+        }
     }
 }

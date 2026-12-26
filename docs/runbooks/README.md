@@ -2,4 +2,5 @@
 
 Operational runbooks, one file each, written once the procedure is real and rehearsed (05 §6). Planned topics: uncertain payment backlog, MTN outage, reconciliation break, credential rotation, incident communication, backup restore.
 
-None written yet.
+- [Deploy order when a migration changes what the worker writes](deploy-order.md): a requirement, not yet rehearsed.
+- [Database roles](database-roles.md).

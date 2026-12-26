@@ -241,6 +241,13 @@ async fn a_user_records_step_ups_only_for_their_own_session_in_its_organization(
         Some("23503"),
         "an organization the session didn't select"
     );
+    StepUp {
+        action: "change_member_status",
+        ..StepUp::new(105, &own, &org)
+    }
+    .insert(&mut conn)
+    .await
+    .expect("suspending or removing an Owner takes a step-up (TEAM-05)");
     assert_eq!(
         code(
             StepUp {
