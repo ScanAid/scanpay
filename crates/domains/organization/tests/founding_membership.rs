@@ -221,10 +221,10 @@ async fn org_founding_the_owner_holds_every_owner_permission_in_the_contract_vie
         .unwrap();
     read.finish().await.unwrap();
     assert_eq!(
-        permissions, 24,
-        "the Owner's twenty-four permissions (DEC-31, with return.authorize, refund.request, \
+        permissions, 25,
+        "the Owner's twenty-five permissions (DEC-31, with return.authorize, refund.request, \
          team.approve, data.export, stock.manage, branch.manage, customer.manage, \
-         customer.read, tax.manage, tax.read, report.rebuild and sync.review)"
+         customer.read, tax.manage, tax.read, report.rebuild, sync.review and table.manage)"
     );
 
     let mut other = ReadTx::<Retail>::begin(&pool, &Authenticated::for_tests(org(7), founder(6)))

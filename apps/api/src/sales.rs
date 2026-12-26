@@ -129,7 +129,7 @@ struct SyncBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TenderBody {
+pub(crate) struct TenderBody {
     currency: String,
     payable_minor: i64,
     /// `cash` (the default) or `recorded_external`.
@@ -168,6 +168,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "product_not_enabled" => (
+            StatusCode::FORBIDDEN,
+            "this organization doesn't run Retail",
+        ),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
         "session_not_active" => (
             StatusCode::UNAUTHORIZED,
@@ -406,6 +410,17 @@ async fn create(
 /// method, reference or amount has its own code.
 #[allow(clippy::result_large_err)]
 fn tender_intent(headers: &HeaderMap, body: &TenderBody) -> Result<TenderIntent, Response> {
+    tender_intent_with(headers, body, refusal)
+}
+
+/// [`tender_intent`], answering refusals with `refusal`: a Restaurant bill's
+/// tender takes the same body (V5).
+#[allow(clippy::result_large_err)]
+pub(crate) fn tender_intent_with(
+    headers: &HeaderMap,
+    body: &TenderBody,
+    refusal: fn(&HeaderMap, &str) -> Response,
+) -> Result<TenderIntent, Response> {
     let amount = |minor: i64| cash_amount(minor, &body.currency);
     let refuse_with = |code: &str| refusal(headers, code);
     let payable = amount(body.payable_minor).map_err(|e| refuse_with(e.code()))?;
@@ -1085,6 +1100,37 @@ mod tests {
             Some(json!({ "reason": reason })),
         )
         .await
+    }
+
+    /// POS-26 (review finding 4): an organization runs one product, so a
+    /// Restaurant organization's till can't ring up a Retail sale.
+    #[tokio::test]
+    async fn pos_26_a_sale_is_refused_product_not_enabled_outside_retail() {
+        let router = router().await;
+        let owner = user(980).await;
+        let shop = shop(&owner).await;
+        testing::seed_product(
+            &options().await,
+            shop.org,
+            scanpay_types::Product::Restaurant,
+        )
+        .await;
+        let cashier_user = member(shop.org, 981, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        open_till(&cashier).await;
+
+        let sale = Uuid::now_v7();
+        let response = create_sale(&router, &cashier, one_soda(&shop, sale, 1)).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+        let again = create_sale(&router, &cashier, one_soda(&shop, sale, 1)).await;
+        assert_eq!(
+            refusal(again, StatusCode::FORBIDDEN).await,
+            "product_not_enabled",
+            "stored under the sale id"
+        );
     }
 
     #[tokio::test]

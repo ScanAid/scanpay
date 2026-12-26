@@ -18,6 +18,12 @@ An Owner's suspension or removal is a `role_change_requests` row of kind `suspen
 
 A worker built before this migration opens a suspension or removal approval without `ends_membership`, so the member it is about could decide it when exactly two Owners remain (the exception meant only for a demotion). The same order applies, and do not ask to suspend or remove an Owner until no old worker runs.
 
+## `20261226000009` (organization `business_settings`) is a fourth
+
+The product an organization runs (POS-26) is stored by the worker when it delivers `organization.created` and makes the founder Owner. A worker built before this migration makes the Owner but stores no product, and the event is then delivered, so nothing writes the setting later. Every product check then fails closed: Retail's sales, tenders, voids, returns, refunds and offline sync, and every Restaurant command, answer `product_not_enabled` for that organization, and V30 (Open) gives no way to change a product. The migration's own backfill covers organizations that exist when it runs; a new worker that later delivers one of their founding events keeps the backfilled setting.
+
+If an old worker did deliver a founding event after the migration, that organization has no `organization.business_settings` row. No repair command exists yet: a database administrator inserts the row with the product named in that `organization.created` event (`retail` when it names none), as the schema owner, and the deploy record says which organization and why.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.
@@ -26,6 +32,8 @@ A worker built before this migration opens a suspension or removal approval with
 4. Start the new API.
 
 Do not ask to suspend or remove an Owner until step 3 is done and no old worker is running. If one did run, withdraw the stuck request (`POST /v1/role-change-requests/{id}/withdraw`) and ask again.
+
+Do not create an organization until step 3 is done and no old worker is running.
 
 Do not run a rebuild (`POST /v1/reports/rebuild`) until step 3 is done and no old worker is running. If one did run, rebuild the days it delivered events for.
 

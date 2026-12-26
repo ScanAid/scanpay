@@ -8,6 +8,9 @@ use scanpay_tx::{
 use scanpay_types::{IdempotencyKey, Money};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+
+use super::organization_product::require_product;
+use scanpay_types::Product;
 use uuid::Uuid;
 
 use super::sale::{
@@ -255,6 +258,10 @@ pub async fn sync_sale_at(
         |tx: &mut CommandTx<Retail>| {
             let sale = sale.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 // One reference names one sale of one device, and two syncs
                 // of the same device may arrive together: serialize them
                 // before either table is read, until commit.
@@ -758,6 +765,10 @@ pub async fn accept_held_sale(
         command,
         move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let held: Option<Held> = tx
                     .fetch_optional(sqlx::query_as(HELD).bind(sale_id))
                     .await?;
@@ -850,6 +861,10 @@ pub async fn reject_held_sale(
         move |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let held: Option<Held> = tx
                     .fetch_optional(sqlx::query_as(HELD).bind(sale_id))
                     .await?;
@@ -1050,6 +1065,10 @@ pub async fn resolve_held_sale(
         move |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let held: Option<Held> = tx
                     .fetch_optional(sqlx::query_as(HELD).bind(sale_id))
                     .await?;

@@ -3,10 +3,14 @@
 
 mod export;
 mod offline;
+mod organization_product;
 mod product;
 mod receipt;
 mod refund;
 mod report;
+mod restaurant_bill;
+mod restaurant_order;
+mod restaurant_table;
 mod sale;
 mod stock;
 mod tax;
@@ -18,6 +22,7 @@ pub use offline::{
     HeldPage, OfflineLine, OfflineSale, Resolution, Resolve, StockDecision, accept_held_sale,
     list_held_sales, reject_held_sale, resolve_held_sale, sync_sale, sync_sale_at,
 };
+pub use organization_product::require_product;
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };
@@ -29,6 +34,14 @@ pub use refund::{
 pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
     sales_report,
+};
+pub use restaurant_bill::{get_bill, produce_bill, produce_split_bill, tender_bill, void_bill};
+pub use restaurant_order::{
+    add_order_line, cancel_order, get_order, open_order, remove_order_line, set_order_line_quantity,
+};
+pub use restaurant_table::{
+    close_restaurant_table, create_restaurant_table, list_restaurant_tables,
+    rename_restaurant_table,
 };
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, create_sale_with_customer,

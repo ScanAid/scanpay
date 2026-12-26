@@ -13,7 +13,7 @@ use sqlx::{
 };
 use std::path::Path;
 
-use scanpay_types::{IdempotencyKey, OrganizationId};
+use scanpay_types::{IdempotencyKey, OrganizationId, Product};
 use uuid::Uuid;
 
 use crate::{AccessToken, SignedIn};
@@ -182,8 +182,8 @@ pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
 }
 
 /// Seeds an organization founded by `founder`, with the founder as its active
-/// Owner, as superuser. `status` is the organization's: `active`,
-/// `suspended` or `closed`.
+/// Owner and running Retail, as superuser. `status` is the organization's:
+/// `active`, `suspended` or `closed`.
 pub async fn seed_organization(
     options: &PgConnectOptions,
     founder: Uuid,
@@ -202,6 +202,15 @@ pub async fn seed_organization(
     .await
     .unwrap();
     add_member(&mut conn, id, founder, "owner", true, "active").await;
+    // As the founding command does (POS-26); `seed_product` replaces it.
+    sqlx::query(
+        "INSERT INTO organization.business_settings (organization_id, product, set_at) \
+         VALUES ($1, 'retail', clock_timestamp())",
+    )
+    .bind(id.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
     if status != "active" {
         sqlx::query("UPDATE shared.organizations SET status = $2, version = 2 WHERE id = $1")
             .bind(id.as_uuid())
@@ -212,6 +221,54 @@ pub async fn seed_organization(
     }
     conn.close().await.unwrap();
     id
+}
+
+/// Makes a seeded organization run `product` instead of Retail (POS-26), as
+/// superuser. A stored product is final, even to its owner role, so this
+/// bypasses that trigger for its own transaction only: tests alone do this.
+pub async fn seed_product(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    product: Product,
+) {
+    replace_product(options, organization_id, Some(product)).await;
+}
+
+/// Removes a seeded organization's product, as superuser, to test that a
+/// product check fails closed when no setting exists.
+pub async fn clear_product(options: &PgConnectOptions, organization_id: OrganizationId) {
+    replace_product(options, organization_id, None).await;
+}
+
+async fn replace_product(
+    options: &PgConnectOptions,
+    organization_id: OrganizationId,
+    product: Option<Product>,
+) {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM organization.business_settings WHERE organization_id = $1")
+        .bind(organization_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    if let Some(product) = product {
+        sqlx::query(
+            "INSERT INTO organization.business_settings (organization_id, product, set_at) \
+             VALUES ($1, $2, clock_timestamp())",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(product.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    conn.close().await.unwrap();
 }
 
 /// Adds a member to a seeded organization, as superuser, with its history:

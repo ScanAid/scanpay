@@ -24,6 +24,9 @@ use scanpay_tx::{
 use scanpay_types::{IdempotencyKey, Money, OrganizationId, new_id};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+
+use super::organization_product::require_product;
+use scanpay_types::Product;
 use uuid::Uuid;
 
 use crate::db::{SaleReader, stock::put_back_returned, till_session::EXPECTED_CASH};
@@ -158,6 +161,10 @@ pub async fn record_return(
         move |tx: &mut CommandTx<Retail>| {
             let (lines, reason) = (lines.clone(), reason.clone());
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let sale: Option<(String, String)> = tx
                     .fetch_optional(
                         sqlx::query_as(
@@ -341,6 +348,10 @@ pub async fn request_cash_refund(
         command,
         move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let found: Option<(Uuid, i64, String)> = tx
                     .fetch_optional(
                         sqlx::query_as(
@@ -549,6 +560,10 @@ pub async fn execute_cash_refund(
         command,
         move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let session: Option<(Uuid, Uuid)> = tx
                     .fetch_optional(
                         sqlx::query_as(

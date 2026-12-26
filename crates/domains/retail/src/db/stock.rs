@@ -63,6 +63,7 @@ struct Source<'a> {
     kind: &'static str,
     sale_id: Option<Uuid>,
     return_id: Option<Uuid>,
+    bill_id: Option<Uuid>,
     reason: Option<&'a str>,
     user_id: Uuid,
 }
@@ -119,9 +120,9 @@ async fn write_movements(
         sqlx::query(
             "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
                quantity, on_hand_after, sale_id, return_id, reason, recorded_by_user_id, \
-               recorded_at) \
+               recorded_at, bill_id) \
              SELECT x.id, l.organization_id, l.product_id, l.last_seq, $4, x.units, l.on_hand, \
-                    $5, $6, $7, $8, clock_timestamp() \
+                    $5, $6, $7, $8, clock_timestamp(), $9 \
              FROM unnest($1::uuid[], $2::uuid[], $3::bigint[]) AS x(id, product, units) \
              JOIN retail.stock_levels l ON l.product_id = x.product",
         )
@@ -132,7 +133,8 @@ async fn write_movements(
         .bind(source.sale_id)
         .bind(source.return_id)
         .bind(source.reason)
-        .bind(source.user_id),
+        .bind(source.user_id)
+        .bind(source.bill_id),
     )
     .await?;
     Ok(ids)
@@ -275,10 +277,76 @@ pub(super) async fn take_out_sold(
             kind: "sale",
             sale_id: Some(sale_id),
             return_id: None,
+            bill_id: None,
             reason: None,
             user_id,
         };
         apply(tx, source, &sold).await?;
+    }
+    Ok(())
+}
+
+/// Takes a paid Restaurant bill's tracked products out of stock (V5), in the
+/// transaction that pays it: one `bill` movement a product, for the units of
+/// its frozen lines. Products that aren't tracked are left out.
+pub(super) async fn take_out_billed(
+    tx: &mut CommandTx<Retail>,
+    bill_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let billed: Vec<(Uuid, i64)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT product_ref, -sum(quantity)::bigint FROM retail.restaurant_bill_lines \
+                 WHERE bill_id = $1 GROUP BY product_ref ORDER BY product_ref",
+            )
+            .bind(bill_id),
+        )
+        .await?;
+    if !billed.is_empty() {
+        let source = Source {
+            kind: "bill",
+            sale_id: None,
+            return_id: None,
+            bill_id: Some(bill_id),
+            reason: None,
+            user_id,
+        };
+        apply(tx, source, &billed).await?;
+    }
+    Ok(())
+}
+
+/// Takes a split order's live lines out of stock once, when its last part
+/// (`bill_id`) is paid, in that transaction (V5).
+pub(super) async fn take_out_split(
+    tx: &mut CommandTx<Retail>,
+    order_id: Uuid,
+    bill_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let organization = tx.organization_id().as_uuid();
+    let billed: Vec<(Uuid, i64)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT product_ref, -sum(quantity)::bigint \
+                 FROM retail.restaurant_order_live_lines($1, $2) \
+                 GROUP BY product_ref ORDER BY product_ref",
+            )
+            .bind(organization)
+            .bind(order_id),
+        )
+        .await?;
+    if !billed.is_empty() {
+        let source = Source {
+            kind: "bill",
+            sale_id: None,
+            return_id: None,
+            bill_id: Some(bill_id),
+            reason: None,
+            user_id,
+        };
+        apply(tx, source, &billed).await?;
     }
     Ok(())
 }
@@ -307,6 +375,7 @@ pub(super) async fn put_back_returned(
             kind: "return",
             sale_id: None,
             return_id: Some(return_id),
+            bill_id: None,
             reason: None,
             user_id,
         };
@@ -396,6 +465,7 @@ pub async fn start_stock_tracking(
                     kind: "opening_count",
                     sale_id: None,
                     return_id: None,
+                    bill_id: None,
                     reason: None,
                     user_id,
                 };
@@ -504,6 +574,7 @@ pub async fn record_stock_movement(
                     kind: movement.kind.as_str(),
                     sale_id: None,
                     return_id: None,
+                    bill_id: None,
                     reason: movement.reason.as_deref(),
                     user_id,
                 };

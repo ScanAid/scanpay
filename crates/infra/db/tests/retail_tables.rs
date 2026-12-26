@@ -101,6 +101,12 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
             "receipt_reprints",
             "receipts",
             "report_counted",
+            "restaurant_bill_lines",
+            "restaurant_bill_tenders",
+            "restaurant_bills",
+            "restaurant_order_lines",
+            "restaurant_orders",
+            "restaurant_tables",
             "return_lines",
             "returns",
             "sale_lines",
@@ -310,4 +316,110 @@ async fn till_v1_is_owned_by_the_contract_role_behind_a_barrier() {
             .unwrap_or_default()
             .contains(&"security_barrier=true".to_owned())
     );
+}
+
+const INSERT_TABLE: &str = "INSERT INTO retail.restaurant_tables \
+     (id, organization_id, branch_ref, name, status, version, created_by_user_id, created_at) \
+     VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'active', 1, $1::uuid, clock_timestamp())";
+
+async fn insert_table(
+    conn: &mut PgConnection,
+    table: &str,
+    org: &str,
+    branch: &str,
+    name: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(INSERT_TABLE)
+        .bind(table)
+        .bind(org)
+        .bind(branch)
+        .bind(name)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn v5_an_active_table_name_is_unique_in_its_branch_ignoring_case() {
+    let (a, b) = (org(10), org(11));
+    let (branch, other) = (id(0x7000_0001), id(0x7000_0002));
+    let mut conn = producer(&a).await;
+    insert_table(&mut conn, &id(0x7100_0001), &a, &branch, "Patio 2")
+        .await
+        .unwrap();
+    let again = insert_table(&mut conn, &id(0x7100_0002), &a, &branch, "PATIO 2").await;
+    assert_eq!(code(again).as_deref(), Some("23505"));
+    insert_table(&mut conn, &id(0x7100_0003), &a, &other, "Patio 2")
+        .await
+        .expect("another branch may use the name");
+    insert_table(
+        &mut producer(&b).await,
+        &id(0x7100_0004),
+        &b,
+        &branch,
+        "Patio 2",
+    )
+    .await
+    .expect("another organization may use the name");
+}
+
+#[tokio::test]
+async fn v5_a_closed_table_is_final_and_its_name_is_free_again() {
+    let a = org(12);
+    let branch = id(0x7000_0003);
+    let mut conn = producer(&a).await;
+    insert_table(&mut conn, &id(0x7100_0010), &a, &branch, "T1")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE retail.restaurant_tables \
+         SET status = 'closed', closed_at = clock_timestamp(), version = 2 WHERE id = $1::uuid",
+    )
+    .bind(id(0x7100_0010))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for change in [
+        "UPDATE retail.restaurant_tables SET name = 'T9' WHERE id = $1::uuid",
+        "UPDATE retail.restaurant_tables SET status = 'active', closed_at = NULL \
+         WHERE id = $1::uuid",
+    ] {
+        let result = sqlx::query(change)
+            .bind(id(0x7100_0010))
+            .execute(&mut conn)
+            .await;
+        assert!(result.is_err(), "a closed table must not change: {change}");
+    }
+    // The failed statements aborted nothing here: each ran in its own
+    // implicit transaction.
+    insert_table(&mut conn, &id(0x7100_0011), &a, &branch, "T1")
+        .await
+        .expect("a closed table's name is free");
+}
+
+#[tokio::test]
+async fn v5_a_table_cannot_be_deleted_or_moved_and_other_organizations_cannot_see_it() {
+    let (a, b) = (org(13), org(14));
+    let branch = id(0x7000_0004);
+    let mut conn = producer(&a).await;
+    insert_table(&mut conn, &id(0x7100_0020), &a, &branch, "T1")
+        .await
+        .unwrap();
+    let delete = sqlx::query("DELETE FROM retail.restaurant_tables WHERE id = $1::uuid")
+        .bind(id(0x7100_0020))
+        .execute(&mut conn)
+        .await;
+    assert_eq!(code(delete).as_deref(), Some("42501"));
+    let moved = sqlx::query(
+        "UPDATE retail.restaurant_tables SET branch_ref = gen_random_uuid() WHERE id = $1::uuid",
+    )
+    .bind(id(0x7100_0020))
+    .execute(&mut conn)
+    .await;
+    assert_eq!(code(moved).as_deref(), Some("42501"));
+    let theirs: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.restaurant_tables")
+        .fetch_one(&mut producer(&b).await)
+        .await
+        .unwrap();
+    assert_eq!(theirs, 0);
 }

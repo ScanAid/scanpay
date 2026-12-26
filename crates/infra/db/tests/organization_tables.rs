@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 26] = [
+const MATRIX: [(&str, &[&str]); 27] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -203,6 +203,8 @@ const MATRIX: [(&str, &[&str]); 26] = [
     ("report.rebuild", &["owner"]),
     // POS-22: the offline review queue (Mwapsam, 25 Dec 2026).
     ("sync.review", &["owner", "manager"]),
+    // V5: Restaurant tables (Mwapsam, 26 Dec 2026). Orders reuse `sale.create`.
+    ("table.manage", &["owner", "manager"]),
 ];
 
 #[tokio::test]
@@ -681,6 +683,7 @@ async fn every_organization_tenant_table_forces_row_level_security() {
     assert_eq!(
         tables.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(),
         [
+            "business_settings",
             "command_keys",
             "invitations",
             "member_home_branches",

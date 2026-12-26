@@ -15,6 +15,7 @@ use axum::{
 };
 use scanpay_shared::{db, domain::NewOrganization};
 use scanpay_tx::{CommandError, Completed, Outcome};
+use scanpay_types::Product;
 use serde::Deserialize;
 use tracing::{error, info};
 
@@ -39,6 +40,8 @@ pub fn routes(api: Api) -> Router {
 struct CreateBody {
     legal_name: String,
     trading_name: Option<String>,
+    /// `retail` when left out (POS-26).
+    product: Option<String>,
 }
 
 async fn create(
@@ -61,8 +64,19 @@ async fn create(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
+    let product = match body.product.as_deref().map(Product::parse).transpose() {
+        Ok(product) => product.unwrap_or(Product::Retail),
+        Err(err) => {
+            return refuse(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                err.code(),
+                &err.to_string(),
+            );
+        }
+    };
     let request = match NewOrganization::parse(&body.legal_name, body.trading_name.as_deref()) {
-        Ok(request) => request,
+        Ok(request) => request.with_product(product),
         Err(err) => {
             return refuse(
                 &headers,
@@ -268,6 +282,94 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(founding, founder.user_id);
+    }
+
+    async fn created_event_product(id: Uuid) -> Value {
+        sqlx::query_scalar(
+            "SELECT payload->'product' FROM shared.outbox_events \
+             WHERE event_type = 'organization.created' AND aggregate_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pos_26_the_organization_created_event_names_the_product() {
+        let router = router().await;
+        let founder = user(111).await;
+        for (n, product) in [
+            (11, "restaurant"),
+            (12, "fuel"),
+            (13, "transit"),
+            (14, "retail"),
+        ] {
+            let body = json!({ "legal_name": "Kabwe Traders Ltd", "product": product });
+            let response = create(&router, &founder, &key(n), body).await;
+            assert_eq!(response.status(), StatusCode::CREATED, "{product}");
+            let id: Uuid = json_body(response).await["organization_id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(created_event_product(id).await, json!(product));
+        }
+    }
+
+    #[tokio::test]
+    async fn pos_26_an_organization_created_without_a_product_runs_retail() {
+        let router = router().await;
+        let founder = user(112).await;
+        let response = create(&router, &founder, &key(15), kabwe()).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let id: Uuid = json_body(response).await["organization_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(created_event_product(id).await, json!("retail"));
+    }
+
+    #[tokio::test]
+    async fn pos_26_an_unknown_product_is_400_invalid_product_and_nothing_is_created() {
+        let router = router().await;
+        let founder = user(113).await;
+        for (n, product) in [(16, "bar"), (17, "Retail"), (18, "")] {
+            let body = json!({ "legal_name": "Kabwe Traders Ltd", "product": product });
+            let response = create(&router, &founder, &key(n), body).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_product",
+                "{product:?}"
+            );
+        }
+        // Not a string at all is an invalid request, as for any other field.
+        let body = json!({ "legal_name": "Kabwe Traders Ltd", "product": 7 });
+        let response = create(&router, &founder, &key(19), body).await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+        assert_eq!(organizations_founded_by(&founder).await, 0);
+    }
+
+    #[tokio::test]
+    async fn pos_26_the_same_key_with_another_product_is_409_idempotency_conflict() {
+        let router = router().await;
+        let founder = user(114).await;
+        let cafe = json!({ "legal_name": "Kabwe Traders Ltd", "product": "restaurant" });
+        let first = create(&router, &founder, &key(20), cafe.clone()).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let again = create(&router, &founder, &key(20), cafe).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        let fuel = json!({ "legal_name": "Kabwe Traders Ltd", "product": "fuel" });
+        let response = create(&router, &founder, &key(20), fuel).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        assert_eq!(organizations_founded_by(&founder).await, 1);
     }
 
     #[tokio::test]

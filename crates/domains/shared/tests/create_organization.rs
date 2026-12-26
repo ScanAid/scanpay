@@ -114,6 +114,7 @@ async fn shr_21_organization_created_event_names_the_founder() {
         serde_json::json!({
             "organization_id": org,
             "founding_user_id": seeded.user_id,
+            "product": "retail",
         })
     );
 }

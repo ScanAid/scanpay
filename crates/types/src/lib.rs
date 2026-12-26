@@ -8,8 +8,10 @@ mod error;
 mod id;
 mod money;
 mod phone;
+mod product;
 
 pub use error::ValidationError;
 pub use id::{IdempotencyKey, OrganizationId, new_id};
 pub use money::{Currency, Money};
 pub use phone::PhoneE164;
+pub use product::Product;

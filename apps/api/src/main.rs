@@ -16,6 +16,9 @@ mod products;
 mod receipts;
 mod refunds;
 mod reports;
+mod restaurant_bills;
+mod restaurant_orders;
+mod restaurant_tables;
 mod sales;
 mod sessions;
 mod sign_in;
@@ -210,6 +213,9 @@ fn api_routes(
     .merge(products::routes(api.clone()))
     .merge(stock::routes(api.clone()))
     .merge(tax::routes(api.clone()))
+    .merge(restaurant_tables::routes(api.clone()))
+    .merge(restaurant_bills::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_orders::routes(api.clone()))
     .merge(sales::routes(api.clone(), recorded_tenders))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone()))

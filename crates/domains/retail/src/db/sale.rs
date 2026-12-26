@@ -22,6 +22,9 @@ use scanpay_tx::{
 use scanpay_types::{Currency, IdempotencyKey, Money, new_id};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+
+use super::organization_product::require_product;
+use scanpay_types::Product;
 use uuid::Uuid;
 
 use super::{stock::take_out_sold, till_session::EXPECTED_CASH};
@@ -234,6 +237,10 @@ pub async fn create_sale_with_customer(
         |tx: &mut CommandTx<Retail>| {
             let lines = lines.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let now_ms: i64 = tx
                     .fetch_scalar(sqlx::query_scalar(
                         "SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
@@ -595,7 +602,7 @@ pub async fn tender_sale(
 
 /// What a tender says, for the command's fingerprint. A whole cash tender
 /// keeps its Phase 1 text, so keys stored before V25 still match.
-fn canonical_tender(sale_id: Uuid, intent: &TenderIntent) -> String {
+pub(super) fn canonical_tender(sale_id: Uuid, intent: &TenderIntent) -> String {
     let payable = intent.payable;
     let amount = intent.amount.map(|a| a.amount_minor());
     match &intent.kind {
@@ -681,6 +688,10 @@ pub async fn record_tender(
         |tx: &mut CommandTx<Retail>| {
             let intent = intent.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let Some(sale) = lock_sale(tx, sale_id).await? else {
                     return refuse("sale_not_found");
                 };
@@ -934,6 +945,10 @@ pub async fn void_sale(
         |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
+                // Retail's lifecycle only (POS-26).
+                if let Some(refusal) = require_product(tx, Product::Retail).await? {
+                    return Ok(refusal);
+                }
                 let Some(sale) = lock_sale(tx, sale_id).await? else {
                     return refuse("sale_not_found");
                 };

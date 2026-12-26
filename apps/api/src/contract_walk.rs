@@ -1098,6 +1098,222 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         .await;
     let member = format!("/v1/members/{membership}");
 
+    // V5 in a Restaurant organization of its own: an organization runs one
+    // product (POS-26), so the shop above, which runs Retail, can't.
+    let cafe_owner = testing::seed_user(&options, 6).await;
+    let cafe = testing::seed_organization(&options, cafe_owner.user_id, "active").await;
+    testing::seed_product(&options, cafe, scanpay_types::Product::Restaurant).await;
+    let cafe_bearer = testing::seed_bound_bearer(&options, &cafe_owner, cafe).await;
+    let cafe_bearer = cafe_bearer.as_str();
+    let cafe_till = testing::seed_till(&options, cafe).await;
+    let cafe_device =
+        testing::seed_device(&options, cafe, cafe_till, Uuid::now_v7().as_bytes()).await;
+    let cafe_pos = testing::seed_cashier_session(&options, &cafe_owner, cafe, cafe_device)
+        .await
+        .bearer;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/tills/{cafe_till}/sessions"),
+        Some(&cafe_pos),
+        Some(json!({ "currency": "ZMW", "float_minor": 0 })),
+    )
+    .await;
+    let dish = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/products",
+            Some(cafe_bearer),
+            Some(
+                json!({ "name": "Nshima and beans", "unit_price_minor": 4500, "currency": "ZMW" }),
+            ),
+        )
+        .await;
+    let dish = text(&dish, "product_id");
+    // V5: a Restaurant table is created, listed, renamed and closed.
+    let table = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/tables",
+            Some(cafe_bearer),
+            Some(json!({ "name": "T1" })),
+        )
+        .await;
+    let table = text(&table, "table_id");
+    walk.expect(200, "GET", "/v1/restaurant/tables", Some(cafe_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/restaurant/tables/{table}"),
+        Some(cafe_bearer),
+        Some(json!({ "name": "Window 1", "version": 1 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/tables/{table}/close"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 2 })),
+    )
+    .await;
+    // V5: a takeaway order at the cafe's till: opened, read, a line added,
+    // changed and removed, then cancelled by its opener.
+    let order = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": order })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/orders/{order}"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 2 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/restaurant/orders/{order}/lines/1"),
+        Some(&cafe_pos),
+        Some(json!({ "quantity": 3 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "DELETE",
+        &format!("/v1/restaurant/orders/{order}/lines/1"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/cancel"),
+        Some(&cafe_pos),
+        Some(json!({ "reason": "customer left" })),
+    )
+    .await;
+    // V5: another order is billed, its bill read and voided (the order is
+    // open again), billed anew and paid in cash by the session's opener.
+    let order = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": order })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 1 })),
+    )
+    .await;
+    let bill = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/bill"),
+            Some(&cafe_pos),
+            None,
+        )
+        .await;
+    let bill = text(&bill, "bill_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/bills/{bill}"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/bills/{bill}/void"),
+        Some(&cafe_pos),
+        Some(json!({ "reason": "wrong table" })),
+    )
+    .await;
+    let bill = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/bill"),
+            Some(&cafe_pos),
+            None,
+        )
+        .await;
+    let bill = text(&bill, "bill_id");
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/bills/{bill}/tenders"),
+        Some(&cafe_pos),
+        Some(json!({ "currency": "ZMW", "payable_minor": 4500,
+                     "cash_received_minor": 5000, "change_minor": 500 })),
+    )
+    .await;
+    // V5: a third order of two dishes is split into two equal parts, and
+    // the first part is paid on its own.
+    let order = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": order })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 2 })),
+    )
+    .await;
+    let parts = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/split-bill"),
+            Some(&cafe_pos),
+            Some(json!({ "equal_parts": 2 })),
+        )
+        .await;
+    let part = parts["bills"][0]["bill_id"].as_str().unwrap().to_owned();
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/bills/{part}/tenders"),
+        Some(&cafe_pos),
+        Some(json!({ "currency": "ZMW", "payable_minor": 4500,
+                     "cash_received_minor": 4500, "change_minor": 0 })),
+    )
+    .await;
+
     // TEAM-05: with a second Owner, a promotion to Finance needs the
     // caller's step-up for that command and key, and waits for the other
     // Owner; its requester withdraws it.
