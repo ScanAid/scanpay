@@ -340,7 +340,7 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 
 **Phase 3: reliability**
 - **POS-21** An offline sync endpoint accepts cash sales submitted late, idempotently by sale id, within a maximum offline age (V17).
-- **POS-22** Sync conflicts are never silently dropped. A changed price or a deactivated product is accepted at the price paid and flagged. A sale older than the maximum age, or from a revoked device or closed session, goes to a review queue (V17).
+- **POS-22** Sync conflicts are never silently dropped. A changed price or a deactivated product is accepted at the price paid and flagged. A sale older than the maximum age, or from a closed session, goes to a review queue (V17). A sale whose id an online sale already uses is held for review (`sale_exists`) and never overwrites it. A revoked device is refused (`device_revoked`) and holds nothing: its unsynced sales are not recovered automatically, and an owner-authorized recovery that reconciles the terminal's records and cash is a future requirement, not yet specified (Mwapsam, 26 Dec 2026).
 - **POS-23** An offline receipt carries a provisional reference, unique per device. The final number is assigned at sync, and the two stay linked (V28).
 - **POS-24** Device registration, revocation and audit trails for every sensitive POS action (R9).
 

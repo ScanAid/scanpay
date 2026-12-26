@@ -947,3 +947,116 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | The counting SQL was rewritten to take a list of ids and sum per day, so a rebuild is a few statements, not one per record; the existing report tests pass unchanged. The reports now leave out days with nothing on them, since a rebuild leaves emptied rows behind (rows are never deleted) |
 | 9 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (`POST /v1/reports/rebuild`), CLAUDE.md, the retail README |
 | 10 | Pending: complete on the pull request |
+
+### `20261226000000`: retail's offline sales
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** POS-21 and POS-23 (Phase 3; V17 and V28 decided by Mwapsam 25 Dec 2026): a sale a device made offline is synced once, and the provisional reference printed on its receipt stays linked to the final receipt number.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000000_retail_offline_sales.sql`: the table `retail.offline_sales` (`organization_id`, `sale_id`, `device_ref`, `till_id`, `provisional_ref`, `made_at`, `synced_at`). Schema `retail` only. Key `(organization_id, sale_id)`: a sale has one record. `UNIQUE (organization_id, device_ref, provisional_ref)`: a device's reference names one sale. `provisional_ref` is checked against `^P-[A-Z0-9]{1,8}-[0-9]{1,9}$`; foreign keys to the same organization's `pos_sales` and `tills` |
+| 2 | Opens with the guard. No role created. `retail_producer` gets SELECT and INSERT only: **no UPDATE and no DELETE**. Row-level security enabled and forced, one policy `own_organization` with a check on both sides |
+| 3 | **No backfill and no lifting of row-level security**: no sale before this was made offline |
+| 4 | Written in the same transaction as the sale, its tender and its receipt, by one command (`sync_sale`); a refusal is stored and creates nothing, so the record exists only for a completed sale. No status column yet: held and rejected sales (the review queue, POS-22) are a later slice and a later migration |
+| 5 | Retail `tests/offline_sales.rs` (6 tests): a clean sale is completed with a receipt, a cash movement and its record; a retry replays and never duplicates (one sale, receipt, tender and record), and the same id with another body is refused; a reference names one sale of one device and a malformed or final-number reference is refused; a sale over 72 hours old, from the future or with an id far from its time is refused whole; a changed price and a deactivated product are refused; wrong figures are refused (`total_mismatch`, `underpaid`, `change_mismatch`) and record nothing. `retail_tables.rs` lists the new table. All written together with the code **and not run before the migration or the code existed**, so none was seen failing first; the domain unit tests (`domain/offline.rs`) were written with their code too |
+| 6 | **Not tested:** two devices of one organization using the same reference (the unique key includes the device, so they may; checked by reading, not by a test), and a sync racing the closing of its till session. The sale lock order is the same as an online sale's |
+| 7 | **Cash-up and reports count a synced sale when it is synced**, not when it was made (its cash movement and its sale totals carry the sync time); `made_at` is kept here. A sale made on one day and synced the next appears in the second day's totals and in the till session open at sync |
+| 8 | Decided by Mwapsam, 25 Dec 2026: 72 hours, `P-<till code>-<device counter>` kept linked to the final number, the device keeps its counter, one finished sale per request, a rejected sale will be a record with a reason and never a sale (not built yet) |
+| 9 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (`POST /v1/sync/sales`), CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000001`: organization's permission to review held offline sales
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** POS-22 (Phase 3; decided by Mwapsam 25 Dec 2026): an Owner or Manager resolves the review queue of offline sales.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000001_organization_sync_review_permission.sql`: one row in `organization.permissions` (`sync.review`) and two in `organization.role_permissions` (Owner, Manager). Reference data only; no table, grant or policy changes |
+| 2 | Opens with the guard. No role created. No backfill: existing Owners and Managers hold it at once through their role, as for every earlier permission |
+| 3 | `organization_tables.rs` (the matrix, now 26 entries) and the founding test (an Owner holds 24) fail if a role gains or loses a permission silently. Both were changed with the migration and **not run before it existed**, so not seen failing first. Retail `tests/held_sales.rs` refuses a Cashier a list, an accept and a reject (`not_permitted`), written before the code but **not run before it** |
+| 4 | Decided by Mwapsam, 25 Dec 2026 |
+| 5 | A new migration; no earlier one is edited. `docs/api/openapi.yaml`, CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000002`: retail's review queue for offline sales
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** POS-22 (Phase 3; V17 decided by Mwapsam 25 Dec 2026): an offline sale that needs a person's decision is kept whole, not refused and not dropped, until an Owner or Manager accepts or rejects it.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000002_retail_held_sales.sql`: the table `retail.held_sales` (the sale id, device, till, who synced it, provisional reference, when made and held, `reasons`, currency, `lines` as JSON with the device's unit prices, the payable and cash figures, `status` of `held`, `accepted` or `rejected`, who decided and when, a rejection reason, a version) and a column `flags` on `retail.offline_sales` (the reasons a sale was accepted from the queue; empty by default). Schema `retail` only. Key `(organization_id, sale_id)`; `UNIQUE (organization_id, device_ref, provisional_ref)`; checks on reasons (four allowed values, at least one), a positive payable, the status against the decision columns, the rejection reason (1 to 200 characters) and the reference format |
+| 2 | Opens with the guard. No role created. `retail_producer` gets SELECT and INSERT on `held_sales`, and **UPDATE on only five columns** (`status`, `resolved_by_user_id`, `resolved_at`, `reject_reason`, `version`); **no DELETE**. A trigger refuses any update from a decided row, any move back to `held`, a version step other than one, and any change to the other columns. Row-level security enabled and forced, one policy `own_organization` with a check on both sides. `offline_sales` keeps SELECT and INSERT only |
+| 3 | **No backfill and no lifting of row-level security:** no sale was held before this; the new `flags` column defaults to empty |
+| 4 | A held sale is not a sale: nothing but this row exists until it is accepted. Accepting creates the sale, tender, receipt and stock movement in one transaction with the decision update; rejecting only updates this row |
+| 5 | Retail `tests/held_sales.rs` (7 tests): each reason holds the sale whole and a retry replays; a closed session holds and bad figures, a bad reference and a taken reference are still refused; a manager accepts at the price paid, flagged, the cash going on the till's open session, and a second accept is refused; accepting waits for an open session; a rejection leaves a record and no sale; who may review and not the member who synced it; the list, its filter and its paging, and another organization's. `tests/offline_sales.rs` (6, two changed from refusals to holds) and `retail_tables.rs` (the table list). All written before the code, but **not run before the migration and the code existed**, so none was seen failing first, except that the first compile of `held_sales.rs` failed on the missing functions |
+| 6 | **Not tested:** a sale accepted by two reviewers at once (the row lock `FOR UPDATE` and the status check make the second see `held_sale_not_open`, checked by reading, not by a test); a held sale whose product's catalogue currency later changes; and the volume of a very large queue (the list is paged, newest first, up to 200 a page) |
+| 7 | **Cash-up and reports count an accepted sale when it is accepted**, on the till session open then, not when it was made. A held sale adds nothing to either |
+| 8 | Decided by Mwapsam, 25 Dec 2026: held for age, price, product and closed session; accepted at the price paid and flagged; an Owner or Manager, never the one who synced it; a rejection is a record with its reason and never a sale; accepting needs the till's open session |
+| 9 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (`/v1/sync/held`, accept, reject, `HeldAnswer`, `HeldSale`), CLAUDE.md, the retail README |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000003`: organization's requests to suspend or remove an Owner
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** TEAM-05 (decided by Mwapsam 25 Dec 2026): suspending or removing an Owner needs another Owner's approval with step-up, as changing an Owner's role does.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000003_organization_owner_ending_requests.sql`: `organization.role_change_requests` takes two more kinds, `suspend` and `remove`, of one live membership (`membership_id` and `from_role_code` set, no phone, `to_role_code` equal to `from_role_code`). The kind check and the per-kind shape check are dropped and added again; the one-pending-request-per-member index becomes `kind <> 'invitation'`. No column, trigger, grant or policy changes |
+| 2 | Opens with the guard. No role created, no grant changed: `organization_producer` keeps SELECT, INSERT and UPDATE on the five ending columns only, and no DELETE. The ending trigger (a request ends once, nothing else about it changes) is untouched, so a request's kind is still never edited |
+| 3 | **The two checks are dropped by what they say, not by name:** their names were made by PostgreSQL, so a `DO` block finds the check constraints on the table whose definition names `'invitation'` (the kind check and the shape check, and no other) and drops them. The status check does not mention it and stays. Reviewer: confirm this finds exactly two constraints on a database migrated from `20261219000009` (the DB test shows the new checks work, not how many were dropped) |
+| 4 | **No backfill and no lifting of row-level security:** every existing row is a `role_change` or `invitation` and already satisfies the new checks, which the `ADD CONSTRAINT` validates against them |
+| 5 | `crates/infra/db/tests/organization_tables.rs`: a `suspend` request that names another role is refused (23514), one for an Owner is accepted, a second pending request of any kind for that member is refused (23505, also against a role change), a `remove` with a phone is refused, and a kind is never edited (42501). **Written after the migration, so not seen failing first.** Organization's `tests/role_change.rs` (5 new tests: a request for a third Owner, applied on the decision; the member can't approve their own suspension; two Owners can't end each other; an Owner leaves with step-up; a suspended Owner is removed by the sole Owner) were seen failing before the code and pass |
+| 6 | **Not tested:** that the commit-time last-Owner check still holds when two approved endings apply together (each applies in its own transaction, under the access-head lock, and a request needs an Owner other than the member and the requester, so at least two Owners remain; checked by reading, not by a test); the migration against a database holding pending requests (none can exist before this) |
+| 7 | Decided by Mwapsam, 25 Dec 2026: another Owner approves with step-up, the Owner concerned may not, a sole Owner can't be suspended or removed, and an Owner may remove themselves with step-up while another remains. **A consequence he should confirm:** with exactly two Owners neither can suspend or remove the other against their will (`no_independent_owner`); a third Owner is needed first |
+| 8 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (`suspend` and `remove` answer 202; the request list's `kind`), CLAUDE.md, organization's README |
+| 9 | Applying a request is by `apply_role_change` on the `approval.decided` event, as for a role change; a request that fails its recheck ends `lapsed` with its reason (`member_changed`, `requester_not_owner`, `subject_approved`) |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000004`: shared's step-up for suspending or removing a member
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** TEAM-05 (decided by Mwapsam 25 Dec 2026): suspending or removing an Owner, and an Owner removing themselves, take an action-bound step-up. `shared.step_up_results.action` lists the commands a step-up can be for, so it takes `change_member_status`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000004_shared_step_up_member_status.sql`: the check `step_up_results_action_check` is dropped and added again with `change_member_status` as a fourth action. Nothing else about the table changes |
+| 2 | Opens with the guard. No role created, no grant changed, no policy changed; the table keeps row-level security forced and its insert-only history |
+| 3 | **No backfill:** every existing row names one of the first three actions |
+| 4 | `crates/infra/db/tests/step_up_tables.rs`: a step-up for `change_member_status` is recorded, and `void_sale` is still refused (23514). The new assertion was **seen failing before the migration**; the shared unit test of the action list was written with the code and not seen failing first |
+| 5 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (the action enum, twice), shared's `StepUpAction` |
+| 6 | Pending: complete on the pull request |
+
+### `20261226000005`: retail's `sale_exists` hold and `stock_skips`
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** Mwapsam's decisions of 26 Dec 2026 on a code review of offline sync: a sale whose id an online sale already uses is held for review (`sale_exists`) rather than overwriting it or failing with a 500; an offline sale made before a product's latest opening count must not take its units out of stock again, and the decision is kept for audit.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000005_retail_offline_sale_collisions_and_stock_skips.sql`: `retail.held_sales.reasons` is checked against a list that gains `sale_exists`, and a new table `retail.stock_skips` (sale, product, units, when the sale was made, when the count was recorded, `counted_at > made_at`; primary key sale and product; a foreign key to the sale) |
+| 2 | Opens with the guard. No role created. `retail_producer` gets SELECT and INSERT on `stock_skips` only (insert-only, no UPDATE or DELETE); row-level security is enabled and forced with the same own-organization policy as every retail table |
+| 3 | **The old reasons check is dropped by what it says, not by name** (a `DO` block finds the check constraints on `held_sales` that name `session_closed`). Reviewer: confirm it drops exactly one constraint; the DB tests show the widened check works, not how many were dropped. `offline_sales.flags` is not widened: a sale held as `sale_exists` is never accepted |
+| 4 | **No backfill:** no sale was held for this reason and none was skipped before |
+| 5 | Tests were written before the code and the migration. Seen failing first: the stock-skip test (`offline_sales.rs`), the concurrent-reference test and `retail_tables.rs` (the table list). **Not seen failing on their own:** the `sale_exists` hold, accept and reject test and the held-id test (`held_sales.rs`; the first run of that file did not compile, an environment glitch) and the accepted-sale stock test. **Not tested:** that `stock_skips` refuses UPDATE and DELETE (the grants say so; no direct test) |
+| 6 | **Rule to confirm (item for Mwapsam):** a count's time is when it was *recorded*, not when the shelf was counted, so a sale made between the physical count and its recording is skipped. Ambiguous cases are **not** held for review; this is not built |
+| 7 | A new migration; no earlier one is edited. `docs/api/openapi.yaml` (reasons enums, `sale_exists`), CLAUDE.md, 01, 02, 04 and 06 |
+| 8 | Pending: complete on the pull request |
+
+### `20261226000006`: workflow's `ends_membership` on an approval request
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request yet.
+- **Why:** TEAM-05 (Mwapsam, 25 Dec 2026): the member being suspended or removed never decides it. A code review found that the two-Owner exception (the member being *demoted* may approve their own demotion) also reached suspension and removal, because both use the same approval kind and workflow could not tell them apart.
+- **Where the fact lives:** workflow cannot read organization's request (a domain reads another only through a contract view), so organization's existing `role_change.requested` event (it already names `kind`) is read by workflow's consumer, and workflow keeps one fact on the approval: `ends_membership`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000006_workflow_approval_ends_membership.sql`: `workflow.approval_requests` gains `ends_membership boolean NOT NULL DEFAULT false`, a check that only a `member_role_change` request can set it, and the transition trigger function is replaced so the column never changes after the request opens (the one tuple of immutable columns gains it) |
+| 2 | Opens with the guard. No role created, no grant changed (the producer's table-level INSERT covers the new column; its UPDATE stays the five decision columns), no policy changed |
+| 3 | **No backfill:** every existing row defaults to false, as it behaved before. None can be a suspension or removal, since those kinds first exist in `20261226000003`. A request opened by a worker built before this migration also gets false, so the two-Owner exception would still reach a suspension or removal until that worker is replaced: the deploy-order runbook says to stop old workers first |
+| 4 | `workflow/tests/role_change_approval.rs`: with two Owners, the member being suspended or removed is refused `self_approval` when approving and when rejecting, and nothing is decided. **Seen failing first** (the approval was accepted). The existing two-Owner demotion test still passes. **Not tested:** the migration against a database holding pending requests (none can exist before this); that the trigger refuses an edit of `ends_membership` (written by reading, not by a test) |
+| 5 | A new migration; no earlier one is edited. Workflow's consumer and `decide_approval`, organization's event unchanged |
+| 6 | Pending: complete on the pull request |

@@ -163,7 +163,7 @@ async fn change_status(
 }
 
 /// DEC-31 (decided 17 Dec 2026) as permission codes (Proposed, 05 §2).
-const MATRIX: [(&str, &[&str]); 25] = [
+const MATRIX: [(&str, &[&str]); 26] = [
     ("team.manage", &["owner"]),
     ("team.manage_staff", &["owner", "manager"]),
     ("device.manage", &["owner", "manager"]),
@@ -201,6 +201,8 @@ const MATRIX: [(&str, &[&str]); 25] = [
     ("tax.manage", &["owner"]),
     ("tax.read", &["owner", "manager", "finance"]),
     ("report.rebuild", &["owner"]),
+    // POS-22: the offline review queue (Mwapsam, 25 Dec 2026).
+    ("sync.review", &["owner", "manager"]),
 ];
 
 #[tokio::test]
@@ -974,6 +976,100 @@ async fn team_05_a_role_change_request_ends_once_and_is_never_edited_or_deleted(
     .execute(&mut conn)
     .await
     .unwrap();
+}
+
+/// A pending `suspend` or `remove` request `n` of `membership`, an Owner,
+/// with `to` as the role it names.
+async fn ending_request(
+    conn: &mut PgConnection,
+    org: &str,
+    n: u32,
+    kind: &str,
+    membership: &str,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO organization.role_change_requests \
+         (id, organization_id, kind, membership_id, from_role_code, to_role_code, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3, $4::uuid, 'owner', $5, $6::uuid, 'pending', \
+                 clock_timestamp(), 1)",
+    )
+    .bind(id(n))
+    .bind(org)
+    .bind(kind)
+    .bind(membership)
+    .bind(to)
+    .bind(user(n))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// TEAM-05, decided by Mwapsam 25 Dec 2026: suspending or removing an Owner
+/// is a kind of request too, of one live member whose role it leaves as it
+/// is, and a member has one pending request whatever it asks.
+#[tokio::test]
+async fn team_05_suspending_or_removing_an_owner_is_a_request_that_leaves_the_role_as_it_is() {
+    let o = org(70);
+    let mut conn = producer(&o).await;
+    activate(&mut conn, &o, &membership(70), &user(70), "owner", true)
+        .await
+        .unwrap();
+    activate(&mut conn, &o, &membership(71), &user(71), "owner", false)
+        .await
+        .unwrap();
+    let m = membership(71);
+    assert_eq!(
+        code(ending_request(&mut conn, &o, 700, "suspend", &m, "manager").await).as_deref(),
+        Some("23514"),
+        "the role does not change"
+    );
+    ending_request(&mut conn, &o, 701, "suspend", &m, "owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        code(ending_request(&mut conn, &o, 702, "remove", &m, "owner").await).as_deref(),
+        Some("23505"),
+        "one pending request per member, of any kind"
+    );
+    assert_eq!(
+        code(
+            role_change_request(&mut conn, &o, 703, Some(&m), Some("owner"), None, "manager").await
+        )
+        .as_deref(),
+        Some("23505"),
+        "also against a role change"
+    );
+    assert_eq!(
+        code(
+            sqlx::query(
+                "INSERT INTO organization.role_change_requests \
+                 (id, organization_id, kind, phone_e164, to_role_code, requested_by_user_id, \
+                  status, created_at, version) \
+                 VALUES ($1::uuid, $2::uuid, 'remove', '+260971000001', 'owner', $3::uuid, \
+                         'pending', clock_timestamp(), 1)",
+            )
+            .bind(id(704))
+            .bind(&o)
+            .bind(user(704))
+            .execute(&mut conn)
+            .await
+        )
+        .as_deref(),
+        Some("23514"),
+        "it names a member, not a phone"
+    );
+    assert_eq!(
+        code(
+            sqlx::query("UPDATE organization.role_change_requests SET kind = 'remove'")
+                .execute(&mut conn)
+                .await
+        )
+        .as_deref(),
+        Some("42501"),
+        "a request's kind is never edited"
+    );
 }
 
 #[tokio::test]

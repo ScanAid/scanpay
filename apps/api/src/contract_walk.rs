@@ -43,6 +43,24 @@ async fn options() -> PgConnectOptions {
         .clone()
 }
 
+async fn backdate_session(session: &str) {
+    let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options().await)
+        .await
+        .unwrap();
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE retail.till_sessions SET opened_at = opened_at - interval '100 hours' \
+         WHERE id = $1::uuid",
+    )
+    .bind(session)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+}
+
 struct Walk {
     router: Router,
     covered: BTreeSet<Covered>,
@@ -548,6 +566,8 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let session = text(&session, "till_session_id");
+    // The offline sales below were made "hours ago", during this session.
+    backdate_session(&session).await;
     walk.expect(200, "GET", "/v1/till-sessions/current", Some(&pos), None)
         .await;
     // V23: the Owner sets the rate; the sale below keeps it and the receipt
@@ -586,6 +606,87 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let receipt = text(&tendered, "receipt_number");
+    // POS-21: a sale the device made offline three hours ago syncs whole,
+    // with its provisional reference linked to the final receipt number.
+    let made_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        - 3 * 60 * 60 * 1000;
+    let offline_id = Uuid::from_u128(
+        (u128::try_from(made_ms).unwrap() << 80)
+            | (0x7u128 << 76)
+            | (0x2u128 << 62)
+            | (Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff),
+    );
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sync/sales",
+        Some(&pos),
+        Some(json!({
+            "sale_id": offline_id,
+            "made_at_ms": made_ms,
+            "provisional_reference": "P-T01-000001",
+            "lines": [{ "product_id": product, "quantity": 1, "unit_price_minor": 1200 }],
+            "currency": "ZMW",
+            "payable_minor": 1200,
+            "cash_received_minor": 2000,
+            "change_minor": 800,
+        })),
+    )
+    .await;
+    // POS-22: two sales made 80 hours ago wait for review; the Owner lists
+    // the queue, accepts one at the price paid and rejects the other.
+    let mut held_ids = vec![];
+    for counter in [2, 3] {
+        let made = made_ms - 77 * 60 * 60 * 1000;
+        let id = Uuid::from_u128(
+            (u128::try_from(made).unwrap() << 80)
+                | (0x7u128 << 76)
+                | (0x2u128 << 62)
+                | (Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff),
+        );
+        walk.expect(
+            202,
+            "POST",
+            "/v1/sync/sales",
+            Some(&pos),
+            Some(json!({
+                "sale_id": id,
+                "made_at_ms": made,
+                "provisional_reference": format!("P-T01-{counter:06}"),
+                "lines": [{ "product_id": product, "quantity": 1, "unit_price_minor": 1200 }],
+                "currency": "ZMW",
+                "payable_minor": 1200,
+                "cash_received_minor": 2000,
+                "change_minor": 800,
+            })),
+        )
+        .await;
+        held_ids.push(id);
+    }
+    walk.expect(200, "GET", "/v1/sync/held", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sync/held/{}/accept", held_ids[0]),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sync/held/{}/reject", held_ids[1]),
+        Some(owner_bearer),
+        Some(json!({ "reason": "duplicate of a paper receipt" })),
+    )
+    .await;
     // V25: a sale paid by two recorded tenders (no till cash, so cash-up below
     // is unchanged): open after the first, completed by the second.
     let split = Uuid::now_v7();
@@ -836,14 +937,14 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
             .await;
     }
 
-    // Cash-up (float K100 + sale K24 − refund K12): K10 short is held for
+    // Cash-up (float K100 + sale K24 + synced offline sale K12 + accepted held sale K12 − refund K12): K10 short is held for
     // approval, then a recount matches.
     walk.expect(
         409,
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 10200 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 12600 })),
     )
     .await;
     walk.expect(
@@ -851,7 +952,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 11200 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 13600 })),
     )
     .await;
 

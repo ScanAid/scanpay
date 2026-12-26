@@ -102,6 +102,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::FORBIDDEN,
             "you can't change your own membership",
         ),
+        "no_independent_owner" => (
+            StatusCode::CONFLICT,
+            "with two Owners nobody else could approve ending one; add a third Owner first",
+        ),
         "invitation_not_found" => (StatusCode::NOT_FOUND, "no such invitation for you"),
         "member_not_found" => (StatusCode::NOT_FOUND, "no such member here"),
         "branch_not_found" => (StatusCode::NOT_FOUND, "no such branch here"),
@@ -769,6 +773,124 @@ mod tests {
             .unwrap()
             .unwrap();
         testing::seed_step_up(&options().await, &caller, action, key(n).parse().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn team_05_ending_an_owner_waits_for_a_third_owner_and_an_owner_may_leave() {
+        let router = router().await;
+        let a = user(50).await;
+        let org = shop(&a).await;
+        let b = member(org, 51, "owner").await;
+        let (as_a, as_b) = (bound(&a, org).await, bound(&b, org).await);
+        let members =
+            json_body(send(&router, "GET", "/v1/members", Some(&as_a), None, None).await).await;
+        let membership_of = |user: &SeededUser| {
+            members["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["user_id"] == user.user_id.to_string())
+                .unwrap()["membership_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (a_m, b_m) = (membership_of(&a), membership_of(&b));
+        let end = |bearer: String, member: String, what: &'static str, n| {
+            let router = router.clone();
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/members/{member}/{what}"),
+                    Some(&bearer),
+                    Some(&key(n)),
+                    None,
+                )
+                .await
+            }
+        };
+
+        // Two Owners: nobody could approve ending the other, so it is refused.
+        assert_eq!(
+            refusal(
+                end(as_a.clone(), b_m.clone(), "suspend", 60).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "no_independent_owner"
+        );
+        assert_eq!(
+            refusal(
+                end(as_a.clone(), b_m.clone(), "remove", 61).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "no_independent_owner"
+        );
+
+        // With a third Owner, it waits for approval.
+        let c = member(org, 52, "owner").await;
+        let c_m = {
+            let members =
+                json_body(send(&router, "GET", "/v1/members", Some(&as_a), None, None).await).await;
+            members["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["user_id"] == c.user_id.to_string())
+                .unwrap()["membership_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            refusal(
+                end(as_a.clone(), c_m.clone(), "suspend", 62).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "step_up_required"
+        );
+        stepped_up(&as_a, "change_member_status", 63).await;
+        let pending = end(as_a.clone(), c_m.clone(), "suspend", 63).await;
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        let pending = json_body(pending).await;
+        assert_eq!(pending["status"], "pending_approval");
+        assert_eq!(pending["membership_id"], c_m);
+        assert_eq!(
+            end(as_a.clone(), c_m.clone(), "suspend", 63).await.status(),
+            StatusCode::ACCEPTED,
+            "a replay"
+        );
+        let listed = json_body(
+            send(
+                &router,
+                "GET",
+                "/v1/role-change-requests",
+                Some(&as_b),
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(listed["requests"][0]["kind"], "suspend");
+        assert_eq!(listed["requests"][0]["to_role_code"], "owner");
+
+        // An Owner may leave, with step-up, while another remains.
+        assert_eq!(
+            refusal(
+                end(as_a.clone(), a_m.clone(), "suspend", 64).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "own_membership"
+        );
+        stepped_up(&as_a, "change_member_status", 65).await;
+        let left = end(as_a.clone(), a_m.clone(), "remove", 65).await;
+        assert_eq!(left.status(), StatusCode::OK);
+        assert_eq!(json_body(left).await["status"], "revoked");
     }
 
     #[tokio::test]

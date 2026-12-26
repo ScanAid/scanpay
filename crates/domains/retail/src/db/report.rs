@@ -184,15 +184,18 @@ const RETURNS_BY_PRODUCT: &str = "INSERT INTO retail.daily_product_totals AS d \
      SET quantity_returned = d.quantity_returned + excluded.quantity_returned, \
          returns_minor = d.returns_minor + excluded.returns_minor";
 
-/// Takes the organization's report lock until the transaction ends, so the
-/// worker's counting and an Owner's rebuild take turns. `$1` is the
+/// Takes the organization's report lock exclusively until the transaction
+/// ends, so an Owner's rebuild and the worker's counting take turns. `$1` is the
 /// organization.
 const REPORT_LOCK: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('report_totals:' || $1::text, 0))";
 
-/// The same lock, taken only if it is free: the worker's way in.
+/// The same lock, taken **shared** and only if no rebuild holds it: the
+/// worker's way in. Counters share it, so any number of workers count for one
+/// organization at once (their totals and marks are row-level and idempotent);
+/// only a rebuild, which takes it exclusively, makes them wait or retry.
 const TRY_REPORT_LOCK: &str =
-    "SELECT pg_try_advisory_xact_lock(hashtextextended('report_totals:' || $1::text, 0))";
+    "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('report_totals:' || $1::text, 0))";
 
 /// Marks `$2` (ids of kind `$1`) of organization `$3` as counted; the rows it
 /// returns are the ones that were not counted already.

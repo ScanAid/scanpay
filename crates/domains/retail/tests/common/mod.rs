@@ -7,7 +7,7 @@
 
 use scanpay_retail::{
     consumers,
-    db::{self, SaleLineRequest},
+    db::{self, OfflineLine, OfflineSale, SaleLineRequest},
     domain::{
         refund::ReturnLine, report::ReportPeriod, sale::ClientFigures, till_session::cash_amount,
     },
@@ -334,4 +334,113 @@ pub async fn sell_there(shop: &Shop, there: &Shop2, product: Uuid, total: i64) -
     succeeded(db::tender_sale(&pool, &there.cashier, key(), "req", sale, figures).await);
     let _ = shop;
     sale
+}
+
+// Offline sales (Phase 3): shared by the sync and review-queue tests.
+pub const HOUR_MS: i64 = 60 * 60 * 1000;
+
+pub async fn now_ms() -> i64 {
+    sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+/// A UUID v7 made at `ms` Unix milliseconds.
+pub fn id_at(ms: i64) -> Uuid {
+    let ts = u128::try_from(ms).unwrap();
+    Uuid::from_u128((ts << 80) | (0x7u128 << 76) | (0x2u128 << 62) | u128::from(rand_bits()))
+}
+
+pub fn rand_bits() -> u64 {
+    Uuid::now_v7().as_u128() as u64 & 0x3fff_ffff_ffff_ffff
+}
+
+pub async fn till_code(org: OrganizationId) -> String {
+    sqlx::query_scalar("SELECT code FROM retail.tills WHERE organization_id = $1")
+        .bind(org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+/// Two sodas at K15, paid exactly, made `ago_ms` ago on the device.
+pub async fn two_sodas(shop: &Shop, ago_ms: i64, counter: u32) -> OfflineSale {
+    let made = now_ms().await - ago_ms;
+    OfflineSale {
+        sale_id: id_at(made),
+        lines: vec![OfflineLine {
+            product_id: shop.soda,
+            quantity: 2,
+            unit_price_minor: 1_500,
+        }],
+        made_at_ms: made,
+        provisional_ref: format!("P-{}-{counter:06}", till_code(shop.org).await),
+        figures: ClientFigures {
+            payable: k(3_000),
+            cash_received: k(5_000),
+            change: k(2_000),
+        },
+    }
+}
+
+/// Moves every open till session of `org` back 100 hours, so a sale a device
+/// made in that time was made during it.
+pub async fn backdate_open_sessions(org: OrganizationId) {
+    // The session's own trigger refuses any update that is not a transition,
+    // so this connection skips triggers.
+    let mut admin = superuser().await;
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE retail.till_sessions SET opened_at = opened_at - interval '100 hours' \
+         WHERE organization_id = $1 AND state = 'open'",
+    )
+    .bind(org.as_uuid())
+    .execute(&mut admin)
+    .await
+    .unwrap();
+}
+
+/// A shop whose till session has been open for 100 hours, so the offline
+/// sales the tests make "an hour ago" were made during it.
+pub async fn offline_shop(n: u32) -> Shop {
+    let shop = shop(n).await;
+    backdate_open_sessions(shop.org).await;
+    shop
+}
+
+pub async fn sync(shop: &Shop, sale: &OfflineSale) -> Result<scanpay_tx::Completed, CommandError> {
+    db::sync_sale(&pool().await, &shop.cashier, "req-sync", sale).await
+}
+
+pub async fn count(table: &str, org: OrganizationId) -> i64 {
+    let sql = match table {
+        "pos_sales" => "SELECT count(*) FROM retail.pos_sales WHERE organization_id = $1",
+        "receipts" => "SELECT count(*) FROM retail.receipts WHERE organization_id = $1",
+        "tenders" => "SELECT count(*) FROM retail.tenders WHERE organization_id = $1",
+        "offline_sales" => "SELECT count(*) FROM retail.offline_sales WHERE organization_id = $1",
+        "held_sales" => "SELECT count(*) FROM retail.held_sales WHERE organization_id = $1",
+        "stock_skips" => "SELECT count(*) FROM retail.stock_skips WHERE organization_id = $1",
+        other => panic!("no count for {other}"),
+    };
+    sqlx::query_scalar(sql)
+        .bind(org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+/// A product's tracked level.
+pub async fn on_hand(org: OrganizationId, product: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT on_hand FROM retail.stock_levels WHERE organization_id = $1 AND product_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(product)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
 }

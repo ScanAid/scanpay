@@ -430,6 +430,30 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             Some(json!({"sale_id": open_sale, "lines": line})),
         )
         .await;
+    // POS-22: a sale held for review in A's queue.
+    let held_a = {
+        let made = i64::try_from(Uuid::now_v7().as_u128() >> 80).unwrap() - 80 * 60 * 60 * 1000;
+        let id = Uuid::from_u128(
+            (u128::try_from(made).unwrap() << 80)
+                | (0x7u128 << 76)
+                | (0x2u128 << 62)
+                | (Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff),
+        );
+        let held = client
+            .own(
+                "POST",
+                "/v1/sync/sales",
+                &a_pos,
+                Some(json!({"sale_id": id, "made_at_ms": made,
+                            "provisional_reference": "P-T01-000001",
+                            "lines": [{"product_id": product, "quantity": 1, "unit_price_minor": 1500}],
+                            "currency": "ZMW", "payable_minor": 1500,
+                            "cash_received_minor": 1500, "change_minor": 0})),
+            )
+            .await;
+        assert_eq!(held["status"], "held_for_review");
+        id.to_string()
+    };
     let sold = Uuid::now_v7().to_string();
     client
         .own(
@@ -936,6 +960,63 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 Some(json!({"sale_id": nobody(), "lines": [{"product_id": nobody(), "quantity": 1}]})),
             ),
             &b_pos,
+        )
+        .await;
+    // POS-21: another organization's product can't be synced in an offline sale.
+    let b_code: String = {
+        let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query_scalar("SELECT code FROM retail.tills WHERE id = $1")
+            .bind(b_till)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    };
+    let offline = |product_id: &str, counter: u32| {
+        let sale = Uuid::now_v7();
+        let made = i64::try_from(sale.as_u128() >> 80).unwrap();
+        json!({"sale_id": sale, "made_at_ms": made,
+               "provisional_reference": format!("P-{b_code}-{counter:06}"),
+               "lines": [{"product_id": product_id, "quantity": 1, "unit_price_minor": 1500}],
+               "currency": "ZMW", "payable_minor": 1500,
+               "cash_received_minor": 1500, "change_minor": 0})
+    };
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/sales",
+            ("/v1/sync/sales", Some(offline(&product, 1))),
+            ("/v1/sync/sales", Some(offline(&nobody(), 2))),
+            &b_pos,
+        )
+        .await;
+    // POS-22: B's Owner can't see or decide A's held sale.
+    client
+        .lists_none("/v1/sync/held", "/v1/sync/held", &b_bearer, &[&held_a])
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/held/{id}/accept",
+            (&format!("/v1/sync/held/{held_a}/accept"), None),
+            (&format!("/v1/sync/held/{}/accept", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/sync/held/{id}/reject",
+            (
+                &format!("/v1/sync/held/{held_a}/reject"),
+                Some(json!({"reason": "no"})),
+            ),
+            (
+                &format!("/v1/sync/held/{}/reject", nobody()),
+                Some(json!({"reason": "no"})),
+            ),
+            &b_bearer,
         )
         .await;
     // V24: another organization's customer can't be named on a sale.

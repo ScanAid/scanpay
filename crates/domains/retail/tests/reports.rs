@@ -791,3 +791,40 @@ async fn pos17_the_worker_never_waits_for_a_rebuild_it_tries_again_later() {
     );
     assert_eq!(sum(&report(&shop).await, "sales_count"), 1);
 }
+
+#[tokio::test]
+async fn pos17_workers_counting_one_organization_at_once_do_not_fail_each_other() {
+    let shop = shop(495).await;
+    let pool = pool().await;
+    let first = sell(&shop, &[(shop.soda, 1)], 1_500).await;
+    let second = sell(&shop, &[(shop.bread, 1)], 2_500).await;
+    // Another worker is counting for this organization: it holds the lock
+    // shared, as every counter does. Only a rebuild holds it exclusively.
+    let mut other_worker = superuser().await;
+    sqlx::query(
+        "SELECT pg_advisory_lock_shared(hashtextextended('report_totals:' || $1::text, 0))",
+    )
+    .bind(shop.org.as_uuid().to_string())
+    .execute(&mut other_worker)
+    .await
+    .unwrap();
+    let (a, b) = tokio::join!(
+        db::count_in_reports(
+            &pool,
+            shop.org,
+            Uuid::now_v7(),
+            "req",
+            db::Counted::Sale(first)
+        ),
+        db::count_in_reports(
+            &pool,
+            shop.org,
+            Uuid::now_v7(),
+            "req",
+            db::Counted::Sale(second)
+        ),
+    );
+    succeeded(a);
+    succeeded(b);
+    assert_eq!(sum(&report(&shop).await, "sales_count"), 2);
+}

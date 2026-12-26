@@ -1,6 +1,7 @@
 //! Pure domain logic for `retail`: types, state machines, policy rules. No I/O.
 
 pub mod export;
+pub mod offline;
 pub mod product;
 pub mod refund;
 pub mod report;

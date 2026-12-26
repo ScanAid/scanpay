@@ -349,7 +349,7 @@ paths:
               additionalProperties: false
               required: [action, request_key]
               properties:
-                action: { type: string, enum: [change_member_role, invite_member, decide_approval], description: The command that needs the step-up. }
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status], description: The command that needs the step-up. }
                 request_key: { type: string, format: uuid, description: "The `Idempotency-Key` the command will carry." }
       responses:
         "201":
@@ -398,7 +398,7 @@ paths:
               required: [challenge, action, request_key, signature]
               properties:
                 challenge: { type: string }
-                action: { type: string, enum: [change_member_role, invite_member, decide_approval] }
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status] }
                 request_key: { type: string, format: uuid }
                 signature: { type: string, description: "Standard base64 of the DER ECDSA signature of `scanpay-step-up-v2:<action>:<request_key>:<challenge>`." }
       responses:
@@ -882,7 +882,15 @@ paths:
       description: >-
         The permission for the member's role: `team.manage_staff` for a
         Cashier or Viewer, `team.manage` otherwise; sensitive. Never your own
-        membership. A suspended or removed member's POS requests are refused
+        membership, except that an Owner may remove themselves (TEAM-05) with
+        step-up while another Owner remains; the sole Owner can't be
+        suspended or removed. Suspending or removing another Owner needs the
+        caller's step-up (`POST /v1/sessions/step-up` with action
+        `change_member_status`, for this key) and a third Owner's approval:
+        it opens a request for an Owner other than the caller and the member,
+        who approves through `/v1/approvals` (202), and the change is made
+        once that is approved and rechecked. With exactly two Owners it is
+        refused (`no_independent_owner`). A suspended or removed member's POS requests are refused
         at once, and the worker ends their cashier sessions
         (`membership.status_changed`). A removed member may be invited again.
       operationId: suspendMember
@@ -907,6 +915,11 @@ paths:
                 properties:
                   membership_id: { type: string, format: uuid }
                   status: { type: string, enum: [suspended] }
+        "202":
+          description: Awaiting a third Owner's approval (TEAM-05), for an Owner. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleChangePending" }
         "400":
           description: "`invalid_idempotency_key`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -914,13 +927,13 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) or `own_membership` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) `own_membership` (stored) or `step_up_required` (an Owner; stored; step up, then use a new key)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`member_not_found`, also another organization's or an ended membership (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`member_not_active` (stored), or `idempotency_conflict`."
+          description: "`no_independent_owner` or `role_change_pending` (an Owner; stored), `member_not_active` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/members/{id}/reinstate:
@@ -978,7 +991,15 @@ paths:
       description: >-
         The permission for the member's role: `team.manage_staff` for a
         Cashier or Viewer, `team.manage` otherwise; sensitive. Never your own
-        membership. A suspended or removed member's POS requests are refused
+        membership, except that an Owner may remove themselves (TEAM-05) with
+        step-up while another Owner remains; the sole Owner can't be
+        suspended or removed. Suspending or removing another Owner needs the
+        caller's step-up (`POST /v1/sessions/step-up` with action
+        `change_member_status`, for this key) and a third Owner's approval:
+        it opens a request for an Owner other than the caller and the member,
+        who approves through `/v1/approvals` (202), and the change is made
+        once that is approved and rechecked. With exactly two Owners it is
+        refused (`no_independent_owner`). A suspended or removed member's POS requests are refused
         at once, and the worker ends their cashier sessions
         (`membership.status_changed`). A removed member may be invited again.
       operationId: removeMember
@@ -1003,6 +1024,11 @@ paths:
                 properties:
                   membership_id: { type: string, format: uuid }
                   status: { type: string, enum: [revoked] }
+        "202":
+          description: Awaiting a third Owner's approval (TEAM-05), for an Owner. A retry with the same key returns the same.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleChangePending" }
         "400":
           description: "`invalid_idempotency_key`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -1010,13 +1036,13 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) or `own_membership` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited; stored when the member's role needs `team.manage`) `own_membership` (stored) or `step_up_required` (an Owner; stored; step up, then use a new key)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`member_not_found`, also another organization's or an ended membership (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`idempotency_conflict`."
+          description: "`no_independent_owner` or `role_change_pending` (an Owner; stored), `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/role-change-requests:
@@ -1046,7 +1072,7 @@ paths:
                       required: [request_id, kind, membership_id, from_role_code, phone_e164, to_role_code, requested_by_user_id, created_at]
                       properties:
                         request_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [role_change, invitation] }
+                        kind: { type: string, enum: [role_change, invitation, suspend, remove] }
                         membership_id: { type: [string, "null"], format: uuid }
                         from_role_code: { type: [string, "null"] }
                         phone_e164: { type: [string, "null"] }
@@ -2364,7 +2390,255 @@ paths:
           description: "`product_not_found`, also for another organization's product, or `customer_not_found`, also for another organization's customer (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_closed`: the till has no open session (stored). `product_inactive` (stored). `customer_erased`: that customer record was erased (stored). `idempotency_conflict`."
+          description: "`session_closed`: the till has no open session (stored). `sale_exists`: that sale id is already a sale here, or a held offline sale (stored; nothing is created). `product_inactive` (stored). `customer_erased`: that customer record was erased (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sync/sales:
+    post:
+      tags: [sales]
+      summary: "Sync a cash sale the device made offline; one that needs a decision is held"
+      description: |
+        Permission `sale.create`, with the cashier token, by the cashier who
+        opened the till's session (POS-21, POS-23; V17 and V28, decided 25
+        Dec 2026). The whole sale arrives in one request: the id the device
+        made when it made the sale (a UUID v7 made within 10 minutes of
+        `made_at_ms`; it is also the idempotency key, so send no
+        Idempotency-Key header), its lines with the unit prices it charged,
+        the time it was made, its provisional receipt reference
+        `P-<till code>-<device counter>` (the device's own counter, one to
+        nine digits) and the cash figures it showed. The server creates the
+        sale, tenders it in cash and completes it with a receipt, in one
+        transaction, exactly as an online sale would be, and records the
+        reference against it: the answer is the sale, with its final
+        `receipt_number`, the `provisional_reference` and `made_at_ms`.
+        Reports and the till's cash-up count the sale when it is synced.
+
+        A sale that needs no review is completed (201): made at most 72
+        hours ago, during the till session open now and opened by the same
+        cashier, every unit price the catalogue's price now, every product
+        active. One that needs a person's decision
+        is **held whole, never refused and never dropped** (202,
+        `held_for_review`): it is older than 72 hours (`too_old`), a unit
+        price differs from the catalogue's now (`price_changed`), a product
+        is no longer sold (`product_inactive`) or the sale has no session to go
+        on (`session_closed`): the till has none open, the open one is
+        another cashier's, or it began after the sale was made (the sale
+        belongs to an earlier session, whose cash was counted when it
+        closed). The tax rate is the one in force when the device made the
+        sale. A held sale is not a sale: no receipt,
+        cash or stock. An Owner or Manager accepts it (at the price paid,
+        flagged) or rejects it; see `/v1/sync/held`. A sale whose id an online
+        sale already uses is held as `sale_exists`, never overwriting that
+        sale. A revoked device is refused first (`device_revoked`): it holds
+        nothing, and its unsynced sales are not recovered automatically. The cash
+        figures are checked against the prices the device charged, held or
+        not. A provisional reference names one sale of one device, held or
+        completed (`provisional_reference_taken`). Same sale id and body
+        returns the same answer; a different body is `idempotency_conflict`.
+      operationId: syncSale
+      security: [{ cashier: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, made_at_ms, provisional_reference, lines, currency, payable_minor, cash_received_minor, change_minor]
+              properties:
+                sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
+                made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
+                cash_received_minor: { type: integer, format: int64 }
+                change_minor: { type: integer, format: int64 }
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [product_id, quantity, unit_price_minor]
+                    properties:
+                      product_id: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1, maximum: 9999 }
+                      unit_price_minor: { type: integer, format: int64, description: "The unit price the device charged. A sale accepted from the queue keeps it; one that differs from the catalogue's price now is held." }
+      responses:
+        "201":
+          description: The sale, completed. A retry with the same sale id and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "202":
+          description: Held for review. Nothing was created; the same answer on a retry.
+          content: { application/json: { schema: { $ref: "#/components/schemas/HeldAnswer" } } }
+        "400":
+          description: "`invalid_request`, `empty_sale`, `too_many_lines`, `quantity_invalid`, `amount_negative`, `unsupported_currency` (not stored), `made_at_invalid` (in the future by more than 2 minutes; not stored, so a retry is checked again), `sale_id_invalid`, `provisional_reference_invalid`, `amount_out_of_range` (a unit price outside 1 to 100,000,000 ngwee, or a total over the limit) or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller didn't open the till session)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`, also for another organization's product (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`provisional_reference_taken`, `total_mismatch`, `change_mismatch` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`underpaid` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sync/held:
+    get:
+      tags: [sales]
+      summary: List offline sales held for review, newest first
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token
+        (POS-22; V17, decided 25 Dec 2026). Each row has its reasons, its
+        lines at the prices the device charged, the cash figures, who
+        synced it and, once decided, who decided it, when and why. Newest
+        first, by sale id; pass `next_cursor` back as `cursor` until it is
+        `null`. An unknown cursor returns an empty page.
+      operationId: listHeldSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [held, accepted, rejected] }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [held, next_cursor]
+                properties:
+                  held:
+                    type: array
+                    items: { $ref: "#/components/schemas/HeldSale" }
+                  next_cursor: { type: string, format: uuid, nullable: true, description: "`null` on the last page." }
+        "400":
+          description: "`invalid_request`: a bad `status`, `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sync.review`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sync/held/{id}/accept:
+    post:
+      tags: [sales]
+      summary: Accept a held offline sale; it becomes a sale at the price paid, flagged
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token;
+        sensitive and audited. The held sale becomes a sale **at the unit
+        prices the device charged** and its cash figures, made by the
+        cashier who synced it at that device, completed with a receipt. Its
+        `review_flags` are the reasons it was held. Its cash goes on the
+        till's session open now: with none open the answer is
+        `session_closed` and the sale stays held. Not the member who synced
+        it (`self_review`). Send an `Idempotency-Key`; a retry replays.
+      operationId: acceptHeldSale
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The held sale's id (the device's sale id).
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The sale, completed, with `provisional_reference`, `made_at_ms` and `review_flags`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`held_sale_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`held_sale_not_open` (already accepted or rejected), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/sync/held/{id}/reject:
+    post:
+      tags: [sales]
+      summary: Reject a held offline sale with a reason; it never becomes a sale
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token;
+        sensitive and audited. The held sale stays as a record with who
+        rejected it, when and why. It creates no sale, receipt, cash movement
+        or stock change: the printed provisional receipt stays the
+        customer's, so the shop settles it itself. Not the member who synced
+        it (`self_review`). Send an `Idempotency-Key`; a retry replays.
+      operationId: rejectHeldSale
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200, description: Why it is rejected; no control characters. }
+      responses:
+        "200":
+          description: The record, `rejected`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sale_id, status, reject_reason, provisional_reference, reasons]
+                properties:
+                  sale_id: { type: string, format: uuid }
+                  status: { type: string, enum: [rejected] }
+                  reject_reason: { type: string }
+                  provisional_reference: { type: string }
+                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`held_sale_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`held_sale_not_open` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}:
@@ -4012,6 +4286,43 @@ components:
         reason: { type: string, nullable: true, description: "Set for an `adjustment`, and for goods `received` when a note was given." }
         recorded_by_user_id: { type: string, format: uuid, description: "The member who recorded it, or the cashier whose sale or return caused it." }
         recorded_at: { type: string, format: date-time }
+    HeldAnswer:
+      type: object
+      required: [status, sale_id, reasons, provisional_reference, made_at_ms]
+      properties:
+        status: { type: string, enum: [held_for_review] }
+        sale_id: { type: string, format: uuid }
+        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+        provisional_reference: { type: string, example: P-T03-000017 }
+        made_at_ms: { type: integer, format: int64 }
+    HeldSale:
+      type: object
+      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason]
+      properties:
+        sale_id: { type: string, format: uuid }
+        status: { type: string, enum: [held, accepted, rejected] }
+        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists] } }
+        provisional_reference: { type: string }
+        made_at_ms: { type: integer, format: int64 }
+        held_at: { type: string, format: date-time }
+        synced_by_user_id: { type: string, format: uuid }
+        till_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64, description: What the device's own prices come to. }
+        cash_received_minor: { type: integer, format: int64 }
+        change_minor: { type: integer, format: int64 }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [product_id, quantity, unit_price_minor]
+            properties:
+              product_id: { type: string, format: uuid }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer, format: int64 }
+        resolved_by_user_id: { type: string, format: uuid, nullable: true }
+        resolved_at: { type: string, format: date-time, nullable: true }
+        reject_reason: { type: string, nullable: true }
     Sale:
       type: object
       required: [sale_id, till_session_id, state, currency, payable_minor, tax, paid_minor, remaining_minor, created_by_user_id, customer_id, customer_name, created_at, completed_at, void_reason, voided_at, receipt_number, lines, tender, tenders]
@@ -4032,6 +4343,9 @@ components:
         void_reason: { type: string, nullable: true }
         voided_at: { type: string, format: date-time, nullable: true }
         receipt_number: { type: string, nullable: true, example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
+        provisional_reference: { type: string, nullable: true, example: P-T03-000017, description: "A sale synced from a device that made it offline: the device's provisional receipt reference, linked to the final receipt_number; otherwise null or absent." }
+        made_at_ms: { type: integer, format: int64, nullable: true, description: "A sale synced from a device that made it offline: when the device says it made it, in Unix milliseconds; otherwise null or absent." }
+        review_flags: { type: array, nullable: true, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
         lines:
           type: array
           items:

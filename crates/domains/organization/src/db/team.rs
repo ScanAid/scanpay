@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::team::{Gate, Role, gate};
+use crate::domain::team::{Gate, OwnerEndingGate, Role, gate, owner_ending_gate};
 
 /// Invitations last 7 days (Proposed).
 const INVITATION_DAYS: &str = "7 days";
@@ -103,6 +103,8 @@ async fn request_pending(
 
 /// What a role-change request is about.
 struct Requested<'a> {
+    /// `role_change`, `invitation`, `suspend` or `remove`.
+    kind: &'static str,
     membership: Option<(Uuid, Uuid, Role)>,
     phone: Option<&'a str>,
     to: Role,
@@ -117,11 +119,7 @@ async fn open_request(
 ) -> Result<Decision, sqlx::Error> {
     let org = tx.organization_id().as_uuid();
     let id = new_id();
-    let kind = if requested.phone.is_some() {
-        "invitation"
-    } else {
-        "role_change"
-    };
+    let kind = requested.kind;
     let (membership, subject_user, from) = match requested.membership {
         Some((membership, user, from)) => (Some(membership), Some(user), Some(from.code())),
         None => (None, None, None),
@@ -305,6 +303,7 @@ pub async fn invite_member(
                     return open_request(
                         tx,
                         Requested {
+                            kind: "invitation",
                             membership: None,
                             phone: Some(&phone),
                             to: role,
@@ -808,6 +807,87 @@ async fn set_role(
     ))
 }
 
+/// Moves a live membership to `to` (`suspended`, `active` or `revoked`),
+/// with its history row, for `actor`. Returns `membership.status_changed`'s
+/// payload and the head's new version.
+#[allow(clippy::too_many_arguments)]
+async fn set_status(
+    tx: &mut CommandTx<Organization>,
+    membership_id: Uuid,
+    user: Uuid,
+    role: &str,
+    from: &str,
+    to: &str,
+    reason: &str,
+    actor: RoleActor,
+) -> Result<(Value, i64), sqlx::Error> {
+    let org = tx.organization_id().as_uuid();
+    let version: i32 = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "UPDATE organization.memberships SET status = $2, \
+                 version = version + 1 WHERE id = $1 RETURNING version",
+            )
+            .bind(membership_id)
+            .bind(to),
+        )
+        .await?;
+    let (kind, actor_user, actor_membership, session, approval) = match actor {
+        RoleActor::Member {
+            user,
+            membership,
+            session,
+        } => ("member", Some(user), Some(membership), Some(session), None),
+        RoleActor::Approved { approval } => ("system", None, None, None, Some(approval)),
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO organization.membership_transitions \
+             (id, organization_id, membership_id, membership_version, \
+              transition_type, from_status, to_status, reason_code, actor_kind, \
+              actor_user_id, actor_membership_id, session_ref, approval_request_ref, \
+              occurred_at) \
+             VALUES ($1, $2, $3, $4, 'status_changed', $5, $6, $7, $8, $9, $10, $11, \
+                     $12, clock_timestamp())",
+        )
+        .bind(new_id())
+        .bind(org)
+        .bind(membership_id)
+        .bind(version)
+        .bind(from)
+        .bind(to)
+        .bind(reason)
+        .bind(kind)
+        .bind(actor_user)
+        .bind(actor_membership)
+        .bind(session)
+        .bind(approval),
+    )
+    .await?;
+    let head = bump_head(tx).await?;
+    Ok((
+        json!({
+            "membership_id": membership_id,
+            "user_id": user,
+            "role_code": role,
+            "from_status": from,
+            "to_status": to,
+        }),
+        head,
+    ))
+}
+
+fn status_changed(org: Uuid, head: i64, payload: Value) -> Event {
+    Event::new(
+        "membership.status_changed",
+        1,
+        "org_access",
+        org,
+        head,
+        payload,
+    )
+}
+
 fn role_changed(org: Uuid, head: i64, payload: Value) -> Event {
     Event::new(
         "membership.role_changed",
@@ -897,6 +977,7 @@ pub async fn change_member_role(
                     return open_request(
                         tx,
                         Requested {
+                            kind: "role_change",
                             membership: Some((membership_id, user, from_role)),
                             phone: None,
                             to: role,
@@ -1065,6 +1146,46 @@ pub async fn apply_role_change(
                         insert_invitation(tx, &phone, to, request.requested_by_user_id).await?;
                         end_request(tx, id, "applied", approval, None).await?;
                         return Ok(done("applied"));
+                    }
+                }
+                if reason.is_none() && matches!(request.kind.as_str(), "suspend" | "remove") {
+                    let membership_id = request.membership_id.unwrap_or_default();
+                    let removing = request.kind == "remove";
+                    match lock_target(tx, membership_id).await? {
+                        Some((user, current, status))
+                            if Some(&current) == request.from_role_code.as_ref()
+                                && (status == "active" || (removing && status == "suspended")) =>
+                        {
+                            // Workflow lets the member approve a demotion of themselves
+                            // when two Owners remain; ending is never theirs to approve.
+                            if user == decision.decided_by_user_id {
+                                reason = Some("subject_approved");
+                            } else {
+                                let to_status = if removing { "revoked" } else { "suspended" };
+                                let why = if removing { "removed" } else { "suspended" };
+                                let actor = RoleActor::Approved {
+                                    approval: decision.approval_id,
+                                };
+                                let (payload, head) = set_status(
+                                    tx,
+                                    membership_id,
+                                    user,
+                                    &current,
+                                    &status,
+                                    to_status,
+                                    why,
+                                    actor,
+                                )
+                                .await?;
+                                end_request(tx, id, "applied", approval, None).await?;
+                                let mut applied = done("applied");
+                                if let Decision::Commit { events, .. } = &mut applied {
+                                    events.push(status_changed(org, head, payload));
+                                }
+                                return Ok(applied);
+                            }
+                        }
+                        _ => reason = Some("member_changed"),
                     }
                 }
                 if reason.is_none() {
@@ -1256,7 +1377,11 @@ pub async fn change_member_status(
                         code: "member_not_found",
                     });
                 };
-                if user == caller {
+                // An Owner may remove themselves (TEAM-05); no one else's own
+                // membership is theirs to suspend or remove.
+                let owner_removes_self =
+                    user == caller && role == "owner" && change == StatusChange::Remove;
+                if user == caller && !owner_removes_self {
                     return Ok(Decision::Refuse {
                         code: "own_membership",
                     });
@@ -1281,56 +1406,49 @@ pub async fn change_member_status(
                     }
                     (StatusChange::Remove, _) => ("revoked", "removed"),
                 };
-                let actor = own_membership(tx, caller).await?;
-                let version: i32 = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(
-                            "UPDATE organization.memberships SET status = $2, \
-                             version = version + 1 WHERE id = $1 RETURNING version",
-                        )
-                        .bind(membership_id)
-                        .bind(to),
-                    )
-                    .await?;
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO organization.membership_transitions \
-                         (id, organization_id, membership_id, membership_version, \
-                          transition_type, from_status, to_status, reason_code, actor_kind, \
-                          actor_user_id, actor_membership_id, session_ref, occurred_at) \
-                         VALUES ($1, $2, $3, $4, 'status_changed', $5, $6, $7, 'member', \
-                                 $8, $9, $10, clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(org)
-                    .bind(membership_id)
-                    .bind(version)
-                    .bind(&from)
-                    .bind(to)
-                    .bind(reason)
-                    .bind(caller)
-                    .bind(actor)
-                    .bind(session),
-                )
-                .await?;
-                let head = bump_head(tx).await?;
+                if role == "owner" && change != StatusChange::Reinstate {
+                    let owners = active_owners(tx).await?;
+                    match owner_ending_gate(user == caller, from == "active", owners) {
+                        OwnerEndingGate::Refuse(code) => return Ok(Decision::Refuse { code }),
+                        OwnerEndingGate::StepUp => {
+                            if let Some(refusal) = stepped_up(tx).await? {
+                                return Ok(refusal);
+                            }
+                        }
+                        OwnerEndingGate::OwnerApproval => {
+                            if request_pending(tx, Some(membership_id), None).await? {
+                                return Ok(Decision::Refuse {
+                                    code: "role_change_pending",
+                                });
+                            }
+                            if let Some(refusal) = stepped_up(tx).await? {
+                                return Ok(refusal);
+                            }
+                            return open_request(
+                                tx,
+                                Requested {
+                                    kind: change.code(),
+                                    membership: Some((membership_id, user, Role::Owner)),
+                                    phone: None,
+                                    to: Role::Owner,
+                                    requester: caller,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                let actor = RoleActor::Member {
+                    user: caller,
+                    membership: own_membership(tx, caller).await?,
+                    session,
+                };
+                let (payload, head) =
+                    set_status(tx, membership_id, user, &role, &from, to, reason, actor).await?;
                 Ok(Decision::Commit {
                     result: json!({ "membership_id": membership_id, "status": to }),
                     audit: Audit::new("change_member_status", "membership", membership_id),
-                    events: vec![Event::new(
-                        "membership.status_changed",
-                        1,
-                        "org_access",
-                        org,
-                        head,
-                        json!({
-                            "membership_id": membership_id,
-                            "user_id": user,
-                            "role_code": role,
-                            "from_status": from,
-                            "to_status": to,
-                        }),
-                    )],
+                    events: vec![status_changed(org, head, payload)],
                 })
             })
         },

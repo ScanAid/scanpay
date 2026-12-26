@@ -741,7 +741,7 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 **Phase 3 (V17, decided before work starts).** A sync endpoint accepts late cash sales within the maximum offline age. Conflicts are handled as follows:
 - a changed price is accepted at the price paid and flagged
 - a deactivated product is accepted and flagged
-- a sale that is too old, or comes from a revoked device or a closed session, goes to a review queue
+- a sale that is too old, or comes from a closed session, goes to a review queue; one from a revoked device is refused (`device_revoked`) and holds nothing (a future, owner-authorized recovery is not specified; 26 Dec 2026)
 - a duplicate id is idempotent
 
 Nothing is silently dropped.

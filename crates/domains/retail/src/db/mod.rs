@@ -2,6 +2,7 @@
 //! always through a `scanpay-tx` handle.
 
 mod export;
+mod offline;
 mod product;
 mod receipt;
 mod refund;
@@ -13,6 +14,10 @@ mod till;
 mod till_session;
 
 pub use export::RunningExport;
+pub use offline::{
+    HeldPage, OfflineLine, OfflineSale, accept_held_sale, list_held_sales, reject_held_sale,
+    sync_sale, sync_sale_at,
+};
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };
