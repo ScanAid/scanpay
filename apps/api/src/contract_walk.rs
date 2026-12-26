@@ -671,6 +671,24 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     }
     walk.expect(200, "GET", "/v1/sync/held", Some(owner_bearer), None)
         .await;
+    // POS-23: a sale is found by the reference on its provisional receipt,
+    // completed in the sales list and held in the review queue.
+    walk.expect(
+        200,
+        "GET",
+        "/v1/sales?provisional_reference=P-T01-000001",
+        Some(owner_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/sync/held?provisional_reference=P-T01-000002",
+        Some(owner_bearer),
+        None,
+    )
+    .await;
     walk.expect(
         200,
         "POST",
@@ -685,6 +703,58 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("/v1/sync/held/{}/reject", held_ids[1]),
         Some(owner_bearer),
         Some(json!({ "reason": "duplicate of a paper receipt" })),
+    )
+    .await;
+    // V17: a sale the device finished offline under the id of an online sale
+    // that was left open is held as `sale_exists`; the Owner reconciles them
+    // (the device's K20 paid, K8 change: K12 in the till, once).
+    let recent_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        - 60_000;
+    let collided = Uuid::from_u128(
+        (u128::try_from(recent_ms).unwrap() << 80)
+            | (0x7u128 << 76)
+            | (0x2u128 << 62)
+            | (Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff),
+    );
+    walk.expect(
+        201,
+        "POST",
+        "/v1/sales",
+        Some(&pos),
+        Some(json!({ "sale_id": collided, "lines": [{ "product_id": product, "quantity": 1 }] })),
+    )
+    .await;
+    let held_again = walk
+        .expect(
+            202,
+            "POST",
+            "/v1/sync/sales",
+            Some(&pos),
+            Some(json!({
+                "sale_id": collided,
+                "made_at_ms": recent_ms,
+                "provisional_reference": "P-T01-000004",
+                "lines": [{ "product_id": product, "quantity": 1, "unit_price_minor": 1200 }],
+                "currency": "ZMW",
+                "payable_minor": 1200,
+                "cash_received_minor": 2000,
+                "change_minor": 800,
+            })),
+        )
+        .await;
+    assert_eq!(held_again["reasons"], json!(["sale_exists"]));
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/sync/held/{collided}/resolve"),
+        Some(owner_bearer),
+        Some(json!({ "resolution": "reconcile", "reason": "the same sale, the reply was lost" })),
     )
     .await;
     // V25: a sale paid by two recorded tenders (no till cash, so cash-up below
@@ -937,14 +1007,14 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
             .await;
     }
 
-    // Cash-up (float K100 + sale K24 + synced offline sale K12 + accepted held sale K12 − refund K12): K10 short is held for
+    // Cash-up (float K100 + sale K24 + synced offline sale K12 + accepted held sale K12 + reconciled sale K12 − refund K12): K10 short is held for
     // approval, then a recount matches.
     walk.expect(
         409,
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 12600 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 13800 })),
     )
     .await;
     walk.expect(
@@ -952,7 +1022,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "POST",
         &format!("/v1/till-sessions/{session}/close"),
         Some(&pos),
-        Some(json!({ "currency": "ZMW", "counted_cash_minor": 13600 })),
+        Some(json!({ "currency": "ZMW", "counted_cash_minor": 14800 })),
     )
     .await;
 

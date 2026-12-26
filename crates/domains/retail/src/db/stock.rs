@@ -138,12 +138,81 @@ async fn write_movements(
     Ok(ids)
 }
 
+/// The lock a product's first opening count holds while it is written, and
+/// that anything deciding whether a count covers a sale takes first, so a
+/// count that is still being inserted (no level row yet to lock) is waited
+/// for, not missed. Held to the end of the transaction. Taken after the till
+/// and before the levels, which no other path takes it against.
+pub(super) async fn lock_first_count(
+    tx: &mut CommandTx<Retail>,
+    product_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let organization = tx.organization_id().as_uuid();
+    tx.execute(
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("stock:{organization}:{product_id}")),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Whether a sale made at `made_at_ms` may already be in a product's stock
+/// count: one of `products` is tracked and its latest opening count was
+/// recorded after the sale was made. Locks those levels first (in product
+/// order), so a recount that commits at the same time is seen, not missed.
+/// The count's time is when it was recorded, not when the shelf was counted,
+/// so "after" means "possibly covered": a person decides (V17).
+pub(super) async fn count_unclear(
+    tx: &mut CommandTx<Retail>,
+    products: &[Uuid],
+    made_at_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    // A product's first count is still being inserted when no level row
+    // exists to lock: its writer holds this lock until it commits.
+    let mut sorted = products.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    for product in sorted {
+        lock_first_count(tx, product).await?;
+    }
+    tx.execute(
+        sqlx::query(
+            "SELECT s.product_id FROM retail.stock_levels s \
+             WHERE s.product_id = ANY($1) ORDER BY s.product_id FOR UPDATE",
+        )
+        .bind(products),
+    )
+    .await?;
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM retail.stock_levels s \
+               JOIN retail.stock_movements m \
+                 ON m.organization_id = s.organization_id AND m.product_id = s.product_id \
+                AND m.kind = 'opening_count' \
+                AND m.seq = (SELECT max(x.seq) FROM retail.stock_movements x \
+                             WHERE x.organization_id = s.organization_id \
+                               AND x.product_id = s.product_id AND x.kind = 'opening_count') \
+               WHERE s.product_id = ANY($1) AND s.tracked \
+                 AND m.recorded_at > to_timestamp($2::double precision / 1000.0))",
+        )
+        .bind(products)
+        .bind(made_at_ms),
+    )
+    .await
+}
+
 /// Takes a sale's tracked products out of stock, in the transaction that has
 /// just completed it. Never refuses: a level may go below zero.
+/// `skip_covered_by` is the reviewer who said the products' latest opening
+/// count already holds this offline sale: those units are not taken out
+/// again, and who decided so is kept in `stock_skips`. With `None`, every
+/// unit is taken out.
 pub(super) async fn take_out_sold(
     tx: &mut CommandTx<Retail>,
     sale_id: Uuid,
     user_id: Uuid,
+    skip_covered_by: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
     // Lock the sale's levels first, in product order, so the tracked flag and
     // the latest opening count read below cannot change under this sale (a
@@ -158,9 +227,10 @@ pub(super) async fn take_out_sold(
         .bind(sale_id),
     )
     .await?;
-    // An offline sale made before a product's latest opening count is already
-    // in that count: its units are not taken out again, and the decision is
-    // kept in `stock_skips`. Every other sale takes its units out.
+    // A reviewer may have said an offline sale made before a product's latest
+    // opening count is already in that count: those units are not taken out
+    // again, and the decision is kept in `stock_skips`. Every other unit is
+    // taken out.
     let sold: Vec<(Uuid, i64)> = tx
         .fetch_all(
             sqlx::query_as(
@@ -184,19 +254,20 @@ pub(super) async fn take_out_sold(
                                  WHERE x.organization_id = sold.organization_id \
                                    AND x.product_id = sold.product_id \
                                    AND x.kind = 'opening_count') \
-                   WHERE m.recorded_at > o.made_at \
+                   WHERE m.recorded_at > o.made_at AND $2::uuid IS NOT NULL \
                  ), skipped AS ( \
                    INSERT INTO retail.stock_skips \
                      (organization_id, sale_id, product_id, quantity, made_at, counted_at, \
-                      recorded_at) \
+                      recorded_at, decided_by_user_id) \
                    SELECT organization_id, $1, product_id, units, made_at, counted_at, \
-                          clock_timestamp() \
+                          clock_timestamp(), $2 \
                    FROM covered RETURNING product_id \
                  ) \
                  SELECT product_id, -units FROM sold \
                  WHERE product_id NOT IN (SELECT product_id FROM skipped)",
             )
-            .bind(sale_id),
+            .bind(sale_id)
+            .bind(skip_covered_by),
         )
         .await?;
     if !sold.is_empty() {
@@ -277,6 +348,7 @@ pub async fn start_stock_tracking(
                 if read_product(tx, product_id).await?.is_none() {
                     return refuse("product_not_found");
                 }
+                lock_first_count(tx, product_id).await?;
                 // The first count makes the level; two at once wait on its
                 // key, and the later one finds it tracked.
                 let made = tx

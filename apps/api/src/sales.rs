@@ -16,7 +16,8 @@
 //!
 //! With a member's own token (POS-22; permission `sync.review`, Owner and
 //! Manager): `GET /v1/sync/held` lists the held sales,
-//! `POST /v1/sync/held/{id}/accept` and `/reject` decide one.
+//! `POST /v1/sync/held/{id}/accept` and `/reject` decide one, and
+//! `/resolve` settles one held as `sale_exists`.
 //!
 //! With the cashier token or a member's own token:
 //! - `GET /v1/sales`: sale summaries, newest first, paged by cursor.
@@ -29,6 +30,7 @@
 use axum::Extension;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -40,6 +42,7 @@ use axum::{
 use scanpay_retail::{
     db::{self, OfflineLine, OfflineSale, SaleLineRequest, SaleQuery, SaleReader},
     domain::{
+        offline::is_provisional_reference,
         sale::{
             ClientFigures, RecordedMethod, SaleRefusal, SaleState, TenderIntent, TenderKind,
             tender_reference,
@@ -79,6 +82,7 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/sync/held", get(held_list))
         .route("/v1/sync/held/{id}/accept", post(held_accept))
         .route("/v1/sync/held/{id}/reject", post(held_reject))
+        .route("/v1/sync/held/{id}/resolve", post(held_resolve))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(RecordedTenders(recorded_tenders)))
         .with_state(api)
@@ -154,6 +158,7 @@ struct ListQuery {
     till_session_id: Option<Uuid>,
     state: Option<String>,
     customer_id: Option<Uuid>,
+    provisional_reference: Option<String>,
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -199,7 +204,27 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "held_sale_not_found" => (StatusCode::NOT_FOUND, "no such held sale here"),
         "held_sale_not_open" => (
             StatusCode::CONFLICT,
-            "this held sale was already accepted or rejected",
+            "this held sale was already accepted, rejected or resolved",
+        ),
+        "stock_decision_required" => (
+            StatusCode::CONFLICT,
+            "a stock count was recorded after this sale was made: say whether it already holds it, with a new Idempotency-Key",
+        ),
+        "not_a_collision" => (
+            StatusCode::CONFLICT,
+            "this sale was not held because its id is taken: accept or reject it",
+        ),
+        "not_same_transaction" => (
+            StatusCode::CONFLICT,
+            "the existing sale has other lines or another total than this one",
+        ),
+        "existing_sale_not_completed" => (
+            StatusCode::CONFLICT,
+            "only a paid sale can be a duplicate: reconcile an open one, or accept this as a new sale",
+        ),
+        "existing_sale_not_open" => (
+            StatusCode::CONFLICT,
+            "only an open sale can be reconciled: close this as a duplicate, or accept it as a new sale",
         ),
         "self_review" => (
             StatusCode::FORBIDDEN,
@@ -527,6 +552,7 @@ struct HeldQuery {
     status: Option<String>,
     cursor: Option<Uuid>,
     limit: Option<u16>,
+    provisional_reference: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -552,7 +578,11 @@ async fn held_list(
         .status
         .as_deref()
         .is_none_or(|s| matches!(s, "held" | "accepted" | "rejected"));
-    if !(1..=PAGE_MAX).contains(&limit) || !status_ok {
+    let reference_ok = query
+        .provisional_reference
+        .as_deref()
+        .is_none_or(is_provisional_reference);
+    if !(1..=PAGE_MAX).contains(&limit) || !status_ok || !reference_ok {
         return invalid_request(&headers);
     }
     match db::list_held_sales(
@@ -561,6 +591,7 @@ async fn held_list(
         query.status.as_deref(),
         query.cursor,
         limit,
+        query.provisional_reference.as_deref(),
     )
     .await
     {
@@ -577,10 +608,18 @@ async fn held_list(
     }
 }
 
+/// What a reviewer says about stock when accepting (optional body).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptBody {
+    stock: String,
+}
+
 async fn held_accept(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     Path(sale_id): Path<Uuid>,
+    body: Bytes,
 ) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
@@ -589,13 +628,79 @@ async fn held_accept(
     let Some(key) = idempotency_key(&headers) else {
         return missing_key(&headers);
     };
+    // No body at all is no decision; a body must be `{"stock": ...}`.
+    let stock = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<AcceptBody>(&body)
+            .ok()
+            .and_then(|b| db::StockDecision::parse(&b.stock))
+        {
+            Some(decision) => Some(decision),
+            None => return invalid_request(&headers),
+        }
+    };
     let accepted =
-        db::accept_held_sale(&pool, &signed_in, key, request_id(&headers), sale_id).await;
+        db::accept_held_sale(&pool, &signed_in, key, request_id(&headers), sale_id, stock).await;
     command_response(
         &headers,
         "accept_held_sale",
         sale_id,
         accepted,
+        StatusCode::OK,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveBody {
+    resolution: String,
+    reason: String,
+    stock: Option<String>,
+}
+
+async fn held_resolve(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    Path(sale_id): Path<Uuid>,
+    body: Result<Json<ResolveBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let Some(resolution) = db::Resolution::parse(&body.resolution) else {
+        return invalid_request(&headers);
+    };
+    let stock = match body.stock.as_deref().map(db::StockDecision::parse) {
+        None => None,
+        Some(Some(decision)) => Some(decision),
+        Some(None) => return invalid_request(&headers),
+    };
+    let resolved = db::resolve_held_sale(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        sale_id,
+        db::Resolve {
+            resolution,
+            reason: &body.reason,
+            stock,
+        },
+    )
+    .await;
+    command_response(
+        &headers,
+        "resolve_held_sale",
+        sale_id,
+        resolved,
         StatusCode::OK,
     )
 }
@@ -685,12 +790,20 @@ async fn list(
         Some("voided") => Some(SaleState::Voided),
         Some(_) => return invalid_request(&headers),
     };
+    if !query
+        .provisional_reference
+        .as_deref()
+        .is_none_or(is_provisional_reference)
+    {
+        return invalid_request(&headers);
+    }
     let query = SaleQuery {
         after: query.cursor,
         limit,
         till_session_id: query.till_session_id,
         state,
         customer_id: query.customer_id,
+        provisional_reference: query.provisional_reference,
     };
     let page = match &reader {
         Reader::Member(signed_in) => {
@@ -2154,6 +2267,378 @@ mod tests {
             Some(json!({ "reason": reason })),
         )
         .await
+    }
+
+    async fn resolve_held(
+        router: &Router,
+        bearer: &str,
+        key: Option<&str>,
+        sale: Uuid,
+        body: Value,
+    ) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            &format!("/v1/sync/held/{sale}/resolve"),
+            Some(bearer),
+            key,
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn v17_a_sale_exists_hold_is_resolved_over_the_api() {
+        let router = router().await;
+        let owner = user(940).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 941, "cashier").await;
+        let manager = member(shop.org, 942, "manager").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        backdate(open_till(&cashier).await).await;
+        let manager_bearer = testing::seed_bound_bearer(&options().await, &manager, shop.org).await;
+        let cashier_member =
+            testing::seed_bound_bearer(&options().await, &cashier_user, shop.org).await;
+        let code = till_code(shop.till).await;
+
+        // The online sale took the id; the device finished it offline.
+        let made = now_ms() - 60_000;
+        let sale = id_at(made);
+        assert_eq!(
+            create_sale(
+                &router,
+                &cashier,
+                json!({ "sale_id": sale, "lines": [{ "product_id": shop.soda, "quantity": 2 }] })
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let mut body = offline_body(sale, made, &format!("P-{code}-000001"), 1_500);
+        body["lines"][0]["product_id"] = json!(shop.soda);
+        let held = json_body(sync_sale(&router, Some(&cashier), body).await).await;
+        assert_eq!(held["reasons"], json!(["sale_exists"]));
+
+        let good = json!({ "resolution": "reconcile", "reason": "same sale, lost reply" });
+        assert_eq!(
+            refusal(
+                resolve_held(&router, &manager_bearer, None, sale, good.clone()).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+        assert_eq!(
+            refusal(
+                resolve_held(&router, &cashier_member, Some(&key()), sale, good.clone()).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        for bad in [
+            json!({ "resolution": "void", "reason": "x" }),
+            json!({ "resolution": "reconcile" }),
+            json!({ "resolution": "reconcile", "reason": "x", "extra": 1 }),
+        ] {
+            assert_eq!(
+                refusal(
+                    resolve_held(&router, &manager_bearer, Some(&key()), sale, bad).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            refusal(
+                resolve_held(
+                    &router,
+                    &manager_bearer,
+                    Some(&key()),
+                    sale,
+                    json!({ "resolution": "reconcile", "reason": " " })
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "reason_required"
+        );
+        assert_eq!(
+            refusal(
+                resolve_held(
+                    &router,
+                    &manager_bearer,
+                    Some(&key()),
+                    Uuid::now_v7(),
+                    good.clone()
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "held_sale_not_found"
+        );
+        assert_eq!(
+            refusal(
+                resolve_held(
+                    &router,
+                    &manager_bearer,
+                    Some(&key()),
+                    sale,
+                    json!({ "resolution": "duplicate", "reason": "dup?" })
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "existing_sale_not_completed"
+        );
+
+        let k1 = key();
+        let response = resolve_held(&router, &manager_bearer, Some(&k1), sale, good.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let done = json_body(response).await;
+        assert_eq!(done["resolution"], "reconciled");
+        assert_eq!(done["state"], "completed");
+        assert_eq!(
+            json_body(resolve_held(&router, &manager_bearer, Some(&k1), sale, good.clone()).await)
+                .await,
+            done,
+            "a retry replays"
+        );
+        assert_eq!(
+            refusal(
+                resolve_held(
+                    &router,
+                    &manager_bearer,
+                    Some(&k1),
+                    sale,
+                    json!({ "resolution": "new_sale", "reason": "other" })
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        assert_eq!(
+            refusal(
+                resolve_held(&router, &manager_bearer, Some(&key()), sale, good).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "held_sale_not_open"
+        );
+    }
+
+    #[tokio::test]
+    async fn v17_a_sale_a_count_may_cover_is_held_and_accepted_with_a_stock_decision() {
+        let router = router().await;
+        let owner = user(960).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 961, "cashier").await;
+        let manager = member(shop.org, 962, "manager").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        backdate(open_till(&cashier).await).await;
+        let manager_bearer = testing::seed_bound_bearer(&options().await, &manager, shop.org).await;
+        let code = till_code(shop.till).await;
+
+        // A sale made a minute ago; then the soda's opening count is recorded.
+        let made = now_ms() - 60_000;
+        let sale = id_at(made);
+        let mut body = offline_body(sale, made, &format!("P-{code}-000001"), 1_500);
+        body["lines"][0]["product_id"] = json!(shop.soda);
+        let owner_token = testing::seed_bound_session(&options().await, &owner, shop.org).await;
+        let owner_in = scanpay_tx::authenticate(&pool().await, &owner_token)
+            .await
+            .unwrap()
+            .unwrap();
+        let tracking = scanpay_retail::db::start_stock_tracking(
+            &pool().await,
+            &owner_in,
+            key().parse().unwrap(),
+            "req-sales",
+            shop.soda,
+            50,
+        )
+        .await;
+        assert!(tracking.is_ok(), "{tracking:?}");
+        let response = sync_sale(&router, Some(&cashier), body).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let held = json_body(response).await;
+        assert_eq!(held["reasons"], json!(["stock_count_unclear"]));
+
+        let decide = |stock: Option<Value>| {
+            let (router, bearer) = (router.clone(), manager_bearer.clone());
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/sync/held/{sale}/accept"),
+                    Some(&bearer),
+                    Some(&key()),
+                    stock.map(|s| json!({ "stock": s })),
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            refusal(decide(None).await, StatusCode::CONFLICT).await,
+            "stock_decision_required"
+        );
+        assert_eq!(
+            refusal(decide(Some(json!("maybe"))).await, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+        let accepted = decide(Some(json!("skip"))).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(json_body(accepted).await["state"], "completed");
+        let on_hand: i64 =
+            sqlx::query_scalar("SELECT on_hand FROM retail.stock_levels WHERE product_id = $1")
+                .bind(shop.soda)
+                .fetch_one(&mut PgConnection::connect_with(&options().await).await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(on_hand, 50, "the count already held the sale");
+    }
+
+    #[tokio::test]
+    async fn pos23_a_sale_is_found_by_the_reference_on_its_provisional_receipt() {
+        let router = router().await;
+        let owner = user(970).await;
+        let shop = shop(&owner).await;
+        let cashier_user = member(shop.org, 971, "cashier").await;
+        let manager = member(shop.org, 972, "manager").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        backdate(open_till(&cashier).await).await;
+        let manager_bearer = testing::seed_bound_bearer(&options().await, &manager, shop.org).await;
+        let cashier_member =
+            testing::seed_bound_bearer(&options().await, &cashier_user, shop.org).await;
+        let code = till_code(shop.till).await;
+
+        // One sale synced whole, one held for its age.
+        let made = now_ms() - 60_000;
+        let (done_ref, held_ref) = (format!("P-{code}-000001"), format!("P-{code}-000002"));
+        let mut done = offline_body(id_at(made), made, &done_ref, 1_500);
+        done["lines"][0]["product_id"] = json!(shop.soda);
+        assert_eq!(
+            sync_sale(&router, Some(&cashier), done).await.status(),
+            StatusCode::CREATED
+        );
+        let old = now_ms() - 80 * 60 * 60 * 1000;
+        let mut late = offline_body(id_at(old), old, &held_ref, 1_500);
+        late["lines"][0]["product_id"] = json!(shop.soda);
+        assert_eq!(
+            sync_sale(&router, Some(&cashier), late).await.status(),
+            StatusCode::ACCEPTED
+        );
+
+        let get = |uri: String, bearer: String| {
+            let router = router.clone();
+            async move { send(&router, "GET", &uri, Some(&bearer), None, None).await }
+        };
+        // The sales list finds the completed sale, with its final number.
+        let found = json_body(
+            get(
+                format!("/v1/sales?provisional_reference={done_ref}"),
+                manager_bearer.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(found["sales"].as_array().unwrap().len(), 1);
+        assert_eq!(found["sales"][0]["provisional_reference"], done_ref);
+        assert!(found["sales"][0]["receipt_number"].is_string());
+        // At the till, the cashier's terminal token finds the sales of their own
+        // session (the sales list's own rule); a Cashier's member token reads none.
+        let at_till_found = json_body(
+            get(
+                format!("/v1/sales?provisional_reference={done_ref}"),
+                cashier.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(at_till_found["sales"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            refusal(
+                get(
+                    format!("/v1/sales?provisional_reference={done_ref}"),
+                    cashier_member.clone()
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        // The held sale is not a sale; the review queue finds it.
+        let none = json_body(
+            get(
+                format!("/v1/sales?provisional_reference={held_ref}"),
+                manager_bearer.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert!(none["sales"].as_array().unwrap().is_empty());
+        let held = json_body(
+            get(
+                format!("/v1/sync/held?provisional_reference={held_ref}"),
+                manager_bearer.clone(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(held["held"].as_array().unwrap().len(), 1);
+        assert_eq!(held["held"][0]["provisional_reference"], held_ref);
+        assert_eq!(
+            json_body(
+                get(
+                    format!("/v1/sync/held?provisional_reference={done_ref}"),
+                    manager_bearer.clone()
+                )
+                .await
+            )
+            .await["held"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        // Only the review queue's own permission reads the queue.
+        assert_eq!(
+            refusal(
+                get(
+                    format!("/v1/sync/held?provisional_reference={held_ref}"),
+                    cashier_member
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        // Not a reference: refused, not an empty page.
+        for bad in ["nope", "P-T01", "p-t01-000001", "B01-T01-000001"] {
+            for path in ["/v1/sales", "/v1/sync/held"] {
+                assert_eq!(
+                    refusal(
+                        get(
+                            format!("{path}?provisional_reference={bad}"),
+                            manager_bearer.clone()
+                        )
+                        .await,
+                        StatusCode::BAD_REQUEST
+                    )
+                    .await,
+                    "invalid_request",
+                    "{path} {bad}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

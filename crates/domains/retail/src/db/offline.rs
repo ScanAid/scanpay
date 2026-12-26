@@ -11,9 +11,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::sale::{
-    SaleContext, SaleLineRequest, apply_tender, currency, insert_sale, lock_sale, lock_sale_id,
-    price_lines, refuse, sale_id_in_use, sale_json,
+    SaleContext, SaleLineRequest, Tendering, apply_tender, currency, insert_sale, lock_sale,
+    lock_sale_id, price_lines, refuse, sale_id_in_use, sale_json,
 };
+use super::stock::count_unclear;
 use crate::domain::{
     offline::{OfflineRefusal, check_offline_sale, check_provisional_reference},
     product::PRICE_MAX,
@@ -49,13 +50,104 @@ pub struct OfflineSale {
 }
 
 /// The reasons an offline sale waits for a person, in their fixed order.
-const REASON_ORDER: [&str; 5] = [
+const REASON_ORDER: [&str; 6] = [
     "too_old",
     "price_changed",
     "product_inactive",
     "session_closed",
     "sale_exists",
+    "stock_count_unclear",
 ];
+
+/// What a reviewer says about stock when accepting an offline sale a count
+/// may already cover (V17, decided 26 Dec 2026): the count is stamped with
+/// when it was recorded, not when the shelf was counted, so a person says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StockDecision {
+    /// The count missed these units: take them out as for any sale.
+    Deduct,
+    /// The count already holds these units: do not take them out again.
+    Skip,
+}
+
+impl StockDecision {
+    /// The request's word for it.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "deduct" => Some(Self::Deduct),
+            "skip" => Some(Self::Skip),
+            _ => None,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Deduct => "deduct",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+/// Whether the held sale needs the reviewer's stock decision and, if it
+/// does, who skips: `Ok(Some(reviewer))` for `Skip`, `Ok(None)` to take the
+/// units out. A sale no count came after needs none (`Ok(None)`, and a given
+/// decision changes nothing). Locks the sale's stock levels first.
+async fn stock_choice(
+    tx: &mut CommandTx<Retail>,
+    held: &Held,
+    decision: Option<StockDecision>,
+    reviewer: Uuid,
+) -> Result<Result<Option<Uuid>, &'static str>, sqlx::Error> {
+    let products = held_products(&held.lines)?;
+    lock_till_for_stock(tx, held.till_id, true).await?;
+    if !count_unclear(tx, &products, held.made_at_ms).await? {
+        return Ok(Ok(None));
+    }
+    Ok(match decision {
+        None => Err("stock_decision_required"),
+        Some(StockDecision::Skip) => Ok(Some(reviewer)),
+        Some(StockDecision::Deduct) => Ok(None),
+    })
+}
+
+/// Takes what a tender takes before it reaches the stock levels, in its
+/// order (retail's TX-6: till session, sale, till, then the levels last), so a
+/// check of the counts that locks levels never waits for the till while a
+/// tender holds the till and waits for those levels. `session` too when the
+/// caller has not locked the till session yet.
+async fn lock_till_for_stock(
+    tx: &mut CommandTx<Retail>,
+    till_id: Uuid,
+    session: bool,
+) -> Result<(), sqlx::Error> {
+    if session {
+        tx.execute(
+            sqlx::query(
+                "SELECT 1 FROM retail.till_sessions \
+                 WHERE till_id = $1 AND state = 'open' FOR SHARE",
+            )
+            .bind(till_id),
+        )
+        .await?;
+    }
+    tx.execute(sqlx::query("SELECT 1 FROM retail.tills WHERE id = $1 FOR UPDATE").bind(till_id))
+        .await?;
+    Ok(())
+}
+
+/// The distinct products of a held sale's lines.
+fn held_products(lines: &Value) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut products: Vec<Uuid> = lines
+        .as_array()
+        .ok_or_else(|| sqlx::Error::Protocol("held lines are not a list".into()))?
+        .iter()
+        .map(|l| l["product_id"].as_str().and_then(|p| p.parse().ok()))
+        .collect::<Option<_>>()
+        .ok_or_else(|| sqlx::Error::Protocol("a held line is malformed".into()))?;
+    products.sort();
+    products.dedup();
+    Ok(products)
+}
 
 /// `sync_sale` (POS-21, POS-22, POS-23; V17, V28): permission `sale.create`,
 /// by the till session's opener at the device's till (`not_permitted`),
@@ -300,6 +392,13 @@ pub async fn sync_sale_at(
                 // A sale id names one sale: one that an online sale (or an
                 // earlier held sale) already uses waits for a person.
                 let exists = sale_id_in_use(tx, sale.sale_id).await?;
+                // A count recorded after the sale was made may already hold
+                // it: a person decides, so it is held, not guessed at.
+                let mut products: Vec<Uuid> = sale.lines.iter().map(|l| l.product_id).collect();
+                products.sort();
+                products.dedup();
+                lock_till_for_stock(tx, device_till, false).await?;
+                let unclear = count_unclear(tx, &products, sale.made_at_ms).await?;
                 let reasons: Vec<&str> = REASON_ORDER
                     .into_iter()
                     .filter(|r| match *r {
@@ -307,6 +406,7 @@ pub async fn sync_sale_at(
                         "price_changed" => price_changed,
                         "product_inactive" => inactive,
                         "sale_exists" => exists,
+                        "stock_count_unclear" => unclear,
                         _ => open_session.is_none(),
                     })
                     .collect();
@@ -401,9 +501,12 @@ pub async fn sync_sale_at(
                     sale.sale_id,
                     locked,
                     intent,
-                    false,
-                    user_id,
-                    "sync_sale",
+                    Tendering {
+                        split_enabled: false,
+                        user_id,
+                        action: "sync_sale",
+                        stock_skip_by: None,
+                    },
                 )
                 .await?;
                 let Decision::Commit { audit, events, .. } = decided else {
@@ -483,12 +586,132 @@ struct Held {
     payable_minor: i64,
     cash_received_minor: i64,
     change_minor: i64,
+    currency: String,
 }
 
 const HELD: &str = "SELECT status, till_id, device_ref, synced_by_user_id, cashier_session_ref, \
                     provisional_ref, (extract(epoch FROM made_at) * 1000)::bigint AS made_at_ms, \
-                    reasons, lines, payable_minor, cash_received_minor, change_minor \
+                    reasons, lines, payable_minor, cash_received_minor, change_minor, \
+                    currency::text AS currency \
                     FROM retail.held_sales WHERE sale_id = $1 FOR UPDATE";
+
+/// Makes the held sale a completed sale under `sale_id`, on the till's open
+/// session: the device's prices, its cash figures, the reasons it waited for
+/// review kept as flags (not `sale_exists`: that is why it needed a person).
+/// A refusal (`session_closed`, a product gone) rolls the caller back.
+async fn make_sale_from_held(
+    tx: &mut CommandTx<Retail>,
+    held: &Held,
+    sale_id: Uuid,
+    action: &'static str,
+    stock_skip_by: Option<Uuid>,
+) -> Result<Decision, sqlx::Error> {
+    let flags: Vec<String> = held
+        .reasons
+        .iter()
+        .filter(|r| r.as_str() != "sale_exists")
+        .cloned()
+        .collect();
+    let session: Option<(Uuid, String)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id, currency::text FROM retail.till_sessions \
+                 WHERE till_id = $1 AND state = 'open' FOR SHARE",
+            )
+            .bind(held.till_id),
+        )
+        .await?;
+    let Some((session_id, session_currency)) = session else {
+        return refuse("session_closed");
+    };
+    let session_currency = currency(&session_currency)?;
+
+    let device_lines: Vec<(Uuid, u32, i64)> = held
+        .lines
+        .as_array()
+        .ok_or_else(|| sqlx::Error::Protocol("held lines are not a list".into()))?
+        .iter()
+        .map(|l| {
+            Some((
+                l["product_id"].as_str()?.parse().ok()?,
+                u32::try_from(l["quantity"].as_i64()?).ok()?,
+                l["unit_price_minor"].as_i64()?,
+            ))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| sqlx::Error::Protocol("a held line is malformed".into()))?;
+    let requests: Vec<SaleLineRequest> = device_lines
+        .iter()
+        .map(|&(product_id, quantity, _)| SaleLineRequest {
+            product_id,
+            quantity,
+        })
+        .collect();
+    let catalogue = match price_lines(tx, &requests, session_currency, true).await? {
+        Ok(priced) => priced,
+        Err(code) => return refuse(code),
+    };
+    // The price paid, not the catalogue's.
+    let priced = catalogue
+        .into_iter()
+        .zip(&device_lines)
+        .map(|((line, name, _), &(_, quantity, price))| {
+            (
+                line,
+                name,
+                SaleLine {
+                    quantity,
+                    unit_price: Money::new(price, session_currency),
+                },
+            )
+        })
+        .collect();
+    let context = SaleContext {
+        sale_id,
+        session_id,
+        user_id: held.synced_by_user_id,
+        device_id: held.device_ref,
+        cashier_session: held.cashier_session_ref,
+        currency: session_currency,
+    };
+    if let Err(code) = insert_sale(tx, context, priced, None, Some(held.made_at_ms)).await? {
+        return refuse(code);
+    }
+    let Some(locked) = lock_sale(tx, sale_id).await? else {
+        return Err(sqlx::Error::RowNotFound);
+    };
+    let intent = TenderIntent {
+        payable: Money::new(held.payable_minor, session_currency),
+        amount: None,
+        kind: TenderKind::Cash {
+            received: Money::new(held.cash_received_minor, session_currency),
+            change: Money::new(held.change_minor, session_currency),
+        },
+    };
+    record_offline(
+        tx,
+        sale_id,
+        held.device_ref,
+        held.till_id,
+        &held.provisional_ref,
+        held.made_at_ms,
+        &flags,
+    )
+    .await?;
+    apply_tender(
+        tx,
+        sale_id,
+        locked,
+        intent,
+        Tendering {
+            split_enabled: false,
+            user_id: held.synced_by_user_id,
+            action,
+            stock_skip_by,
+        },
+    )
+    .await
+}
 
 /// `accept_held_sale` (POS-22; V17): permission `sync.review` (Owner,
 /// Manager), sensitive, keyed by the caller's `Idempotency-Key`. The held
@@ -498,18 +721,31 @@ const HELD: &str = "SELECT status, till_id, device_ref, synced_by_user_id, cashi
 /// on the till's session open now. Stored refusals: `held_sale_not_found`
 /// (also another organization's), `held_sale_not_open` (already accepted or
 /// rejected), `self_review` (the member who synced it), `session_closed` (the
-/// till has no open session: open one, then accept). Audited.
+/// till has no open session: open one, then accept) and
+/// `stock_decision_required`: a product it sells was counted (an opening
+/// count recorded) after the sale was made, so the reviewer says whether the
+/// count already holds it (`Skip`: its units are not taken out again, and
+/// the reviewer is kept in `stock_skips`) or not (`Deduct`). Send the
+/// decision with a new `Idempotency-Key`. Audited.
 pub async fn accept_held_sale(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
+    stock: Option<StockDecision>,
 ) -> Result<Completed, CommandError> {
     let command = Command::new(
         "accept_held_sale",
         key,
-        Fingerprint::new(1, sale_id.to_string().as_bytes()),
+        Fingerprint::new(
+            1,
+            match stock {
+                None => sale_id.to_string(),
+                Some(decision) => format!("{sale_id}\nstock={}", decision.word()),
+            }
+            .as_bytes(),
+        ),
         correlation_id,
     )
     .sensitive()
@@ -550,104 +786,12 @@ pub async fn accept_held_sale(
                 if taken {
                     return refuse("sale_exists");
                 }
-                let session: Option<(Uuid, String)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id, currency::text FROM retail.till_sessions \
-                             WHERE till_id = $1 AND state = 'open' FOR SHARE",
-                        )
-                        .bind(held.till_id),
-                    )
-                    .await?;
-                let Some((session_id, session_currency)) = session else {
-                    return refuse("session_closed");
-                };
-                let session_currency = currency(&session_currency)?;
-
-                let device_lines: Vec<(Uuid, u32, i64)> = held
-                    .lines
-                    .as_array()
-                    .ok_or_else(|| sqlx::Error::Protocol("held lines are not a list".into()))?
-                    .iter()
-                    .map(|l| {
-                        Some((
-                            l["product_id"].as_str()?.parse().ok()?,
-                            u32::try_from(l["quantity"].as_i64()?).ok()?,
-                            l["unit_price_minor"].as_i64()?,
-                        ))
-                    })
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| sqlx::Error::Protocol("a held line is malformed".into()))?;
-                let requests: Vec<SaleLineRequest> = device_lines
-                    .iter()
-                    .map(|&(product_id, quantity, _)| SaleLineRequest {
-                        product_id,
-                        quantity,
-                    })
-                    .collect();
-                let catalogue = match price_lines(tx, &requests, session_currency, true).await? {
-                    Ok(priced) => priced,
+                let skip_by = match stock_choice(tx, &held, stock, reviewer).await? {
+                    Ok(skip_by) => skip_by,
                     Err(code) => return refuse(code),
                 };
-                // The price paid, not the catalogue's.
-                let priced = catalogue
-                    .into_iter()
-                    .zip(&device_lines)
-                    .map(|((line, name, _), &(_, quantity, price))| {
-                        (
-                            line,
-                            name,
-                            SaleLine {
-                                quantity,
-                                unit_price: Money::new(price, session_currency),
-                            },
-                        )
-                    })
-                    .collect();
-                let context = SaleContext {
-                    sale_id,
-                    session_id,
-                    user_id: held.synced_by_user_id,
-                    device_id: held.device_ref,
-                    cashier_session: held.cashier_session_ref,
-                    currency: session_currency,
-                };
-                if let Err(code) =
-                    insert_sale(tx, context, priced, None, Some(held.made_at_ms)).await?
-                {
-                    return refuse(code);
-                }
-                let Some(locked) = lock_sale(tx, sale_id).await? else {
-                    return Err(sqlx::Error::RowNotFound);
-                };
-                let intent = TenderIntent {
-                    payable: Money::new(held.payable_minor, session_currency),
-                    amount: None,
-                    kind: TenderKind::Cash {
-                        received: Money::new(held.cash_received_minor, session_currency),
-                        change: Money::new(held.change_minor, session_currency),
-                    },
-                };
-                record_offline(
-                    tx,
-                    sale_id,
-                    held.device_ref,
-                    held.till_id,
-                    &held.provisional_ref,
-                    held.made_at_ms,
-                    &held.reasons,
-                )
-                .await?;
-                let decided = apply_tender(
-                    tx,
-                    sale_id,
-                    locked,
-                    intent,
-                    false,
-                    held.synced_by_user_id,
-                    "accept_held_sale",
-                )
-                .await?;
+                let decided =
+                    make_sale_from_held(tx, &held, sale_id, "accept_held_sale", skip_by).await?;
                 let Decision::Commit { audit, events, .. } = decided else {
                     return Ok(decided);
                 };
@@ -746,6 +890,338 @@ pub async fn reject_held_sale(
     .await
 }
 
+/// What a reviewer asks of [`resolve_held_sale`]: how, why, and (when a stock
+/// count came after the sale) what to do about stock.
+#[derive(Debug, Clone, Copy)]
+pub struct Resolve<'a> {
+    pub resolution: Resolution,
+    pub reason: &'a str,
+    pub stock: Option<StockDecision>,
+}
+
+/// How a reviewer resolves a held sale whose id an online sale already uses
+/// (`sale_exists`; V17, decided by Mwapsam 26 Dec 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// The online sale is the same, paid transaction: close the hold, record
+    /// nothing twice.
+    Duplicate,
+    /// The online sale is the same transaction and still open: complete it
+    /// with the device's cash.
+    Reconcile,
+    /// A different transaction: accept the held sale under a new sale id.
+    NewSale,
+}
+
+impl Resolution {
+    /// The request's word for it.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "duplicate" => Some(Self::Duplicate),
+            "reconcile" => Some(Self::Reconcile),
+            "new_sale" => Some(Self::NewSale),
+            _ => None,
+        }
+    }
+
+    /// The word stored with the decision and returned.
+    fn recorded(self) -> &'static str {
+        match self {
+            Self::Duplicate => "duplicate",
+            Self::Reconcile => "reconciled",
+            Self::NewSale => "new_sale",
+        }
+    }
+
+    fn requested(self) -> &'static str {
+        match self {
+            Self::Duplicate => "duplicate",
+            Self::Reconcile => "reconcile",
+            Self::NewSale => "new_sale",
+        }
+    }
+}
+
+/// Whether the online sale is the held sale's transaction: the same products
+/// and quantities and the same total. Prices alone are not compared; the
+/// total covers them.
+async fn same_transaction(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+    held: &Held,
+    online_payable: Money,
+) -> Result<bool, sqlx::Error> {
+    if online_payable.amount_minor() != held.payable_minor
+        || online_payable.currency().as_str() != held.currency.trim()
+    {
+        return Ok(false);
+    }
+    let online: Vec<(Uuid, i64)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT product_ref, sum(quantity)::bigint FROM retail.sale_lines \
+                 WHERE sale_id = $1 GROUP BY product_ref ORDER BY product_ref",
+            )
+            .bind(sale_id),
+        )
+        .await?;
+    let mut device: std::collections::BTreeMap<Uuid, i64> = std::collections::BTreeMap::new();
+    for line in held
+        .lines
+        .as_array()
+        .ok_or_else(|| sqlx::Error::Protocol("held lines are not a list".into()))?
+    {
+        let product: Uuid = line["product_id"]
+            .as_str()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| sqlx::Error::Protocol("a held line is malformed".into()))?;
+        let quantity = line["quantity"]
+            .as_i64()
+            .ok_or_else(|| sqlx::Error::Protocol("a held line is malformed".into()))?;
+        *device.entry(product).or_default() += quantity;
+    }
+    Ok(online == device.into_iter().collect::<Vec<_>>())
+}
+
+/// `resolve_held_sale` (POS-22; V17): permission `sync.review`, sensitive,
+/// keyed by the caller's `Idempotency-Key`, with a reason of 1 to 200
+/// characters (`reason_required`, `reason_too_long`, `reason_invalid`,
+/// refused before the transaction). It decides a held sale whose reasons
+/// include `sale_exists`, once, by a reviewer who did not sync it:
+///
+/// - `Duplicate`: the existing sale is completed and is the same transaction;
+///   the hold is closed (status `rejected`, with the reason) and nothing is
+///   recorded twice.
+/// - `Reconcile`: the existing sale is open and is the same transaction; it is
+///   completed with the device's cash and linked to its provisional
+///   reference. Payment and stock are recorded once, by this.
+/// - `NewSale`: a different transaction; the held sale is accepted as a sale
+///   under a **new id the server issues**, at the price the device charged,
+///   on the till's open session. The held record keeps the original id and
+///   provisional reference, and the existing sale is left as it is.
+///
+/// No path voids or changes a paid sale. Stored refusals:
+/// `held_sale_not_found`, `held_sale_not_open`, `self_review`,
+/// `not_a_collision` (it was held for other reasons: accept or reject it),
+/// `not_same_transaction`, `existing_sale_not_completed` (`Duplicate`),
+/// `existing_sale_not_open` (`Reconcile`), `session_closed` (`NewSale`: open a
+/// session first), `stock_decision_required` (`Reconcile`, `NewSale`: a count came
+/// after the sale; see [`accept_held_sale`]). Two reviewers at once: the second sees
+/// `held_sale_not_open`. Audited.
+pub async fn resolve_held_sale(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    resolve: Resolve<'_>,
+) -> Result<Completed, CommandError> {
+    let Resolve {
+        resolution,
+        reason,
+        stock,
+    } = resolve;
+    let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let command = Command::new(
+        "resolve_held_sale",
+        key,
+        Fingerprint::new(
+            1,
+            match stock {
+                None => format!("{sale_id}\n{}\n{reason}", resolution.requested()),
+                Some(decision) => format!(
+                    "{sale_id}\n{}\n{reason}\nstock={}",
+                    resolution.requested(),
+                    decision.word()
+                ),
+            }
+            .as_bytes(),
+        ),
+        correlation_id,
+    )
+    .sensitive()
+    .target("held_sale", sale_id);
+    let reviewer = signed_in.user_id();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        REVIEW,
+        command,
+        move |tx: &mut CommandTx<Retail>| {
+            let reason = reason.clone();
+            Box::pin(async move {
+                let held: Option<Held> = tx
+                    .fetch_optional(sqlx::query_as(HELD).bind(sale_id))
+                    .await?;
+                let Some(held) = held else {
+                    return refuse("held_sale_not_found");
+                };
+                if held.status != "held" {
+                    return refuse("held_sale_not_open");
+                }
+                if held.synced_by_user_id == reviewer {
+                    return refuse("self_review");
+                }
+                if !held.reasons.iter().any(|r| r == "sale_exists") {
+                    return refuse("not_a_collision");
+                }
+                lock_device_references(tx, held.device_ref).await?;
+                lock_sale_id(tx, sale_id).await?;
+                let Some(existing) = lock_sale(tx, sale_id).await? else {
+                    return Err(sqlx::Error::Protocol(
+                        "a held collision has no sale under its id".into(),
+                    ));
+                };
+
+                let (made_id, decided_status, reject_reason, mut result, audit, events) =
+                    match resolution {
+                        Resolution::Duplicate | Resolution::Reconcile => {
+                            let wanted = if resolution == Resolution::Duplicate {
+                                SaleState::Completed
+                            } else {
+                                SaleState::Open
+                            };
+                            if existing.state != wanted {
+                                return refuse(if resolution == Resolution::Duplicate {
+                                    "existing_sale_not_completed"
+                                } else {
+                                    "existing_sale_not_open"
+                                });
+                            }
+                            if !same_transaction(tx, sale_id, &held, existing.payable).await? {
+                                return refuse("not_same_transaction");
+                            }
+                            if resolution == Resolution::Duplicate {
+                                (
+                                    sale_id,
+                                    "rejected",
+                                    Some(reason.clone()),
+                                    json!({
+                                        "sale_id": sale_id,
+                                        "status": "rejected",
+                                        "reject_reason": reason,
+                                        "provisional_reference": held.provisional_ref,
+                                        "reasons": held.reasons,
+                                    }),
+                                    Audit::new("resolve_held_sale", "held_sale", sale_id),
+                                    vec![],
+                                )
+                            } else {
+                                let currency = existing.payable.currency();
+                                let skip_by = match stock_choice(tx, &held, stock, reviewer).await?
+                                {
+                                    Ok(skip_by) => skip_by,
+                                    Err(code) => return refuse(code),
+                                };
+                                let flags: Vec<String> = held
+                                    .reasons
+                                    .iter()
+                                    .filter(|r| r.as_str() != "sale_exists")
+                                    .cloned()
+                                    .collect();
+                                record_offline(
+                                    tx,
+                                    sale_id,
+                                    held.device_ref,
+                                    held.till_id,
+                                    &held.provisional_ref,
+                                    held.made_at_ms,
+                                    &flags,
+                                )
+                                .await?;
+                                let intent = TenderIntent {
+                                    payable: Money::new(held.payable_minor, currency),
+                                    amount: None,
+                                    kind: TenderKind::Cash {
+                                        received: Money::new(held.cash_received_minor, currency),
+                                        change: Money::new(held.change_minor, currency),
+                                    },
+                                };
+                                let decided = apply_tender(
+                                    tx,
+                                    sale_id,
+                                    existing,
+                                    intent,
+                                    Tendering {
+                                        split_enabled: false,
+                                        user_id: held.synced_by_user_id,
+                                        action: "resolve_held_sale",
+                                        stock_skip_by: skip_by,
+                                    },
+                                )
+                                .await?;
+                                let Decision::Commit { audit, events, .. } = decided else {
+                                    return Ok(decided);
+                                };
+                                (
+                                    sale_id,
+                                    "accepted",
+                                    None,
+                                    sale_json(tx, sale_id).await?,
+                                    audit,
+                                    events,
+                                )
+                            }
+                        }
+                        Resolution::NewSale => {
+                            let new_sale_id = scanpay_types::new_id();
+                            let skip_by = match stock_choice(tx, &held, stock, reviewer).await? {
+                                Ok(skip_by) => skip_by,
+                                Err(code) => return refuse(code),
+                            };
+                            let decided = make_sale_from_held(
+                                tx,
+                                &held,
+                                new_sale_id,
+                                "resolve_held_sale",
+                                skip_by,
+                            )
+                            .await?;
+                            let Decision::Commit { audit, events, .. } = decided else {
+                                return Ok(decided);
+                            };
+                            (
+                                new_sale_id,
+                                "accepted",
+                                None,
+                                sale_json(tx, new_sale_id).await?,
+                                audit,
+                                events,
+                            )
+                        }
+                    };
+
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.held_sales SET status = $2, \
+                         resolved_by_user_id = $3, resolved_at = clock_timestamp(), \
+                         reject_reason = $4, resolution = $5, resolved_sale_id = $6, \
+                         version = version + 1 WHERE sale_id = $1",
+                    )
+                    .bind(sale_id)
+                    .bind(decided_status)
+                    .bind(reviewer)
+                    .bind(reject_reason)
+                    .bind(resolution.recorded())
+                    .bind(made_id),
+                )
+                .await?;
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("resolution".into(), json!(resolution.recorded()));
+                    object.insert("original_sale_id".into(), json!(sale_id));
+                    object.insert("resolved_sale_id".into(), json!(made_id));
+                }
+                Ok(Decision::Commit {
+                    result,
+                    audit: audit.reason(reason),
+                    events,
+                })
+            })
+        },
+    )
+    .await
+}
+
 /// A page of the review queue.
 #[derive(Debug)]
 pub struct HeldPage {
@@ -755,7 +1231,9 @@ pub struct HeldPage {
 
 /// `list_held_sales` (POS-22): permission `sync.review`. Newest first (by
 /// sale id, a UUID v7 made when the sale was), a page at a time, optionally
-/// only `held`, `accepted` or `rejected` ones. Each row has its reasons, its
+/// only `held`, `accepted` or `rejected` ones, and optionally only those
+/// made under one provisional reference (two devices can print the same
+/// one, so more than one can match). Each row has its reasons, its
 /// lines at the prices the device charged, the cash figures, who synced it
 /// and, once decided, who decided it, when and why.
 pub async fn list_held_sales(
@@ -764,6 +1242,7 @@ pub async fn list_held_sales(
     status: Option<&str>,
     after: Option<Uuid>,
     limit: u16,
+    provisional_reference: Option<&str>,
 ) -> Result<HeldPage, CommandError> {
     let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(REVIEW)).await?;
     let rows: Vec<(Uuid, String)> = tx
@@ -779,15 +1258,18 @@ pub async fn list_held_sales(
                    'cash_received_minor', h.cash_received_minor, 'change_minor', h.change_minor, \
                    'lines', h.lines, 'resolved_by_user_id', h.resolved_by_user_id, \
                    'resolved_at', to_char(h.resolved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                   'reject_reason', h.reject_reason)::text \
+                   'reject_reason', h.reject_reason, \
+                   'resolution', h.resolution, 'resolved_sale_id', h.resolved_sale_id)::text \
                  FROM retail.held_sales h \
                  WHERE ($1::text IS NULL OR h.status = $1) \
                    AND ($2::uuid IS NULL OR h.sale_id < $2) \
+                   AND ($4::text IS NULL OR h.provisional_ref = $4) \
                  ORDER BY h.sale_id DESC LIMIT $3",
             )
             .bind(status)
             .bind(after)
-            .bind(i64::from(limit) + 1),
+            .bind(i64::from(limit) + 1)
+            .bind(provisional_reference),
         )
         .await?;
     tx.finish().await?;

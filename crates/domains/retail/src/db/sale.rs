@@ -10,7 +10,9 @@
 //! `FOR SHARE`, then the sale `FOR UPDATE`, and only then check its state, so
 //! a racing tender and void have one winner; the completing tender then locks
 //! the till for its receipt counter and, last, the stock levels of what it
-//! sold (POS-13). Closing a till session locks it
+//! sold (POS-13). An offline sale that is synced or accepted takes the same
+//! order: its till session, then the till, and only then looks at the counts
+//! (`stock::count_unclear`), which lock the levels. Closing a till session locks it
 //! `FOR UPDATE`, so it waits for all of them.
 
 use scanpay_tx::{
@@ -685,7 +687,19 @@ pub async fn record_tender(
                 if sale.till_id != device_till || sale.opener != user_id {
                     return refuse("not_permitted");
                 }
-                apply_tender(tx, sale_id, sale, intent, split_enabled, user_id, action).await
+                apply_tender(
+                    tx,
+                    sale_id,
+                    sale,
+                    intent,
+                    Tendering {
+                        split_enabled,
+                        user_id,
+                        action,
+                        stock_skip_by: None,
+                    },
+                )
+                .await
             })
         },
     )
@@ -697,15 +711,32 @@ pub async fn record_tender(
 /// tracked products out of stock, all in the caller's transaction. Shared by
 /// `record_tender` and the offline sync. The caller has already checked who
 /// may tender; `action` is the audit action.
+/// Who tenders, how, and what to do about stock for [`apply_tender`].
+pub(super) struct Tendering {
+    /// More than one tender may pay the sale (V25).
+    pub(super) split_enabled: bool,
+    /// Recorded as having taken the money and moved the stock.
+    pub(super) user_id: Uuid,
+    /// The audit action.
+    pub(super) action: &'static str,
+    /// The reviewer who said a stock count already holds this offline sale,
+    /// so its units are not taken out again; `None` takes every unit out.
+    pub(super) stock_skip_by: Option<Uuid>,
+}
+
 pub(super) async fn apply_tender(
     tx: &mut CommandTx<Retail>,
     sale_id: Uuid,
     sale: LockedSale,
     intent: TenderIntent,
-    split_enabled: bool,
-    user_id: Uuid,
-    action: &'static str,
+    by: Tendering,
 ) -> Result<Decision, sqlx::Error> {
+    let Tendering {
+        split_enabled,
+        user_id,
+        action,
+        stock_skip_by,
+    } = by;
     let (applied, tenders): (i64, i64) = tx
         .fetch_optional(
             sqlx::query_as(
@@ -830,7 +861,7 @@ pub(super) async fn apply_tender(
         .bind(sale_id),
     )
     .await?;
-    take_out_sold(tx, sale_id, user_id).await?;
+    take_out_sold(tx, sale_id, user_id, stock_skip_by).await?;
     let (cash_minor, recorded_minor): (i64, i64) = tx
         .fetch_optional(
             sqlx::query_as(
@@ -1043,7 +1074,7 @@ pub async fn read_sale(
 
 /// What [`list_sales`] reads: a page of at most `limit` sales after the sale
 /// `after` (newest first), optionally of one till session or in one state.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SaleQuery {
     pub after: Option<Uuid>,
     pub limit: u16,
@@ -1051,6 +1082,10 @@ pub struct SaleQuery {
     pub state: Option<SaleState>,
     /// Only the sales that name this customer (V24).
     pub customer_id: Option<Uuid>,
+    /// Only the sales an offline device made under this provisional
+    /// reference (V28). A reference is unique per device, not per
+    /// organization, so more than one sale can match.
+    pub provisional_reference: Option<String>,
 }
 
 /// One page of sale summaries.
@@ -1063,7 +1098,7 @@ pub struct SalePage {
 
 /// Sale summaries, newest first (created time, then id), after the sale
 /// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit, `$5` a
-/// customer.
+/// customer, `$6` a provisional reference.
 /// An unknown cursor matches nothing. RLS keeps it to the session
 /// organization.
 macro_rules! sale_summaries {
@@ -1077,6 +1112,9 @@ macro_rules! sale_summaries {
            'customer_id', s.customer_ref, \
            'receipt_number', (SELECT r.number FROM retail.receipts r \
                               WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
+           'provisional_reference', (SELECT o.provisional_ref FROM retail.offline_sales o \
+                                     WHERE o.organization_id = s.organization_id \
+                                       AND o.sale_id = s.id), \
            'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'completed_at', to_char(s.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'voided_at', to_char(s.voided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
@@ -1087,7 +1125,10 @@ macro_rules! sale_summaries {
                                            WHERE c.id = $1)) \
            AND ($2::uuid IS NULL OR s.till_session_id = $2) \
            AND ($3::text IS NULL OR s.state = $3) \
-           AND ($5::uuid IS NULL OR s.customer_ref = $5)"
+           AND ($5::uuid IS NULL OR s.customer_ref = $5) \
+           AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM retail.offline_sales o \
+                                            WHERE o.organization_id = s.organization_id \
+                                              AND o.sale_id = s.id AND o.provisional_ref = $6))"
     };
 }
 
@@ -1115,7 +1156,8 @@ pub async fn list_sales(
                     .bind(query.till_session_id)
                     .bind(state)
                     .bind(fetch)
-                    .bind(query.customer_id),
+                    .bind(query.customer_id)
+                    .bind(query.provisional_reference.as_deref()),
                 )
                 .await?;
             tx.finish().await?;
@@ -1128,12 +1170,12 @@ pub async fn list_sales(
                     sqlx::query_as(concat!(
                         sale_summaries!(),
                         " AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 p \
-                           WHERE p.user_id = $6 AND p.membership_status = 'active' \
+                           WHERE p.user_id = $7 AND p.membership_status = 'active' \
                              AND (p.permission_code = 'sale.read' \
                                   OR (p.permission_code = 'sale.read_own' \
                                       AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
                                                   WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $6)))) \
+                                                    AND ts.opened_by_user_id = $7)))) \
                          ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
                     ))
                     .bind(query.after)
@@ -1141,6 +1183,7 @@ pub async fn list_sales(
                     .bind(state)
                     .bind(fetch)
                     .bind(query.customer_id)
+                    .bind(query.provisional_reference.as_deref())
                     .bind(cashier.user_id()),
                 )
                 .await?;

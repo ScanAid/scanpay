@@ -11,6 +11,7 @@ use scanpay_retail::{
     domain::{offline::OFFLINE_MAX_AHEAD_MS, sale::ClientFigures, tax::TaxRate},
 };
 use scanpay_tx::CommandError;
+use serde_json::json;
 use sqlx::Connection;
 use uuid::Uuid;
 
@@ -325,33 +326,60 @@ async fn v17_the_two_minute_allowance_is_exact_and_its_refusal_is_not_stored() {
 }
 
 #[tokio::test]
-async fn v17_an_offline_sale_made_before_the_opening_count_does_not_take_stock_out_again() {
+async fn v17_an_offline_sale_made_before_the_opening_count_is_held_not_guessed_at() {
     let shop = offline_shop(360).await;
     let before = two_sodas(&shop, HOUR_MS, 1).await;
     succeeded(
         db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 100).await,
     );
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    succeeded(sync(&shop, &before).await);
+    // The count's time is when it was recorded, not when the shelf was
+    // counted: whether it holds these two sodas is for a person to say.
+    let held = succeeded(sync(&shop, &before).await);
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    assert_eq!(held["reasons"], json!(["stock_count_unclear"]));
+    assert_eq!(
+        succeeded(sync(&shop, &before).await),
+        held,
+        "a retry replays"
+    );
     assert_eq!(
         on_hand(shop.org, shop.soda).await,
         100,
-        "the count already holds those two"
+        "stock is untouched"
     );
+    assert_eq!(count("pos_sales", shop.org).await, 0, "no sale yet");
+    assert_eq!(count("held_sales", shop.org).await, 1);
     assert_eq!(
         count("stock_skips", shop.org).await,
-        1,
-        "the decision is kept"
+        0,
+        "nothing is skipped on a guess"
     );
 
+    // A sale made after the count is clear: it completes and takes its units.
     let after = two_sodas(&shop, 0, 2).await;
     succeeded(sync(&shop, &after).await);
-    assert_eq!(
-        on_hand(shop.org, shop.soda).await,
-        98,
-        "a later sale takes its units"
+    assert_eq!(on_hand(shop.org, shop.soda).await, 98);
+    assert_eq!(count("stock_skips", shop.org).await, 0);
+}
+
+#[tokio::test]
+async fn v17_a_sale_of_an_untracked_product_is_never_held_for_a_count() {
+    let shop = offline_shop(364).await;
+    // Bread is not tracked at all; a count of soda says nothing about it.
+    succeeded(
+        db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 100).await,
     );
-    assert_eq!(count("stock_skips", shop.org).await, 1);
+    let mut sale = two_sodas(&shop, HOUR_MS, 1).await;
+    sale.lines[0].product_id = shop.bread;
+    sale.lines[0].unit_price_minor = 2_500;
+    sale.figures = ClientFigures {
+        payable: k(5_000),
+        cash_received: k(5_000),
+        change: k(0),
+    };
+    assert_eq!(succeeded(sync(&shop, &sale).await)["state"], "completed");
+    assert_eq!(on_hand(shop.org, shop.soda).await, 100);
 }
 
 #[tokio::test]
@@ -410,11 +438,214 @@ async fn v17_a_recount_that_commits_while_a_sale_syncs_is_not_missed() {
     .unwrap();
     recount.commit().await.unwrap();
 
-    succeeded(syncing.await.unwrap());
+    // The sale sees the new count, so it waits for a person; it neither
+    // takes the units out of the new count nor skips them on a guess.
+    let held = succeeded(syncing.await.unwrap());
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    assert_eq!(held["reasons"], json!(["stock_count_unclear"]));
+    assert_eq!(on_hand(shop.org, shop.soda).await, 10);
+    assert_eq!(count("stock_skips", shop.org).await, 0);
+}
+
+fn by_reference(reference: &str) -> db::SaleQuery {
+    db::SaleQuery {
+        after: None,
+        limit: 50,
+        till_session_id: None,
+        state: None,
+        customer_id: None,
+        provisional_reference: Some(reference.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn pos23_a_synced_sale_is_found_by_the_reference_on_its_provisional_receipt() {
+    let shop = offline_shop(460).await;
+    let sale = two_sodas(&shop, HOUR_MS, 1).await;
+    let other = two_sodas(&shop, HOUR_MS / 2, 2).await;
+    succeeded(sync(&shop, &sale).await);
+    succeeded(sync(&shop, &other).await);
+    // An online sale has no provisional reference.
+    let online = sell(&shop, &[(shop.soda, 1)], 1_500).await;
+
+    let page = |reference: String| {
+        let owner = shop.owner.clone();
+        async move {
+            db::list_sales(
+                &pool().await,
+                db::SaleReader::Member(&owner),
+                by_reference(&reference),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let found = page(sale.provisional_ref.clone()).await;
+    assert_eq!(found.sales.len(), 1, "{:?}", found.sales);
+    assert_eq!(uuid(&found.sales[0], "sale_id"), sale.sale_id);
     assert_eq!(
-        on_hand(shop.org, shop.soda).await,
-        10,
-        "the new count already holds those two"
+        found.sales[0]["provisional_reference"],
+        sale.provisional_ref
     );
-    assert_eq!(count("stock_skips", shop.org).await, 1);
+    assert!(
+        found.sales[0]["receipt_number"]
+            .as_str()
+            .unwrap()
+            .starts_with("B01-"),
+        "linked to the final number: {}",
+        found.sales[0]
+    );
+    assert!(page("P-NOSUCH-000009".into()).await.sales.is_empty());
+
+    // Without the filter every sale is listed, the online one with no reference.
+    let all = db::list_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.owner),
+        db::SaleQuery {
+            provisional_reference: None,
+            ..by_reference("P-X-1")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(all.sales.len(), 3);
+    let plain = all
+        .sales
+        .iter()
+        .find(|s| uuid(s, "sale_id") == online)
+        .unwrap();
+    assert_eq!(plain["provisional_reference"], serde_json::Value::Null);
+}
+
+/// Lock order (retail's TX-6): a tender holds the till and, last, the stock
+/// levels; a syncing sale must take the till first too.
+#[tokio::test]
+async fn v17_a_syncing_sale_takes_the_till_before_the_stock_levels() {
+    let shop = offline_shop(480).await;
+    succeeded(
+        db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 100).await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let till: Uuid = sqlx::query_scalar("SELECT till_id FROM retail.till_sessions WHERE id = $1")
+        .bind(shop.till_session)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+
+    let mut admin = superuser().await;
+    let mut tender = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM retail.tills WHERE id = $1 FOR UPDATE")
+        .bind(till)
+        .execute(&mut *tender)
+        .await
+        .unwrap();
+    let syncing = {
+        let (pool, cashier, sale) = (pool().await, shop.cashier.clone(), sale.clone());
+        tokio::spawn(async move { db::sync_sale(&pool, &cashier, "req", &sale).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *tender)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT 1 FROM retail.stock_levels WHERE organization_id = $1 AND product_id = $2 \
+         FOR UPDATE",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(shop.soda)
+    .execute(&mut *tender)
+    .await
+    .expect("the sync waits for the till without holding the stock levels");
+    tender.commit().await.unwrap();
+    assert_eq!(succeeded(syncing.await.unwrap())["state"], "completed");
+}
+
+/// What a first opening count holds while it is being written: a per-product
+/// advisory lock keyed `stock:<organization>:<product>`.
+const FIRST_COUNT_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+
+fn first_count_key(shop: &Shop, product: Uuid) -> String {
+    format!("stock:{}:{product}", shop.org.as_uuid())
+}
+
+/// A product's first count commits between a sync's look at the counts and
+/// its deduction: the look cannot see a level still being inserted, so the
+/// sync waits for the first count's lock and sees it.
+#[tokio::test]
+async fn v17_a_sale_waits_for_a_first_count_being_written_and_is_then_held() {
+    let shop = offline_shop(484).await;
+    // Made before the count below, and the product is not tracked yet.
+    let sale = two_sodas(&shop, HOUR_MS, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut admin = superuser().await;
+    let mut counting = admin.begin().await.unwrap();
+    sqlx::query(FIRST_COUNT_LOCK)
+        .bind(first_count_key(&shop, shop.soda))
+        .execute(&mut *counting)
+        .await
+        .unwrap();
+    let syncing = {
+        let (pool, cashier, sale) = (pool().await, shop.cashier.clone(), sale.clone());
+        tokio::spawn(async move { db::sync_sale(&pool, &cashier, "req", &sale).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!syncing.is_finished(), "the sync must wait for the count");
+
+    let (org, soda) = (shop.org.as_uuid(), shop.soda);
+    sqlx::query(
+        "INSERT INTO retail.stock_levels (organization_id, product_id, tracked, on_hand, \
+           last_seq, updated_at) VALUES ($1, $2, true, 50, 1, clock_timestamp())",
+    )
+    .bind(org)
+    .bind(soda)
+    .execute(&mut *counting)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
+           quantity, on_hand_after, recorded_by_user_id, recorded_at) \
+         VALUES ($1, $2, $3, 1, 'opening_count', 50, 50, $4, clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .bind(soda)
+    .bind(shop.owner_user.user_id)
+    .execute(&mut *counting)
+    .await
+    .unwrap();
+    counting.commit().await.unwrap();
+
+    let held = succeeded(syncing.await.unwrap());
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    assert_eq!(held["reasons"], json!(["stock_count_unclear"]));
+    assert_eq!(on_hand(shop.org, shop.soda).await, 50);
+    assert_eq!(count("stock_skips", shop.org).await, 0);
+}
+
+/// The same lock, from the other side: the real first count takes it.
+#[tokio::test]
+async fn v17_a_first_count_takes_the_product_lock_a_syncing_sale_waits_on() {
+    let shop = offline_shop(488).await;
+    let mut admin = superuser().await;
+    let mut other = admin.begin().await.unwrap();
+    sqlx::query(FIRST_COUNT_LOCK)
+        .bind(first_count_key(&shop, shop.soda))
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let counting = {
+        let (pool, owner, soda) = (pool().await, shop.owner.clone(), shop.soda);
+        tokio::spawn(async move {
+            db::start_stock_tracking(&pool, &owner, key(), "req", soda, 100).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!counting.is_finished(), "a first count takes the lock");
+    other.rollback().await.unwrap();
+    succeeded(counting.await.unwrap());
+    assert_eq!(on_hand(shop.org, shop.soda).await, 100);
 }

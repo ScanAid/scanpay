@@ -441,3 +441,136 @@ async fn r08_stock_is_reached_only_in_its_own_organization_and_only_by_retail() 
     .await;
     assert_eq!(code(planted).as_deref(), Some("42501"));
 }
+
+/// One skip, as the command writes it: `quantity` units of the product of
+/// sale `SALE`, made at `made`, covered by a count recorded at `counted`.
+async fn skip(
+    conn: &mut PgConnection,
+    o: u32,
+    quantity: i64,
+    made: &str,
+    counted: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.stock_skips \
+         (organization_id, sale_id, product_id, quantity, made_at, counted_at, recorded_at) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::timestamptz, $6::timestamptz, \
+                 clock_timestamp())",
+    )
+    .bind(id(o, 0))
+    .bind(id(o, SALE))
+    .bind(id(o, PRODUCT))
+    .bind(quantity)
+    .bind(made)
+    .bind(counted)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn v17_a_stock_skip_is_a_checked_record_that_is_never_edited_or_deleted() {
+    let o = 30;
+    seed_product(o).await;
+    seed_sale(o, "completed").await;
+    let mut conn = producer(o).await;
+
+    // The count must come after the sale, and a skip is of at least one unit.
+    assert_eq!(
+        code(
+            skip(
+                &mut conn,
+                o,
+                2,
+                "2026-12-26T10:00:00Z",
+                "2026-12-26T10:00:00Z"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("23514"),
+        "a count at the same moment does not cover a sale"
+    );
+    assert_eq!(
+        code(
+            skip(
+                &mut conn,
+                o,
+                0,
+                "2026-12-26T10:00:00Z",
+                "2026-12-26T11:00:00Z"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("23514")
+    );
+    skip(
+        &mut conn,
+        o,
+        2,
+        "2026-12-26T10:00:00Z",
+        "2026-12-26T11:00:00Z",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            skip(
+                &mut conn,
+                o,
+                2,
+                "2026-12-26T10:00:00Z",
+                "2026-12-26T11:00:00Z"
+            )
+            .await
+        )
+        .as_deref(),
+        Some("23505"),
+        "one skip per sale and product"
+    );
+
+    // Nothing is edited or deleted by the producer, the only role that writes it.
+    for denied in [
+        "UPDATE retail.stock_skips SET quantity = 1",
+        "DELETE FROM retail.stock_skips",
+        "TRUNCATE retail.stock_skips",
+    ] {
+        let result = conn.execute(sqlx::raw_sql(denied)).await;
+        assert_eq!(code(result).as_deref(), Some("42501"), "{denied}");
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.stock_skips")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+
+    // It names a sale of its own organization: another organization's is
+    // refused by row-level security, and one that doesn't exist by the key.
+    seed_product(31).await;
+    seed_sale(31, "completed").await;
+    let foreign = sqlx::query(
+        "INSERT INTO retail.stock_skips \
+         (organization_id, sale_id, product_id, quantity, made_at, counted_at, recorded_at) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, 1, '2026-12-26T10:00:00Z', \
+                 '2026-12-26T11:00:00Z', clock_timestamp())",
+    )
+    .bind(id(31, 0))
+    .bind(id(31, SALE))
+    .bind(id(31, PRODUCT))
+    .execute(&mut conn)
+    .await;
+    assert_eq!(code(foreign).as_deref(), Some("42501"));
+    let missing = sqlx::query(
+        "INSERT INTO retail.stock_skips \
+         (organization_id, sale_id, product_id, quantity, made_at, counted_at, recorded_at) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, 1, '2026-12-26T10:00:00Z', \
+                 '2026-12-26T11:00:00Z', clock_timestamp())",
+    )
+    .bind(id(o, 0))
+    .bind(id(o, 99))
+    .bind(id(o, PRODUCT))
+    .execute(&mut conn)
+    .await;
+    assert_eq!(code(missing).as_deref(), Some("23503"));
+}

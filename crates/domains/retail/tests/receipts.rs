@@ -183,6 +183,7 @@ fn query(limit: u16) -> SaleQuery {
         till_session_id: None,
         state: None,
         customer_id: None,
+        provisional_reference: None,
     }
 }
 

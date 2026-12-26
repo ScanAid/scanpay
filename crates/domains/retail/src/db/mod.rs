@@ -15,8 +15,8 @@ mod till_session;
 
 pub use export::RunningExport;
 pub use offline::{
-    HeldPage, OfflineLine, OfflineSale, accept_held_sale, list_held_sales, reject_held_sale,
-    sync_sale, sync_sale_at,
+    HeldPage, OfflineLine, OfflineSale, Resolution, Resolve, StockDecision, accept_held_sale,
+    list_held_sales, reject_held_sale, resolve_held_sale, sync_sale, sync_sale_at,
 };
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,

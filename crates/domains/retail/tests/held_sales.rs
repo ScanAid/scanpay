@@ -14,6 +14,7 @@ use scanpay_retail::{
 };
 use scanpay_tx::{CommandError, Completed, SignedIn};
 use serde_json::{Value, json};
+use sqlx::Connection;
 use uuid::Uuid;
 
 mod common;
@@ -26,7 +27,15 @@ async fn hold(shop: &Shop, sale: &OfflineSale) -> Value {
 }
 
 async fn accept(who: &SignedIn, sale: Uuid) -> Result<Completed, CommandError> {
-    db::accept_held_sale(&pool().await, who, key(), "req-review", sale).await
+    accept_with(who, sale, None).await
+}
+
+async fn accept_with(
+    who: &SignedIn,
+    sale: Uuid,
+    stock: Option<db::StockDecision>,
+) -> Result<Completed, CommandError> {
+    db::accept_held_sale(&pool().await, who, key(), "req-review", sale, stock).await
 }
 
 async fn reject(who: &SignedIn, sale: Uuid, reason: &str) -> Result<Completed, CommandError> {
@@ -200,6 +209,7 @@ async fn pos22_a_manager_accepts_a_held_sale_at_the_price_paid_and_it_is_flagged
         key(),
         "req",
         changed.sale_id,
+        None,
     )
     .await;
     assert_eq!(refused(again), "held_sale_not_open");
@@ -247,10 +257,26 @@ async fn pos22_accepting_waits_for_an_open_session_and_a_retry_replays() {
     let session = uuid(&opened, "till_session_id");
     let k1 = key();
     let first = succeeded(
-        db::accept_held_sale(&pool().await, &shop.manager_in, k1, "req", late.sale_id).await,
+        db::accept_held_sale(
+            &pool().await,
+            &shop.manager_in,
+            k1,
+            "req",
+            late.sale_id,
+            None,
+        )
+        .await,
     );
     let replay = succeeded(
-        db::accept_held_sale(&pool().await, &shop.manager_in, k1, "req", late.sale_id).await,
+        db::accept_held_sale(
+            &pool().await,
+            &shop.manager_in,
+            k1,
+            "req",
+            late.sale_id,
+            None,
+        )
+        .await,
     );
     assert_eq!(first, replay);
     assert_eq!(
@@ -305,7 +331,7 @@ async fn pos22_only_an_owner_or_manager_reviews_and_never_the_one_who_synced_it(
         "not_permitted"
     );
     assert!(matches!(
-        db::list_held_sales(&pool().await, &cashier_in, None, None, 50).await,
+        db::list_held_sales(&pool().await, &cashier_in, None, None, 50, None).await,
         Err(CommandError::Refused("not_permitted"))
     ));
 
@@ -357,7 +383,7 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     hold(&shop, &b).await;
     succeeded(reject(&shop.manager_in, a.sale_id, "no").await);
 
-    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50)
+    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
         .await
         .unwrap();
     assert_eq!(all.held.len(), 2);
@@ -371,18 +397,25 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     assert_eq!(all.held[1]["reasons"], json!(["too_old"]));
     assert_eq!(all.held[0]["lines"][0]["quantity"], 2);
     assert!(all.next_cursor.is_none());
-    let open = db::list_held_sales(&pool().await, &shop.manager_in, Some("held"), None, 50)
-        .await
-        .unwrap();
+    let open = db::list_held_sales(
+        &pool().await,
+        &shop.manager_in,
+        Some("held"),
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(open.held.len(), 1);
     assert_eq!(open.held[0]["sale_id"], b.sale_id.to_string());
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 1)
+    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 1, None)
         .await
         .unwrap();
     assert_eq!(page.held.len(), 1);
     assert_eq!(page.next_cursor, Some(a.sale_id));
 
-    let theirs = db::list_held_sales(&pool().await, &other.manager_in, None, None, 50)
+    let theirs = db::list_held_sales(&pool().await, &other.manager_in, None, None, 50, None)
         .await
         .unwrap();
     assert!(theirs.held.is_empty());
@@ -508,16 +541,122 @@ async fn v17_a_sale_id_already_used_online_is_held_as_sale_exists_and_never_doub
     assert_eq!(count("offline_sales", shop.org).await, 0);
 }
 
-#[tokio::test]
-async fn v17_an_accepted_sale_made_before_the_opening_count_takes_no_stock() {
-    let shop = offline_shop(340).await;
+/// A sale held for its age, then a count recorded after it was made.
+async fn held_then_counted(n: u32) -> (Shop, OfflineSale) {
+    let shop = offline_shop(n).await;
     let old = two_sodas(&shop, 80 * HOUR_MS, 1).await;
     hold(&shop, &old).await;
     succeeded(
         db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 50).await,
     );
-    succeeded(accept(&shop.manager_in, old.sale_id).await);
+    (shop, old)
+}
+
+#[tokio::test]
+async fn v17_accepting_a_sale_a_count_may_cover_needs_the_reviewers_stock_decision() {
+    let (shop, old) = held_then_counted(440).await;
+    // Not decided for the reviewer: refused, and the sale stays held.
+    assert_eq!(
+        refused(accept(&shop.manager_in, old.sale_id).await),
+        "stock_decision_required"
+    );
+    assert_eq!(held_status(shop.org, old.sale_id).await, "held");
     assert_eq!(on_hand(shop.org, shop.soda).await, 50);
+
+    // The count did include the two sodas: they are not taken out again, and
+    // who decided so is kept.
+    succeeded(accept_with(&shop.manager_in, old.sale_id, Some(db::StockDecision::Skip)).await);
+    assert_eq!(held_status(shop.org, old.sale_id).await, "accepted");
+    assert_eq!(on_hand(shop.org, shop.soda).await, 50);
+    assert_eq!(count("stock_skips", shop.org).await, 1);
+    let decided_by: Option<Uuid> =
+        sqlx::query_scalar("SELECT decided_by_user_id FROM retail.stock_skips WHERE sale_id = $1")
+            .bind(old.sale_id)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert_eq!(decided_by, Some(shop.manager.user_id));
+}
+
+#[tokio::test]
+async fn v17_a_reviewer_who_says_the_count_missed_the_sale_takes_its_units_out() {
+    let (shop, old) = held_then_counted(444).await;
+    succeeded(
+        accept_with(
+            &shop.manager_in,
+            old.sale_id,
+            Some(db::StockDecision::Deduct),
+        )
+        .await,
+    );
+    assert_eq!(on_hand(shop.org, shop.soda).await, 48);
+    assert_eq!(count("stock_skips", shop.org).await, 0);
+}
+
+#[tokio::test]
+async fn v17_a_stock_decision_is_asked_only_when_a_count_came_after_the_sale() {
+    let shop = offline_shop(448).await;
+    // Tracked from before the sale was made: no count can hold it.
+    succeeded(
+        db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 50).await,
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let changed = at_price(&shop, 0, 1, 1_400).await;
+    hold(&shop, &changed).await;
+    succeeded(accept(&shop.manager_in, changed.sale_id).await);
+    assert_eq!(on_hand(shop.org, shop.soda).await, 48);
+    assert_eq!(count("stock_skips", shop.org).await, 0);
+}
+
+#[tokio::test]
+async fn v17_a_resolution_that_completes_a_sale_also_needs_the_stock_decision() {
+    let shop = offline_shop(452).await;
+    succeeded(
+        db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, 50).await,
+    );
+    let sale = two_sodas(&shop, 60_000, 1).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
+    let held = hold(&shop, &sale).await;
+    assert_eq!(
+        held["reasons"],
+        json!(["sale_exists", "stock_count_unclear"])
+    );
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                sale.sale_id,
+                db::Resolution::Reconcile,
+                "same"
+            )
+            .await
+        ),
+        "stock_decision_required"
+    );
+    // A duplicate completes nothing, so it needs no stock decision.
+    let paid = two_sodas(&shop, 120_000, 2).await;
+    online_paid(&shop, paid.sale_id, &[(shop.soda, 2)], 3_000).await;
+    hold(&shop, &paid).await;
+    succeeded(
+        resolve(
+            &shop.manager_in,
+            paid.sale_id,
+            db::Resolution::Duplicate,
+            "dup",
+        )
+        .await,
+    );
+
+    succeeded(
+        resolve_with(
+            &shop.manager_in,
+            sale.sale_id,
+            db::Resolution::Reconcile,
+            "same",
+            Some(db::StockDecision::Skip),
+        )
+        .await,
+    );
     assert_eq!(count("stock_skips", shop.org).await, 1);
 }
 
@@ -541,4 +680,562 @@ async fn v17_an_online_sale_cannot_take_the_id_of_a_held_offline_sale() {
     .await;
     assert_eq!(refused(online), "sale_exists");
     assert_eq!(count("pos_sales", shop.org).await, 0);
+}
+
+// ---- sale_exists resolution (V17; Mwapsam, 26 Dec 2026) --------------------
+
+async fn resolve(
+    who: &SignedIn,
+    sale: Uuid,
+    resolution: db::Resolution,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    resolve_with(who, sale, resolution, reason, None).await
+}
+
+async fn resolve_with(
+    who: &SignedIn,
+    sale: Uuid,
+    resolution: db::Resolution,
+    reason: &str,
+    stock: Option<db::StockDecision>,
+) -> Result<Completed, CommandError> {
+    db::resolve_held_sale(
+        &pool().await,
+        who,
+        key(),
+        "req-resolve",
+        sale,
+        db::Resolve {
+            resolution,
+            reason,
+            stock,
+        },
+    )
+    .await
+}
+
+/// An online sale with this id and these lines, created and left open.
+async fn online_open(shop: &Shop, sale: Uuid, lines: &[(Uuid, u32)]) {
+    let lines: Vec<_> = lines
+        .iter()
+        .map(|&(product_id, quantity)| db::SaleLineRequest {
+            product_id,
+            quantity,
+        })
+        .collect();
+    succeeded(db::create_sale(&pool().await, &shop.cashier, "req", sale, &lines).await);
+}
+
+/// The same, paid in full by cash.
+async fn online_paid(shop: &Shop, sale: Uuid, lines: &[(Uuid, u32)], total: i64) {
+    online_open(shop, sale, lines).await;
+    let figures = ClientFigures {
+        payable: k(total),
+        cash_received: k(total),
+        change: k(0),
+    };
+    succeeded(db::tender_sale(&pool().await, &shop.cashier, key(), "req", sale, figures).await);
+}
+
+/// `(resolution, resolved_sale_id)` of a held sale.
+async fn resolution_of(
+    org: scanpay_types::OrganizationId,
+    sale: Uuid,
+) -> (Option<String>, Option<Uuid>) {
+    sqlx::query_as(
+        "SELECT resolution, resolved_sale_id FROM retail.held_sales \
+         WHERE organization_id = $1 AND sale_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(sale)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+async fn cash_in(org: scanpay_types::OrganizationId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_movements \
+         WHERE organization_id = $1 AND kind = 'sale_in'",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+async fn track_soda(shop: &Shop, count: i64) {
+    succeeded(
+        db::start_stock_tracking(&pool().await, &shop.owner, key(), "req", shop.soda, count).await,
+    );
+}
+
+#[tokio::test]
+async fn v17_the_same_open_sale_is_reconciled_once_with_the_device_cash() {
+    let shop = offline_shop(380).await;
+    track_soda(&shop, 10).await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
+    hold(&shop, &sale).await;
+
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                sale.sale_id,
+                db::Resolution::Reconcile,
+                " "
+            )
+            .await
+        ),
+        "reason_required"
+    );
+    let done = succeeded(
+        resolve(
+            &shop.manager_in,
+            sale.sale_id,
+            db::Resolution::Reconcile,
+            "same sale, lost reply",
+        )
+        .await,
+    );
+    assert_eq!(done["resolution"], "reconciled");
+    assert_eq!(uuid(&done, "sale_id"), sale.sale_id);
+
+    // One sale, completed, one tender with the device's cash, once.
+    assert_eq!(count("pos_sales", shop.org).await, 1);
+    assert_eq!(count("tenders", shop.org).await, 1);
+    assert_eq!(count("offline_sales", shop.org).await, 1);
+    assert_eq!(cash_in(shop.org).await, 5_000);
+    assert_eq!(on_hand(shop.org, shop.soda).await, 8, "two sodas, once");
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "accepted");
+    assert_eq!(
+        resolution_of(shop.org, sale.sale_id).await,
+        (Some("reconciled".into()), Some(sale.sale_id))
+    );
+    // Nothing is decided twice.
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.owner,
+                sale.sale_id,
+                db::Resolution::Reconcile,
+                "again"
+            )
+            .await
+        ),
+        "held_sale_not_open"
+    );
+    assert_eq!(count("tenders", shop.org).await, 1);
+    assert_eq!(cash_in(shop.org).await, 5_000);
+}
+
+#[tokio::test]
+async fn v17_a_retry_of_a_resolution_replays_and_records_nothing_twice() {
+    let shop = offline_shop(384).await;
+    let sale = two_sodas(&shop, 60_000, 1).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
+    hold(&shop, &sale).await;
+    let retry_key = key();
+    let go = || async {
+        db::resolve_held_sale(
+            &pool().await,
+            &shop.manager_in,
+            retry_key,
+            "req",
+            sale.sale_id,
+            db::Resolve {
+                resolution: db::Resolution::Reconcile,
+                reason: "same sale",
+                stock: None,
+            },
+        )
+        .await
+    };
+    let first = succeeded(go().await);
+    assert_eq!(succeeded(go().await), first);
+    assert_eq!(count("tenders", shop.org).await, 1);
+    assert_eq!(cash_in(shop.org).await, 5_000);
+}
+
+#[tokio::test]
+async fn v17_a_paid_online_sale_is_closed_as_a_duplicate_never_voided_or_doubled() {
+    let shop = offline_shop(388).await;
+    track_soda(&shop, 10).await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    online_paid(&shop, sale.sale_id, &[(shop.soda, 2)], 3_000).await;
+    let before_cash = cash_in(shop.org).await;
+    let stock_before = on_hand(shop.org, shop.soda).await;
+    hold(&shop, &sale).await;
+
+    let done = succeeded(
+        resolve(
+            &shop.manager_in,
+            sale.sale_id,
+            db::Resolution::Duplicate,
+            "the till already took this one",
+        )
+        .await,
+    );
+    assert_eq!(done["resolution"], "duplicate");
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "rejected");
+    assert_eq!(
+        resolution_of(shop.org, sale.sale_id).await,
+        (Some("duplicate".into()), Some(sale.sale_id))
+    );
+    assert_eq!(count("pos_sales", shop.org).await, 1);
+    assert_eq!(count("tenders", shop.org).await, 1);
+    assert_eq!(cash_in(shop.org).await, before_cash, "no cash twice");
+    assert_eq!(count("offline_sales", shop.org).await, 0);
+    assert_eq!(
+        on_hand(shop.org, shop.soda).await,
+        stock_before,
+        "no stock twice"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM retail.pos_sales WHERE id = $1")
+        .bind(sale.sale_id)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    assert_eq!(state, "completed", "the paid sale is never voided");
+}
+
+#[tokio::test]
+async fn v17_a_duplicate_needs_a_paid_sale_and_a_reconcile_needs_an_open_one() {
+    let shop = offline_shop(392).await;
+    let open = two_sodas(&shop, 60_000, 1).await;
+    online_open(&shop, open.sale_id, &[(shop.soda, 2)]).await;
+    hold(&shop, &open).await;
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                open.sale_id,
+                db::Resolution::Duplicate,
+                "dup"
+            )
+            .await
+        ),
+        "existing_sale_not_completed"
+    );
+
+    let paid = two_sodas(&shop, 120_000, 2).await;
+    online_paid(&shop, paid.sale_id, &[(shop.soda, 2)], 3_000).await;
+    hold(&shop, &paid).await;
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                paid.sale_id,
+                db::Resolution::Reconcile,
+                "same"
+            )
+            .await
+        ),
+        "existing_sale_not_open"
+    );
+    assert_eq!(held_status(shop.org, open.sale_id).await, "held");
+    assert_eq!(held_status(shop.org, paid.sale_id).await, "held");
+}
+
+#[tokio::test]
+async fn v17_a_different_sale_is_not_reconciled_or_called_a_duplicate() {
+    let shop = offline_shop(396).await;
+    let sale = two_sodas(&shop, 60_000, 1).await;
+    // The online sale holds one soda and one bread: not the device's sale.
+    online_open(&shop, sale.sale_id, &[(shop.soda, 1), (shop.bread, 1)]).await;
+    hold(&shop, &sale).await;
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                sale.sale_id,
+                db::Resolution::Reconcile,
+                "same?"
+            )
+            .await
+        ),
+        "not_same_transaction"
+    );
+    // A paid sale with other lines is no duplicate either.
+    let paid = two_sodas(&shop, 120_000, 2).await;
+    online_paid(&shop, paid.sale_id, &[(shop.bread, 1)], 2_500).await;
+    hold(&shop, &paid).await;
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                paid.sale_id,
+                db::Resolution::Duplicate,
+                "same?"
+            )
+            .await
+        ),
+        "not_same_transaction"
+    );
+    assert_eq!(held_status(shop.org, paid.sale_id).await, "held");
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "held");
+    assert_eq!(count("tenders", shop.org).await, 1, "only the paid sale's");
+}
+
+#[tokio::test]
+async fn v17_a_different_sale_is_accepted_under_a_new_id_and_keeps_its_own() {
+    let shop = offline_shop(400).await;
+    track_soda(&shop, 10).await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 1), (shop.bread, 1)]).await;
+    hold(&shop, &sale).await;
+
+    let done = succeeded(
+        resolve(
+            &shop.manager_in,
+            sale.sale_id,
+            db::Resolution::NewSale,
+            "a different customer",
+        )
+        .await,
+    );
+    let new_id = uuid(&done, "sale_id");
+    assert_ne!(new_id, sale.sale_id, "the sale gets a new id");
+    assert_eq!(done["resolution"], "new_sale");
+    assert_eq!(uuid(&done, "original_sale_id"), sale.sale_id);
+
+    assert_eq!(count("pos_sales", shop.org).await, 2);
+    // The online sale is untouched: still open, never voided.
+    let online: String = sqlx::query_scalar("SELECT state FROM retail.pos_sales WHERE id = $1")
+        .bind(sale.sale_id)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    assert_eq!(online, "open");
+    // The held record keeps its id and links the new sale; the new sale
+    // keeps the device's provisional reference.
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "accepted");
+    assert_eq!(
+        resolution_of(shop.org, sale.sale_id).await,
+        (Some("new_sale".into()), Some(new_id))
+    );
+    let reference: String =
+        sqlx::query_scalar("SELECT provisional_ref FROM retail.offline_sales WHERE sale_id = $1")
+            .bind(new_id)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert_eq!(reference, sale.provisional_ref);
+    assert_eq!(cash_in(shop.org).await, 5_000);
+    assert_eq!(on_hand(shop.org, shop.soda).await, 8);
+}
+
+#[tokio::test]
+async fn v17_only_a_sale_exists_hold_is_resolved_by_a_reviewer_who_did_not_sync_it() {
+    let shop = offline_shop(404).await;
+    // A hold for another reason is accepted or rejected, not resolved.
+    let old = two_sodas(&shop, 80 * 3_600_000, 1).await;
+    hold(&shop, &old).await;
+    assert_eq!(
+        refused(resolve(&shop.manager_in, old.sale_id, db::Resolution::NewSale, "x").await),
+        "not_a_collision"
+    );
+    assert_eq!(
+        refused(
+            resolve(
+                &shop.manager_in,
+                Uuid::now_v7(),
+                db::Resolution::NewSale,
+                "x"
+            )
+            .await
+        ),
+        "held_sale_not_found"
+    );
+    let cashier_member = signed_in(&pool().await, &shop.cashier_user, shop.org).await;
+    let sale = two_sodas(&shop, 60_000, 2).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
+    hold(&shop, &sale).await;
+    assert_eq!(
+        refused(
+            resolve(
+                &cashier_member,
+                sale.sale_id,
+                db::Resolution::Reconcile,
+                "x"
+            )
+            .await
+        ),
+        "not_permitted"
+    );
+}
+
+#[tokio::test]
+async fn v17_two_reviewers_resolving_at_once_decide_it_once() {
+    let shop = offline_shop(408).await;
+    let sale = two_sodas(&shop, 60_000, 1).await;
+    online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
+    hold(&shop, &sale).await;
+    let (a, b) = tokio::join!(
+        resolve(
+            &shop.manager_in,
+            sale.sale_id,
+            db::Resolution::Reconcile,
+            "same"
+        ),
+        resolve(
+            &shop.owner,
+            sale.sale_id,
+            db::Resolution::NewSale,
+            "different"
+        ),
+    );
+    let (mut won, mut lost) = (0, vec![]);
+    for result in [a, b] {
+        match result.map(|c| c.outcome) {
+            Ok(scanpay_tx::Outcome::Succeeded(_)) => won += 1,
+            Ok(scanpay_tx::Outcome::Refused(code)) => lost.push(code),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(won, 1, "exactly one resolution stands");
+    assert_eq!(lost, vec!["held_sale_not_open".to_owned()]);
+    assert_eq!(count("tenders", shop.org).await, 1);
+    assert_eq!(cash_in(shop.org).await, 5_000);
+    assert!(count("pos_sales", shop.org).await <= 2);
+}
+
+/// A decision's status, reject reason, resolution, resolved sale and the
+/// SQLSTATE the table must answer with.
+type Row = (
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    Option<Uuid>,
+    &'static str,
+);
+
+#[tokio::test]
+async fn v17_a_resolution_matches_its_status_and_names_a_sale_of_the_organization() {
+    let shop = offline_shop(412).await;
+    let other = offline_shop(416).await;
+    let held = two_sodas(&shop, 80 * HOUR_MS, 1).await;
+    hold(&shop, &held).await;
+    let own_sale = sell(&shop, &[(shop.soda, 1)], 1_500).await;
+    let others_sale = sell(&other, &[(other.soda, 1)], 1_500).await;
+
+    // (status, reject_reason, resolution, resolved sale) the table must refuse.
+    let refused_rows: [Row; 4] = [
+        ("accepted", None, "new_sale", None, "23514"),
+        ("accepted", None, "duplicate", Some(own_sale), "23514"),
+        ("rejected", Some("x"), "reconciled", Some(own_sale), "23514"),
+        ("accepted", None, "new_sale", Some(others_sale), "23503"),
+    ];
+    for (status, reject_reason, resolution, resolved, expected) in refused_rows {
+        let result = sqlx::query(
+            "UPDATE retail.held_sales SET status = $2, resolved_by_user_id = $3, \
+             resolved_at = clock_timestamp(), reject_reason = $4, resolution = $5, \
+             resolved_sale_id = $6, version = version + 1 \
+             WHERE organization_id = $1 AND sale_id = $7",
+        )
+        .bind(shop.org.as_uuid())
+        .bind(status)
+        .bind(shop.manager.user_id)
+        .bind(reject_reason)
+        .bind(resolution)
+        .bind(resolved)
+        .bind(held.sale_id)
+        .execute(&mut superuser().await)
+        .await;
+        let err = result.expect_err("the table must refuse it");
+        assert_eq!(
+            err.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some(expected),
+            "{status} {resolution}: {err}"
+        );
+    }
+    assert_eq!(held_status(shop.org, held.sale_id).await, "held");
+}
+
+#[tokio::test]
+async fn pos23_a_held_sale_is_found_by_its_provisional_reference_whatever_its_status() {
+    let shop = offline_shop(464).await;
+    let first = at_price(&shop, HOUR_MS, 1, 1_400).await;
+    let second = at_price(&shop, HOUR_MS / 2, 2, 1_400).await;
+    hold(&shop, &first).await;
+    hold(&shop, &second).await;
+    succeeded(reject(&shop.manager_in, second.sale_id, "not ours").await);
+
+    let find = |reference: String| {
+        let manager = shop.manager_in.clone();
+        async move {
+            db::list_held_sales(&pool().await, &manager, None, None, 50, Some(&reference))
+                .await
+                .unwrap()
+        }
+    };
+    let found = find(first.provisional_ref.clone()).await;
+    assert_eq!(found.held.len(), 1);
+    assert_eq!(uuid(&found.held[0], "sale_id"), first.sale_id);
+    assert_eq!(found.held[0]["status"], "held");
+    let rejected = find(second.provisional_ref.clone()).await;
+    assert_eq!(rejected.held.len(), 1);
+    assert_eq!(rejected.held[0]["status"], "rejected");
+    assert!(find("P-NOSUCH-000009".into()).await.held.is_empty());
+    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
+        .await
+        .unwrap();
+    assert_eq!(all.held.len(), 2);
+}
+
+/// Lock order (retail's TX-6): an ordinary tender holds the till and, last,
+/// the stock levels. Accepting must take the till before it looks at the
+/// levels, or the two wait on each other and PostgreSQL aborts one (40P01).
+#[tokio::test]
+async fn v17_accepting_a_sale_takes_the_till_before_the_stock_levels() {
+    let (shop, old) = held_then_counted(470).await;
+    let till: Uuid = sqlx::query_scalar("SELECT till_id FROM retail.till_sessions WHERE id = $1")
+        .bind(shop.till_session)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+
+    // A tender in flight on this till: it holds the till row.
+    let mut admin = superuser().await;
+    let mut tender = admin.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM retail.tills WHERE id = $1 FOR UPDATE")
+        .bind(till)
+        .execute(&mut *tender)
+        .await
+        .unwrap();
+    let accepting = {
+        let (reviewer, sale) = (shop.manager_in.clone(), old.sale_id);
+        let pool = pool().await;
+        tokio::spawn(async move {
+            db::accept_held_sale(
+                &pool,
+                &reviewer,
+                key(),
+                "req-review",
+                sale,
+                Some(db::StockDecision::Skip),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+
+    // The tender now wants the levels: the accept must not be holding them.
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *tender)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT 1 FROM retail.stock_levels WHERE organization_id = $1 AND product_id = $2 \
+         FOR UPDATE",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(shop.soda)
+    .execute(&mut *tender)
+    .await
+    .expect("the accept waits for the till without holding the stock levels");
+    tender.commit().await.unwrap();
+    succeeded(accepting.await.unwrap());
 }
