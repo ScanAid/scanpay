@@ -1160,8 +1160,46 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "version": 2 })),
     )
     .await;
+    // V5: modifiers are added, listed and one is retired.
+    let cheese = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/modifiers",
+            Some(cafe_bearer),
+            Some(json!({ "name": "Extra cheese", "price_change_minor": 500 })),
+        )
+        .await;
+    let cheese = text(&cheese, "modifier_id");
+    let onion = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/modifiers",
+            Some(cafe_bearer),
+            Some(json!({ "name": "No onion", "price_change_minor": 0 })),
+        )
+        .await;
+    let onion = text(&onion, "modifier_id");
+    walk.expect(
+        200,
+        "GET",
+        "/v1/restaurant/modifiers?active=true",
+        Some(cafe_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/modifiers/{onion}/retire"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
     // V5: a takeaway order at the cafe's till: opened, read, a line added,
-    // changed and removed, then cancelled by its opener.
+    // changed and removed, a line with a modifier whose modifiers are then
+    // cleared, then cancelled by its opener.
     let order = Uuid::now_v7();
     walk.expect(
         201,
@@ -1199,6 +1237,48 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         200,
         "DELETE",
         &format!("/v1/restaurant/orders/{order}/lines/1"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 1, "modifier_ids": [cheese] })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/restaurant/orders/{order}/lines/2"),
+        Some(&cafe_pos),
+        Some(json!({ "modifier_ids": [] })),
+    )
+    .await;
+    // V5: the order goes to the kitchen; its tickets and the branch's feed
+    // are read.
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/tickets"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/orders/{order}/tickets"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/restaurant/tickets?after=0&limit=10",
         Some(&cafe_pos),
         None,
     )

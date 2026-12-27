@@ -65,9 +65,17 @@ macro_rules! bill_json {
                        'line_no', l.line_no, \
                        'product_id', l.product_ref, \
                        'product_name', l.product_name, \
+                       'base_price_minor', l.base_price_minor, \
                        'unit_price_minor', l.unit_price_minor, \
                        'quantity', l.quantity, \
-                       'line_total_minor', l.line_total_minor) ORDER BY l.line_no) \
+                       'line_total_minor', l.line_total_minor, \
+                       'modifiers', COALESCE((SELECT json_agg(json_build_object( \
+                           'modifier_id', m.modifier_ref, \
+                           'name', m.modifier_name, \
+                           'price_change_minor', m.price_change_minor) ORDER BY m.position) \
+                         FROM retail.restaurant_bill_line_modifiers m \
+                         WHERE m.organization_id = l.organization_id AND m.bill_id = l.bill_id \
+                           AND m.line_no = l.line_no), '[]'::json)) ORDER BY l.line_no) \
                      FROM retail.restaurant_bill_lines l \
                      WHERE l.organization_id = b.organization_id AND l.bill_id = b.id), '[]'::json), \
            'tenders', COALESCE((SELECT json_agg(json_build_object( \
@@ -127,8 +135,9 @@ async fn holds_till_manage(tx: &mut CommandTx<Retail>, user: Uuid) -> Result<boo
     .await
 }
 
-/// One live line of an order: line number, product, name, price, quantity.
-type LiveLine = (i16, Uuid, String, i64, i32);
+/// One live line of an order: line number, product, name, unit price (with
+/// its modifiers), quantity, its record, and its product's price.
+type LiveLine = (i16, Uuid, String, i64, i32, i32, i64);
 
 /// An open order of this till, locked and ready to bill.
 struct Billing {
@@ -228,10 +237,12 @@ async fn prepare_billing(
     }
 
     let organization = tx.organization_id().as_uuid();
-    let lines: Vec<(i16, Uuid, String, i64, Option<i32>)> = tx
+    type Row = (i16, Uuid, String, i64, Option<i32>, i32, i64);
+    let lines: Vec<Row> = tx
         .fetch_all(
             sqlx::query_as(
-                "SELECT line_no, product_ref, product_name, unit_price_minor, quantity \
+                "SELECT line_no, product_ref, product_name, unit_price_minor, quantity, seq, \
+                        base_price_minor \
                  FROM retail.restaurant_order_live_lines($1, $2) ORDER BY line_no",
             )
             .bind(organization)
@@ -240,9 +251,9 @@ async fn prepare_billing(
         .await?;
     let lines: Vec<LiveLine> = lines
         .into_iter()
-        .map(|(no, product, name, price, quantity)| {
+        .map(|(no, product, name, price, quantity, seq, base)| {
             quantity
-                .map(|q| (no, product, name, price, q))
+                .map(|q| (no, product, name, price, q, seq, base))
                 .ok_or_else(|| sqlx::Error::Protocol("a live line has no quantity".into()))
         })
         .collect::<Result<_, _>>()?;
@@ -337,15 +348,18 @@ async fn insert_bill(
         let names: Vec<String> = part.lines.iter().map(|l| l.2.clone()).collect();
         let prices: Vec<i64> = part.lines.iter().map(|l| l.3).collect();
         let quantities: Vec<i32> = part.lines.iter().map(|l| l.4).collect();
+        let seqs: Vec<i32> = part.lines.iter().map(|l| l.5).collect();
+        let bases: Vec<i64> = part.lines.iter().map(|l| l.6).collect();
         tx.execute(
             sqlx::query(
                 "INSERT INTO retail.restaurant_bill_lines \
                    (organization_id, bill_id, line_no, product_ref, product_name, \
-                    unit_price_minor, quantity, line_total_minor) \
-                 SELECT $1, $2, x.no, x.product, x.name, x.price, x.quantity, \
+                    base_price_minor, unit_price_minor, quantity, line_total_minor) \
+                 SELECT $1, $2, x.no, x.product, x.name, x.base, x.price, x.quantity, \
                         x.price * x.quantity \
                  FROM unnest($3::smallint[], $4::uuid[], $5::text[], $6::bigint[], \
-                             $7::int[]) AS x(no, product, name, price, quantity)",
+                             $7::int[], $8::bigint[]) \
+                      AS x(no, product, name, price, quantity, base)",
             )
             .bind(organization)
             .bind(bill_id)
@@ -353,7 +367,27 @@ async fn insert_bill(
             .bind(&products)
             .bind(&names)
             .bind(&prices)
-            .bind(&quantities),
+            .bind(&quantities)
+            .bind(&bases),
+        )
+        .await?;
+        // Each line's modifiers, frozen as its record carries them.
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.restaurant_bill_line_modifiers \
+                   (organization_id, bill_id, line_no, position, modifier_ref, modifier_name, \
+                    price_change_minor) \
+                 SELECT $1, $2, x.no, m.position, m.modifier_ref, m.modifier_name, \
+                        m.price_change_minor \
+                 FROM unnest($3::smallint[], $4::int[]) AS x(no, seq) \
+                 JOIN retail.restaurant_order_line_modifiers m \
+                   ON m.organization_id = $1 AND m.order_id = $5 AND m.seq = x.seq",
+            )
+            .bind(organization)
+            .bind(bill_id)
+            .bind(&line_nos)
+            .bind(&seqs)
+            .bind(order_id),
         )
         .await?;
     }
@@ -401,7 +435,6 @@ pub async fn produce_bill(
         CREATE,
         command,
         |tx: &mut CommandTx<Retail>| {
-            let producer = producer;
             Box::pin(async move {
                 if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refusal);

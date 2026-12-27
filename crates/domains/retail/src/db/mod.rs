@@ -9,6 +9,8 @@ mod receipt;
 mod refund;
 mod report;
 mod restaurant_bill;
+mod restaurant_kitchen;
+mod restaurant_modifier;
 mod restaurant_order;
 mod restaurant_table;
 mod sale;
@@ -36,8 +38,12 @@ pub use report::{
     sales_report,
 };
 pub use restaurant_bill::{get_bill, produce_bill, produce_split_bill, tender_bill, void_bill};
+pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
+pub use restaurant_modifier::{create_modifier, list_modifiers, retire_modifier};
 pub use restaurant_order::{
-    add_order_line, cancel_order, get_order, open_order, remove_order_line, set_order_line_quantity,
+    add_order_line, add_order_line_with_modifiers, cancel_order, get_order, open_order,
+    remove_order_line, remove_order_line_with_reason, set_order_line_modifiers,
+    set_order_line_quantity, set_order_line_quantity_with_reason,
 };
 pub use restaurant_table::{
     close_restaurant_table, create_restaurant_table, list_restaurant_tables,

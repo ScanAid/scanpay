@@ -920,6 +920,130 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
 
+    // Restaurant modifiers: D sees none of C's, can't retire one, and can't
+    // put one on a line of its own order; each answers as for an unknown one.
+    let modifier = client
+        .own(
+            "POST",
+            "/v1/restaurant/modifiers",
+            &c_bearer,
+            Some(json!({"name": "Extra cheese", "price_change_minor": 500})),
+        )
+        .await["modifier_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let same_name = client
+        .send(
+            Some("/v1/restaurant/modifiers"),
+            "POST",
+            "/v1/restaurant/modifiers",
+            &d_bearer,
+            Some(json!({"name": "Extra cheese", "price_change_minor": 300})),
+        )
+        .await;
+    assert_eq!(
+        same_name.status,
+        StatusCode::CREATED,
+        "{}",
+        same_name.text()
+    );
+    client
+        .lists_none(
+            "/v1/restaurant/modifiers",
+            "/v1/restaurant/modifiers",
+            &d_bearer,
+            &[&modifier],
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/restaurant/modifiers",
+            "/v1/restaurant/modifiers",
+            &d_pos,
+            &[&modifier],
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/modifiers/{id}/retire",
+            (
+                &format!("/v1/restaurant/modifiers/{modifier}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/modifiers/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    let d_order = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/restaurant/orders",
+            &d_pos,
+            Some(json!({"order_id": d_order})),
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/lines",
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "modifier_ids": [modifier]})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "modifier_ids": [nobody()]})),
+            ),
+            &d_pos,
+        )
+        .await;
+
+    // Kitchen tickets: D's terminal can't send C's order nor read its
+    // tickets, and D's feed holds none of C's.
+    let c_ticket = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            &c_pos,
+            None,
+        )
+        .await["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/tickets",
+            (&format!("/v1/restaurant/orders/{order}/tickets"), None),
+            (&format!("/v1/restaurant/orders/{}/tickets", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/orders/{id}/tickets",
+            (&format!("/v1/restaurant/orders/{order}/tickets"), None),
+            (&format!("/v1/restaurant/orders/{}/tickets", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/restaurant/tickets",
+            "/v1/restaurant/tickets",
+            &d_pos,
+            &[&c_ticket],
+        )
+        .await;
+
     // Restaurant bills: D's terminal can't bill C's order, nor read, tender
     // or void C's bill; each answers as for an unknown one.
     let bill_order = Uuid::now_v7().to_string();

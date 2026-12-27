@@ -8,7 +8,7 @@ Oct 18, 2026 · @TCS
 
 Scanpay's design must make one thing unmistakable on every screen: where the customer's money is right now. Trust and clarity come before decoration.
 
-**Governed by 00.** Every state a screen shows comes from the 00 Product and Financial Integrity Contract; no design may imply a financial outcome the backend has not committed. Screens are provider-neutral: MTN Mobile Money first, with Airtel Money, Zamtel Kwacha and cards shown only once enabled (00 GD-1). Pilot screens carry the disclosures BoZ requires for the sandbox (00 GD-2). The app is designed from scratch as a new React Native (Expo) app for Android and iOS; nothing is inherited from the old app's screens or flows (00 GD-3, GD-4).
+**Governed by 00.** Every state a screen shows comes from the 00 Product and Financial Integrity Contract; no design may imply a financial outcome the backend has not committed. Screens are provider-neutral: MTN Mobile Money first, with Airtel Money, Zamtel Kwacha and cards shown only once enabled (00 GD-1). Pilot screens carry the disclosures BoZ requires for the sandbox (00 GD-2). The app is designed from scratch as a new native Android app in Kotlin with Jetpack Compose (decided by Mwapsam 26 Dec 2026, replacing React Native with Expo; an iOS client is Open); nothing is inherited from the old app's screens or flows (00 GD-3, GD-4).
 
 *Business summary.* The brand promise is **Pay. Connect. Grow.** The product should feel calm, local and dependable — a tool Zambian customers and small businesses can rely on at a busy till with a weak signal.
 
@@ -154,7 +154,7 @@ A merchant at a till needs to see confirmed payments at a glance: a full-screen 
 - Screen-reader labels for scanner, amounts (read as “one thousand two hundred fifty kwacha”) and status changes (live region announcements).
 - Text scaling to 200% without loss of amount or merchant name.
 - Motion reduced when the system setting requests it.
-- React Native (Expo) components use platform accessibility props (labels, roles, live regions) and are tested with TalkBack and VoiceOver on low-end Android and current iOS devices.
+- Jetpack Compose components use Compose semantics for accessibility (content descriptions, roles, live regions) and are tested with TalkBack on low-end and current Android devices; VoiceOver testing applies if an iOS client is decided.
 
 ### Low connectivity and low-end devices
 
@@ -194,7 +194,7 @@ A merchant at a till needs to see confirmed payments at a glance: a full-screen 
 | Decision | Options | Needed by |
 | --- | --- | --- |
 | Mobile client | Decided: new app, built from scratch (GD-3) | Before G1 design freeze |
-| Mobile framework | Decided: React Native with Expo (GD-4, 05 §1) | Before G1 build |
+| Mobile framework | Decided: native Android in Kotlin with Jetpack Compose (decided by Mwapsam 26 Dec 2026, replacing GD-4's React Native with Expo; 05 §1); iOS client Open | Before G1 build |
 | Final brand palette for product | Pitch-deck palette or adjusted | Before component library |
 | Local languages at launch | English only / English + others | Before G1 copy freeze |
 | Payment labels and refund vs reversal wording (C1, C5, C6, N13) | UI labels as in §3; one vocabulary across 00, 02, 03, 04 and Baseline 2.0 | Before G1 copy freeze |

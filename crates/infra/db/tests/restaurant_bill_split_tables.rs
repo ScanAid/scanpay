@@ -155,11 +155,11 @@ const EQUAL_2: &str = part!("$8::uuid", "2251", "equal", "2", "2");
 const LINES_1: &str = part!("$7::uuid", "3000", "lines", "1", "2");
 const LINES_2: &str = part!("$8::uuid", "1501", "lines", "2", "2");
 const LINE_1_ON_1: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, \
-       line_no, product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-     VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 2, 3000)";
+       line_no, product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+     VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 1500, 2, 3000)";
 const LINE_2_ON_2: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, \
-       line_no, product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-     VALUES ($1::uuid, $8::uuid, 2, $4::uuid, 'Soda', 1501, 1, 1501)";
+       line_no, product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+     VALUES ($1::uuid, $8::uuid, 2, $4::uuid, 'Soda', 1501, 1501, 1, 1501)";
 const BILLED: &str = "UPDATE retail.restaurant_orders SET status = 'billed', version = version + 1 \
      WHERE organization_id = $1::uuid AND id = $6::uuid";
 const REOPENED: &str = "UPDATE retail.restaurant_orders SET status = 'open', \
@@ -234,8 +234,8 @@ async fn v5_equal_parts_have_no_lines_of_their_own() {
     seed(3).await;
     let mut conn = producer(&org(3)).await;
     let line: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, \
-           line_no, product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 2250, 1, 2250)";
+           line_no, product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 2250, 2250, 1, 2250)";
     assert!(failed(
         run(&mut conn, 3, &[EQUAL_1, line, EQUAL_2, BILLED]).await
     ));
@@ -247,8 +247,8 @@ async fn v5_a_split_by_lines_places_each_live_line_whole_in_one_part() {
     let mut conn = producer(&org(4)).await;
     // Line 1 as one soda at K30: the same total, but not the order's line.
     let reshaped: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, \
-           line_no, product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 3000, 1, 3000)";
+           line_no, product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 3000, 3000, 1, 3000)";
     assert!(
         failed(
             run(
@@ -279,9 +279,9 @@ async fn v5_an_order_never_holds_a_whole_bill_and_a_split_at_once() {
          VALUES ($9::uuid, $1::uuid, $6::uuid, $3::uuid, $2::uuid, 'open', 'ZMW', 4501, \
            $2::uuid, clock_timestamp(), 1)";
     let whole_lines: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, \
-           line_no, product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-         VALUES ($1::uuid, $9::uuid, 1, $4::uuid, 'Soda', 1500, 2, 3000), \
-                ($1::uuid, $9::uuid, 2, $4::uuid, 'Soda', 1501, 1, 1501)";
+           line_no, product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+         VALUES ($1::uuid, $9::uuid, 1, $4::uuid, 'Soda', 1500, 1500, 2, 3000), \
+                ($1::uuid, $9::uuid, 2, $4::uuid, 'Soda', 1501, 1501, 1, 1501)";
     assert!(failed(
         run(
             &mut conn,

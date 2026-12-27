@@ -126,8 +126,8 @@ const PRODUCE: &str = "INSERT INTO retail.restaurant_bills (id, organization_id,
      VALUES ($7::uuid, $1::uuid, $6::uuid, $3::uuid, $2::uuid, 'open', 'ZMW', 3000, $2::uuid, \
        clock_timestamp(), 1)";
 const LINE: &str = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, line_no, \
-       product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-     VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 2, 3000)";
+       product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+     VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 1500, 2, 3000)";
 const BILLED: &str = "UPDATE retail.restaurant_orders SET status = 'billed', version = version + 1 \
      WHERE organization_id = $1::uuid AND id = $6::uuid";
 const CASH: &str = "INSERT INTO retail.restaurant_bill_tenders (id, organization_id, bill_id, \
@@ -168,15 +168,15 @@ async fn v5_a_bill_is_produced_with_lines_that_add_up_to_its_total() {
         "a bill needs its lines"
     );
     let wrong = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, line_no, \
-           product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 1, 1500)";
+           product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 1500, 1, 1500)";
     assert!(
         failed(run(&mut conn, 1, &[PRODUCE, wrong, BILLED]).await),
         "lines add up to the total"
     );
     let bad_line = "INSERT INTO retail.restaurant_bill_lines (organization_id, bill_id, line_no, \
-           product_ref, product_name, unit_price_minor, quantity, line_total_minor) \
-         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 2, 2999)";
+           product_ref, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor) \
+         VALUES ($1::uuid, $7::uuid, 1, $4::uuid, 'Soda', 1500, 1500, 2, 2999)";
     assert!(
         failed(run(&mut conn, 1, &[PRODUCE, bad_line, BILLED]).await),
         "a line is price × quantity"

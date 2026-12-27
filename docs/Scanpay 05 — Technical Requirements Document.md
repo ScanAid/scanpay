@@ -51,7 +51,7 @@ Clients reach the API through the edge; workers make the slow and retryable call
 | Observability | tracing + OpenTelemetry | Structured logs, traces, metrics | log + custom |
 | Background jobs | Postgres-backed queue (shared-domain jobs, `SKIP LOCKED`) | No extra infrastructure; transactional enqueue | Redis-based queue |
 | Config and secrets | Environment + managed secret store; no secrets in repo | Rotation, audit | — |
-| Mobile client | React Native with Expo, Android and iOS, built new (decided), **in a separate client repo** | One codebase for both platforms; typed client generated from the API contract; Expo build and update tooling | — |
+| Mobile client | Native Android in Kotlin with Jetpack Compose, built new (decided by Mwapsam 26 Dec 2026, replacing React Native with Expo), **in a separate client repo** (kept in `mobile/`, ignored by this repo); an iOS client is Open | Native platform APIs (keystore, peripherals) for a POS device; typed client generated from the API contract; Gradle build | — |
 | Ops console | Separate web app with its own sign-in; framework open. The business web workspace is a second web app; its framework is also open | Internal users only | — |
 
 ### Code structure
@@ -546,7 +546,7 @@ All of these run in CI against real PostgreSQL, as the real login and producer r
 | 6 | Values: transaction timeout, retry count, lock rank per domain | Engineering lead | 5 s; 3 attempts; each domain documents its rank before its first command |
 | 7 | N12: command key retention | Product + compliance | Keep all |
 
-### Mobile app security (React Native with Expo; requirements for the client repos)
+### Mobile app security (native Android in Kotlin; requirements for the client repos)
 
 > This repo is the backend only. These rules are listed for the client repos. The backend never relies on them: every rule that matters for money or data is enforced on the server.
 
@@ -648,7 +648,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-004 | Tokio + Axum + SQLx | Proposed |
 | ADR-005 | Double-entry append-only ledger (04 §3) | Proposed |
 | ADR-006 | Callback-as-hint, verify-by-query | Proposed |
-| ADR-007 | Mobile client approach | Decided — React Native with Expo |
+| ADR-007 | Mobile client approach | Decided — native Android in Kotlin with Jetpack Compose (decided by Mwapsam 26 Dec 2026, replacing React Native with Expo); iOS client Open |
 | ADR-008 | Hosting provider and region | Selected — Infratel Zambia, confirmation pending |
 | ADR-009 | Real-time media build vs buy | Open (before G4) |
 | ADR-010 | Provider integration model: direct vs aggregator | Open (Phase 0) |

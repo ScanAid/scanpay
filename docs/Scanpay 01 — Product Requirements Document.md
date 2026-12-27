@@ -17,7 +17,7 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 | First release gate | POS core (G0) |
 | Status | Proposed for review |
 
-**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
+**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a native Android app in Kotlin (Jetpack Compose; decided by Mwapsam 26 Dec 2026, replacing React Native with Expo; an iOS client is Open), a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
 
 **What changed in 1.3 (17 Dec 2026).**
 - **POS-first and provider-agnostic.** Scanpay is one POS platform: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
@@ -483,7 +483,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | Backend language | Rust | Decided |
 | Primary datastore | PostgreSQL | Proposed |
 | Architecture | Modular monolith with separable domain boundaries | Proposed |
-| Mobile app | New React Native app with Expo, Android and iOS (GD-4), in a separate client repo | Decided |
+| Mobile app | New native Android app in Kotlin with Jetpack Compose, in a separate client repo (decided by Mwapsam 26 Dec 2026, replacing GD-4's React Native with Expo); an iOS client is Open | Decided (Android); iOS Open |
 | Legacy data | None migrated; users re-register; old obligations settled outside the new ledger (GD-3, 00 §6) | Decided |
 | Hosting | Infratel Zambia, subject to confirming arrangement, data location, security controls, backups and DR (GD-4) | Selected — confirmation pending |
 | ZRA integration | Confirm eligibility and certification before live tax submission | Open |

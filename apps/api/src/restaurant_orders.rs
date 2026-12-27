@@ -11,9 +11,10 @@
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -46,6 +47,8 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/restaurant/orders/{id}/lines/{line_no}", patch(change_line))
         .route("/v1/restaurant/orders/{id}/lines/{line_no}", delete(remove_line))
         .route("/v1/restaurant/orders/{id}/cancel", post(cancel))
+        .route("/v1/restaurant/orders/{id}/tickets", post(send_ticket).get(tickets))
+        .route("/v1/restaurant/tickets", get(feed))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -64,13 +67,40 @@ struct OpenBody {
 struct AddBody {
     product_id: Uuid,
     quantity: i64,
+    /// From the organization's list; none when absent.
+    #[serde(default)]
+    modifier_ids: Vec<Uuid>,
 }
 
+/// Exactly one of `quantity` and `modifier_ids`; a `reason` only with a
+/// quantity (a cut of a line the kitchen has needs one). Anything else is
+/// `invalid_request`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QuantityBody {
-    quantity: i64,
+struct ChangeBody {
+    quantity: Option<i64>,
+    modifier_ids: Option<Vec<Uuid>>,
+    reason: Option<String>,
 }
+
+/// A removal's optional body: the reason a line the kitchen has needs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveBody {
+    reason: String,
+}
+
+/// The kitchen feed: tickets after feed number `after` (0 by default), at
+/// most `limit` (1 to 200, 100 by default).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedQuery {
+    after: Option<i64>,
+    limit: Option<u32>,
+}
+
+const FEED_LIMIT: u32 = 100;
+const FEED_LIMIT_MAX: u32 = 200;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +138,12 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "the order id must be a UUID v7 made within the last 10 minutes",
         ),
         "quantity_invalid" => (StatusCode::BAD_REQUEST, "a quantity is 1 to 9,999"),
-        "reason_required" => (StatusCode::BAD_REQUEST, "a cancellation needs a reason"),
+        "reason_required" => (StatusCode::BAD_REQUEST, "this needs a reason"),
+        "nothing_to_send" => (
+            StatusCode::CONFLICT,
+            "nothing changed since the last ticket",
+        ),
+        "order_cancelled" => (StatusCode::CONFLICT, "a cancelled order is never sent"),
         "reason_too_long" => (
             StatusCode::BAD_REQUEST,
             "a reason is at most 200 characters",
@@ -116,6 +151,16 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "reason_invalid" => (
             StatusCode::BAD_REQUEST,
             "a reason can't contain control characters",
+        ),
+        "too_many_modifiers" => (
+            StatusCode::BAD_REQUEST,
+            "a line carries at most 10 modifiers",
+        ),
+        "modifier_repeated" => (StatusCode::BAD_REQUEST, "a line carries each modifier once"),
+        "modifier_not_found" => (StatusCode::NOT_FOUND, "no such active modifier here"),
+        "unit_price_too_high" => (
+            StatusCode::CONFLICT,
+            "a unit with its modifiers costs at most K1,000,000",
         ),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
@@ -265,7 +310,7 @@ async fn add_line(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let added = db::add_order_line(
+    let added = db::add_order_line_with_modifiers(
         &pool,
         &cashier,
         key,
@@ -273,6 +318,7 @@ async fn add_line(
         order_id,
         body.product_id,
         quantity_of(body.quantity),
+        &body.modifier_ids,
     )
     .await;
     command_response(
@@ -288,7 +334,7 @@ async fn change_line(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     path: Result<Path<(Uuid, i16)>, PathRejection>,
-    body: Result<Json<QuantityBody>, JsonRejection>,
+    body: Result<Json<ChangeBody>, JsonRejection>,
 ) -> Response {
     let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
@@ -303,29 +349,44 @@ async fn change_line(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let changed = db::set_order_line_quantity(
-        &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        order_id,
-        line_no,
-        quantity_of(body.quantity),
-    )
-    .await;
-    command_response(
-        &headers,
-        "set_order_line_quantity",
-        order_id,
-        changed,
-        StatusCode::OK,
-    )
+    let (command_key, changed) = match (body.quantity, body.modifier_ids, body.reason) {
+        (Some(quantity), None, reason) => (
+            "set_order_line_quantity",
+            db::set_order_line_quantity_with_reason(
+                &pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                order_id,
+                line_no,
+                quantity_of(quantity),
+                reason.as_deref(),
+            )
+            .await,
+        ),
+        (None, Some(modifiers), None) => (
+            "set_order_line_modifiers",
+            db::set_order_line_modifiers(
+                &pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                order_id,
+                line_no,
+                &modifiers,
+            )
+            .await,
+        ),
+        _ => return invalid_request(&headers),
+    };
+    command_response(&headers, command_key, order_id, changed, StatusCode::OK)
 }
 
 async fn remove_line(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     path: Result<Path<(Uuid, i16)>, PathRejection>,
+    body: Bytes,
 ) -> Response {
     let cashier = match cashier(&pool, &limits, &headers).await {
         Ok(cashier) => cashier,
@@ -337,13 +398,23 @@ async fn remove_line(
     let Ok(Path((order_id, line_no))) = path else {
         return refusal(&headers, "line_not_found");
     };
-    let removed = db::remove_order_line(
+    // No body, or `{"reason": ...}`.
+    let reason = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<RemoveBody>(&body) {
+            Ok(body) => Some(body.reason),
+            Err(_) => return invalid_request(&headers),
+        }
+    };
+    let removed = db::remove_order_line_with_reason(
         &pool,
         &cashier,
         key,
         request_id(&headers),
         order_id,
         line_no,
+        reason.as_deref(),
     )
     .await;
     command_response(
@@ -390,6 +461,81 @@ async fn cancel(
         cancelled,
         StatusCode::OK,
     )
+}
+
+async fn send_ticket(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(order_id)) = path else {
+        return refusal(&headers, "order_not_found");
+    };
+    let sent = db::send_order(&pool, &cashier, key, request_id(&headers), order_id).await;
+    command_response(&headers, "send_order", order_id, sent, StatusCode::CREATED)
+}
+
+/// A read's answer: the value, `order_not_found` for none, or a refusal.
+fn read_response(
+    headers: &HeaderMap,
+    operation: &'static str,
+    result: Result<Option<serde_json::Value>, CommandError>,
+) -> Response {
+    match result {
+        Ok(Some(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(None) => refusal(headers, "order_not_found"),
+        Err(CommandError::Refused(code)) => refusal(headers, code),
+        Err(CommandError::Database(err)) => error::internal(headers, &err, operation),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(headers)
+        }
+    }
+}
+
+async fn tickets(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Ok(Path(order_id)) = path else {
+        return refusal(&headers, "order_not_found");
+    };
+    let listed = db::list_order_tickets(&pool, &cashier, order_id).await;
+    read_response(&headers, "list_order_tickets", listed)
+}
+
+async fn feed(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<FeedQuery>, QueryRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let after = query.after.unwrap_or(0);
+    let limit = query.limit.unwrap_or(FEED_LIMIT);
+    if after < 0 || !(1..=FEED_LIMIT_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    let page = db::kitchen_feed(&pool, &cashier, after, limit)
+        .await
+        .map(Some);
+    read_response(&headers, "kitchen_feed", page)
 }
 
 #[cfg(test)]
@@ -1058,5 +1204,500 @@ mod tests {
         );
         cancel(&router, &cafe.waiter, order, "none today").await;
         assert_eq!(close().await.status(), StatusCode::OK);
+    }
+
+    /// A modifier on `cafe`'s list, straight into the table (its commands
+    /// are another module's).
+    async fn modifier(cafe: &Cafe, name: &str, change: i64) -> Uuid {
+        let id = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO retail.restaurant_modifiers (id, organization_id, name, \
+               price_change_minor, currency, status, created_by_user_id, created_at, version) \
+             VALUES ($1, $2, $3, $4, 'ZMW', 'active', $1, clock_timestamp(), 1)",
+        )
+        .bind(id)
+        .bind(cafe.org.as_uuid())
+        .bind(name)
+        .bind(change)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn v5_a_line_carries_modifiers_and_a_change_replaces_them() {
+        let router = router().await;
+        let cafe = restaurant(720).await;
+        let ice = modifier(&cafe, "Extra ice", 0).await;
+        let lemon = modifier(&cafe, "Lemon", 200).await;
+        let order = opened(&router, &cafe.waiter).await;
+        let lines_uri = format!("/v1/restaurant/orders/{order}/lines");
+        let added = send(
+            &router,
+            "POST",
+            &lines_uri,
+            Some(&cafe.waiter),
+            Some(&key()),
+            Some(json!({ "product_id": cafe.soda, "quantity": 2, "modifier_ids": [lemon, ice] })),
+        )
+        .await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+        let added = json_body(added).await;
+        let line = &added["lines"][0];
+        assert_eq!(line["base_price_minor"], 1_500);
+        assert_eq!(line["unit_price_minor"], 1_700);
+        assert_eq!(line["modifiers"][0]["name"], "Lemon");
+        assert_eq!(line["modifiers"][1]["name"], "Extra ice");
+        assert_eq!(added["total_minor"], 3_400);
+
+        let changed = send(
+            &router,
+            "PATCH",
+            &format!("{lines_uri}/1"),
+            Some(&cafe.colleague),
+            Some(&key()),
+            Some(json!({ "modifier_ids": [ice] })),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        let changed = json_body(changed).await;
+        assert_eq!(changed["lines"][0]["unit_price_minor"], 1_500);
+        assert_eq!(changed["lines"][0]["quantity"], 2);
+        let more = send(
+            &router,
+            "PATCH",
+            &format!("{lines_uri}/1"),
+            Some(&cafe.waiter),
+            Some(&key()),
+            Some(json!({ "quantity": 3 })),
+        )
+        .await;
+        let more = json_body(more).await;
+        assert_eq!(
+            more["lines"][0]["modifiers"][0]["name"], "Extra ice",
+            "a quantity change keeps them"
+        );
+    }
+
+    #[tokio::test]
+    async fn v5_modifier_refusals_on_a_line() {
+        let router = router().await;
+        let cafe = restaurant(730).await;
+        let lemon = modifier(&cafe, "Lemon", 200).await;
+        let order = opened(&router, &cafe.waiter).await;
+        let lines_uri = format!("/v1/restaurant/orders/{order}/lines");
+        let add_with = |ids: Value| {
+            let router = router.clone();
+            let waiter = cafe.waiter.clone();
+            let uri = lines_uri.clone();
+            let soda = cafe.soda;
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&waiter),
+                    Some(&key()),
+                    Some(json!({ "product_id": soda, "quantity": 1, "modifier_ids": ids })),
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            refusal(
+                add_with(json!([lemon, lemon])).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "modifier_repeated"
+        );
+        let eleven: Vec<Uuid> = (0..11).map(|_| Uuid::now_v7()).collect();
+        assert_eq!(
+            refusal(add_with(json!(eleven)).await, StatusCode::BAD_REQUEST).await,
+            "too_many_modifiers"
+        );
+        assert_eq!(
+            refusal(
+                add_with(json!([Uuid::now_v7()])).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "modifier_not_found"
+        );
+
+        // A dear product with a modifier goes over K1,000,000 a unit.
+        let dear = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+               currency, created_by_user_id, created_at, updated_at, version) \
+             VALUES ($1, $2, 'Wagyu', true, 99999900, 'ZMW', $1, clock_timestamp(), \
+               clock_timestamp(), 1)",
+        )
+        .bind(dear)
+        .bind(cafe.org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let too_dear = send(
+            &router,
+            "POST",
+            &lines_uri,
+            Some(&cafe.waiter),
+            Some(&key()),
+            Some(json!({ "product_id": dear, "quantity": 1, "modifier_ids": [lemon] })),
+        )
+        .await;
+        assert_eq!(
+            refusal(too_dear, StatusCode::CONFLICT).await,
+            "unit_price_too_high"
+        );
+
+        assert_eq!(add_with(json!([])).await.status(), StatusCode::CREATED);
+        for body in [json!({}), json!({ "quantity": 2, "modifier_ids": [lemon] })] {
+            let change = send(
+                &router,
+                "PATCH",
+                &format!("{lines_uri}/1"),
+                Some(&cafe.waiter),
+                Some(&key()),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(
+                refusal(change, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{body}"
+            );
+        }
+    }
+
+    /// A Manager at `cafe`'s till: their cashier token.
+    async fn manager_at_till(cafe: &Cafe, n: u32) -> String {
+        let options = options().await;
+        let who = user(n).await;
+        testing::seed_member(&options, cafe.org, who.user_id, "manager", "active").await;
+        let device =
+            testing::seed_device(&options, cafe.org, cafe.till, Uuid::now_v7().as_bytes()).await;
+        testing::seed_cashier_session(&options, &who, cafe.org, device)
+            .await
+            .bearer
+    }
+
+    async fn send_ticket(router: &Router, bearer: &str, order: Uuid, key: &str) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            Some(bearer),
+            Some(key),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn v5_an_order_is_sent_to_the_kitchen_and_its_tickets_read() {
+        let router = router().await;
+        let cafe = restaurant(740).await;
+        let order = opened(&router, &cafe.waiter).await;
+        assert_eq!(
+            add(&router, &cafe.waiter, order, cafe.soda, 2)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let same = key();
+        let first = send_ticket(&router, &cafe.waiter, order, &same).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = json_body(first).await;
+        assert_eq!(first["ticket_no"], 1);
+        assert_eq!(first["feed_no"], 1);
+        assert_eq!(first["lines"][0]["change"], "new");
+        assert_eq!(first["lines"][0]["quantity"], 2);
+        let again = send_ticket(&router, &cafe.waiter, order, &same).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await, first);
+        let other = opened(&router, &cafe.waiter).await;
+        assert_eq!(
+            refusal(
+                send_ticket(&router, &cafe.waiter, other, &same).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        assert_eq!(
+            refusal(
+                send_ticket(&router, &cafe.waiter, order, &key()).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "nothing_to_send"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/restaurant/orders/{order}/tickets"),
+                    Some(&cafe.waiter),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+
+        let listed = send(
+            &router,
+            "GET",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            Some(&cafe.colleague),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(json_body(listed).await["tickets"], json!([first]));
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    &format!("/v1/restaurant/orders/{}/tickets", Uuid::now_v7()),
+                    Some(&cafe.waiter),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "order_not_found"
+        );
+
+        let feed = send(
+            &router,
+            "GET",
+            "/v1/restaurant/tickets",
+            Some(&cafe.colleague),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(feed.status(), StatusCode::OK);
+        assert_eq!(json_body(feed).await["tickets"], json!([first]));
+        let after = send(
+            &router,
+            "GET",
+            "/v1/restaurant/tickets?after=1&limit=10",
+            Some(&cafe.colleague),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(after.status(), StatusCode::OK);
+        assert_eq!(json_body(after).await["tickets"], json!([]));
+        for bad in ["?limit=0", "?limit=201", "?after=-1", "?since=1"] {
+            assert_eq!(
+                refusal(
+                    send(
+                        &router,
+                        "GET",
+                        &format!("/v1/restaurant/tickets{bad}"),
+                        Some(&cafe.colleague),
+                        None,
+                        None
+                    )
+                    .await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request",
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_cutting_a_line_the_kitchen_has_needs_a_manager_and_a_reason() {
+        let router = router().await;
+        let cafe = restaurant(750).await;
+        let manager = manager_at_till(&cafe, 753).await;
+        let order = opened(&router, &cafe.waiter).await;
+        add(&router, &cafe.waiter, order, cafe.soda, 2).await;
+        add(&router, &cafe.waiter, order, cafe.soda, 1).await;
+        assert_eq!(
+            send_ticket(&router, &cafe.waiter, order, &key())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let line = |n: u8| format!("/v1/restaurant/orders/{order}/lines/{n}");
+
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "PATCH",
+                    &line(1),
+                    Some(&cafe.waiter),
+                    Some(&key()),
+                    Some(json!({ "quantity": 1, "reason": "one back" }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "PATCH",
+                    &line(1),
+                    Some(&manager),
+                    Some(&key()),
+                    Some(json!({ "quantity": 1 }))
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "reason_required"
+        );
+        let cut = send(
+            &router,
+            "PATCH",
+            &line(1),
+            Some(&manager),
+            Some(&key()),
+            Some(json!({ "quantity": 1, "reason": "one back" })),
+        )
+        .await;
+        assert_eq!(cut.status(), StatusCode::OK);
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "DELETE",
+                    &line(2),
+                    Some(&cafe.waiter),
+                    Some(&key()),
+                    Some(json!({ "reason": "spilled" }))
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "DELETE",
+                    &line(2),
+                    Some(&manager),
+                    Some(&key()),
+                    None
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "reason_required"
+        );
+        let removed = send(
+            &router,
+            "DELETE",
+            &line(2),
+            Some(&manager),
+            Some(&key()),
+            Some(json!({ "reason": "spilled" })),
+        )
+        .await;
+        assert_eq!(removed.status(), StatusCode::OK);
+        for (method, body) in [
+            ("PATCH", json!({ "modifier_ids": [], "reason": "x" })),
+            ("PATCH", json!({ "reason": "x" })),
+            ("DELETE", json!({ "why": "x" })),
+            ("DELETE", json!({ "reason": "  " })),
+        ] {
+            let response = send(
+                &router,
+                method,
+                &line(1),
+                Some(&manager),
+                Some(&key()),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {body}"
+            );
+        }
+
+        let ticket = json_body(send_ticket(&router, &cafe.waiter, order, &key()).await).await;
+        assert_eq!(ticket["lines"][0]["change"], "changed");
+        assert_eq!(ticket["lines"][0]["previous_quantity"], 2);
+        assert_eq!(ticket["lines"][0]["reason"], "one back");
+        assert_eq!(ticket["lines"][1]["change"], "removed");
+        assert_eq!(ticket["lines"][1]["reason"], "spilled");
+    }
+
+    #[tokio::test]
+    async fn v5_tickets_are_refused_outside_restaurant() {
+        let router = router().await;
+        let shop = cafe(760, Some(Product::Retail)).await;
+        assert_eq!(
+            refusal(
+                send_ticket(&router, &shop.waiter, Uuid::now_v7(), &key()).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/restaurant/tickets",
+                    Some(&shop.waiter),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    &format!("/v1/restaurant/orders/{}/tickets", Uuid::now_v7()),
+                    Some(&shop.waiter),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
     }
 }
