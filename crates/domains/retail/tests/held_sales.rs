@@ -1239,3 +1239,86 @@ async fn v17_accepting_a_sale_takes_the_till_before_the_stock_levels() {
     tender.commit().await.unwrap();
     succeeded(accepting.await.unwrap());
 }
+
+/// The latest audited reason for `action` on held sale `sale`.
+async fn audited_reason(action: &str, sale: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT reason FROM shared.audit_records WHERE action = $1 AND target_id = $2 \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(action)
+    .bind(sale)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+/// A sale of two sodas at 14 kwacha (the catalogue says 15), made an hour ago
+/// at `cashier`'s till, so it is held for its changed price.
+async fn held_at(cashier: &scanpay_tx::Cashier, till: Uuid, soda: Uuid, counter: u32) -> Uuid {
+    let made = now_ms().await - HOUR_MS;
+    let code: String = sqlx::query_scalar("SELECT code FROM retail.tills WHERE id = $1")
+        .bind(till)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    let sale = OfflineSale {
+        sale_id: id_at(made),
+        lines: vec![scanpay_retail::db::OfflineLine {
+            product_id: soda,
+            quantity: 2,
+            unit_price_minor: 1_400,
+        }],
+        made_at_ms: made,
+        provisional_ref: format!("P-{code}-{counter:06}"),
+        figures: ClientFigures {
+            payable: k(2_800),
+            cash_received: k(2_800),
+            change: k(0),
+        },
+    };
+    let held = succeeded(db::sync_sale(&pool().await, cashier, "req", &sale).await);
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    sale.sale_id
+}
+
+#[tokio::test]
+async fn pos22_a_sole_member_reviews_their_own_held_sales_and_only_while_alone() {
+    // A solo Owner (decided by Mwapsam 27 Dec 2026) syncs at their own till.
+    // A suspended member is not someone who could review it.
+    let options = options().await;
+    let owner = user(480).await;
+    let org = scanpay_tx::testing::seed_organization(&options, owner.user_id, "active").await;
+    let suspended = user(481).await;
+    scanpay_tx::testing::seed_member(&options, org, suspended.user_id, "manager", "suspended")
+        .await;
+    let till = scanpay_tx::testing::seed_till(&options, org).await;
+    let soda = product(org, "Soda", 1_500).await;
+    let at = at_till(&pool().await, &owner, org, till).await;
+    succeeded(db::open_till_session(&pool().await, &at, key(), "req", till, k(1_000)).await);
+    backdate_open_sessions(org).await;
+    let owner_in = signed_in(&pool().await, &owner, org).await;
+
+    let first = held_at(&at, till, soda, 1).await;
+    let accepted = succeeded(accept(&owner_in, first).await);
+    assert_eq!(accepted["state"], "completed", "{accepted}");
+    assert_eq!(
+        audited_reason("accept_held_sale", first).await.as_deref(),
+        Some("self-reviewed: sole active member")
+    );
+    let second = held_at(&at, till, soda, 2).await;
+    succeeded(reject(&owner_in, second, "never sold").await);
+    assert_eq!(
+        audited_reason("reject_held_sale", second).await.as_deref(),
+        Some("self-reviewed: sole active member")
+    );
+
+    // A second active member brings the two-person rule back.
+    member(org, 482, "manager").await;
+    let third = held_at(&at, till, soda, 3).await;
+    assert_eq!(refused(accept(&owner_in, third).await), "self_review");
+    assert_eq!(
+        refused(reject(&owner_in, third, "mine").await),
+        "self_review"
+    );
+}

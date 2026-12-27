@@ -2,7 +2,7 @@
 
 pub mod team;
 
-use scanpay_types::OrganizationId;
+use scanpay_types::{OrganizationId, Product};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ pub struct OrganizationCreated {
     event_id: Uuid,
     organization_id: OrganizationId,
     founding_user_id: Uuid,
+    product: Product,
     correlation_id: String,
 }
 
@@ -23,7 +24,9 @@ pub struct MalformedEvent;
 
 impl OrganizationCreated {
     /// From the outbox envelope's event id and correlation id, and its
-    /// payload `{organization_id, founding_user_id}`.
+    /// payload `{organization_id, founding_user_id, product}`. An event
+    /// written before the product existed has none and is a Retail
+    /// organization; a product that is present must be one of the four.
     pub fn from_event(
         event_id: Uuid,
         payload: &Value,
@@ -40,11 +43,19 @@ impl OrganizationCreated {
         if event_id.is_nil() {
             return Err(MalformedEvent);
         }
+        let product = match payload.get("product") {
+            None => Product::Retail,
+            Some(value) => value
+                .as_str()
+                .and_then(|name| Product::parse(name).ok())
+                .ok_or(MalformedEvent)?,
+        };
         Ok(Self {
             event_id,
             organization_id: OrganizationId::try_from(uuid("organization_id")?)
                 .map_err(|_| MalformedEvent)?,
             founding_user_id: uuid("founding_user_id")?,
+            product,
             correlation_id: correlation_id.to_owned(),
         })
     }
@@ -61,16 +72,25 @@ impl OrganizationCreated {
         self.founding_user_id
     }
 
+    pub fn product(&self) -> Product {
+        self.product
+    }
+
     pub fn correlation_id(&self) -> &str {
         &self.correlation_id
     }
 
     /// The command's canonical form for its fingerprint (version 1): the
-    /// organization id then the founder id, as raw bytes.
+    /// organization id then the founder id, as raw bytes, then the product's
+    /// name unless it is Retail, so an event consumed before the product
+    /// existed redelivers with the fingerprint it was stored under.
     pub fn canonical(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(32);
+        let mut bytes = Vec::with_capacity(48);
         bytes.extend_from_slice(self.organization_id.as_uuid().as_bytes());
         bytes.extend_from_slice(self.founding_user_id.as_bytes());
+        if self.product != Product::Retail {
+            bytes.extend_from_slice(self.product.as_str().as_bytes());
+        }
         bytes
     }
 }
@@ -172,6 +192,77 @@ mod tests {
         assert_eq!(
             created.canonical(),
             [org.as_bytes().as_slice(), founder.as_bytes().as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn an_event_without_a_product_is_a_retail_organization() {
+        // Events written before the product existed carry none.
+        let created = OrganizationCreated::from_event(
+            event(),
+            &json!({ "organization_id": ORG, "founding_user_id": FOUNDER }),
+            "req-1",
+        )
+        .unwrap();
+        assert_eq!(created.product(), Product::Retail);
+    }
+
+    #[test]
+    fn the_event_names_the_product_the_organization_runs() {
+        for (name, product) in [
+            ("retail", Product::Retail),
+            ("restaurant", Product::Restaurant),
+            ("fuel", Product::Fuel),
+            ("transit", Product::Transit),
+        ] {
+            let created = OrganizationCreated::from_event(
+                event(),
+                &json!({ "organization_id": ORG, "founding_user_id": FOUNDER, "product": name }),
+                "req-1",
+            )
+            .unwrap();
+            assert_eq!(created.product(), product, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_mistyped_product_is_refused() {
+        for bad in [
+            json!("bar"),
+            json!("Retail"),
+            json!(""),
+            json!(7),
+            json!(null),
+        ] {
+            let payload =
+                json!({ "organization_id": ORG, "founding_user_id": FOUNDER, "product": bad });
+            assert_eq!(
+                OrganizationCreated::from_event(event(), &payload, "req-1"),
+                Err(MalformedEvent),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_retail_product_changes_the_canonical_form_and_retail_does_not() {
+        // An already-consumed retail event redelivered must still match its
+        // stored fingerprint.
+        let build = |product: Option<&str>| {
+            let mut payload = json!({ "organization_id": ORG, "founding_user_id": FOUNDER });
+            if let Some(name) = product {
+                payload["product"] = json!(name);
+            }
+            OrganizationCreated::from_event(event(), &payload, "req-1").unwrap()
+        };
+        assert_eq!(build(None).canonical(), build(Some("retail")).canonical());
+        assert_ne!(
+            build(None).canonical(),
+            build(Some("restaurant")).canonical()
+        );
+        assert_ne!(
+            build(Some("restaurant")).canonical(),
+            build(Some("fuel")).canonical()
         );
     }
 

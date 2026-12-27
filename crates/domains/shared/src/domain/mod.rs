@@ -7,7 +7,8 @@ pub mod device;
 pub mod outbox;
 pub mod step_up;
 
-use serde::Serialize;
+use scanpay_types::Product;
+use serde::{Serialize, Serializer};
 
 /// The longest legal or trading name, in characters (04 §8.0.2; the table's
 /// CHECK says the same).
@@ -18,6 +19,18 @@ const NAME_MAX_CHARS: usize = 200;
 pub struct NewOrganization {
     legal_name: String,
     trading_name: Option<String>,
+    /// Left out of the canonical form for Retail, so a request stored before
+    /// the product existed still replays (05 TX-7).
+    #[serde(serialize_with = "product_name", skip_serializing_if = "is_retail")]
+    product: Product,
+}
+
+fn product_name<S: Serializer>(product: &Product, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(product.as_str())
+}
+
+fn is_retail(product: &Product) -> bool {
+    *product == Product::Retail
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -56,7 +69,18 @@ impl NewOrganization {
         Ok(Self {
             legal_name,
             trading_name,
+            product: Product::Retail,
         })
+    }
+
+    /// The product the organization runs (POS-26). Retail unless set.
+    pub fn with_product(mut self, product: Product) -> Self {
+        self.product = product;
+        self
+    }
+
+    pub fn product(&self) -> Product {
+        self.product
     }
 
     pub fn legal_name(&self) -> &str {
@@ -156,5 +180,34 @@ mod tests {
         let c = NewOrganization::parse("Kabwe Traders", Some("Corner")).unwrap();
         assert_eq!(a.canonical(), b.canonical());
         assert_ne!(a.canonical(), c.canonical());
+    }
+
+    #[test]
+    fn an_organization_runs_retail_unless_it_is_given_another_product() {
+        let org = NewOrganization::parse("Kabwe Traders", None).unwrap();
+        assert_eq!(org.product(), Product::Retail);
+        let cafe = org.clone().with_product(Product::Restaurant);
+        assert_eq!(cafe.product(), Product::Restaurant);
+    }
+
+    #[test]
+    fn a_retail_request_keeps_its_original_canonical_form() {
+        // Requests stored before the product existed must still replay.
+        let org = NewOrganization::parse("Kabwe Traders", Some("Corner")).unwrap();
+        assert_eq!(
+            org.canonical(),
+            br#"{"legal_name":"Kabwe Traders","trading_name":"Corner"}"#.to_vec()
+        );
+        let same = org.clone().with_product(Product::Retail);
+        assert_eq!(org.canonical(), same.canonical());
+    }
+
+    #[test]
+    fn the_product_tells_requests_apart() {
+        let retail = NewOrganization::parse("Kabwe Traders", None).unwrap();
+        let cafe = retail.clone().with_product(Product::Restaurant);
+        let fuel = retail.clone().with_product(Product::Fuel);
+        assert_ne!(retail.canonical(), cafe.canonical());
+        assert_ne!(cafe.canonical(), fuel.canonical());
     }
 }

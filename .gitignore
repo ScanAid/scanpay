@@ -4,3 +4,5 @@
 .env.*
 !.env.example
 coverage/
+
+# Android client: its own git repository, not part of this one

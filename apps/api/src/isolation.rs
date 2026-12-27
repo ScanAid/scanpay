@@ -710,6 +710,518 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .await;
     assert!(a_rates.text().contains("16.00") && !a_rates.text().contains("7.50"));
 
+    // Restaurant routes need organizations that run Restaurant (POS-26: one
+    // product each), so two more: C with the records, D the outsider.
+    let mut cafes = Vec::new();
+    for n in [5, 6] {
+        let owner = testing::seed_user(&options, n).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_product(&options, org, scanpay_types::Product::Restaurant).await;
+        let bearer = testing::seed_bound_bearer(&options, &owner, org).await;
+        let till = testing::seed_till(&options, org).await;
+        let (pos, _, _) = at_till(&options, &owner, org, till).await;
+        client
+            .own(
+                "POST",
+                &format!("/v1/tills/{till}/sessions"),
+                &pos,
+                Some(json!({"currency": "ZMW", "float_minor": 0})),
+            )
+            .await;
+        let dish = client
+            .own(
+                "POST",
+                "/v1/products",
+                &bearer,
+                Some(json!({"name": "Chips", "unit_price_minor": 2500, "currency": "ZMW"})),
+            )
+            .await["product_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        cafes.push((bearer, pos, dish));
+    }
+    let (d_bearer, d_pos, d_product) = cafes.pop().unwrap();
+    let (c_bearer, c_pos, c_product) = cafes.pop().unwrap();
+
+    // Restaurant tables: D sees none of C's, may use the same name, and can't
+    // rename or close one.
+    let table = client
+        .own(
+            "POST",
+            "/v1/restaurant/tables",
+            &c_bearer,
+            Some(json!({"name": "T1"})),
+        )
+        .await["table_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .lists_none(
+            "/v1/restaurant/tables",
+            "/v1/restaurant/tables?include_closed=true",
+            &d_bearer,
+            &[&table],
+        )
+        .await;
+    let same_name = client
+        .send(
+            Some("/v1/restaurant/tables"),
+            "POST",
+            "/v1/restaurant/tables",
+            &d_bearer,
+            Some(json!({"name": "T1"})),
+        )
+        .await;
+    assert_eq!(
+        same_name.status,
+        StatusCode::CREATED,
+        "{}",
+        same_name.text()
+    );
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/restaurant/tables/{id}",
+            (
+                &format!("/v1/restaurant/tables/{table}"),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/tables/{}", nobody()),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/tables/{id}/close",
+            (
+                &format!("/v1/restaurant/tables/{table}/close"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/tables/{}/close", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+
+    // Restaurant orders: D's terminal can't open one at C's table, nor read,
+    // change or cancel C's order; each answers as for an unknown one.
+    let a_table = client
+        .own(
+            "POST",
+            "/v1/restaurant/tables",
+            &c_bearer,
+            Some(json!({"name": "T2"})),
+        )
+        .await["table_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let order = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/restaurant/orders",
+            &c_pos,
+            Some(json!({"order_id": order, "table_id": a_table})),
+        )
+        .await;
+    client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/lines"),
+            &c_pos,
+            Some(json!({"product_id": c_product, "quantity": 1})),
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders",
+            (
+                "/v1/restaurant/orders",
+                Some(json!({"order_id": Uuid::now_v7(), "table_id": a_table})),
+            ),
+            (
+                "/v1/restaurant/orders",
+                Some(json!({"order_id": Uuid::now_v7(), "table_id": nobody()})),
+            ),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/orders/{id}",
+            (&format!("/v1/restaurant/orders/{order}"), None),
+            (&format!("/v1/restaurant/orders/{}", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/lines",
+            (
+                &format!("/v1/restaurant/orders/{order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/lines", nobody()),
+                Some(json!({"product_id": d_product, "quantity": 1})),
+            ),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/restaurant/orders/{id}/lines/{line_no}",
+            (
+                &format!("/v1/restaurant/orders/{order}/lines/1"),
+                Some(json!({"quantity": 2})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/lines/1", nobody()),
+                Some(json!({"quantity": 2})),
+            ),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "DELETE",
+            "/v1/restaurant/orders/{id}/lines/{line_no}",
+            (&format!("/v1/restaurant/orders/{order}/lines/1"), None),
+            (&format!("/v1/restaurant/orders/{}/lines/1", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/cancel",
+            (
+                &format!("/v1/restaurant/orders/{order}/cancel"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/cancel", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &d_pos,
+        )
+        .await;
+    // Nor can D's Owner from the workspace (V5, 27 Dec 2026).
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/cancel",
+            (
+                &format!("/v1/restaurant/orders/{order}/cancel"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/cancel", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &d_bearer,
+        )
+        .await;
+
+    // Restaurant modifiers: D sees none of C's, can't retire one, and can't
+    // put one on a line of its own order; each answers as for an unknown one.
+    let modifier = client
+        .own(
+            "POST",
+            "/v1/restaurant/modifiers",
+            &c_bearer,
+            Some(json!({"name": "Extra cheese", "price_change_minor": 500})),
+        )
+        .await["modifier_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let same_name = client
+        .send(
+            Some("/v1/restaurant/modifiers"),
+            "POST",
+            "/v1/restaurant/modifiers",
+            &d_bearer,
+            Some(json!({"name": "Extra cheese", "price_change_minor": 300})),
+        )
+        .await;
+    assert_eq!(
+        same_name.status,
+        StatusCode::CREATED,
+        "{}",
+        same_name.text()
+    );
+    client
+        .lists_none(
+            "/v1/restaurant/modifiers",
+            "/v1/restaurant/modifiers",
+            &d_bearer,
+            &[&modifier],
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/restaurant/modifiers",
+            "/v1/restaurant/modifiers",
+            &d_pos,
+            &[&modifier],
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/modifiers/{id}/retire",
+            (
+                &format!("/v1/restaurant/modifiers/{modifier}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/modifiers/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    let d_order = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/restaurant/orders",
+            &d_pos,
+            Some(json!({"order_id": d_order})),
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/lines",
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "modifier_ids": [modifier]})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "modifier_ids": [nobody()]})),
+            ),
+            &d_pos,
+        )
+        .await;
+
+    // Kitchen tickets: D's terminal can't send C's order nor read its
+    // tickets, and D's feed holds none of C's.
+    let c_ticket = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            &c_pos,
+            None,
+        )
+        .await["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/tickets",
+            (&format!("/v1/restaurant/orders/{order}/tickets"), None),
+            (&format!("/v1/restaurant/orders/{}/tickets", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/orders/{id}/tickets",
+            (&format!("/v1/restaurant/orders/{order}/tickets"), None),
+            (&format!("/v1/restaurant/orders/{}/tickets", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/restaurant/tickets",
+            "/v1/restaurant/tickets",
+            &d_pos,
+            &[&c_ticket],
+        )
+        .await;
+
+    // Open orders: C's terminal lists C's open order; D's lists none of C's.
+    let c_open = client
+        .own("GET", "/v1/restaurant/orders", &c_pos, None)
+        .await;
+    assert!(c_open.to_string().contains(&order), "{c_open}");
+    client
+        .lists_none(
+            "/v1/restaurant/orders",
+            "/v1/restaurant/orders",
+            &d_pos,
+            &[&order],
+        )
+        .await;
+
+    // Restaurant bills: D's terminal can't bill C's order, nor read, tender
+    // or void C's bill; each answers as for an unknown one.
+    let bill_order = Uuid::now_v7().to_string();
+    client
+        .own(
+            "POST",
+            "/v1/restaurant/orders",
+            &c_pos,
+            Some(json!({"order_id": bill_order})),
+        )
+        .await;
+    client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/orders/{bill_order}/lines"),
+            &c_pos,
+            Some(json!({"product_id": c_product, "quantity": 1})),
+        )
+        .await;
+    let c_bill = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/orders/{bill_order}/bill"),
+            &c_pos,
+            None,
+        )
+        .await;
+    let total = c_bill["total_minor"].as_i64().unwrap();
+    let c_bill = c_bill["bill_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/bill",
+            (&format!("/v1/restaurant/orders/{bill_order}/bill"), None),
+            (&format!("/v1/restaurant/orders/{}/bill", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    let halves = json!({"equal_parts": 2});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/split-bill",
+            (
+                &format!("/v1/restaurant/orders/{bill_order}/split-bill"),
+                Some(halves.clone()),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/split-bill", nobody()),
+                Some(halves),
+            ),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/bills/{id}",
+            (&format!("/v1/restaurant/bills/{c_bill}"), None),
+            (&format!("/v1/restaurant/bills/{}", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    let cash = json!({"currency": "ZMW", "payable_minor": total,
+                      "cash_received_minor": total, "change_minor": 0});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/tenders",
+            (
+                &format!("/v1/restaurant/bills/{c_bill}/tenders"),
+                Some(cash.clone()),
+            ),
+            (
+                &format!("/v1/restaurant/bills/{}/tenders", nobody()),
+                Some(cash),
+            ),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/void",
+            (
+                &format!("/v1/restaurant/bills/{c_bill}/void"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/restaurant/bills/{}/void", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &d_pos,
+        )
+        .await;
+    // C pays its bill: C's bills export holds it, and D's holds no bill of
+    // anyone's.
+    let paid = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/bills/{c_bill}/tenders"),
+            &c_pos,
+            Some(json!({"currency": "ZMW", "payable_minor": total,
+                        "cash_received_minor": total, "change_minor": 0})),
+        )
+        .await;
+    // C's receipt by number: D neither reads nor reprints it.
+    let c_number = paid["receipt_number"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/receipts/{number}",
+            (&format!("/v1/restaurant/receipts/{c_number}"), None),
+            ("/v1/restaurant/receipts/B01-T99-000001", None),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/receipts/{number}/reprints",
+            (
+                &format!("/v1/restaurant/receipts/{c_number}/reprints"),
+                None,
+            ),
+            ("/v1/restaurant/receipts/B01-T99-000001/reprints", None),
+            &d_pos,
+        )
+        .await;
+    let bills_uri = format!(
+        "/v1/exports/restaurant-bills?{}",
+        crate::contract_walk::recent_days(&pool).await
+    );
+    let own = client.send(None, "GET", &bills_uri, &c_bearer, None).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.text());
+    assert!(own.text().contains(&c_bill), "{}", own.text());
+    let empty = client
+        .send(
+            Some("/v1/exports/restaurant-bills"),
+            "GET",
+            &bills_uri,
+            &d_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(empty.text().lines().count(), 1, "{}", empty.text());
+
     // Customers: B sees none of A's, may hold the same phone, and can't read,
     // edit or erase one.
     client
@@ -1444,6 +1956,377 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .own("GET", "/v1/till-sessions/current", &a_pos, None)
         .await;
     assert_eq!(live["till_session_id"], till_session.as_str(), "{live}");
+
+    // Transit routes need organizations that run Transit (POS-26), so two
+    // more: E with a route, F the outsider. F's member and till see none of
+    // E's routes, F may use the same name, and can't rename or retire E's.
+    let mut lines = Vec::new();
+    for n in [7, 8] {
+        let owner = testing::seed_user(&options, n).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_product(&options, org, scanpay_types::Product::Transit).await;
+        let bearer = testing::seed_bound_bearer(&options, &owner, org).await;
+        let till = testing::seed_till(&options, org).await;
+        let (pos, _, _) = at_till(&options, &owner, org, till).await;
+        lines.push((bearer, pos, till));
+    }
+    let (f_bearer, f_pos, f_till) = lines.pop().unwrap();
+    let (e_bearer, e_pos, e_till) = lines.pop().unwrap();
+    let stops = json!(["Lusaka", "Kabwe", "Kitwe"]);
+    let route = client
+        .own(
+            "POST",
+            "/v1/transit/routes",
+            &e_bearer,
+            Some(json!({"name": "Lusaka - Kitwe", "stops": stops})),
+        )
+        .await["route_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for bearer in [&f_bearer, &f_pos] {
+        client
+            .lists_none(
+                "/v1/transit/routes",
+                "/v1/transit/routes?include_retired=true",
+                bearer,
+                &[&route],
+            )
+            .await;
+    }
+    let same_route = client
+        .send(
+            Some("/v1/transit/routes"),
+            "POST",
+            "/v1/transit/routes",
+            &f_bearer,
+            Some(json!({"name": "Lusaka - Kitwe", "stops": stops})),
+        )
+        .await;
+    assert_eq!(
+        same_route.status,
+        StatusCode::CREATED,
+        "{}",
+        same_route.text()
+    );
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/transit/routes/{id}",
+            (
+                &format!("/v1/transit/routes/{route}"),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            (
+                &format!("/v1/transit/routes/{}", nobody()),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    // Transit fares: F neither reads E's route's fares, prices E's route,
+    // nor cancels E's fare.
+    let later_fare = client
+        .own(
+            "POST",
+            &format!("/v1/transit/routes/{route}/fares"),
+            &e_bearer,
+            Some(json!({"origin": 1, "destination": 3, "amount_minor": 9000,
+                        "currency": "ZMW", "effective_from": "2099-01-01T00:00:00Z"})),
+        )
+        .await["fare_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/routes/{id}/fares",
+            (&format!("/v1/transit/routes/{route}/fares"), None),
+            (&format!("/v1/transit/routes/{}/fares", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let price = json!({"origin": 1, "destination": 2, "amount_minor": 1, "currency": "ZMW"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/routes/{id}/fares",
+            (
+                &format!("/v1/transit/routes/{route}/fares"),
+                Some(price.clone()),
+            ),
+            (
+                &format!("/v1/transit/routes/{}/fares", nobody()),
+                Some(price),
+            ),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/fares/{id}/cancel",
+            (&format!("/v1/transit/fares/{later_fare}/cancel"), None),
+            (&format!("/v1/transit/fares/{}/cancel", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    // Transit trips: F neither lists, reads, departs nor cancels E's trip,
+    // nor schedules one on E's route.
+    let trip = client
+        .own(
+            "POST",
+            "/v1/transit/trips",
+            &e_bearer,
+            Some(json!({"route_id": route, "departs_at": "2099-01-01T08:00:00Z", "seats": 65})),
+        )
+        .await["trip_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .lists_none(
+            "/v1/transit/trips",
+            "/v1/transit/trips?limit=100",
+            &f_pos,
+            &[&trip],
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/trips/{id}",
+            (&format!("/v1/transit/trips/{trip}"), None),
+            (&format!("/v1/transit/trips/{}", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/trips/{id}/depart",
+            (
+                &format!("/v1/transit/trips/{trip}/depart"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/transit/trips/{}/depart", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/trips/{id}/cancel",
+            (
+                &format!("/v1/transit/trips/{trip}/cancel"),
+                Some(json!({"version": 1, "reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/transit/trips/{}/cancel", nobody()),
+                Some(json!({"version": 1, "reason": "not mine"})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    // Transit tickets: F neither reads, tenders nor voids E's ticket sale,
+    // nor reads or validates E's ticket, nor sells a ticket on E's trip.
+    client
+        .own(
+            "POST",
+            &format!("/v1/transit/routes/{route}/fares"),
+            &e_bearer,
+            Some(json!({"origin": 1, "destination": 2, "amount_minor": 9000, "currency": "ZMW"})),
+        )
+        .await;
+    client
+        .own(
+            "POST",
+            &format!("/v1/tills/{e_till}/sessions"),
+            &e_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await;
+    let ticket_sale = Uuid::now_v7();
+    let sold = client
+        .own(
+            "POST",
+            "/v1/transit/ticket-sales",
+            &e_pos,
+            Some(json!({"sale_id": ticket_sale, "trip_id": trip,
+                        "tickets": [{"origin": 1, "destination": 2}]})),
+        )
+        .await;
+    let ticket = sold["tickets"][0]["ticket_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/ticket-sales/{id}",
+            (&format!("/v1/transit/ticket-sales/{ticket_sale}"), None),
+            (&format!("/v1/transit/ticket-sales/{}", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let pay = json!({"currency": "ZMW", "payable_minor": 9000,
+                     "cash_received_minor": 9000, "change_minor": 0});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-sales/{id}/tenders",
+            (
+                &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+                Some(pay.clone()),
+            ),
+            (
+                &format!("/v1/transit/ticket-sales/{}/tenders", nobody()),
+                Some(pay),
+            ),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-sales/{id}/void",
+            (
+                &format!("/v1/transit/ticket-sales/{ticket_sale}/void"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/transit/ticket-sales/{}/void", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/tickets/{id}",
+            (&format!("/v1/transit/tickets/{ticket}"), None),
+            (&format!("/v1/transit/tickets/{}", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/tickets/{id}/validate",
+            (&format!("/v1/transit/tickets/{ticket}/validate"), None),
+            (&format!("/v1/transit/tickets/{}/validate", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    // E pays for its ticket and asks for its refund: F never reaches either.
+    client
+        .own(
+            "POST",
+            &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+            &e_pos,
+            Some(json!({"currency": "ZMW", "payable_minor": 9000,
+                        "cash_received_minor": 9000, "change_minor": 0})),
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/tickets/{id}/refunds",
+            (&format!("/v1/transit/tickets/{ticket}/refunds"), None),
+            (&format!("/v1/transit/tickets/{}/refunds", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let ticket_refund = client
+        .own(
+            "POST",
+            &format!("/v1/transit/tickets/{ticket}/refunds"),
+            &e_pos,
+            None,
+        )
+        .await;
+    let ticket_refund = ticket_refund["refund_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/ticket-refunds/{id}",
+            (&format!("/v1/transit/ticket-refunds/{ticket_refund}"), None),
+            (&format!("/v1/transit/ticket-refunds/{}", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-refunds/{id}/execute",
+            (
+                &format!("/v1/transit/ticket-refunds/{ticket_refund}/execute"),
+                None,
+            ),
+            (
+                &format!("/v1/transit/ticket-refunds/{}/execute", nobody()),
+                None,
+            ),
+            &f_pos,
+        )
+        .await;
+    // With its own session open, so the refusal is about the trip.
+    client
+        .own(
+            "POST",
+            &format!("/v1/tills/{f_till}/sessions"),
+            &f_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await;
+    let on_their_trip = client
+        .send(
+            Some("/v1/transit/ticket-sales"),
+            "POST",
+            "/v1/transit/ticket-sales",
+            &f_pos,
+            Some(json!({"sale_id": Uuid::now_v7(), "trip_id": trip,
+                        "tickets": [{"origin": 1, "destination": 2}]})),
+        )
+        .await;
+    assert_eq!(
+        on_their_trip.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        on_their_trip.text()
+    );
+    let on_theirs = client
+        .send(
+            Some("/v1/transit/trips"),
+            "POST",
+            "/v1/transit/trips",
+            &f_bearer,
+            Some(json!({"route_id": route, "departs_at": "2099-01-01T08:00:00Z", "seats": 65})),
+        )
+        .await;
+    assert_eq!(
+        on_theirs.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        on_theirs.text()
+    );
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/routes/{id}/retire",
+            (
+                &format!("/v1/transit/routes/{route}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/transit/routes/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
 
     // Every documented operation was exercised or is exempt.
     let exempt: BTreeSet<_> = EXEMPT

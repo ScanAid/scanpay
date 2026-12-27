@@ -159,7 +159,11 @@ const CASH_UP: &str = "till_session_cash_up";
 /// refusals: `till_session_not_found` (also for another till's or
 /// organization's), `session_closed`, `currency_mismatch`, and
 /// `open_sales_remain` while the session has an open sale (each is tendered
-/// or voided first).
+/// or voided first), `open_orders_remain` while it has an open Restaurant
+/// order (each is cancelled first), `open_bills_remain` while it has an
+/// unpaid Restaurant bill (each is paid or voided first) and
+/// `open_ticket_sales_remain` while it has an open Transit ticket sale (each
+/// is paid or voided first).
 pub async fn close_till_session(
     pool: &PgPool,
     cashier: &Cashier,
@@ -247,6 +251,48 @@ pub async fn close_till_session(
                 if open_sales {
                     return Ok(Decision::Refuse {
                         code: "open_sales_remain",
+                    });
+                }
+                let open_orders: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.restaurant_orders \
+                             WHERE till_session_id = $1 AND status = 'open')",
+                        )
+                        .bind(till_session_id),
+                    )
+                    .await?;
+                if open_orders {
+                    return Ok(Decision::Refuse {
+                        code: "open_orders_remain",
+                    });
+                }
+                let open_bills: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.restaurant_bills \
+                             WHERE till_session_id = $1 AND status = 'open')",
+                        )
+                        .bind(till_session_id),
+                    )
+                    .await?;
+                if open_bills {
+                    return Ok(Decision::Refuse {
+                        code: "open_bills_remain",
+                    });
+                }
+                let open_ticket_sales: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.transit_ticket_sales \
+                             WHERE till_session_id = $1 AND status = 'open')",
+                        )
+                        .bind(till_session_id),
+                    )
+                    .await?;
+                if open_ticket_sales {
+                    return Ok(Decision::Refuse {
+                        code: "open_ticket_sales_remain",
                     });
                 }
 

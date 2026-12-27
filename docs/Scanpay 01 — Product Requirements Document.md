@@ -17,7 +17,7 @@ This PRD defines what Scanpay must do; it is the parent of the other five rebuil
 | First release gate | POS core (G0) |
 | Status | Proposed for review |
 
-**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a React Native (Expo) app, a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
+**Governing contract.** Money movement, states, evidence and recovery are defined once in **00 Product and Financial Integrity Contract**; this PRD may not redefine them. 00 v1.3 (17 Dec 2026, through CR-00-01) supersedes GD-2: a BoZ licence and the BoZ sandbox are no longer product requirements, and the pilot is the cash-only merchant pilot. Scanpay is a POS platform first; when payments arrive in Phase 5 it is multi-provider (GD-1 as amended by CR-00-01). Scanpay is a greenfield rebuild with no legacy code or data carried forward (GD-3). The stack is a Rust backend, a native Android app in Kotlin (Jetpack Compose; decided by Mwapsam 26 Dec 2026, replacing React Native with Expo; an iOS client is Open), a PostgreSQL database that Scanpay runs itself (decided 21 Oct 2026), and Infratel Zambia hosting, subject to confirmation (GD-4). Requirements here describe the new product, not legacy behaviour.
 
 **What changed in 1.3 (17 Dec 2026).**
 - **POS-first and provider-agnostic.** Scanpay is one POS platform: retail first, then restaurants, fuel stations and bus operators (V1). Payments move to Phase 5 (V22). Chat, invoicing, status posts and calls are deferred but kept.
@@ -302,7 +302,7 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 - **APR-02** Nobody approves their own request, including through a second account or role.
 - **APR-03** An approval authorizes one exact action, once, within a time window. Approving never moves money: the UI shows "Approved · waiting for MTN" until the provider confirms.
 - **APR-04** Thresholds, expiry times and which actions need step-up are configurable policy (DEC-23 Open).
-- **APR-05** A business with a single Owner has no second approver for its own refunds (N1 Open). Until N1 is decided, such refunds cannot be approved.
+- **APR-05** A business with a single Owner has no second approver for its own refunds. **For POS cash refunds, decided by Mwapsam 27 Dec 2026:** an organization with exactly one active member (suspended and removed members don't count) approves its own cash refunds and till variances and reviews its own held offline sales, each audited as self-approved; a second active member brings the two-person rule (R7) back. N1 stays Open for Phase 5 provider refunds.
 
 ### 3.15 Refunds and reversals through providers (Phase 5; cash refunds are POS-15)
 
@@ -346,7 +346,7 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 
 **Phase 4: industry products** (V1 amended 17 Dec 2026; Proposed). In this order: Restaurant, then Fuel, then Transit. Each is an independently bounded module within the `retail` domain with its own transaction lifecycle; it shares tills, cash movements, tenders and receipts through documented contracts, and never extends another product's lifecycle (04 §8.4). Nothing here is built until its decisions are made and its tests written.
 - **POS-26** Each organization runs exactly one product. The server checks it on every command and refuses another product's commands (`product_not_enabled`). Branches inherit it. Changing it waits for V30.
-- **Restaurant** (V5): tables, open orders, modifiers, kitchen tickets, bills and split bills.
+- **Restaurant** (V5, decided 26 Dec 2026; see §9): tables, open orders, modifiers, kitchen tickets, bills and split bills.
 - **Fuel** (V3): attendant-driven; no forecourt automation is assumed. The attendant records the fuel product and the litres actually dispensed; the server prices it from the fuel price in force and keeps that price on the transaction. Payment is taken either at the vehicle or at the kiosk, and both are supported (02 §6.9). Attendant shifts carry their own cash. The station's shop and foodservice sales are part of Scanpay Fuel. Card or mobile money on an external terminal waits for V25; corrections after tender wait for V31. Forecourt controller and tank gauge integration are deferred.
 - **Transit** (V2): routes, trips, fares and tickets, with a ticket lifecycle of its own (issued, validated, expired, cancelled), not a retail sale. Contactless and account-based ticketing are Phase 5 or later.
 
@@ -483,7 +483,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | Backend language | Rust | Decided |
 | Primary datastore | PostgreSQL | Proposed |
 | Architecture | Modular monolith with separable domain boundaries | Proposed |
-| Mobile app | New React Native app with Expo, Android and iOS (GD-4), in a separate client repo | Decided |
+| Mobile app | New native Android app in Kotlin with Jetpack Compose, in a separate client repo (decided by Mwapsam 26 Dec 2026, replacing GD-4's React Native with Expo); an iOS client is Open | Decided (Android); iOS Open |
 | Legacy data | None migrated; users re-register; old obligations settled outside the new ledger (GD-3, 00 §6) | Decided |
 | Hosting | Infratel Zambia, subject to confirming arrangement, data location, security controls, backups and DR (GD-4) | Selected — confirmation pending |
 | ZRA integration | Confirm eligibility and certification before live tax submission | Open |
@@ -525,7 +525,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 | V26 | Merchant pilot: entry conditions, success measures, ZRA | Product + compliance | The pilot | No pilot |
 | V27 | Ledger scope before Phase 5 | Product + finance | Finance posting | No posting; reports from read models |
 | V21 | Migration stream until G5: resettable or forward-only | Engineering lead + security | Migration policy | Strictly forward-only |
-| V5 | Restaurant open orders, bills and split bills (Restaurant module) | Product + engineering | Phase 4 Restaurant | — |
+| V5 | Restaurant open orders, bills and split bills (Restaurant module). **Decided 26 Dec 2026 (Mwapsam, adopting every recommended option):** Phase 4 starts by owner override (G1 and G2 not passed); the first slice is the `product` setting, tables and open orders, then modifiers, kitchen tickets, bills and split bills, one slice each. An open order is the work and a bill is the money: a bill is produced from an order, freezes its lines, prices and tax (the V23 rate in force when the bill is produced) and is what tenders attach to; a bill can be voided before any tender, which reopens the order; a fully paid bill completes, gets a receipt number and takes stock out as a retail sale does. Split bills: at billing, by lines or into N equal parts (the last part takes the rounding remainder), each part its own bill with its own receipt, tenders and tax; no re-split once any part has a tender. A table is a named place per branch, free or open; an order sits at one table or none (takeaway); no floor plans, merging or moving. Modifiers are named, carry a price change kept on the line as at that time, and are not stock items. Sending an order writes a kitchen ticket (what, when); lines added later make a new ticket; the API records and lists tickets, and printing, display screens and course timing stay with clients. A tracked menu item (V4a) takes units out when its bill completes; recipes and ingredients are not decided. Not decided: tips and service charges, moving or merging tables, corrections after tender, V30. | Product + engineering | Phase 4 Restaurant | Decided |
 | V3 | Fractional quantities (litres dispensed, Fuel module) | Product + engineering | Phase 4 Fuel | Integer quantities |
 | V2 | Where transit ticketing lives (ten-domain rule); recommended: a module inside `retail` | Engineering lead + product | Phase 4 Transit | — |
 | V30 | Changing an organization's product after onboarding: migration and historical-data strategy | Product + engineering | Product switching | Not supported; the product is fixed at onboarding |

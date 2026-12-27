@@ -9,7 +9,8 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::db::{
-    self, ApprovedVariance, Counted, DecidedRefund, close_approved_variance, record_refund_decision,
+    self, ApprovedVariance, Counted, DecidedRefund, close_approved_variance,
+    record_refund_decision, record_ticket_refund_decision,
 };
 
 fn uuid_field(payload: &Value, name: &str) -> Result<Uuid, ConsumeError> {
@@ -59,7 +60,8 @@ fn finish(
 
 /// workflow's `approval.decided` v1. An approved `till_variance` closes the
 /// till session if the approved count is still its latest; a decided
-/// `cash_refund` authorizes or rejects the refund (POS-15). A rejected
+/// `cash_refund` authorizes or rejects the refund (POS-15), and a decided
+/// `ticket_refund` the Transit ticket's refund (V2). A rejected
 /// variance, or another kind of approval, asks nothing of retail.
 pub fn approval_decided<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
     Box::pin(async move {
@@ -108,15 +110,38 @@ pub fn approval_decided<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
                 .await;
                 finish(event, decided.refund_id, "record_refund_decision", result)
             }
+            (Some("ticket_refund"), Some(status @ ("approved" | "rejected"))) => {
+                let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+                let decided = DecidedRefund {
+                    approval_id: uuid_field(payload, "approval_id")?,
+                    refund_id: uuid_field(payload, "subject_id")?,
+                    approved: status == "approved",
+                    approver_user_id: uuid_field(payload, "decided_by_user_id")?,
+                };
+                let result = record_ticket_refund_decision(
+                    pool,
+                    organization,
+                    event.event_id,
+                    &event.correlation_id,
+                    decided,
+                )
+                .await;
+                finish(
+                    event,
+                    decided.refund_id,
+                    "record_ticket_refund_decision",
+                    result,
+                )
+            }
             (Some(_), Some(_)) => Ok(()),
             _ => Err(ConsumeError::Malformed),
         }
     })
 }
 
-/// `pos_sale.completed` v1, `return.authorized` v1 and
-/// `cash_refund.executed` v1: retail's own events, added once each to the
-/// daily report totals (POS-17).
+/// `pos_sale.completed` v1, `return.authorized` v1, `cash_refund.executed`
+/// v1 and `restaurant_bill.completed` v1: retail's own events, added once
+/// each to the daily report totals (POS-17; a paid bill as a sale, V5).
 pub fn count_in_reports<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
     Box::pin(async move {
         let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
@@ -124,6 +149,7 @@ pub fn count_in_reports<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
             "pos_sale.completed" => Counted::Sale(uuid_field(&event.payload, "sale_id")?),
             "return.authorized" => Counted::Return(uuid_field(&event.payload, "return_id")?),
             "cash_refund.executed" => Counted::Refund(uuid_field(&event.payload, "refund_id")?),
+            "restaurant_bill.completed" => Counted::Bill(uuid_field(&event.payload, "bill_id")?),
             _ => return Err(ConsumeError::Malformed),
         };
         let result = db::count_in_reports(

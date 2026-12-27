@@ -16,6 +16,10 @@ mod products;
 mod receipts;
 mod refunds;
 mod reports;
+mod restaurant_bills;
+mod restaurant_modifiers;
+mod restaurant_orders;
+mod restaurant_tables;
 mod sales;
 mod sessions;
 mod sign_in;
@@ -25,6 +29,10 @@ mod stock;
 mod tax;
 mod team;
 mod tills;
+mod transit_fares;
+mod transit_routes;
+mod transit_tickets;
+mod transit_trips;
 
 use std::{
     future::{Future, IntoFuture},
@@ -210,6 +218,14 @@ fn api_routes(
     .merge(products::routes(api.clone()))
     .merge(stock::routes(api.clone()))
     .merge(tax::routes(api.clone()))
+    .merge(restaurant_tables::routes(api.clone()))
+    .merge(transit_routes::routes(api.clone()))
+    .merge(transit_fares::routes(api.clone()))
+    .merge(transit_trips::routes(api.clone()))
+    .merge(transit_tickets::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_bills::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_modifiers::routes(api.clone()))
+    .merge(restaurant_orders::routes(api.clone()))
     .merge(sales::routes(api.clone(), recorded_tenders))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone()))

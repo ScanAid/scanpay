@@ -30,6 +30,7 @@ pub async fn activate_founding_membership(
     );
     let organization = created.organization_id().as_uuid();
     let founder = created.founding_user_id();
+    let product = created.product().as_str();
     CommandTx::run_system(
         pool,
         created.organization_id(),
@@ -71,6 +72,23 @@ pub async fn activate_founding_membership(
                         code: "already_founded",
                     });
                 }
+
+                // The product the organization runs (POS-26), stored once,
+                // in the same transaction as the founding membership. An
+                // organization that existed when migration 20261226000009
+                // ran already has the backfilled setting, which stands: a
+                // product never changes (V30 Open).
+                tx.execute(
+                    sqlx::query(
+                        "INSERT INTO organization.business_settings \
+                         (organization_id, product, set_at) \
+                         VALUES ($1, $2, clock_timestamp()) \
+                         ON CONFLICT (organization_id) DO NOTHING",
+                    )
+                    .bind(organization)
+                    .bind(product),
+                )
+                .await?;
 
                 // One evaluation instant, taken after the lock, for the
                 // membership and its history row.

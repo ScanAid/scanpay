@@ -26,7 +26,9 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::organization_product::require_product;
 use crate::domain::export::{Export, csv_line};
+use scanpay_types::Product;
 
 /// Decided by Mwapsam 21 Dec 2026: Owner, Manager and Finance.
 const EXPORT: &str = "data.export";
@@ -147,6 +149,37 @@ const TILL_SESSIONS: &str = concat!(
      ORDER BY s.closed_at, s.id LIMIT $5"
 );
 
+/// Paid Restaurant bills (V5), one row a bill. Who took the payment is the
+/// till session's opener, who alone tenders a bill.
+const RESTAURANT_BILLS: &str = concat!(
+    "SELECT b.completed_at::text, b.id, 0::smallint, ARRAY[ \
+       b.id::text, b.receipt_number, ",
+    lusaka!("b.completed_at"),
+    ", s.opened_by_user_id::text, b.produced_by_user_id::text, b.order_id::text, \
+       o.call_number::text, o.table_id::text, t.name, b.split_kind, b.part_no::text, \
+       b.part_count::text, k.code, b.till_session_id::text, b.total_minor::text, b.currency, \
+       p.cash::text, p.recorded::text, to_char(b.tax_rate_bp / 100.0, 'FM990.00'), \
+       b.tax_minor::text, s.branch_ref::text] \
+     FROM retail.restaurant_bills b \
+     JOIN retail.restaurant_orders o ON o.organization_id = b.organization_id AND o.id = b.order_id \
+     LEFT JOIN retail.restaurant_tables t \
+       ON t.organization_id = o.organization_id AND t.id = o.table_id \
+     JOIN retail.till_sessions s \
+       ON s.organization_id = b.organization_id AND s.id = b.till_session_id \
+     JOIN retail.tills k ON k.organization_id = b.organization_id AND k.id = b.till_id \
+     CROSS JOIN LATERAL ( \
+       SELECT coalesce(sum(x.amount_minor) FILTER (WHERE x.origin = 'cash'), 0)::bigint AS cash, \
+              coalesce(sum(x.amount_minor) FILTER (WHERE x.origin = 'recorded_external'), \
+                       0)::bigint AS recorded \
+       FROM retail.restaurant_bill_tenders x \
+       WHERE x.organization_id = b.organization_id AND x.bill_id = b.id) p \
+     WHERE b.status = 'paid' AND b.completed_at >= $1::timestamptz \
+       AND b.completed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR s.branch_ref = $6) \
+       AND (b.completed_at, b.id, 0::smallint) > ($1::timestamptz, $2, $3) \
+     ORDER BY b.completed_at, b.id LIMIT $5"
+);
+
 /// The whole catalogue by id: `$1` the last id read, `$2` the page size.
 const PRODUCTS: &str = concat!(
     "SELECT p.created_at::text, p.id, 0::smallint, ARRAY[ \
@@ -195,6 +228,7 @@ impl RunningExport {
             Export::Returns(_) => "export_returns",
             Export::CashRefunds(_) => "export_cash_refunds",
             Export::TillSessions(_) => "export_till_sessions",
+            Export::RestaurantBills(_) => "export_restaurant_bills",
         };
         let mut scope = export.period().map_or_else(
             || "everything".to_owned(),
@@ -204,6 +238,7 @@ impl RunningExport {
         if let Some(branch) = branch {
             scope = format!("{scope}, branch {branch}");
         }
+        let bills = matches!(export, Export::RestaurantBills(_));
         let id = new_id();
         let key: IdempotencyKey = id.to_string().parse().expect("a new id is a valid key");
         let command = Command::new(
@@ -224,6 +259,16 @@ impl RunningExport {
             |tx: &mut CommandTx<Retail>| {
                 let audit = Audit::new(action, "data_export", id).reason(scope.clone());
                 Box::pin(async move {
+                    // Bills are Restaurant's (V5): another product's export
+                    // of them is refused, and audited as refused.
+                    let refused = if bills {
+                        require_product(tx, Product::Restaurant).await?
+                    } else {
+                        None
+                    };
+                    if let Some(refused) = refused {
+                        return Ok(refused);
+                    }
                     if let Some(branch) = branch {
                         let found: Option<(Uuid,)> = tx
                             .fetch_optional(
@@ -249,6 +294,7 @@ impl RunningExport {
         if let Outcome::Refused(code) = started.outcome {
             return Err(CommandError::Refused(match code.as_str() {
                 "branch_not_found" => "branch_not_found",
+                "product_not_enabled" => "product_not_enabled",
                 _ => "not_permitted",
             }));
         }
@@ -293,6 +339,15 @@ impl RunningExport {
             ),
             Export::TillSessions(period) => positioned(
                 TILL_SESSIONS,
+                at,
+                *id,
+                *line,
+                period.to(),
+                limit,
+                self.branch,
+            ),
+            Export::RestaurantBills(period) => positioned(
+                RESTAURANT_BILLS,
                 at,
                 *id,
                 *line,

@@ -3,21 +3,34 @@
 
 mod export;
 mod offline;
+mod organization_product;
 mod product;
 mod receipt;
 mod refund;
 mod report;
+mod restaurant_bill;
+mod restaurant_bill_receipt;
+mod restaurant_kitchen;
+mod restaurant_modifier;
+mod restaurant_order;
+mod restaurant_table;
 mod sale;
 mod stock;
 mod tax;
 mod till;
 mod till_session;
+mod transit_fare;
+mod transit_route;
+mod transit_ticket;
+mod transit_ticket_refund;
+mod transit_trip;
 
 pub use export::RunningExport;
 pub use offline::{
     HeldPage, OfflineLine, OfflineSale, Resolution, Resolve, StockDecision, accept_held_sale,
     list_held_sales, reject_held_sale, resolve_held_sale, sync_sale, sync_sale_at,
 };
+pub use organization_product::require_product;
 pub use product::{
     Product, ProductPage, ProductReader, create_product, list_products, update_product,
 };
@@ -29,6 +42,19 @@ pub use refund::{
 pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
     sales_report,
+};
+pub use restaurant_bill::{get_bill, produce_bill, produce_split_bill, tender_bill, void_bill};
+pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
+pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
+pub use restaurant_modifier::{create_modifier, list_modifiers, retire_modifier};
+pub use restaurant_order::{
+    OrderPage, add_order_line, add_order_line_with_modifiers, cancel_order, cancel_order_as_member,
+    get_order, list_open_orders, open_order, remove_order_line, remove_order_line_with_reason,
+    set_order_line_modifiers, set_order_line_quantity, set_order_line_quantity_with_reason,
+};
+pub use restaurant_table::{
+    close_restaurant_table, create_restaurant_table, list_restaurant_tables,
+    rename_restaurant_table,
 };
 pub use sale::{
     SaleLineRequest, SalePage, SaleQuery, SaleReader, create_sale, create_sale_with_customer,
@@ -43,4 +69,19 @@ pub use till::{Till, create_till, list_tills, move_till};
 pub use till_session::{
     ApprovedVariance, TillSession, close_approved_variance, close_till_session,
     current_till_session, open_till_session,
+};
+pub use transit_fare::{cancel_transit_fare, list_transit_fares, set_transit_fare};
+pub use transit_route::{
+    create_transit_route, list_transit_routes, rename_transit_route, retire_transit_route,
+};
+pub use transit_ticket::{
+    create_ticket_sale, get_ticket_sale, read_ticket, tender_ticket_sale, validate_ticket,
+    void_ticket_sale,
+};
+pub use transit_ticket_refund::{
+    execute_ticket_refund, read_ticket_refund, record_ticket_refund_decision, request_ticket_refund,
+};
+pub use transit_trip::{
+    TripActor, TripPage, cancel_transit_trip, depart_transit_trip, list_transit_trips,
+    read_transit_trip, schedule_transit_trip,
 };

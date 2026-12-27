@@ -284,6 +284,24 @@ async fn a_cash_refund_is_a_kind_of_approval_request() {
     assert_eq!(code(unknown).as_deref(), Some("23514"));
 }
 
+#[tokio::test]
+async fn v2_a_ticket_refund_is_a_kind_of_approval_request() {
+    let a = org(41);
+    let mut workflow = acting_as("workflow_producer", &a).await;
+    sqlx::query(
+        "INSERT INTO workflow.approval_requests \
+         (id, organization_id, kind, subject_id, subject_ref, currency, amount_minor, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES ($1::uuid, $2::uuid, 'ticket_refund', $1::uuid, $1::uuid, 'ZMW', 1500, \
+                 $1::uuid, 'pending', clock_timestamp(), 1)",
+    )
+    .bind(id(4100))
+    .bind(&a)
+    .execute(&mut workflow)
+    .await
+    .unwrap();
+}
+
 /// A `member_role_change` approval `n` in `org` with the given amount
 /// columns and subject user.
 async fn role_change_request(

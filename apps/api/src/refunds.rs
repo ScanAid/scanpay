@@ -85,6 +85,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "product_not_enabled" => (
+            StatusCode::FORBIDDEN,
+            "this organization doesn't run Retail",
+        ),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
         "session_not_active" => (
             StatusCode::UNAUTHORIZED,
@@ -616,6 +620,47 @@ mod tests {
             },
         )
         .await);
+    }
+
+    /// POS-26 (review finding 4): returns and cash refunds are Retail's
+    /// lifecycle, refused `product_not_enabled` once the organization runs
+    /// another product.
+    #[tokio::test]
+    async fn pos_26_returns_and_refunds_are_refused_outside_retail() {
+        let router = router().await;
+        let shop = shop(90).await;
+        testing::seed_product(
+            &options().await,
+            shop.org,
+            scanpay_types::Product::Restaurant,
+        )
+        .await;
+        let response = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.manager,
+            Some(&key()),
+            Some(a_return(shop.sale, 1)),
+        )
+        .await;
+        assert_eq!(
+            code(response, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+        let response = send(
+            &router,
+            "POST",
+            &format!("/v1/cash-refunds/{}/execute", Uuid::now_v7()),
+            &shop.cashier,
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            code(response, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
     }
 
     #[tokio::test]

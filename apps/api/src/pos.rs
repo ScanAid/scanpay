@@ -133,6 +133,18 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "this till session has open sales; tender or void each one first",
         ),
+        "open_orders_remain" => (
+            StatusCode::CONFLICT,
+            "this till session has open restaurant orders; cancel each one first",
+        ),
+        "open_bills_remain" => (
+            StatusCode::CONFLICT,
+            "this till session has unpaid restaurant bills; pay or void each one first",
+        ),
+        "open_ticket_sales_remain" => (
+            StatusCode::CONFLICT,
+            "this till session has open ticket sales; pay or void each one first",
+        ),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
             "the count is in another currency than the session",

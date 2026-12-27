@@ -13,6 +13,8 @@ pub enum ValidationError {
     InvalidIdempotencyKey,
     #[error("id must be a non-nil UUID")]
     InvalidId,
+    #[error("product must be retail, restaurant, fuel or transit")]
+    InvalidProduct,
 }
 
 impl ValidationError {
@@ -25,6 +27,7 @@ impl ValidationError {
             Self::InvalidPhone => "invalid_phone",
             Self::InvalidIdempotencyKey => "invalid_idempotency_key",
             Self::InvalidId => "invalid_id",
+            Self::InvalidProduct => "invalid_product",
         }
     }
 }

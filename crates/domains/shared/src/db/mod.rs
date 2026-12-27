@@ -37,6 +37,7 @@ pub async fn create_organization(
         correlation_id,
     );
     let founder = signed_in.user_id();
+    let product = request.product().as_str();
     CommandTx::run_before_organization(pool, signed_in, command, |tx: &mut CommandTx<Shared>| {
         // The handler owns its inputs (HandlerFuture), and reruns on a
         // retry, so it takes a fresh copy each time.
@@ -64,7 +65,11 @@ pub async fn create_organization(
                     "organization",
                     id,
                     1,
-                    json!({ "organization_id": id, "founding_user_id": founder }),
+                    json!({
+                        "organization_id": id,
+                        "founding_user_id": founder,
+                        "product": product,
+                    }),
                 )],
             })
         })

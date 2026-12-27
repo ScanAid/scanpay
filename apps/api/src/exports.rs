@@ -1,7 +1,8 @@
 //! Data export (Phase 2; POS-18; 05 §2), with a member's own token and
 //! `data.export` (Owner, Manager, Finance): `GET /v1/exports/sales`,
-//! `/products`, `/returns`, `/cash-refunds` and `/till-sessions`, each a CSV
-//! file of the organization's own records.
+//! `/products`, `/returns`, `/cash-refunds`, `/till-sessions` and
+//! `/restaurant-bills` (Restaurant only), each a CSV file of the
+//! organization's own records.
 //!
 //! The file is streamed a page at a time and never stored (D-13). Every
 //! export is audited before its first row. A failure before the first row is
@@ -44,6 +45,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/exports/returns", get(returns))
         .route("/v1/exports/cash-refunds", get(cash_refunds))
         .route("/v1/exports/till-sessions", get(till_sessions))
+        .route("/v1/exports/restaurant-bills", get(restaurant_bills))
         .with_state(api)
 }
 
@@ -110,6 +112,14 @@ async fn till_sessions(
     query: Asked<PeriodQuery>,
 ) -> Response {
     download(api, headers, asked(query, Export::TillSessions)).await
+}
+
+async fn restaurant_bills(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Asked<PeriodQuery>,
+) -> Response {
+    download(api, headers, asked(query, Export::RestaurantBills)).await
 }
 
 /// The file, its first page read before the answer starts, so that whatever
@@ -205,6 +215,7 @@ fn failure(headers: &HeaderMap, err: CommandError) -> Response {
         "organization_not_selected" => "select an organization first",
         "membership_inactive" => "your membership here is not active",
         "organization_inactive" => "this organization is not active",
+        "product_not_enabled" => "this organization doesn't run Restaurant",
         _ => "your role can't do that",
     };
     refuse(headers, StatusCode::FORBIDDEN, code, message)
@@ -444,6 +455,40 @@ mod tests {
         assert_eq!(
             refusal(&uri, Some(&bearer)).await.0,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn v5_the_restaurant_bills_export_is_a_restaurants_csv_and_refused_for_retail() {
+        let options = options().await;
+        let owner = testing::seed_user(&options, 60).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_product(&options, org, scanpay_types::Product::Restaurant).await;
+        let bearer = testing::seed_bound_bearer(&options, &owner, org).await;
+        let uri = format!("/v1/exports/restaurant-bills?{MARCH}");
+        let (status, headers, csv) = get(&uri, Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK, "{csv}");
+        assert_eq!(headers["content-type"], "text/csv; charset=utf-8");
+        assert_eq!(
+            headers["content-disposition"],
+            "attachment; filename=\"scanpay-restaurant-bills-2026-03-01-to-2026-03-31.csv\""
+        );
+        assert!(csv.starts_with("bill_id,receipt_number,"), "{csv}");
+        assert!(csv.trim_end().ends_with("branch_id"), "{csv}");
+
+        let (_, _, retail) = shop(61, 0).await;
+        assert_eq!(
+            refusal(&uri, Some(&retail)).await,
+            (StatusCode::FORBIDDEN, "product_not_enabled".to_owned())
+        );
+        assert_eq!(refusal(&uri, None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refusal(
+                "/v1/exports/restaurant-bills?from=2026-03-31&to=2026-03-01",
+                Some(&bearer)
+            )
+            .await,
+            (StatusCode::BAD_REQUEST, "invalid_request".to_owned())
         );
     }
 }

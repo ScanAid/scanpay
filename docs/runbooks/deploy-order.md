@@ -18,6 +18,24 @@ An Owner's suspension or removal is a `role_change_requests` row of kind `suspen
 
 A worker built before this migration opens a suspension or removal approval without `ends_membership`, so the member it is about could decide it when exactly two Owners remain (the exception meant only for a demotion). The same order applies, and do not ask to suspend or remove an Owner until no old worker runs.
 
+## `20261226000009` (organization `business_settings`) is a fourth
+
+The product an organization runs (POS-26) is stored by the worker when it delivers `organization.created` and makes the founder Owner. A worker built before this migration makes the Owner but stores no product, and the event is then delivered, so nothing writes the setting later. Every product check then fails closed: Retail's sales, tenders, voids, returns, refunds and offline sync, and every Restaurant command, answer `product_not_enabled` for that organization, and V30 (Open) gives no way to change a product. The migration's own backfill covers organizations that exist when it runs; a new worker that later delivers one of their founding events keeps the backfilled setting.
+
+If an old worker did deliver a founding event after the migration, that organization has no `organization.business_settings` row. No repair command exists yet: a database administrator inserts the row with the product named in that `organization.created` event (`retail` when it names none), as the schema owner, and the deploy record says which organization and why.
+
+## `20261226000017` (retail `report_counted` kind `bill`) is a fifth
+
+A paid Restaurant bill reaches the report totals through its `restaurant_bill.completed` event. A worker built before this migration has no consumer for that event and publishes it as done, so the bill is never counted. Rebuild the day of any bill paid while an old worker ran (`POST /v1/reports/rebuild`), and the day of any bill paid before this deploy.
+
+## `20261227000006`–`0007` (Transit ticket refunds) are a sixth
+
+A ticket refund's approval is opened by the worker when it delivers `ticket_refund.requested`. A worker built before these migrations has no consumer for that event and publishes it as done, so no approval is opened: the refund stays `requested`, the ticket can't be validated (`ticket_refund_pending`) and no second refund can be asked for. No command withdraws a requested ticket refund yet, so nothing repairs it short of a database administrator's correction, recorded in the deploy record. The API built with these migrations is the only one that asks for ticket refunds, and step 4 starts it after the new workers.
+
+## `20261227000000` (retail cancel tickets) needs no stop
+
+It changes what the API writes, not the worker. An API built before it cancels an order without telling the kitchen (no cancel ticket) and writes sends without a kind, which the column's default makes sends. Nothing it writes is refused, so apply the migration, then replace the APIs as usual. An order cancelled by an old API during the change gets no cancel ticket; nothing repairs that afterwards.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.
@@ -26,6 +44,10 @@ A worker built before this migration opens a suspension or removal approval with
 4. Start the new API.
 
 Do not ask to suspend or remove an Owner until step 3 is done and no old worker is running. If one did run, withdraw the stuck request (`POST /v1/role-change-requests/{id}/withdraw`) and ask again.
+
+Do not create an organization until step 3 is done and no old worker is running.
+
+Do not ask for a Transit ticket refund until step 3 is done and no old worker is running.
 
 Do not run a rebuild (`POST /v1/reports/rebuild`) until step 3 is done and no old worker is running. If one did run, rebuild the days it delivered events for.
 

@@ -1088,3 +1088,314 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 4 | Tests: `offline_sales.rs` (a sale made before the count is held `stock_count_unclear`, a retry replays, stock untouched, nothing skipped; an untracked product is never held; a recount that commits while a sale syncs is seen, so the sale is held), `held_sales.rs` (accept without a decision refused `stock_decision_required` and still held; `skip` leaves stock and records who decided; `deduct` takes the units out; a decision is asked only when a count came after the sale; reconcile and new_sale need it, a duplicate does not), API `v17_a_sale_a_count_may_cover_is_held_and_accepted_with_a_stock_decision`, and the contract's enums (the contract check failed first on the new reason and on `review_flags`). **Seen failing first:** the held-sale tests did not compile (no `StockDecision`), and the API test failed on the contract's enums; the offline-sync tests were not run against the old code before they were changed |
 | 5 | A new migration; no earlier one is edited. An API built before this still skips automatically on its own and writes a skip with no `decided_by_user_id`, which the column allows |
 | 6 | Pending: complete on the pull request |
+
+### `20261226000009`: the product an organization runs
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** POS-26 and V5 (decided 26 Dec 2026): each organization runs exactly one product, set when it is founded and never changed (V30 is Open). Every product module reads it through `organization_product_v1` and refuses another product's commands with `product_not_enabled`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000009_organization_product_setting.sql`, in the `organization` schema only. The backfill reads `shared.organizations` once, as the owner, and no foreign key crosses the schemas |
+| 2 | Opens with the guard. One new table, `organization.business_settings` (organization id, product, set_at), the view `organization.organization_product_v1` and one trigger function, all owned by `scanpay_owner` (the view by `organization_contract`, as `member_permissions_v1`) |
+| 3 | Grants: `organization_producer` gets SELECT and INSERT only; `organization_contract` SELECT under its own policy; `retail_producer` SELECT on the view (it already has USAGE on the schema). No role is created |
+| 4 | RLS enabled and forced, with a policy keyed to `app.organization_id` for the producer and for the contract role; the view filters on the same setting |
+| 5 | Append-only: no UPDATE or DELETE for any runtime role, and the trigger `business_settings_are_final` rejects both for anyone else, the owner included |
+| 6 | Tests (`crates/domains/organization/tests/product_setting.rs`): founding stores the named product, none means retail, a redelivery replays and stores one row, a refused founding stores nothing, an update or delete is refused, only four products can be stored. `crates/domains/retail/tests/product_guard.rs` reads the view as the real retail role: a matching product passes, another is `product_not_enabled`, no setting is refused, another organization's product is never seen |
+| 7 | **Backfill not covered by a test:** the test database starts empty, so the `INSERT … SELECT` that gives existing organizations Retail ran against no rows. The reviewer should read it: it lifts FORCE on `business_settings` and `shared.organizations` and restores both in the same migration, as `20261223000002` did |
+| 8 | A new migration; no earlier one is edited. `organization.created` v1 gains an optional `product` (absent means retail), so events already stored still consume |
+| 9 | Pending: complete on the pull request |
+
+- **Later code change, same day (the migration file is unchanged, so the approval above still covers it):** a review found that an organization created just before the migration, whose `organization.created` the worker had not yet delivered, gets the backfilled row and the founding insert then failed with 23505 for ever. The founding insert now keeps an existing row (`ON CONFLICT (organization_id) DO NOTHING`), tested by `pos_26_founding_after_the_backfill_keeps_the_setting_and_makes_the_owner` (seen failing first). A worker built before the migration founds an organization without writing the setting, so the migration is now listed in `docs/runbooks/deploy-order.md` (stop old workers first; not rehearsed).
+
+### `20261226000010`: the permission for Restaurant tables
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V5 (decided 26 Dec 2026): Owner and Manager create, rename and close Restaurant tables. Taking orders reuses `sale.create` and every member reads tables, so no other permission is added.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000010_organization_table_permission.sql`, in the `organization` schema only: reference data, no table, no cross-schema key |
+| 2 | Opens with the guard. It inserts one permission, `table.manage`, and two role links (owner, manager); no role, grant or policy changes |
+| 3 | RLS, append-only: not applicable (reference data, as `tax.manage` in `20261225000000`) |
+| 4 | Tests: `crates/infra/db/tests/organization_tables.rs` pins the whole matrix (27 permissions, `table.manage` for owner and manager only); `crates/domains/retail/tests/restaurant_tables.rs` shows a Cashier is refused `not_permitted` and `apps/api/src/restaurant_tables.rs` shows Finance and Viewer refused. I wrote the matrix test and the migration together, so I did not see the matrix test fail on its own first |
+| 5 | A new migration; no earlier one is edited |
+| 6 | Pending: complete on the pull request |
+
+### `20261226000011`: Restaurant tables
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V5 (decided 26 Dec 2026): a table is a named place in a branch, active or closed, with orders attached in a later slice.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000011_retail_restaurant_tables.sql`, in the `retail` schema only. No cross-schema key: the command checks the branch through `shared.branch_v1` and the product through `organization_product_v1` |
+| 2 | Opens with the guard. One table, `retail.restaurant_tables`, and one trigger function, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT, and UPDATE on `name`, `status`, `version` and `closed_at` only, so a table is never deleted, moved to another branch, or has its creator or creation time changed. Tested by `v5_a_table_cannot_be_deleted_or_moved_and_other_organizations_cannot_see_it` |
+| 4 | RLS enabled and forced, with a policy keyed to `app.organization_id`. The same test shows another organization sees no row |
+| 5 | An active table's name is unique per branch and organization, ignoring case, through a partial unique index (`v5_an_active_table_name_is_unique_in_its_branch_ignoring_case`); a closed table is final through a trigger and its name is free again (`v5_a_closed_table_is_final_and_its_name_is_free_again`) |
+| 6 | Tests: the three tests above in `crates/infra/db/tests/retail_tables.rs`, which also lists the table among retail's RLS tables; 12 behavioural tests in `crates/domains/retail/tests/restaurant_tables.rs` and 8 API tests, plus isolation and contract-walk steps. I wrote the infra table-list test and the migration together, so I did not see that list test fail on its own first |
+| 7 | **Not built or tested yet:** a table with an open order can't be closed. That rule waits for orders, which are the next slice and will need their own migration |
+| 8 | A new migration; no earlier one is edited |
+| 9 | Pending: complete on the pull request |
+
+### `20261226000012`: Restaurant open orders
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V5 (decided 26 Dec 2026): an open order is the work, opened at a till in an open session, at one table or none; lines are added, changed and removed as records; an order is cancelled with a reason. Bills are a later slice.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000012_retail_restaurant_orders.sql`, in the `retail` schema only. Its keys point at retail's own `till_sessions`, `restaurant_tables` and `products`; no cross-schema key. The product check (`product_not_enabled`) is the command's, through `organization_product_v1` |
+| 2 | Opens with the guard. Two tables, `retail.restaurant_orders` and `retail.restaurant_order_lines`, and two trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT on both. On orders it also gets UPDATE on `status`, `cancel_reason`, `cancelled_by_user_id`, `cancelled_at` and `version` only, so an order is never deleted, moved to another table, session or call number, and never changes its opener. Order lines are SELECT and INSERT only (R3). Tested by `v5_a_cancelled_order_never_changes_and_the_producer_never_deletes_one` and `v5_order_lines_are_only_ever_added_as_records` |
+| 4 | RLS enabled and forced on both, with a policy keyed to `app.organization_id` through `nullif`. Tested by `r8_orders_and_lines_are_reached_only_in_their_own_organization` |
+| 5 | Rules held by the schema: an order id is a UUID v7; one open order per table (a partial unique index; a cancelled one frees the table); takeaway orders are unlimited; a call number is unique per till session (1 to 99,999); a cancelled order has a reason (1 to 200 characters, trimmed), who and when, and an open one has none; a cancelled order never changes (trigger); a removal record has no quantity and any other has 1 to 9,999; no line record is added to an order that isn't open (trigger). Tested by the other six tests in `crates/infra/db/tests/restaurant_order_tables.rs` |
+| 6 | Tests: the 10 schema tests (seen failing before the migration existed, then passing), `retail_tables.rs` listing both tables among retail's RLS tables, 21 behavioural tests in `crates/domains/retail/tests/restaurant_orders.rs`, 10 API tests in `apps/api/src/restaurant_orders.rs`, plus isolation and contract-walk steps. A till session can't close with an open order (`open_orders_remain`) and a table with one can't close (`table_has_open_order`); both are command checks, tested in the API tests |
+| 7 | Concurrency: opening an order locks the till session FOR SHARE and the table row FOR UPDATE, as closing a table does, so a table can't be closed while an order is opened at it; call numbers are taken under a per-session advisory lock, and the unique indexes stay as the backstop. **Not built:** Manager or Owner cancelling or editing with a member token, a list of open orders, bills, modifiers and kitchen tickets |
+| 8 | A new migration; no earlier one is edited. No backfill: both tables start empty |
+| 9 | Pending: complete on the pull request |
+
+- **Later code change, same day (the migration file is unchanged, so the approval above still covers it):** opening an order checks the table is in the till session's branch (`table_not_found` otherwise), and the order's opener or anyone at its till holding `till.manage` cancels it. Both tests were seen failing first. Item 7's locks are unchanged: the branch is read from the session row already locked FOR SHARE.
+
+### `20261226000013`: Restaurant bills
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 (decided 26 Dec 2026) and this slice's choices the same day (one whole-order bill; tenders as a sale's; receipt numbers from the till's one series; a void by the producer or `till.manage`; reports in a later slice). A bill is the money: produced from an open order, it freezes the lines, prices and tax, takes tenders, and is paid or voided.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000013_retail_restaurant_bills.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Three tables (`restaurant_bills`, `restaurant_bill_lines`, `restaurant_bill_tenders`) and five trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT on the three tables, and UPDATE on a bill's `status`, `receipt_number`, `completed_at`, the void columns and `version` only, so what a bill charges and its lines never change and nothing is deleted (`v5_bill_records_are_never_deleted_or_rewritten_by_the_producer`) |
+| 4 | RLS enabled and forced on the three tables, with a policy keyed to `app.organization_id` (`r8_bills_lines_and_tenders_are_reached_only_in_their_own_organization`; `retail_tables.rs` lists them among retail's RLS tables) |
+| 5 | Rules held by the schema: lines add up to the total at commit and each is price × quantity; one live bill an order; tenders never exceed the bill, at most 10, a recorded one names its method and takes no cash; a covered bill is paid at commit with its receipt number; paid needs tenders that cover it, voided needs none plus why, who and when; paid and voided are final; the tax part matches a sale's formula |
+| 6 | **Changes to existing tables.** `restaurant_orders`: the status check gains `billed` and `closed`; the one-per-table index becomes one open-or-billed order per table; the trigger that kept only `cancelled` final is replaced by a transition trigger (open → billed with an open bill, billed → open with its bill voided, billed → closed with its bill paid, open → cancelled; closed and cancelled final; version + 1). `cash_movements`: kind `bill_in`. `stock_movements`: column `bill_id` with a key to the bill, kind `bill` (quantity below zero), once per bill and product, and `stock_movements_continue()` replaced whole to check a `bill` movement is exactly its paid bill's units. The unnamed per-kind quantity check is found by its text and dropped, then added back named with `bill`. The sale and return branches of the function are unchanged. This extends shared cash and stock records with a Restaurant kind; Retail's sale lifecycle is not changed |
+| 7 | Tests: 12 schema tests in `crates/infra/db/tests/restaurant_bill_tables.rs`, seen failing before the migration existed (all 12), then passing; `restaurant_order_tables.rs` (11), `stock_tables.rs` (10) and `retail_tables.rs` (10) pass with it. One check was fixed after its test failed: a recorded tender with no method passed because `NULL IN (...)` is NULL |
+| 8 | Concurrency: a tender locks its bill row (`FOR UPDATE`) in the trigger before summing its tenders. The commands (next) lock the order, then the bill, then the till for the receipt number, then stock levels, in that order |
+| 9 | A new migration; no earlier one is edited. No backfill: the new tables start empty, existing orders keep `open` or `cancelled`, and no existing row has `bill_id` |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000014`: Restaurant split bills
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 26 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 (decided 26 Dec 2026: split at billing, by lines or into equal parts, the last part taking the remainder, each part its own bill) and this slice's choices the same day (whole lines only; the parts voided together; stock out once when the last part is paid; 2 to 20 parts).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000014_retail_restaurant_bill_splits.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Four columns on `restaurant_bills` (`split_id`, `split_kind`, `part_no`, `part_count`) with a shape check (all null for a whole bill, all set with `part_no` in 1..`part_count` for a part); one new SQL function, `restaurant_order_live_lines` (not SECURITY DEFINER, so it reads as its caller under RLS), one new deferred constraint trigger `split_is_whole`, and four trigger functions replaced; owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `restaurant_order_live_lines` is revoked from PUBLIC and granted EXECUTE to `retail_producer` only; the new trigger function is revoked from PUBLIC. The producer's existing INSERT on bills covers the new columns; its column-limited UPDATE does not include them, so a bill's place in a split never changes |
+| 4 | RLS: no new table; `restaurant_bills` keeps its forced policy. The function reads `restaurant_order_lines` as its caller, so RLS applies to it |
+| 5 | Rules held by the schema, at commit: at most one billing per order among live bills (one whole bill, or one split); a split's parts all live or all voided, all of one kind and count, numbered once each, of one order; the parts add up to the order's live total; an equal part has no lines and every part but the last is the total divided by the parts, rounded down; by lines, the parts' lines are exactly the order's live lines (number, product, price, quantity), once each. Voiding a part is refused while any part of its split holds a tender. The order is `billed` only with all live bills open, reopens only with none live, and closes only when every live bill is paid. A split's `bill` stock movement is allowed only when every part is paid, once per product, for the order's live units |
+| 6 | **Changes to existing objects.** The unique index `restaurant_bills_one_live_per_order` is dropped and replaced by two: one live whole bill an order, and one live part of each number. `restaurant_bill_lines_match_total`, `restaurant_bills_transition`, `restaurant_orders_transition` and `stock_movements_continue` are replaced whole; their whole-bill, sale and return branches are unchanged (the existing bill, order, stock and retail table tests pass with it) |
+| 7 | Tests: 9 schema tests in `crates/infra/db/tests/restaurant_bill_split_tables.rs`, 6 seen failing before the migration existed (missing column) and 3 passing trivially before it because they only assert a refusal; then all 9 passing. Two faults found by tests and fixed in the draft: the function lacked EXECUTE for `retail_producer`, and the equal-part base used numeric division and rounded (now integer division). `restaurant_bill_tables.rs` (12), `retail_tables.rs`, `stock_tables.rs`, `restaurant_order_tables.rs` and `roles.rs` pass with it (corrected 26 Dec 2026: the counts first written here were attributed to the wrong files; a later run shows 11, 10, 10 and 16 for those four, with `retail_tables.rs` by then also listing the next migration's tables). The commands' tests (`crates/domains/retail/tests/restaurant_bill_splits.rs`, 7) pass, with `restaurant_bills.rs` (14) and `restaurant_orders.rs` (23) |
+| 8 | Concurrency: every bill command locks the order row `FOR UPDATE` after the till session and before any bill, so a split's parts are produced, paid and voided one command at a time per order; the void locks every part, by part number, after the order. The checks at commit are the backstop |
+| 9 | A new migration; no earlier one is edited. No backfill: existing bills get null split columns, which the shape check accepts as whole bills |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000015`: Restaurant modifiers
+
+- **Status:** drafted by Claude on 26 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 (decided 26 Dec 2026: modifiers on lines with a price change kept on the line, not stock items) and this slice's choices the same day (an organization list managed with `catalogue.manage`; a change of zero or more; given with the line and changeable by a new record; frozen on the bill line).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000015_retail_restaurant_modifiers.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Three new tables (`restaurant_modifiers`, `restaurant_order_line_modifiers`, `restaurant_bill_line_modifiers`), one new column (`restaurant_bill_lines.base_price_minor`), three new trigger functions (`retired_is_final`, `modifier_fits`, and the deferred constraint trigger `priced_with_modifiers` on bill lines and bill-line modifiers), and `restaurant_order_live_lines` dropped and created again with two more columns (`seq`, `base_price_minor`); owned by `scanpay_owner`; no role is created |
+| 3 | Grants to `retail_producer` only: SELECT and INSERT on the three tables, and on `restaurant_modifiers` UPDATE of `status`, `retired_by_user_id`, `retired_at` and `version` only, so a modifier's name and price change are never edited and nothing is deleted. The new trigger functions are revoked from PUBLIC; `restaurant_order_live_lines` is revoked from PUBLIC and granted EXECUTE to `retail_producer` again (its earlier grant went with the drop) |
+| 4 | RLS enabled and forced on the three tables, with the `own_organization` policy through `nullif` as on every retail table; `retail_tables.rs` lists them in its RLS check. The function reads as its caller (not SECURITY DEFINER) |
+| 5 | Rules held by the schema: a modifier's name is 1 to 60 characters, trimmed, unique among active ones ignoring case; its change 0 to 10,000,000 ngwee; retired is final and every change moves the version by one. A line's modifiers go only on the order's latest record, while the order is open, never on a removal, at most 10 and each once, copied from an active modifier with its name and change as the list has them, and a unit with them stays within 100,000,000 ngwee. At commit, a bill line's unit price is its base price plus its frozen modifiers' changes |
+| 6 | **Changes to existing objects.** `restaurant_order_lines_action_check` is dropped and replaced to allow `set_modifiers` as well as `add`, `set_quantity` and `remove`. `restaurant_order_live_lines` is replaced: `unit_price_minor` now includes the modifiers' changes, which the split check and stock take-out read (no modifier existed before, so their answers for existing rows are unchanged). `restaurant_bill_lines` gains `base_price_minor` with a check `1..unit_price_minor` |
+| 7 | Tests: 11 schema tests in `crates/infra/db/tests/restaurant_modifier_tables.rs`; the first 10 seen failing before the migration existed (missing relation), then passing; the 11th (a `set_modifiers` record) was written with the action-check change and **not seen failing first**. The bill fixtures in `restaurant_bill_tables.rs` and `restaurant_bill_split_tables.rs` were changed to give `base_price_minor` (they failed on the new NOT NULL column). With it: `restaurant_modifier_tables.rs` 11, `restaurant_bill_split_tables.rs` 9, `restaurant_bill_tables.rs` 12, `restaurant_order_tables.rs` 10, `retail_tables.rs` 11, `roles.rs` 16, `stock_tables.rs` 10, all passing. The commands' tests (`crates/domains/retail/tests/restaurant_modifiers.rs`, 6, seen failing first as a compile failure) pass, with `restaurant_bills.rs` 14, `restaurant_bill_splits.rs` 7 and `restaurant_orders.rs` 23 |
+| 8 | Concurrency: line changes lock the order row `FOR UPDATE` before writing a record and its modifiers, so `modifier_fits`' "latest record" check sees a settled order; retiring a modifier and putting it on a line can race, and the trigger reads the modifier's status at insert (READ COMMITTED: a line written just before a retirement commits keeps the modifier, as it would have a moment earlier). Modifier names are serialized per organization by an advisory lock in `create_modifier`, with the unique index as the backstop |
+| 9 | A new migration; no earlier one is edited. Backfill: every existing bill line gets `base_price_minor` equal to its unit price, which is exact because no modifier existed before this migration; deploy order as usual (`docs/runbooks/deploy-order.md`: the new API reads `base_price_minor`) |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000016`: Restaurant kitchen tickets
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 (decided 26 Dec 2026: sending an order writes a kitchen ticket of what was sent and when; lines added later make a new ticket; the API records and lists tickets) and this slice's choices on 27 Dec 2026 (a ticket holds the changes since the last one; cutting a sent line needs `till.manage` and a reason; billing doesn't depend on tickets; a per-order list and a branch feed, with no kitchen status).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000016_retail_restaurant_kitchen_tickets.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Two new tables (`restaurant_kitchen_tickets`, `restaurant_kitchen_ticket_lines`), one new column (`restaurant_order_lines.reason`, nullable, 1 to 200 characters, trimmed), two SQL functions (`restaurant_order_record_modifiers`, `restaurant_order_unsent_lines`; not SECURITY DEFINER, so they read as their caller under RLS) and four trigger functions (`tickets_continue`, `ticket_line_fits`, the deferred constraint trigger `ticket_is_whole`, and `cut_has_reason` on order lines); owned by `scanpay_owner`; no role is created |
+| 3 | Grants to `retail_producer` only: SELECT and INSERT on the two tables (tickets are never edited or deleted); EXECUTE on the two SQL functions, which are revoked from PUBLIC; the trigger functions are revoked from PUBLIC. The producer's existing INSERT on order lines covers the new column |
+| 4 | RLS enabled and forced on both tables with the `own_organization` policy through `nullif`; `retail_tables.rs` lists them in its RLS check, and a schema test shows another organization sees no ticket |
+| 5 | Rules held by the schema: a ticket continues its order's numbering (1, 2, 3 ...) and its branch's feed (`feed_no` one more than the branch's highest), is in its order's branch and till session, and never for a cancelled order. A ticket line reports its line's latest record with that record's quantity: `new` only for a line never sent and live; `changed` or `removed` (by the record's action) only for a line sent and not yet reported removed, with a newer record, and `previous_quantity` what the kitchen last had; `removed` is reported once. At commit a ticket has a line and its order has no line the kitchen doesn't have as it stands (quantity and modifiers compared as sets; a line removed before it was ever sent is owed nothing). An order-line record that leaves a line below what the kitchen last had carries a reason |
+| 6 | **Changes to existing objects.** `restaurant_order_lines` gains the nullable `reason` and a new BEFORE INSERT trigger `cut_has_reason`; existing triggers on it are unchanged. With no tickets yet, the trigger never asks for a reason, so existing writers behave as before |
+| 7 | Tests: 9 schema tests in `crates/infra/db/tests/restaurant_kitchen_ticket_tables.rs`; 8 seen failing before the migration existed (missing relation), 1 (a cancelled order takes no ticket) passing trivially before it because it only asserts a refusal; the first draft failed to apply (a bare `CASE ... THEN` inside a PL/pgSQL `IF` ends the condition early; now parenthesised), then all 9 passing. A modifier-only change is not covered by a schema test; it is covered by the command test (`restaurant_kitchen_tickets.rs`, a ticket showing `changed` with `previous_modifiers`). The commands' tests (`crates/domains/retail/tests/restaurant_kitchen_tickets.rs`, 7, seen failing first as a compile failure) pass |
+| 8 | Concurrency: a send locks the order row `FOR UPDATE`, then takes a transaction-scoped advisory lock per organization and branch before reading the next `feed_no`, held to commit, so a branch's feed numbers commit in order and a kitchen reading after its last number misses none; the unique `(organization_id, branch_ref, feed_no)` index is the backstop. Line changes lock the order before writing, so a ticket and a line change on one order never interleave |
+| 9 | A new migration; no earlier one is edited. No backfill. Deploy order as usual (`docs/runbooks/deploy-order.md`): an older API never writes a ticket, so the reason rule never applies to it |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000017`: Restaurant bills in the report totals
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 and POS-17/POS-18, with this slice's choices by Mwapsam on 27 Dec 2026 (a paid bill counts as a sale in the same reports; the cashiers report credits the till session's opener, who took the payment; each paid split part is a sale on its own day and the order's products count once when its last part is paid; a new bills export).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000017_retail_report_bills.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Replaces one check constraint (`report_counted_kind_check` now allows `bill` as well as `sale`, `return` and `refund`) and adds one partial index (`restaurant_bills_paid` on `(organization_id, completed_at, id) WHERE status = 'paid'`); no table, column, function or role is created |
+| 3 | No grant changes: `retail_producer` already has SELECT and INSERT on `report_counted` and SELECT on the bill tables |
+| 4 | RLS unchanged on both tables (enabled and forced, `own_organization` through `nullif`) |
+| 5 | Rules held by the schema: a mark is still only ever added (no UPDATE or DELETE grant) and is unique per organization, kind and item, so a bill is counted at most once by the worker and a rebuild together; any kind other than the four is refused (23514) |
+| 6 | **Changes to existing objects.** The kind check is dropped and re-added in one `ALTER TABLE`, so no moment exists without it; every existing row (`sale`, `return`, `refund`) satisfies the new check. The index is built on `restaurant_bills` without `CONCURRENTLY` (a migration runs in a transaction); the table is new and small (no Restaurant organization is live) |
+| 7 | Tests: `crates/infra/db/tests/report_tables.rs` (10): `pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed` now inserts a `bill` mark and `pos18_finished_records_are_indexed_in_the_order_they_finished` names `restaurant_bills_paid`; both seen failing before the migration (23514; no index), then passing. The commands' tests, seen failing first: `crates/domains/retail/tests/restaurant_bill_reports.rs` (5, failing at runtime: no consumer mapping, no `bills` in the rebuild), `reports.rs` (22; the two rebuild answers now carry `bills`), `restaurant_bill_export.rs` (2, failing first as a compile failure: no `Export::RestaurantBills`), `export.rs` (10); all pass. The worker's dispatch test and the API tests (exports, reports, isolation, contract walk) were seen failing first, then passing (worker 8; API 18) |
+| 8 | Concurrency: unchanged. Counting a bill takes the organization's report lock shared, as for a sale, and an Owner's rebuild takes it exclusively; the mark's primary key is the backstop. A split's products are counted only by the part whose `(completed_at, part_no)` is latest among its paid parts and only once every part is paid, so two parts' events counted in either order add the products once |
+| 9 | A new migration; no earlier one is edited. No backfill: a bill paid before it (or while a worker built before it ran) was published to no consumer; an Owner's rebuild of that day counts it. **Deploy order** (`docs/runbooks/deploy-order.md`, new entry): an old worker publishes `restaurant_bill.completed` as done with no consumer, so stop every old worker before migrating |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000018`: Restaurant bill reprints
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 and POS-08/POS-09, with this slice's choices by Mwapsam on 27 Dec 2026 (Restaurant's own receipt routes, Retail's `/v1/receipts` unchanged; reading and reprinting by a sale receipt's rules).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000018_retail_restaurant_bill_reprints.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. One new table (`restaurant_bill_reprints`) and one trigger function (`restaurant_bill_reprints_continue`, BEFORE INSERT); owned by `scanpay_owner`; no role is created. No existing table is altered: a paid bill never changes (its transition trigger refuses any update), so no counter column is added and the count is the number of rows |
+| 3 | Grants to `retail_producer` only: SELECT and INSERT (append-only, no UPDATE or DELETE); the trigger function is revoked from PUBLIC |
+| 4 | RLS enabled and forced with the `own_organization` policy through `nullif`; `retail_tables.rs` lists the table in its RLS check, and a schema test shows another organization sees none and can't add one |
+| 5 | Rules held by the schema: a reprint is of a paid bill only, and its number is one more than the bill's highest (1 first); unique `(organization_id, bill_id, reprint_no)`; foreign keys to the bill and the till |
+| 6 | **Changes to existing objects.** None |
+| 7 | Tests: 3 schema tests in `crates/infra/db/tests/restaurant_bill_reprint_tables.rs`, seen failing before the migration existed (missing relation), then passing; `retail_tables.rs` (11) passes with the table in its list. The commands' tests (`crates/domains/retail/tests/restaurant_bill_receipts.rs`, 4, seen failing first as a compile failure) pass; the existing `receipts.rs` (6) and `restaurant_bills.rs` (14) pass. The API tests (3 in `restaurant_bills.rs`) were seen failing first (no route) |
+| 8 | Concurrency: a reprint locks the bill row `FOR UPDATE` before reading the highest number, so two reprints of one bill take consecutive numbers; the unique key is the backstop |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API never writes the table, so the deploy order is the usual one |
+| 10 | Pending: complete on the pull request |
+
+### `20261227000000`: Restaurant cancel tickets
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5, with this slice's choice by Mwapsam on 27 Dec 2026: when an order the kitchen has is cancelled, one last ticket, marked cancelled, removes every line the kitchen has, with the reason; an order the kitchen never saw gets none.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000000_retail_restaurant_kitchen_cancel_tickets.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Alters one table (`restaurant_kitchen_tickets`: columns `kind` and `cancel_reason`, one check constraint), adds one partial unique index, and replaces three trigger functions from `20261226000016` in place (`restaurant_kitchen_tickets_continue`, `restaurant_kitchen_ticket_lines_fit`, `restaurant_kitchen_ticket_is_whole`); owned by `scanpay_owner`; no role is created |
+| 3 | No grant changes: `retail_producer` keeps SELECT and INSERT on both ticket tables (append-only). `CREATE OR REPLACE` keeps each function's owner, its PUBLIC revoke and its triggers |
+| 4 | RLS unchanged (enabled and forced, `own_organization` through `nullif`); the existing schema test that another organization sees no ticket still passes |
+| 5 | Rules held by the schema: a ticket is a `send` or a `cancel`; a cancel has a trimmed reason of 1 to 200 characters and a send has none; a send is never for a cancelled order and a cancel only for one; at most one cancel an order (partial unique index); each cancel line is `removed`, at its line's latest record, against what the kitchen last had, and only for a line the kitchen has; at commit a cancel ticket has a line and leaves nothing in the kitchen. Numbering per order and the branch feed are unchanged |
+| 6 | **Changes to existing objects.** `kind` is added `NOT NULL DEFAULT 'send'` (a constant default, so no table rewrite; every existing ticket becomes a send, which it was) and keeps its default, so an API built before this migration still writes valid sends. The three functions keep every rule of `20261226000016` for a send; the only change for a send is that "what the kitchen last had" now leaves out the ticket being written, which a send never held before (a line appears once a ticket) |
+| 7 | Full workspace on the final code (27 Dec 2026): 1297 passed, 0 failed, 125 binaries; fmt and Clippy (`-D warnings`) clean. Tests: 5 new schema tests in `crates/infra/db/tests/restaurant_kitchen_ticket_tables.rs`. The 3 that write a valid cancel ticket were seen failing before the migration existed; the refusal cases passed before the migration only because every insert failed then (no `kind` column), so they were not seen failing for the right reason. One setup bug in a test (unsent changes in the first ticket's transaction) was fixed. With the migration: 14 of 14 pass. The commands' tests (`crates/domains/retail/tests/restaurant_kitchen_tickets.rs`, 3 new, and `restaurant_orders.rs`, 2 new) were seen failing first only as a compile failure, then pass (10 and 29); a pure unit test of `cancel_changes` was seen failing first, then passes |
+| 8 | Concurrency: the cancel locks the order row `FOR UPDATE`, then takes the branch feed's transaction lock, as a send does, so feed numbers commit in order; the partial unique index is the backstop against two cancel tickets |
+| 9 | A new migration; no earlier one is edited. No backfill. An API built before this migration cancels without telling the kitchen (no cancel ticket) until it is replaced; nothing it writes is refused. The worker is not involved. See `docs/runbooks/deploy-order.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20261227000001`: the permission for Transit routes
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided by Mwapsam 27 Dec 2026: Transit is a module inside `retail`) and this slice's choice the same day: Owner and Manager create, rename and retire Transit routes through a new permission, `transit.manage`, which later Transit slices (fares, trips) are planned to reuse. Every member, and a till's cashier token, reads routes, so no read permission is added.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000001_organization_transit_permission.sql`, in the `organization` schema only: reference data, no table, no cross-schema key |
+| 2 | Opens with the guard. It inserts one permission, `transit.manage`, and two role links (owner, manager); no role, grant or policy changes |
+| 3 | RLS, append-only: not applicable (reference data, as `table.manage` in `20261226000010`) |
+| 4 | Tests: `crates/infra/db/tests/organization_tables.rs` pins the whole matrix (28 permissions, `transit.manage` for owner and manager only). I saw it fail first: before the migration, the matrix, `member_permissions_v1` and organization-producer tests failed (3 of them). After it, 24 of 24 pass. `crates/domains/retail/tests/transit_routes.rs` shows a Cashier and Finance refused `not_permitted`, and `apps/api/src/transit_routes.rs` shows the same through the API |
+| 5 | A new migration; no earlier one is edited |
+| 6 | Pending: complete on the pull request |
+
+### `20261227000002`: Transit routes
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and this slice's choices the same day: a route belongs to the organization (any branch's till sells it), has 2 to 50 ordered stops fixed when it is created, each stop a name on its route, and is active or retired, with retiring final. Fares per stop pair, trips and tickets come in later slices and will point at these stops.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000002_retail_transit_routes.sql`, in the `retail` schema only. The stops' key points at retail's own `transit_routes`; no cross-schema key. The product check (`product_not_enabled`) is the command's, through `organization_product_v1` |
+| 2 | Opens with the guard. Two tables (`retail.transit_routes`, `retail.transit_route_stops`) and two trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT on both. On routes it also gets UPDATE on `name`, `status`, `version` and `retired_at` only, so a route is never deleted and its stop count, creator and creation time never change. Stops are SELECT and INSERT only: never changed or removed (`v2_a_stop_is_never_added_changed_or_removed_later`) |
+| 4 | RLS enabled and forced on both, with a policy keyed to `app.organization_id` through `nullif`. Tested by `r08_another_organization_sees_no_route_and_cannot_add_a_stop_to_one` |
+| 5 | Rules held by the schema: a route id is a UUID v7; names are 1 to 80 characters, trimmed; an active route's name is unique per organization ignoring case (partial unique index; a retired one frees it); a stop's name is unique on its route ignoring case; a retired route never changes (trigger); and deferred constraint triggers on both tables check that at commit a route has exactly `stop_count` stops, numbered 1 to n, so a stop added afterwards, or a route written without its stops, is refused. The command checks names with PostgreSQL's `lower()` under a per-organization advisory lock, so a name the Rust check and PostgreSQL lower differently (the Greek final sigma) gets a stored refusal (`route_name_taken`, `stops_duplicate`) instead of a unique-index error |
+| 6 | Tests: 6 schema tests in `crates/infra/db/tests/transit_route_tables.rs`, `retail_tables.rs` listing both tables among retail's RLS tables (11 of 11), 9 behavioural tests in `crates/domains/retail/tests/transit_routes.rs`, 3 API tests in `apps/api/src/transit_routes.rs`, plus isolation and contract-walk steps. **I did not see the 6 schema tests fail first:** the red run stopped at the failing `organization_tables` binary before reaching them. The retail tests failed first as a compile error (the commands didn't exist yet), and the API tests failed first against an empty router (3 of 3) |
+| 7 | Concurrency: creating and renaming take a per-organization advisory lock before the name check, and the unique indexes are the backstop; renaming and retiring lock the route row FOR UPDATE and check its `version`. **Not built:** fares, trips, tickets, reports and exports for Transit |
+| 8 | A new migration; no earlier one is edited. No backfill: both tables start empty. No worker consumes Transit events, so the deploy order needs no stop |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000003`: Transit fares
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and the fares choices the same day: a fare prices a journey forward along one route between two of its stops (the return is its own route), each change a start-dated row, now or later, a scheduled one cancellable before it starts; a ticket keeps the fare in force when sold (tickets are a later slice).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000003_retail_transit_fares.sql`, in the `retail` schema only. Its key points at retail's own `transit_routes`; no cross-schema key. The product check is the command's |
+| 2 | Opens with the guard. One table, `retail.transit_fares`, and two trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT, and UPDATE on `cancelled_at` and `cancelled_by_user_id` only, so a fare is never deleted, repriced, moved or restarted (`v2_a_fare_is_never_backdated_repriced_moved_or_deleted`) |
+| 4 | RLS enabled and forced, with a policy keyed to `app.organization_id` through `nullif` (`r08_another_organization_sees_no_fare_and_cannot_price_its_route`) |
+| 5 | Rules held by the schema: origin before destination, positions 1 to 50 and the destination within the route's `stop_count`, only on an active route (BEFORE INSERT trigger, which takes the route FOR SHARE, so a retirement waits); 1 to 100,000,000 ngwee; never backdated (`effective_from >= created_at`); a cancellation only before the start and only once, never undone (BEFORE UPDATE trigger and checks). The fare in force is read through the partial index `transit_fares_in_force` (rows not cancelled) |
+| 6 | Tests: 4 schema tests in `crates/infra/db/tests/transit_fare_tables.rs`, seen failing before the migration existed (4 of 4), then passing; 8 behavioural tests in `crates/domains/retail/tests/transit_fares.rs`, seen failing first as a compile error (the commands weren't exported), then passing; 3 API tests in `apps/api/src/transit_fares.rs`, seen failing first against an empty router (3 of 3), then passing; isolation and contract-walk steps |
+| 7 | Concurrency: setting a fare takes the route FOR SHARE (command and trigger), so it can't race a retirement; cancelling locks the fare FOR UPDATE. Ties between fares starting at the same instant go to the later-created row. The list reads every uncancelled row of a route and keeps those in force or scheduled, so it grows with fare history; a bound or paging comes if a route's history ever nears that (Proposed) |
+| 8 | A new migration; no earlier one is edited. No backfill: the table starts empty. No worker consumes fares, so the deploy order needs no stop |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000004`: Transit trips
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and the trips choices the same day: a trip is one scheduled departure of a route with a required seat count (1 to 200) that will bound its valid tickets; it is scheduled, then marked departed by a person (no departure by the clock) or cancelled with a reason before departure; both final.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000004_retail_transit_trips.sql`, in the `retail` schema only. Its key points at retail's own `transit_routes`; no cross-schema key. The product check is the command's |
+| 2 | Opens with the guard. One table, `retail.transit_trips`, and two trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT, and UPDATE on `status`, `version` and the departure and cancellation columns only, so a trip is never deleted, moved to another route or time, or given other seats (`v2_a_trip_is_never_deleted_moved_or_given_other_seats`) |
+| 4 | RLS enabled and forced, with a policy keyed to `app.organization_id` through `nullif` (`r08_another_organization_sees_no_trip_and_cannot_change_one`) |
+| 5 | Rules held by the schema: scheduled ahead (`departs_at > created_at`); 1 to 200 seats; a new trip is `scheduled` and only on an active route (BEFORE INSERT trigger, taking the route FOR SHARE); one trip per route per departure time, cancelled trips aside (partial unique index); `scheduled` moves once to `departed` or `cancelled`, never further (BEFORE UPDATE trigger); a departure records when and who, a cancellation when, who and a reason of 1 to 200 characters (checks) |
+| 6 | Tests: 4 schema tests in `crates/infra/db/tests/transit_trip_tables.rs`, seen failing before the migration existed (4 of 4), then passing; 9 behavioural tests in `crates/domains/retail/tests/transit_trips.rs`, seen failing first as a compile error (the commands weren't exported), then passing; 4 API tests in `apps/api/src/transit_trips.rs`, seen failing first against an empty router (4 of 4); isolation and contract-walk steps |
+| 7 | Concurrency: scheduling takes the route FOR SHARE and a per-route advisory lock before the departure-time check, with the unique index as the backstop; departing and cancelling lock the trip FOR UPDATE and check its `version`. A code change outside this migration: retiring a route is now refused `route_has_scheduled_trips` while it has a scheduled trip (the retire locks the route FOR UPDATE, so no trip is scheduled behind the check); that refusal was seen failing only as part of the trips test file's compile error, not on its own. **Not built yet:** tickets, and the rule that a trip with valid tickets can't be cancelled (the tickets slice) |
+| 8 | A new migration; no earlier one is edited. No backfill: the table starts empty. No worker consumes trips, so the deploy order needs no stop |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000005`: Transit tickets
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and the ticket choices the same day: an open sale, then a tender (CR-V20); 1 to 20 tickets for one trip, each a forward stop pair at the fare in force; a sale holds its seats; the till session's opener tenders it by a sale's rules; the covering tender makes its tickets valid; a void before any tender frees the seats; a valid ticket is validated once at any till while its trip is scheduled, and is expired once the trip departs.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000005_retail_transit_tickets.sql`, in the `retail` schema only. Its keys point at retail's own trips, fares, till sessions and tills; no cross-schema key. The product check is the command's |
+| 2 | Opens with the guard. Three tables (`transit_ticket_sales`, `transit_tickets`, `transit_ticket_tenders`) and their trigger functions, owned by `scanpay_owner`; no role is created. It also adds a trigger on `transit_trips` (no live-ticket trip is cancelled) and replaces `cash_movements_kind_check` to add `ticket_in`, as the bills migration did for `bill_in` |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT on all three, UPDATE on a sale's status, receipt and void columns and version, and on a ticket's status, validation columns and version; tenders are insert-only. Nothing is deleted, and a sale's total or a ticket's trip, stops and fare never change (`v2_tickets_and_sales_are_never_deleted_or_moved`) |
+| 4 | RLS enabled and forced on all three, with a policy keyed to `app.organization_id` through `nullif` (`r08_another_organization_sees_no_ticket_and_cannot_change_one`) |
+| 5 | Rules held by the schema: a ticket joins its open sale pending, on the sale's trip while it is scheduled, at the route's fare in force for its stops, in the sale's currency, and only while the trip has a seat (BEFORE INSERT trigger, taking the trip FOR UPDATE); at commit a sale holds 1 to 20 tickets adding up to its total; tenders join an open sale, never past its total, at most 10; a covered sale must be paid in the same transaction; a sale moves from open to paid (covered exactly) or voided (no tender), final; at commit a paid sale's tickets are valid or validated and a voided sale's voided; a ticket moves pending to valid or voided, valid to validated, and to valid or validated only while its trip is scheduled; the tax part matches the rate (V23) |
+| 6 | Tests: 7 schema tests in `crates/infra/db/tests/transit_ticket_tables.rs`, seen failing before the migration existed (7 of 7), then failing on a trigger bug (PL/pgSQL read a column the firing table lacks; fixed before approval), then passing; 8 domain unit tests, 7 of 8 seen failing against stubbed bodies; 8 behavioural tests in `crates/domains/retail/tests/transit_tickets.rs`, seen failing first as a compile error (the commands didn't exist), then passing; 4 API tests in `apps/api/src/transit_tickets.rs`, seen failing first against handlers that answered 501 (4 of 4); isolation and contract-walk steps |
+| 7 | Concurrency: creating a sale takes the till session FOR SHARE and the trip FOR UPDATE before counting seats, with the insert trigger's count under the same lock as the backstop; a tender, void or validation takes the session, then the trip FOR SHARE (so a trip can't depart mid-payment), then the sale or ticket FOR UPDATE, then the till for the receipt number. Code changes outside this migration: cancelling a trip is refused `trip_has_tickets` while it holds a live ticket, and closing a till session is refused `open_ticket_sales_remain` while it has an open ticket sale |
+| 8 | A new migration; no earlier one is edited. No backfill: the tables start empty. The event `transit_ticket_sale.completed` has no consumer yet (reports are a later slice), so the deploy order needs no stop |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000006`: Transit ticket refunds
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and the refund choice the same day: cancelling a paid ticket before departure is an approved refund, like a cash refund. A cashier at any till asks for it; another member decides it through workflow (never the requester, except an organization's only active member); the opener of an open till session pays it out; a ticket paid partly by a recorded tender gets back only the cash its sale kept.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000006_retail_transit_ticket_refunds.sql`, in the `retail` schema only. Its keys point at retail's own tickets, ticket sales and till sessions; no cross-schema key. The approval lives in workflow and is reached only through events (`ticket_refund.requested`, `approval.decided`); the product check is the command's |
+| 2 | Opens with the guard. One table, `retail.transit_ticket_refunds`, three new trigger functions, owned by `scanpay_owner`; no role is created. It also replaces `transit_tickets_status_check` to add `cancelled`, and replaces in place two functions from `20261227000005`: `transit_tickets_transition` (valid may also become cancelled; no validation while a refund is requested or authorized) and `transit_ticket_sales_tickets_follow` (a paid sale's tickets may be cancelled). The approved `0005` file is not edited |
+| 3 | Grants: `retail_producer` gets SELECT and INSERT, and UPDATE on `state`, the decision and execution columns and `version` only, so a refund is never deleted and its ticket, sale, amount and requester never change |
+| 4 | RLS enabled and forced, with a policy keyed to `app.organization_id` through `nullif` (`r08_another_organization_sees_no_refund`); `retail_tables.rs` lists the table among retail's RLS tables |
+| 5 | Rules held by the schema: one refund a ticket, rejected ones aside (partial unique index); a new refund is `requested` at version 1, for a valid ticket of its sale while the trip is scheduled, in the ticket's currency, at most its fare, and, with the sale locked, the sale's refunds that weren't rejected stay within its cash tenders (BEFORE INSERT trigger); `requested` moves to `authorized` or `rejected`, `authorized` to `executed`, each by one version (BEFORE UPDATE trigger); the decision and execution columns are set together with their states (checks); deferred constraint triggers on both tables hold that a ticket is `cancelled` exactly when its refund is `executed`, in the same transaction |
+| 6 | Tests: 5 schema tests in `crates/infra/db/tests/transit_ticket_refund_tables.rs`, seen failing before the migration existed (5 of 5, the table missing), then passing; 3 new domain unit tests seen failing against stubs, then passing (11 of 11); 6 behavioural tests in `crates/domains/retail/tests/transit_ticket_refunds.rs`, seen failing first as a compile error (the commands weren't exported), then 5 of 6 passing on a mistake in my test's tender (fixed in the test), then 6 of 6; 3 new API tests and one extended in `apps/api/src/transit_tickets.rs`, seen failing against handlers that answered 501 (4 of 4), then passing; isolation and contract-walk steps. While running the whole schema suite I found `retail_tables.rs`'s list of retail tables had not been updated since Transit routes, so `every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_security` had been failing since `20261227000003`; the list now names all eight Transit tables and passes |
+| 7 | Concurrency: a request takes the trip FOR SHARE, the sale FOR UPDATE (so refunds of one sale's tickets are counted in turn), then the ticket FOR UPDATE; the insert trigger rechecks the cash under the same sale lock. Payout takes the till session FOR UPDATE before reading its expected cash (payouts from one till take turns), then the trip FOR SHARE (a trip can't depart mid-payout), then the refund FOR UPDATE. Code changes outside this migration: validating a ticket is refused `ticket_refund_pending` while a refund is open (the trigger is the backstop) |
+| 8 | A new migration; no earlier one is edited. No backfill: the table starts empty and no ticket is cancelled. The worker gains consumers (workflow's `ticket_refund.requested`, retail's `approval.decided` kind `ticket_refund`), so `docs/runbooks/deploy-order.md` has an entry: stop old workers first, and ask for no ticket refund until new workers run |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000007`: the ticket refund approval kind
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
+- **Why:** a ticket refund (V2) is decided through workflow like a cash refund, under its own kind so the approvals list and `approval.decided` name it.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000007_workflow_ticket_refund_approvals.sql`, in the `workflow` schema only; nothing in retail is touched |
+| 2 | Opens with the guard. It replaces `approval_requests_kind_check` to allow `ticket_refund` beside `till_variance`, `cash_refund` and `member_role_change`; no table, function or role is created |
+| 3 | No grant changes |
+| 4 | RLS on `workflow.approval_requests` is unchanged |
+| 5 | The kind check is the only rule changed; a `ticket_refund` request is held by the existing rules (one pending request per subject, an amount other than zero, decided once with a reason) |
+| 6 | Tests: `v2_a_ticket_refund_is_a_kind_of_approval_request` in `crates/infra/db/tests/approval_tables.rs`, seen failing with this migration moved aside (check constraint 23514), then passing with it (8 of 8); `v2_a_ticket_refund_request_opens_an_approval_another_manager_decides` in `crates/domains/workflow/tests/refund_approval.rs`, seen failing first as a compile error (no consumer), then passing (5 of 5); the worker's dispatch test `v2_a_ticket_refund_request_reaches_workflow`, seen failing, then passing |
+| 7 | Concurrency: unchanged; the request is opened by a system command keyed by the event id, so a redelivery replays |
+| 8 | A new migration; no earlier one is edited. No backfill. A worker built before it has no consumer for `ticket_refund.requested`: see the deploy-order entry for `20261227000006`–`0007` |
+| 9 | Pending: complete on the pull request |
