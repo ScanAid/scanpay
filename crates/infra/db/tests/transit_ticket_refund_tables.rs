@@ -233,7 +233,11 @@ async fn v2_a_refund_is_for_a_valid_ticket_within_its_fare_once() {
     refused(run(1, &[REFUND]).await, "a pending ticket isn't refunded");
     run(1, &[CASH_30000, PAY, TICKETS_VALID]).await.unwrap();
     refused(
-        run(1, &[refund!("0193b3a9-0000-7000-8000-0000000000a2", "15001")]).await,
+        run(
+            1,
+            &[refund!("0193b3a9-0000-7000-8000-0000000000a2", "15001")],
+        )
+        .await,
         "a refund is at most its ticket's fare",
     );
     run(1, &[REFUND]).await.unwrap();
@@ -242,9 +246,12 @@ async fn v2_a_refund_is_for_a_valid_ticket_within_its_fare_once() {
         "one refund a ticket",
     );
     run(1, &[REJECT]).await.unwrap();
-    run(1, &[refund!("0193b3a9-0000-7000-8000-0000000000a4", "15000")])
-        .await
-        .unwrap();
+    run(
+        1,
+        &[refund!("0193b3a9-0000-7000-8000-0000000000a4", "15000")],
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -273,17 +280,22 @@ async fn v2_refunds_stay_within_the_cash_the_sale_kept() {
     .await
     .unwrap();
     refused(run(2, &[REFUND]).await, "only the cash kept goes back");
-    run(2, &[refund!("0193b3a9-0000-7000-8000-0000000000b1", "10000")])
-        .await
-        .unwrap();
+    run(
+        2,
+        &[refund!("0193b3a9-0000-7000-8000-0000000000b1", "10000")],
+    )
+    .await
+    .unwrap();
     refused(
         run(
             2,
-            &["INSERT INTO retail.transit_ticket_refunds (id, organization_id, ticket_id, \
+            &[
+                "INSERT INTO retail.transit_ticket_refunds (id, organization_id, ticket_id, \
                  sale_id, currency, amount_minor, requested_by_user_id, device_ref, \
                  cashier_session_ref, state, requested_at, version) \
                VALUES ('0193b3a9-0000-7000-8000-0000000000b2', $1::uuid, $9::uuid, $7::uuid, \
-                 'ZMW', 1, $2::uuid, $2::uuid, $2::uuid, 'requested', clock_timestamp(), 1)"],
+                 'ZMW', 1, $2::uuid, $2::uuid, $2::uuid, 'requested', clock_timestamp(), 1)",
+            ],
         )
         .await,
         "the sale's cash is spent",
@@ -294,12 +306,24 @@ async fn v2_refunds_stay_within_the_cash_the_sale_kept() {
 async fn v2_an_executed_refund_cancels_its_ticket_in_the_same_transaction() {
     seed(3).await;
     run(3, &PAID_IN_CASH).await.unwrap();
-    refused(run(3, &[CANCEL_A]).await, "a ticket is cancelled only by a refund");
+    refused(
+        run(3, &[CANCEL_A]).await,
+        "a ticket is cancelled only by a refund",
+    );
     run(3, &[REFUND]).await.unwrap();
-    refused(run(3, &[VALIDATE_A]).await, "an open refund blocks validation");
-    refused(run(3, &[EXECUTE]).await, "a refund is authorized before it is executed");
+    refused(
+        run(3, &[VALIDATE_A]).await,
+        "an open refund blocks validation",
+    );
+    refused(
+        run(3, &[EXECUTE]).await,
+        "a refund is authorized before it is executed",
+    );
     run(3, &[AUTHORIZE]).await.unwrap();
-    refused(run(3, &[EXECUTE]).await, "an executed refund cancels its ticket");
+    refused(
+        run(3, &[EXECUTE]).await,
+        "an executed refund cancels its ticket",
+    );
     run(3, &[EXECUTE, CANCEL_A]).await.unwrap();
     refused(run(3, &[REJECT]).await, "an executed refund is final");
     // The cancelled ticket's seat is free again on the two-seat trip.

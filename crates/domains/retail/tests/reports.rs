@@ -558,7 +558,7 @@ async fn pos17_a_rebuild_counts_what_the_worker_has_not_yet_and_the_late_events_
     let done = succeeded(rebuild(&shop).await);
     assert_eq!(
         done["rebuilt"],
-        json!({ "date": today().await, "sales": 1, "returns": 1, "refunds": 1, "bills": 0 })
+        json!({ "date": today().await, "sales": 1, "returns": 1, "refunds": 1, "bills": 0, "ticket_sales": 0, "ticket_refunds": 0 })
     );
     let days = report(&shop).await;
     for (field, expected) in [
@@ -620,7 +620,7 @@ async fn pos17_a_rebuild_leaves_out_what_was_never_completed() {
     let done = succeeded(rebuild(&shop).await);
     assert_eq!(
         done["rebuilt"],
-        json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0, "bills": 0 })
+        json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0, "bills": 0, "ticket_sales": 0, "ticket_refunds": 0 })
     );
     assert!(report(&shop).await.is_empty());
 }

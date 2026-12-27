@@ -180,6 +180,60 @@ const RESTAURANT_BILLS: &str = concat!(
      ORDER BY b.completed_at, b.id LIMIT $5"
 );
 
+/// The tickets of paid Transit ticket sales (V2), one row a ticket, in the
+/// order the sales were paid. Who took the payment is the till session's
+/// opener; a valid ticket of a trip no longer scheduled shows `expired`; a
+/// sale's money and tax are on its first ticket only.
+const TRANSIT_TICKETS: &str = concat!(
+    "SELECT s.completed_at::text, s.id, k.ticket_no::smallint, ARRAY[ \
+       k.id::text, s.id::text, k.ticket_no::text, s.receipt_number, ",
+    lusaka!("s.completed_at"),
+    ", ts.opened_by_user_id::text, s.created_by_user_id::text, k.trip_id::text, \
+       t.route_id::text, r.name, ",
+    lusaka!("t.departs_at"),
+    ", k.origin::text, \
+       (SELECT o.name FROM retail.transit_route_stops o \
+         WHERE o.organization_id = k.organization_id AND o.route_id = t.route_id \
+           AND o.position = k.origin), \
+       k.destination::text, \
+       (SELECT o.name FROM retail.transit_route_stops o \
+         WHERE o.organization_id = k.organization_id AND o.route_id = t.route_id \
+           AND o.position = k.destination), \
+       k.amount_minor::text, k.currency::text, \
+       CASE WHEN k.status = 'valid' AND t.status <> 'scheduled' THEN 'expired' \
+            ELSE k.status END, ",
+    lusaka!("k.validated_at"),
+    ", f.amount_minor::text, ",
+    lusaka!("f.executed_at"),
+    ", c.code, s.till_session_id::text, \
+       CASE WHEN k.ticket_no = 1 THEN p.cash::text END, \
+       CASE WHEN k.ticket_no = 1 THEN p.recorded::text END, \
+       CASE WHEN k.ticket_no = 1 THEN to_char(s.tax_rate_bp / 100.0, 'FM990.00') END, \
+       CASE WHEN k.ticket_no = 1 THEN s.tax_minor::text END, \
+       ts.branch_ref::text] \
+     FROM retail.transit_ticket_sales s \
+     JOIN retail.transit_tickets k ON k.organization_id = s.organization_id AND k.sale_id = s.id \
+     JOIN retail.transit_trips t ON t.organization_id = k.organization_id AND t.id = k.trip_id \
+     JOIN retail.transit_routes r ON r.organization_id = t.organization_id AND r.id = t.route_id \
+     JOIN retail.till_sessions ts \
+       ON ts.organization_id = s.organization_id AND ts.id = s.till_session_id \
+     JOIN retail.tills c ON c.organization_id = s.organization_id AND c.id = s.till_id \
+     LEFT JOIN retail.transit_ticket_refunds f \
+       ON f.organization_id = k.organization_id AND f.ticket_id = k.id \
+      AND f.state = 'executed' \
+     CROSS JOIN LATERAL ( \
+       SELECT coalesce(sum(x.amount_minor) FILTER (WHERE x.origin = 'cash'), 0)::bigint AS cash, \
+              coalesce(sum(x.amount_minor) FILTER (WHERE x.origin = 'recorded_external'), \
+                       0)::bigint AS recorded \
+       FROM retail.transit_ticket_tenders x \
+       WHERE x.organization_id = s.organization_id AND x.sale_id = s.id) p \
+     WHERE s.status = 'paid' AND s.completed_at >= $1::timestamptz \
+       AND s.completed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR ts.branch_ref = $6) \
+       AND (s.completed_at, s.id, k.ticket_no::smallint) > ($1::timestamptz, $2, $3) \
+     ORDER BY s.completed_at, s.id, k.ticket_no LIMIT $5"
+);
+
 /// The whole catalogue by id: `$1` the last id read, `$2` the page size.
 const PRODUCTS: &str = concat!(
     "SELECT p.created_at::text, p.id, 0::smallint, ARRAY[ \
@@ -229,6 +283,7 @@ impl RunningExport {
             Export::CashRefunds(_) => "export_cash_refunds",
             Export::TillSessions(_) => "export_till_sessions",
             Export::RestaurantBills(_) => "export_restaurant_bills",
+            Export::TransitTickets(_) => "export_transit_tickets",
         };
         let mut scope = export.period().map_or_else(
             || "everything".to_owned(),
@@ -238,7 +293,13 @@ impl RunningExport {
         if let Some(branch) = branch {
             scope = format!("{scope}, branch {branch}");
         }
-        let bills = matches!(export, Export::RestaurantBills(_));
+        // Bills are Restaurant's (V5) and tickets Transit's (V2): another
+        // product's export of them is refused, and audited as refused.
+        let only = match export {
+            Export::RestaurantBills(_) => Some(Product::Restaurant),
+            Export::TransitTickets(_) => Some(Product::Transit),
+            _ => None,
+        };
         let id = new_id();
         let key: IdempotencyKey = id.to_string().parse().expect("a new id is a valid key");
         let command = Command::new(
@@ -259,12 +320,9 @@ impl RunningExport {
             |tx: &mut CommandTx<Retail>| {
                 let audit = Audit::new(action, "data_export", id).reason(scope.clone());
                 Box::pin(async move {
-                    // Bills are Restaurant's (V5): another product's export
-                    // of them is refused, and audited as refused.
-                    let refused = if bills {
-                        require_product(tx, Product::Restaurant).await?
-                    } else {
-                        None
+                    let refused = match only {
+                        Some(product) => require_product(tx, product).await?,
+                        None => None,
                     };
                     if let Some(refused) = refused {
                         return Ok(refused);
@@ -348,6 +406,15 @@ impl RunningExport {
             ),
             Export::RestaurantBills(period) => positioned(
                 RESTAURANT_BILLS,
+                at,
+                *id,
+                *line,
+                period.to(),
+                limit,
+                self.branch,
+            ),
+            Export::TransitTickets(period) => positioned(
+                TRANSIT_TICKETS,
                 at,
                 *id,
                 *line,

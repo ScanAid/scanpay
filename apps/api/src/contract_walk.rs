@@ -1696,6 +1696,12 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+    // The paid tickets as CSV (V2, POS-18), for Transit only.
+    let tickets_uri = format!("/v1/exports/transit-tickets?{}", recent_days(&pool).await);
+    walk.expect(200, "GET", &tickets_uri, Some(line_bearer), None)
+        .await;
+    walk.expect(403, "GET", &tickets_uri, Some(owner_bearer), None)
+        .await;
     let voided_sale = Uuid::now_v7();
     walk.expect(
         201,

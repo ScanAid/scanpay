@@ -5089,6 +5089,73 @@ paths:
           description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/transit-tickets:
+    get:
+      tags: [exports]
+      summary: The tickets of paid Transit ticket sales as CSV
+      description: |
+        The tickets of Transit ticket sales paid in the period, one row a
+        ticket, in the order the sales were paid (V2; decided by Mwapsam 27
+        Dec 2026). `paid_by_user_id` is the till session's opener, who took
+        the payment; `sold_by_user_id` created the sale. `status` is the
+        ticket's now: `valid`, `validated`, `cancelled` (an approved refund
+        was paid out; `refunded_minor` and `refunded_at` say how much and
+        when) or `expired` (valid, but its trip is no longer scheduled).
+        `route_name` and the stop names are as they are now. A sale's
+        `cash_minor`, `recorded_external_minor`, `tax_rate_percent` and
+        `tax_minor` are on its first ticket only, so a column adds up; the
+        tax columns are empty when no rate was in force. Only for an
+        organization that runs Transit (`product_not_enabled` otherwise).
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportTransitTickets
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the tickets sold in this branch (the branch of the sale's till session); without it, every branch.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `ticket_id`, `sale_id`, `ticket_no`, `receipt_number`,
+            `paid_at`, `paid_by_user_id`, `sold_by_user_id`, `trip_id`, `route_id`, `route_name`,
+            `departs_at`, `origin`, `origin_name`, `destination`, `destination_name`, `amount_minor`,
+            `currency`, `status`, `validated_at`, `refunded_minor`, `refunded_at`, `till_code`,
+            `till_session_id`, `cash_minor`, `recorded_external_minor`, `tax_rate_percent`,
+            `tax_minor`, `branch_id`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `data.export`) or `product_not_enabled` (the organization doesn't run Transit)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/sales:
     get:
       tags: [reports]
@@ -5101,7 +5168,10 @@ paths:
         A paid Restaurant bill counts as a sale on the day it was paid, each
         part of a split as one sale, credited in the cashiers report to the
         till session's opener who took the payment; a split's products count
-        once, when its last part is paid (V5; decided 27 Dec 2026).
+        once, when its last part is paid (V5; decided 27 Dec 2026). A paid
+        Transit ticket sale counts as a sale on the day it was paid, credited
+        to the till session's opener, and a paid-out ticket refund as a
+        refund; tickets are not products (V2; decided 27 Dec 2026).
         `net_sales_minor` is sales less returns, and can be negative; refunds
         are the cash paid for those returns, so don't subtract them again.
         Cash sales only, no tax. Figures arrive from the worker, normally
@@ -5271,14 +5341,16 @@ paths:
                 properties:
                   rebuilt:
                     type: object
-                    description: The day, and how many records of it were counted. `bills` is the paid Restaurant bills (each split part one), counted as sales.
-                    required: [date, sales, returns, refunds, bills]
+                    description: The day, and how many records of it were counted. `bills` is the paid Restaurant bills (each split part one), counted as sales; `ticket_sales` the paid Transit ticket sales, counted as sales; `ticket_refunds` the paid-out Transit ticket refunds, counted as refunds.
+                    required: [date, sales, returns, refunds, bills, ticket_sales, ticket_refunds]
                     properties:
                       date: { type: string, format: date }
                       sales: { type: integer, minimum: 0 }
                       returns: { type: integer, minimum: 0 }
                       refunds: { type: integer, minimum: 0 }
                       bills: { type: integer, minimum: 0 }
+                      ticket_sales: { type: integer, minimum: 0 }
+                      ticket_refunds: { type: integer, minimum: 0 }
         "400":
           description: "`invalid_idempotency_key`, or `invalid_request`: no `date`, not a real day, or an unknown field."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }

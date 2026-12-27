@@ -26,9 +26,7 @@ use scanpay_retail::{
         transit::{FareAmount, Leg, RouteName, RouteStops, Seats},
     },
 };
-use scanpay_tx::{
-    Cashier, CommandError, Completed, ConsumeError, OutboxEvent, SignedIn, testing,
-};
+use scanpay_tx::{Cashier, CommandError, Completed, ConsumeError, OutboxEvent, SignedIn, testing};
 use scanpay_types::{Currency, OrganizationId, Product};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -345,7 +343,9 @@ async fn v2_a_paid_out_ticket_refund_counts_as_a_cash_refund_of_who_paid_it_out(
     refunded(&depot, ticket(&sale, 0)).await;
     // A refund asked for but not paid out counts nothing.
     let pool = pool().await;
-    succeeded(db::request_ticket_refund(&pool, &depot.seller, key(), "req", ticket(&sale, 1)).await);
+    succeeded(
+        db::request_ticket_refund(&pool, &depot.seller, key(), "req", ticket(&sale, 1)).await,
+    );
 
     deliver(depot.org).await;
     let days = sales(&depot).await;
@@ -472,8 +472,15 @@ async fn pos18_the_tickets_export_has_each_ticket_of_a_paid_sale_and_no_others()
     sell(&depot, 1).await;
     let voided = sell(&depot, 1).await;
     succeeded(
-        db::void_ticket_sale(&pool, &depot.seller, key(), "req", uuid(&voided, "sale_id"), "left")
-            .await,
+        db::void_ticket_sale(
+            &pool,
+            &depot.seller,
+            key(),
+            "req",
+            uuid(&voided, "sale_id"),
+            "left",
+        )
+        .await,
     );
 
     // Read two rows a page, so the pages join inside a sale.
@@ -489,7 +496,10 @@ async fn pos18_the_tickets_export_has_each_ticket_of_a_paid_sale_and_no_others()
         ("ticket_id", ticket(&first, 0).to_string()),
         ("sale_id", first["sale_id"].as_str().unwrap().to_owned()),
         ("ticket_no", "1".into()),
-        ("receipt_number", first["receipt_number"].as_str().unwrap().to_owned()),
+        (
+            "receipt_number",
+            first["receipt_number"].as_str().unwrap().to_owned(),
+        ),
         ("paid_by_user_id", depot.host_user.to_string()),
         ("sold_by_user_id", depot.seller_user.to_string()),
         ("trip_id", depot.trip.to_string()),
@@ -524,7 +534,10 @@ async fn pos18_the_tickets_export_has_each_ticket_of_a_paid_sale_and_no_others()
     assert_eq!(b["status"], "cancelled");
     assert_eq!(b["refunded_minor"], "15000");
     assert!(!b["refunded_at"].is_empty());
-    assert_eq!(b["cash_minor"], "", "the sale's figures are on its first ticket");
+    assert_eq!(
+        b["cash_minor"], "",
+        "the sale's figures are on its first ticket"
+    );
 
     let c = &rows[2];
     assert_eq!(c["sale_id"], second["sale_id"].as_str().unwrap());
