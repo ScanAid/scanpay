@@ -2272,6 +2272,27 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &f_pos,
         )
         .await;
+    // The tickets export: E's has its ticket, F's only the header.
+    let tickets_uri = format!(
+        "/v1/exports/transit-tickets?{}",
+        crate::contract_walk::recent_days(&pool).await
+    );
+    let own = client
+        .send(None, "GET", &tickets_uri, &e_bearer, None)
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.text());
+    assert!(own.text().contains(&ticket), "{}", own.text());
+    let empty = client
+        .send(
+            Some("/v1/exports/transit-tickets"),
+            "GET",
+            &tickets_uri,
+            &f_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(empty.text().lines().count(), 1, "{}", empty.text());
     // With its own session open, so the refusal is about the trip.
     client
         .own(

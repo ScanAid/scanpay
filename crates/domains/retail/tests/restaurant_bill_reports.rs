@@ -284,7 +284,7 @@ async fn pos17_a_rebuild_counts_paid_bills_and_the_late_events_add_nothing() {
     let done = succeeded(rebuild(&cafe).await);
     assert_eq!(
         done["rebuilt"],
-        json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0, "bills": 3 })
+        json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0, "bills": 3, "ticket_sales": 0, "ticket_refunds": 0 })
     );
     let days = sales(&cafe).await;
     assert_eq!(sum(&days, "sales_count"), 3, "{days:?}");

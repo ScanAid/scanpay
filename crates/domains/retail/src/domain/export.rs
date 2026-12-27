@@ -22,6 +22,10 @@ pub enum Export {
     /// Paid Restaurant bills, one row a bill (a split part is a bill), on the
     /// day paid (V5; Mwapsam, 27 Dec 2026).
     RestaurantBills(ReportPeriod),
+    /// The tickets of paid Transit ticket sales, one row a ticket, on the day
+    /// its sale was paid (V2; Mwapsam, 27 Dec 2026). A sale's money and tax
+    /// are on its first ticket only, so a column adds up.
+    TransitTickets(ReportPeriod),
 }
 
 impl Export {
@@ -32,7 +36,8 @@ impl Export {
             | Self::Returns(period)
             | Self::CashRefunds(period)
             | Self::TillSessions(period)
-            | Self::RestaurantBills(period) => Some(*period),
+            | Self::RestaurantBills(period)
+            | Self::TransitTickets(period) => Some(*period),
         }
     }
 
@@ -142,6 +147,36 @@ impl Export {
                 "tax_minor",
                 "branch_id",
             ],
+            Self::TransitTickets(_) => &[
+                "ticket_id",
+                "sale_id",
+                "ticket_no",
+                "receipt_number",
+                "paid_at",
+                "paid_by_user_id",
+                "sold_by_user_id",
+                "trip_id",
+                "route_id",
+                "route_name",
+                "departs_at",
+                "origin",
+                "origin_name",
+                "destination",
+                "destination_name",
+                "amount_minor",
+                "currency",
+                "status",
+                "validated_at",
+                "refunded_minor",
+                "refunded_at",
+                "till_code",
+                "till_session_id",
+                "cash_minor",
+                "recorded_external_minor",
+                "tax_rate_percent",
+                "tax_minor",
+                "branch_id",
+            ],
         }
     }
 
@@ -155,6 +190,7 @@ impl Export {
             Self::CashRefunds(_) => "cash-refunds",
             Self::TillSessions(_) => "till-sessions",
             Self::RestaurantBills(_) => "restaurant-bills",
+            Self::TransitTickets(_) => "transit-tickets",
         };
         match self.period() {
             Some(period) => format!("scanpay-{name}-{}-to-{}.csv", period.from(), period.to()),

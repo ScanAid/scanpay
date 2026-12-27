@@ -108,6 +108,18 @@ pub fn consumers() -> Vec<Consumer> {
             name: "retail.count_in_reports",
             consume: scanpay_retail::consumers::count_in_reports,
         },
+        Consumer {
+            event_type: "transit_ticket_sale.completed",
+            event_version: 1,
+            name: "retail.count_in_reports",
+            consume: scanpay_retail::consumers::count_in_reports,
+        },
+        Consumer {
+            event_type: "ticket_refund.executed",
+            event_version: 1,
+            name: "retail.count_in_reports",
+            consume: scanpay_retail::consumers::count_in_reports,
+        },
     ]
 }
 
@@ -303,13 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn sales_returns_paid_refunds_and_paid_bills_reach_retails_report_totals() {
+    fn sales_returns_refunds_bills_and_transit_tickets_reach_retails_report_totals() {
         let consumers = consumers();
         for kind in [
             "pos_sale.completed",
             "return.authorized",
             "cash_refund.executed",
             "restaurant_bill.completed",
+            "transit_ticket_sale.completed",
+            "ticket_refund.executed",
         ] {
             let matching: Vec<&str> = consumers
                 .iter()

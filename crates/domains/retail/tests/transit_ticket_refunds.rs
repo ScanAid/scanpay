@@ -248,9 +248,8 @@ async fn v2_a_ticket_refund_is_requested_approved_then_paid_out_and_cancels_the_
     let first = ticket(&sale, 0);
 
     let same = key();
-    let requested = succeeded(
-        db::request_ticket_refund(&pool, &depot.seller, same, "req", first).await,
-    );
+    let requested =
+        succeeded(db::request_ticket_refund(&pool, &depot.seller, same, "req", first).await);
     assert_eq!(requested["state"], "requested");
     assert_eq!(requested["ticket_id"], first.to_string());
     assert_eq!(requested["sale_id"], sale_id(&sale).to_string());

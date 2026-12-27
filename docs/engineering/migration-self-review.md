@@ -1399,3 +1399,20 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Concurrency: unchanged; the request is opened by a system command keyed by the event id, so a redelivery replays |
 | 8 | A new migration; no earlier one is edited. No backfill. A worker built before it has no consumer for `ticket_refund.requested`: see the deploy-order entry for `20261227000006`–`0007` |
 | 9 | Pending: complete on the pull request |
+
+### `20261227000008`: Transit in the report totals
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Why:** V2 (decided 27 Dec 2026) and the reports choice the same day: a paid ticket sale counts as a sale in the sales and cashiers reports, not the products report, on the Africa/Lusaka day it was paid, credited to who took the payment; a paid-out ticket refund counts as a cash refund; plus a tickets export.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000008_retail_transit_report_totals.sql`, in the `retail` schema only; no key is added |
+| 2 | Opens with the guard. It replaces `report_counted_kind_check` to allow `ticket_sale` and `ticket_refund` beside `sale`, `return`, `refund` and `bill`, and creates two partial indexes, `transit_ticket_sales_paid` (paid sales by `completed_at`) and `transit_ticket_refunds_executed` (paid-out refunds by `executed_at`); no table, function or role is created |
+| 3 | No grant changes: `report_counted` stays insert-only for `retail_producer` |
+| 4 | RLS unchanged on the tables touched |
+| 5 | The kind check is the only rule changed; an item is still counted once (its primary key) and its mark never changes or goes. The totals themselves are rows of the existing `daily_member_totals` (sales credited to the till session's opener, refunds to who paid them out); tickets name no product, so `daily_product_totals` gets none |
+| 6 | Tests: `pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed` and `pos18_finished_records_are_indexed_in_the_order_they_finished` in `crates/infra/db/tests/report_tables.rs`, seen failing before the migration existed (2 of 10), then passing (10 of 10); 7 behavioural tests in `crates/domains/retail/tests/transit_reports.rs` (counting, the recorded part, refunds, the rebuild, malformed and unknown events, the export and its refusal outside Transit), seen failing first as a compile error (no `Export::TransitTickets`), then passing on the first run of the code (7 of 7); the worker's dispatch test, seen failing (no consumer), then passing; one API test in `apps/api/src/exports.rs`, seen failing against a handler that answered 501, plus isolation and contract-walk steps. Four existing tests that check the rebuild's answer exactly gained `ticket_sales` and `ticket_refunds` |
+| 7 | Concurrency: unchanged. Counting takes the organization's report lock shared and a rebuild takes it exclusively, as for the other kinds; marks make a late event add nothing |
+| 8 | A new migration; no earlier one is edited. No backfill: earlier ticket sales and refunds are counted by a rebuild of their days. A worker built before it publishes the two events as done: `docs/runbooks/deploy-order.md` has the entry (stop old workers first, then rebuild any day they handled) |
+| 9 | Pending: complete on the pull request |

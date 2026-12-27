@@ -1,7 +1,8 @@
 //! Data export (Phase 2; POS-18; 05 §2), with a member's own token and
 //! `data.export` (Owner, Manager, Finance): `GET /v1/exports/sales`,
 //! `/products`, `/returns`, `/cash-refunds`, `/till-sessions` and
-//! `/restaurant-bills` (Restaurant only), each a CSV file of the
+//! `/restaurant-bills` (Restaurant only) and `/transit-tickets` (Transit
+//! only), each a CSV file of the
 //! organization's own records.
 //!
 //! The file is streamed a page at a time and never stored (D-13). Every
@@ -46,6 +47,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/exports/cash-refunds", get(cash_refunds))
         .route("/v1/exports/till-sessions", get(till_sessions))
         .route("/v1/exports/restaurant-bills", get(restaurant_bills))
+        .route("/v1/exports/transit-tickets", get(transit_tickets))
         .with_state(api)
 }
 
@@ -120,6 +122,14 @@ async fn restaurant_bills(
     query: Asked<PeriodQuery>,
 ) -> Response {
     download(api, headers, asked(query, Export::RestaurantBills)).await
+}
+
+async fn transit_tickets(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Asked<PeriodQuery>,
+) -> Response {
+    download(api, headers, asked(query, Export::TransitTickets)).await
 }
 
 /// The file, its first page read before the answer starts, so that whatever
@@ -485,6 +495,40 @@ mod tests {
         assert_eq!(
             refusal(
                 "/v1/exports/restaurant-bills?from=2026-03-31&to=2026-03-01",
+                Some(&bearer)
+            )
+            .await,
+            (StatusCode::BAD_REQUEST, "invalid_request".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_the_transit_tickets_export_is_a_transit_csv_and_refused_for_retail() {
+        let options = options().await;
+        let owner = testing::seed_user(&options, 70).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_product(&options, org, scanpay_types::Product::Transit).await;
+        let bearer = testing::seed_bound_bearer(&options, &owner, org).await;
+        let uri = format!("/v1/exports/transit-tickets?{MARCH}");
+        let (status, headers, csv) = get(&uri, Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK, "{csv}");
+        assert_eq!(headers["content-type"], "text/csv; charset=utf-8");
+        assert_eq!(
+            headers["content-disposition"],
+            "attachment; filename=\"scanpay-transit-tickets-2026-03-01-to-2026-03-31.csv\""
+        );
+        assert!(csv.starts_with("ticket_id,sale_id,ticket_no,"), "{csv}");
+        assert!(csv.trim_end().ends_with("branch_id"), "{csv}");
+
+        let (_, _, retail) = shop(71, 0).await;
+        assert_eq!(
+            refusal(&uri, Some(&retail)).await,
+            (StatusCode::FORBIDDEN, "product_not_enabled".to_owned())
+        );
+        assert_eq!(refusal(&uri, None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refusal(
+                "/v1/exports/transit-tickets?from=2026-03-31&to=2026-03-01",
                 Some(&bearer)
             )
             .await,
