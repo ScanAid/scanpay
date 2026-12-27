@@ -2221,13 +2221,122 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
     // E pays for its ticket and asks for its refund: F never reaches either.
-    client
+    let ticket_paid = client
         .own(
             "POST",
             &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
             &e_pos,
             Some(json!({"currency": "ZMW", "payable_minor": 9000,
                         "cash_received_minor": 9000, "change_minor": 0})),
+        )
+        .await;
+    // E's receipt by number: F neither reads nor reprints it.
+    let e_number = ticket_paid["receipt_number"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/receipts/{number}",
+            (&format!("/v1/transit/receipts/{e_number}"), None),
+            ("/v1/transit/receipts/B01-T99-000001", None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/receipts/{number}/reprints",
+            (&format!("/v1/transit/receipts/{e_number}/reprints"), None),
+            ("/v1/transit/receipts/B01-T99-000001/reprints", None),
+            &f_pos,
+        )
+        .await;
+    // V17: E holds a sale its till made offline (not at the fare); F's till
+    // can't sync onto E's trip, and F's member neither lists nor decides it.
+    let till_and_clock = |till: Uuid| {
+        let options = options.clone();
+        async move {
+            let (code, ms): (String, i64) = sqlx::query_as(
+                "SELECT code, (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
+                 FROM retail.tills WHERE id = $1",
+            )
+            .bind(till)
+            .fetch_one(
+                &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            (code, ms)
+        }
+    };
+    let offline = |code: &str, ms: i64, counter: u32, trip: &str, amount: i64| {
+        let random = Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff;
+        let id = Uuid::from_u128(
+            (u128::try_from(ms).unwrap() << 80) | (0x7u128 << 76) | (0x2u128 << 62) | random,
+        );
+        (
+            id.to_string(),
+            json!({"sale_id": id, "trip_id": trip, "made_at_ms": ms,
+                   "provisional_reference": format!("P-{code}-{counter}"),
+                   "tickets": [{"origin": 1, "destination": 2, "amount_minor": amount,
+                                "boarded": false}],
+                   "currency": "ZMW", "payable_minor": amount,
+                   "cash_received_minor": amount, "change_minor": 0}),
+        )
+    };
+    let (e_code, e_ms) = till_and_clock(e_till).await;
+    let (e_held, held) = offline(&e_code, e_ms, 1, &trip, 8000);
+    let held = client
+        .own("POST", "/v1/transit/sync/ticket-sales", &e_pos, Some(held))
+        .await;
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    let (f_code, f_ms) = till_and_clock(f_till).await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/sync/ticket-sales",
+            (
+                "/v1/transit/sync/ticket-sales",
+                Some(offline(&f_code, f_ms, 1, &trip, 9000).1),
+            ),
+            (
+                "/v1/transit/sync/ticket-sales",
+                Some(offline(&f_code, f_ms, 2, &nobody().to_string(), 9000).1),
+            ),
+            &f_pos,
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/transit/sync/held",
+            "/v1/transit/sync/held",
+            &f_bearer,
+            &[&e_held],
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/sync/held/{id}/accept",
+            (&format!("/v1/transit/sync/held/{e_held}/accept"), None),
+            (&format!("/v1/transit/sync/held/{}/accept", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/sync/held/{id}/reject",
+            (
+                &format!("/v1/transit/sync/held/{e_held}/reject"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/transit/sync/held/{}/reject", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &f_bearer,
         )
         .await;
     client

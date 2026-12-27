@@ -1416,3 +1416,54 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Concurrency: unchanged. Counting takes the organization's report lock shared and a rebuild takes it exclusively, as for the other kinds; marks make a late event add nothing |
 | 8 | A new migration; no earlier one is edited. No backfill: earlier ticket sales and refunds are counted by a rebuild of their days. A worker built before it publishes the two events as done: `docs/runbooks/deploy-order.md` has the entry (stop old workers first, then rebuild any day they handled) |
 | 9 | Pending: complete on the pull request |
+
+### `20261227000009`: Transit receipt reprints
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Why:** V2 receipts (decided by Mwapsam 27 Dec 2026, "like Restaurant bills"): a paid ticket sale's receipt is read by its number and reprinted at a till, each reprint numbered per sale and audited.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000009_retail_transit_ticket_reprints.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. Creates `transit_ticket_sale_reprints` (`UNIQUE (organization_id, sale_id, reprint_no)`, foreign keys to `transit_ticket_sales` and `tills`) and the trigger `reprints_continue` (only a paid sale; the next number); no role is created |
+| 3 | `retail_producer` holds SELECT and INSERT only: a reprint is never changed or deleted |
+| 4 | RLS enabled and forced, with the `own_organization` policy; listed in `crates/infra/db/tests/retail_tables.rs` |
+| 5 | Rules in the trigger and the key: a reprint is of a paid sale, numbered 1, 2, 3 with no gap or repeat |
+| 6 | Tests: 4 in `crates/infra/db/tests/transit_ticket_reprint_tables.rs`, 3 seen failing before the migration existed (the test of a voided sale can't fail without the table), then 4 of 4; 4 in `crates/domains/retail/tests/transit_ticket_receipts.rs`, seen failing as a compile error, then 4 of 4; 3 API tests in `apps/api/src/transit_tickets.rs`, seen failing (3 of 3), then passing, plus isolation and contract-walk steps |
+| 7 | Concurrency: the trigger reads the latest number under the sale's row lock, and the key is the backstop; a retry replays the stored command |
+| 8 | A new migration; no earlier one is edited. No backfill. An API built before it has no reprint route; see the deploy-order entry for `20261227000009`–`0011` |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000010`: numbered seats
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Why:** V2 seats (decided by Mwapsam 27 Dec 2026, "optional, per trip"): a trip's seats may be numbered when it is scheduled; then every ticket takes a free seat from 1 to the trip's seats.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000010_retail_transit_numbered_seats.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. Adds `transit_trips.numbered_seats` (default false) and `transit_tickets.seat_no` (1 to 200), the partial unique index `transit_tickets_one_seat` over live tickets, and the trigger `seat_fits`; no role is created |
+| 3 | No UPDATE grant on either new column: a seat and a trip's numbering never change |
+| 4 | RLS unchanged on the two tables |
+| 5 | Rules: an unnumbered trip's ticket has no seat; a numbered trip's has one of its seats that no live ticket holds (the trigger gives the reason, the index is the backstop); a voided or cancelled ticket frees its seat |
+| 6 | Tests: 3 in `crates/infra/db/tests/transit_seat_tables.rs`, seen failing (3 of 3), then passing; 2 domain unit tests for `check_seats`, seen failing as a compile error, then passing; 4 in `crates/domains/retail/tests/transit_seats.rs`, **not seen failing first** (written after the code); the export test gained `seat_no`, seen failing, then passing; one API test, seen failing on the contract check (`seat_invalid` undocumented), then passing |
+| 7 | Concurrency: `fit` (which runs first, triggers fire by name) locks the trip, so seats on a trip are taken one at a time |
+| 8 | A new migration; no earlier one is edited. Existing trips are unnumbered and their tickets have no seat, so nothing is backfilled. An old API never numbers a trip |
+| 9 | Pending: complete on the pull request |
+
+### `20261227000011`: offline ticket sales
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Why:** V17 for Transit (decided by Mwapsam 27 Dec 2026, "sync, hold doubtful sales", with sold on board or at offices with `boarded`, a departed trip accepted when every ticket was boarded before it left, a full trip or taken seat held but acceptable, and the fare in force when the sale was made).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000011_retail_transit_offline_ticket_sales.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. Creates `transit_offline_ticket_sales` (one per sale; `UNIQUE (organization_id, device_ref, provisional_ref)`; trigger `fit`: marked while the sale is open, before its tickets) and `transit_held_ticket_sales` (trigger `decided_once`); drops NOT NULL on `transit_tickets.fare_id`; replaces `transit_tickets_fit`, `transit_tickets_seat_fits` and `transit_tickets_transition` with an offline branch; no role is created |
+| 3 | `transit_offline_ticket_sales`: SELECT and INSERT only. `transit_held_ticket_sales`: SELECT, INSERT and UPDATE on the five decision columns only, so nothing else about a held sale changes; neither is ever deleted |
+| 4 | RLS enabled and forced on both new tables, with the `own_organization` policy; both listed in `crates/infra/db/tests/retail_tables.rs` |
+| 5 | An offline sale's tickets keep the structural rules (open sale, its trip and currency, stops on the route, a given fare for that route, stops and currency) but not the trip-scheduled, fare-in-force, capacity or seat-required rules, and become valid or validated whatever the trip's status; cancelling still needs a scheduled trip. Every other ticket keeps every rule, and only an offline sale's ticket may have no fare. The mark can't be added to a sale already holding tickets, so no online sale is let off afterwards |
+| 6 | Tests: 6 in `crates/infra/db/tests/transit_offline_ticket_tables.rs`, 5 seen failing before the migration existed (the sixth checks an online rule that already held), then 6 of 6; 3 domain unit tests for `hold_reasons`, **not seen failing first**; 10 in `crates/domains/retail/tests/transit_offline_tickets.rs`, **not seen failing against missing code** (first compiled with it; the first run failed 1 of 10 on a wrong expectation in the test, corrected); 2 API tests in `apps/api/src/transit_tickets.rs`, seen failing (404), then passing; the documentation check and the contract walk seen failing on the four new routes, then passing, plus isolation cases |
+| 7 | Concurrency: a sync takes the device's reference lock, then the till session, then the trip (`FOR UPDATE`), as acceptance does; the sale id is the command key, so a retry replays |
+| 8 | A new migration; no earlier one is edited. Existing tickets all have a fare; nothing is backfilled. An old API never writes the new tables or a ticket without a fare |
+| 9 | Pending: complete on the pull request |

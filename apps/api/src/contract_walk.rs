@@ -1605,13 +1605,32 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+    let ticket_paid = walk
+        .expect(
+            200,
+            "POST",
+            &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+            Some(&line_pos),
+            Some(json!({ "currency": "ZMW", "payable_minor": 15000,
+                         "cash_received_minor": 20000, "change_minor": 5000 })),
+        )
+        .await;
+    // POS-08, POS-09: its receipt by number, then a reprint at the till.
+    let ticket_number = text(&ticket_paid, "receipt_number");
     walk.expect(
         200,
+        "GET",
+        &format!("/v1/transit/receipts/{ticket_number}"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
         "POST",
-        &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+        &format!("/v1/transit/receipts/{ticket_number}/reprints"),
         Some(&line_pos),
-        Some(json!({ "currency": "ZMW", "payable_minor": 15000,
-                     "cash_received_minor": 20000, "change_minor": 5000 })),
+        None,
     )
     .await;
     walk.expect(
@@ -1718,6 +1737,86 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("/v1/transit/ticket-sales/{voided_sale}/void"),
         Some(&line_pos),
         Some(json!({ "reason": "Wrong trip" })),
+    )
+    .await;
+    // V17: sales the till made offline are synced: one paid on arrival, two
+    // held (a price that isn't the fare); the queue is read, one accepted
+    // and one rejected (the Owner is the only member, so reviews their own).
+    let (line_code, clock_ms): (String, i64) = sqlx::query_as(
+        "SELECT code, (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
+         FROM retail.tills WHERE id = $1",
+    )
+    .bind(line_till)
+    .fetch_one(
+        &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let offline = |counter: u32, amount: i64| {
+        let made = u128::try_from(clock_ms).unwrap();
+        let random = Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff;
+        let id = Uuid::from_u128((made << 80) | (0x7u128 << 76) | (0x2u128 << 62) | random);
+        (
+            id,
+            json!({ "sale_id": id, "trip_id": first_trip, "made_at_ms": clock_ms,
+                    "provisional_reference": format!("P-{line_code}-{counter}"),
+                    "tickets": [{ "origin": 1, "destination": 4, "amount_minor": amount,
+                                  "boarded": false }],
+                    "currency": "ZMW", "payable_minor": amount,
+                    "cash_received_minor": amount, "change_minor": 0 }),
+        )
+    };
+    let (_, synced) = offline(1, 15_000);
+    walk.expect(
+        201,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(synced),
+    )
+    .await;
+    let (to_accept, held) = offline(2, 12_000);
+    walk.expect(
+        202,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(held),
+    )
+    .await;
+    let (to_reject, held) = offline(3, 11_000);
+    walk.expect(
+        202,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(held),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/transit/sync/held?status=held",
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/sync/held/{to_accept}/accept"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/sync/held/{to_reject}/reject"),
+        Some(line_bearer),
+        Some(json!({ "reason": "Sold twice" })),
     )
     .await;
     walk.expect(

@@ -15,7 +15,7 @@ use scanpay_retail::{
     domain::{
         sale::{RecordedMethod, TenderIntent, TenderKind},
         tax::TaxRate,
-        transit::{FareAmount, Leg, RouteName, RouteStops, Seats},
+        transit::{FareAmount, Leg, RouteName, RouteStops, Seats, TicketRequest},
     },
 };
 use scanpay_tx::{Cashier, CommandError, Completed, SignedIn, testing};
@@ -88,6 +88,7 @@ async fn depot(n: u32) -> Depot {
                 route,
                 "2099-01-01T08:00:00Z",
                 Seats::parse(2).unwrap(),
+                false,
             )
             .await,
         ),
@@ -113,10 +114,10 @@ async fn depot(n: u32) -> Depot {
     }
 }
 
-fn legs(pairs: &[(i64, i64)]) -> Vec<Leg> {
+fn legs(pairs: &[(i64, i64)]) -> Vec<TicketRequest> {
     pairs
         .iter()
-        .map(|&(o, d)| Leg::parse(o, d).unwrap())
+        .map(|&(o, d)| TicketRequest::new(Leg::parse(o, d).unwrap(), None))
         .collect()
 }
 

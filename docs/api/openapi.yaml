@@ -5131,7 +5131,8 @@ paths:
           description: |
             The file, streamed. Columns: `ticket_id`, `sale_id`, `ticket_no`, `receipt_number`,
             `paid_at`, `paid_by_user_id`, `sold_by_user_id`, `trip_id`, `route_id`, `route_name`,
-            `departs_at`, `origin`, `origin_name`, `destination`, `destination_name`, `amount_minor`,
+            `departs_at`, `origin`, `origin_name`, `destination`, `destination_name`, `seat_no`
+            (empty on a trip whose seats aren't numbered), `amount_minor`,
             `currency`, `status`, `validated_at`, `refunded_minor`, `refunded_at`, `till_code`,
             `till_session_id`, `cash_minor`, `recorded_external_minor`, `tax_rate_percent`,
             `tax_minor`, `branch_id`.
@@ -6044,8 +6045,10 @@ paths:
         Permission `transit.manage` (Owner, Manager), with a member's own
         token. A trip is one departure of an active route at `departs_at`
         (later than now) with `seats` (1 to 200), which will bound its valid
-        tickets. One trip per route per departure time; a cancelled one frees
-        it. Nothing departs by the clock. Audited by id.
+        tickets. With `numbered_seats` (V2, decided by Mwapsam 27 Dec 2026;
+        default false, fixed once scheduled) every ticket takes a seat from 1
+        to `seats`. One trip per route per departure time; a cancelled one
+        frees it. Nothing departs by the clock. Audited by id.
       operationId: scheduleTransitTrip
       security: [{ bearer: [] }]
       parameters:
@@ -6066,6 +6069,7 @@ paths:
                 route_id: { type: string, format: uuid }
                 departs_at: { type: string, format: date-time, description: "`YYYY-MM-DDTHH:MM:SSZ`, later than now.", example: "2027-01-05T06:00:00Z" }
                 seats: { type: integer, minimum: 1, maximum: 200, example: 65 }
+                numbered_seats: { type: boolean, default: false, description: "Each ticket takes a numbered seat. Never changes." }
       responses:
         "201":
           description: Scheduled. A retry with the same key and body returns the same trip.
@@ -6252,7 +6256,7 @@ paths:
                 trip_id: { type: string, format: uuid }
                 tickets:
                   type: array
-                  description: 1 to 20; each a forward stop pair on the trip's route.
+                  description: 1 to 20; each a forward stop pair on the trip's route, with a seat when the trip's seats are numbered.
                   items:
                     type: object
                     additionalProperties: false
@@ -6260,12 +6264,13 @@ paths:
                     properties:
                       origin: { type: integer, minimum: 1, maximum: 49 }
                       destination: { type: integer, minimum: 2, maximum: 50 }
+                      seat: { type: [integer, "null"], minimum: 1, maximum: 200, description: "Required on a trip with numbered seats (1 to its seats, each once, free); left out otherwise." }
       responses:
         "201":
           description: The open sale with its pending tickets. A retry with the same sale id and body returns the same sale.
           content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
         "400":
-          description: "`invalid_request`, `stop_position_invalid` or `stops_not_forward` (not stored); `ticket_sale_id_invalid`, `ticket_count_invalid` or `stop_not_on_route` (stored)."
+          description: "`invalid_request`, `stop_position_invalid`, `stops_not_forward` or `seat_invalid` (not stored); `ticket_sale_id_invalid`, `ticket_count_invalid`, `stop_not_on_route`, `seat_required` (a numbered trip's ticket without a seat), `seat_not_numbered` (a seat on an unnumbered trip), `seat_out_of_range` or `seat_repeated` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`."
@@ -6277,7 +6282,7 @@ paths:
           description: "`trip_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_closed`, `trip_departed`, `trip_cancelled`, `fare_not_set` (no fare in force for a pair), `trip_full` (stored). `idempotency_conflict`."
+          description: "`session_closed`, `trip_departed`, `trip_cancelled`, `fare_not_set` (no fare in force for a pair), `trip_full`, `seat_taken` (a live ticket holds the seat) (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/transit/ticket-sales/{id}:
@@ -6627,6 +6632,353 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `trip_departed`, `trip_cancelled` or `insufficient_cash` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/receipts/{number}:
+    get:
+      tags: [transit]
+      summary: A paid ticket sale's receipt, found by its number
+      description: |
+        A paid Transit ticket sale's receipt (POS-08; V2, decided by Mwapsam
+        27 Dec 2026), read as a sale's receipt is: a member's token with
+        `sale.read` (Owner, Manager, Finance, Viewer), or a till terminal's
+        cashier token with `sale.read`, or `sale.read_own` (Cashier) for
+        sales of till sessions its cashier opened. A receipt the reader may
+        not see, another organization's, or a number no paid ticket sale has
+        is `receipt_not_found`. Retail sales' receipts stay at
+        `/v1/receipts`; they share a till's number series, so a number is one
+        or the other. `reprint` is null: this records nothing. Only for an
+        organization that runs Transit.
+      operationId: readTransitReceipt
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+      responses:
+        "200":
+          description: The receipt.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketReceipt" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked`, `not_permitted` (a member's token without `sale.read`) or `product_not_enabled` (the organization doesn't run Transit)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/receipts/{number}/reprints:
+    post:
+      tags: [transit]
+      summary: Record a reprint of a paid ticket sale's receipt
+      description: |
+        By a sale receipt's rule (POS-09; V2, decided by Mwapsam 27 Dec
+        2026): permission `receipt.reprint` (Owner, Manager, Cashier), with
+        the cashier token, and the caller must be able to read the receipt:
+        `sale.read` (Owner, Manager), or `sale.read_own` (Cashier) for a
+        sale of a till session they opened; otherwise `not_permitted`. The
+        till needs no open session. Each reprint of a ticket sale takes its
+        next number (1, 2, 3...), in `reprint.reprint_no`. It never creates a
+        sale, a ticket or a new receipt number. No body. Same
+        Idempotency-Key and number returns the same reprint. Audited,
+        refusals included. Only for an organization that runs Transit.
+      operationId: reprintTransitReceipt
+      security: [{ cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each reprint.
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Recorded. A retry with the same key returns the same reprint.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketReceipt" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (stored) or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/sync/ticket-sales:
+    post:
+      tags: [transit]
+      summary: "Sync a cash ticket sale the device made offline; one that needs a decision is held"
+      description: |
+        Permission `sale.create`, with the cashier token (V2 and V17 for
+        Transit, decided by Mwapsam 27 Dec 2026). The whole sale arrives in
+        one request: the id the device made when it made the sale (a UUID v7
+        made within 10 minutes of `made_at_ms`; it is also the idempotency
+        key, so send no Idempotency-Key header), the trip, its tickets with
+        the price the device charged each and whether the passenger boarded
+        when it was sold, the time it was made, its provisional receipt
+        reference `P-<till code>-<device counter>` and the cash figures it
+        showed. Cash only.
+
+        A sale that needs no review is paid on arrival (201) with a receipt,
+        in one transaction: made at most 72 hours ago, during the till
+        session open now and opened by the syncing cashier, every ticket at
+        the fare in force for its stops when the sale was made, seats left
+        on the trip, no numbered seat taken, and the trip scheduled; or the
+        trip departed after the sale was made and every ticket was boarded.
+        A boarded ticket arrives `validated`, at the time of sale; the others
+        arrive `valid` and are validated at boarding as usual. On a numbered
+        trip a ticket may leave its seat out. The tax rate is the one in force
+        when the sale was made. Reports and the till's cash-up count the sale
+        when it is synced.
+
+        One that needs a person's decision is **held whole, never refused
+        and never dropped** (202, `held_for_review`), with its reasons:
+        `too_old`, `fare_changed` (an amount differs from the fare in force
+        when it was made, or none was), `trip_full`, `seat_taken`,
+        `trip_departed` (unless every ticket was boarded before the trip was
+        marked departed), `trip_cancelled`, `session_closed` (no open session
+        of the syncing cashier begun before the sale was made) or
+        `sale_exists`. A held sale is not a sale: no receipt, cash or
+        tickets, and until it is accepted its tickets can't be validated. An
+        Owner or Manager accepts or rejects it; see `/v1/transit/sync/held`.
+        A provisional reference names one sale of one device
+        (`provisional_reference_taken`). Same sale id and body returns the
+        same answer; a different body is `idempotency_conflict`. Only for an
+        organization that runs Transit.
+      operationId: syncTicketSale
+      security: [{ cashier: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, trip_id, made_at_ms, provisional_reference, tickets, currency, payable_minor, cash_received_minor, change_minor]
+              properties:
+                sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
+                trip_id: { type: string, format: uuid }
+                made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
+                cash_received_minor: { type: integer, format: int64 }
+                change_minor: { type: integer, format: int64 }
+                tickets:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [origin, destination, amount_minor, boarded]
+                    properties:
+                      origin: { type: integer, minimum: 1, maximum: 49 }
+                      destination: { type: integer, minimum: 2, maximum: 50 }
+                      seat: { type: integer, minimum: 1, maximum: 200, description: "On a numbered trip only, and optional offline." }
+                      amount_minor: { type: integer, format: int64, description: "The price the device charged; a sale accepted from the queue keeps it." }
+                      boarded: { type: boolean, description: "Whether the passenger boarded when the ticket was sold." }
+      responses:
+        "201":
+          description: The ticket sale, paid. A retry with the same sale id and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "202":
+          description: Held for review. Nothing was created; the same answer on a retry.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitHeldAnswer" } } }
+        "400":
+          description: "`invalid_request`, `ticket_count_invalid`, `stop_position_invalid`, `stops_not_forward`, `seat_invalid`, `amount_negative`, `unsupported_currency` (not stored), `made_at_invalid` (in the future by more than 2 minutes; not stored, so a retry is checked again), `sale_id_invalid`, `provisional_reference_invalid`, `stop_not_on_route`, `seat_not_numbered`, `seat_out_of_range`, `seat_repeated` or `amount_out_of_range` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted`; `product_not_enabled` (stored) when the organization doesn't run Transit."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`trip_not_found`, also another organization's trip (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`provisional_reference_taken`, `total_mismatch`, `change_mismatch` (stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`underpaid` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/sync/held:
+    get:
+      tags: [transit]
+      summary: List offline ticket sales held for review, newest first
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token
+        (V17). Each row has its trip, its reasons, its tickets at the prices
+        the device charged with whether each was boarded, the cash figures,
+        who synced it and, once decided, who decided it, when and why.
+        Newest first, by sale id; pass `next_cursor` back as `cursor` until
+        it is `null`. Only for an organization that runs Transit.
+      operationId: listHeldTicketSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [held, accepted, rejected] }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [held, next_cursor]
+                properties:
+                  held:
+                    type: array
+                    items: { $ref: "#/components/schemas/TransitHeldTicketSale" }
+                  next_cursor: { type: string, format: uuid, nullable: true, description: "`null` on the last page." }
+        "400":
+          description: "`invalid_request`: a bad `status`, `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/sync/held/{id}/accept:
+    post:
+      tags: [transit]
+      summary: Accept a held offline ticket sale; it becomes a paid sale at the price paid, flagged
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token;
+        sensitive and audited (V17). The held sale becomes a paid ticket sale
+        **at the prices the device charged** and its cash figures, made by the
+        cashier who synced it, with a receipt; its reasons are kept as its
+        flags. It may take the trip over its seats; a numbered seat another
+        live ticket now holds is dropped (the ticket has no seat). A boarded
+        ticket is validated at the time of sale. On a departed or cancelled
+        trip its unboarded tickets show `expired` and can't be refunded
+        through Scanpay. Its cash goes on the till's session open now: with
+        none open the answer is `session_closed` and the sale stays held. Not
+        the member who synced it (`self_review`), unless they are the
+        organization's only active member, audited as self-reviewed. No body.
+        Send an `Idempotency-Key`; a retry replays.
+      operationId: acceptHeldTicketSale
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The held sale's id (the device's sale id).
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The ticket sale, paid.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`held_sale_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/sync/held/{id}/reject:
+    post:
+      tags: [transit]
+      summary: Reject a held offline ticket sale with a reason; it never becomes a sale
+      description: |
+        Permission `sync.review` (Owner, Manager), with a member's own token;
+        sensitive and audited (V17). The held sale stays a record with who
+        rejected it, when and why; it creates no sale, receipt, cash movement
+        or ticket. The printed provisional receipt stays the passenger's, so
+        the operator settles it itself. Not the member who synced it
+        (`self_review`), unless they are the organization's only active
+        member. Send an `Idempotency-Key`; a retry replays.
+      operationId: rejectHeldTicketSale
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200, description: Why it is rejected; no control characters. }
+      responses:
+        "200":
+          description: The record, `rejected`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sale_id, status, reject_reason, provisional_reference, reasons]
+                properties:
+                  sale_id: { type: string, format: uuid }
+                  status: { type: string, enum: [rejected] }
+                  reject_reason: { type: string }
+                  provisional_reference: { type: string }
+                  reasons: { type: array, items: { $ref: "#/components/schemas/TransitHoldReason" } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`held_sale_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`held_sale_not_open` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
 components:
@@ -7244,13 +7596,14 @@ components:
           description: "`superseded`: started, with a later-started fare for the same pair in force."
     TransitTrip:
       type: object
-      required: [trip_id, route_id, route_name, departs_at, seats, status, version, created_at, departed_at, cancelled_at, cancel_reason]
+      required: [trip_id, route_id, route_name, departs_at, seats, numbered_seats, status, version, created_at, departed_at, cancelled_at, cancel_reason]
       properties:
         trip_id: { type: string, format: uuid }
         route_id: { type: string, format: uuid }
         route_name: { type: string }
         departs_at: { type: string, format: date-time }
         seats: { type: integer, minimum: 1, maximum: 200 }
+        numbered_seats: { type: boolean, description: "Each ticket takes a numbered seat. Fixed when scheduled." }
         status: { type: string, enum: [scheduled, departed, cancelled], description: Departed and cancelled are final. }
         version: { type: integer, minimum: 1, description: Send it back when departing or cancelling. }
         created_at: { type: string, format: date-time }
@@ -7259,7 +7612,7 @@ components:
         cancel_reason: { type: [string, "null"] }
     TransitTicket:
       type: object
-      required: [ticket_id, sale_id, ticket_no, trip_id, route_id, route_name, departs_at, origin, origin_name, destination, destination_name, fare_id, currency, amount_minor, status, validated_at]
+      required: [ticket_id, sale_id, ticket_no, trip_id, route_id, route_name, departs_at, origin, origin_name, destination, destination_name, fare_id, currency, amount_minor, seat_no, status, validated_at]
       properties:
         ticket_id: { type: string, format: uuid }
         sale_id: { type: string, format: uuid }
@@ -7272,9 +7625,10 @@ components:
         origin_name: { type: string }
         destination: { type: integer, minimum: 2, maximum: 50 }
         destination_name: { type: string }
-        fare_id: { type: string, format: uuid, description: The fare in force when the ticket was sold. }
+        fare_id: { type: string, format: uuid, nullable: true, description: "The fare in force when the ticket was sold; `null` for a ticket of an offline sale not sold at the fare in force when it was made (V17)." }
         currency: { type: string, enum: [ZMW] }
         amount_minor: { type: integer, format: int64, minimum: 1 }
+        seat_no: { type: [integer, "null"], minimum: 1, maximum: 200, description: "Its seat on a trip whose seats are numbered; `null` otherwise." }
         status:
           type: string
           enum: [pending, valid, validated, voided, cancelled, expired]
@@ -7297,6 +7651,74 @@ components:
         executed_by_user_id: { type: [string, "null"], format: uuid }
         executed_at: { type: [string, "null"], format: date-time }
         till_session_id: { type: [string, "null"], format: uuid, description: The till session the cash was paid out of. }
+    TransitTicketReceipt:
+      description: A paid ticket sale (`TransitTicketSale`) with what its receipt shows. Each ticket names its trip, route and stops.
+      allOf:
+        - $ref: "#/components/schemas/TransitTicketSale"
+        - type: object
+          required: [issued_at, organization_name, till, reprint_count, reprint]
+          properties:
+            issued_at: { type: string, format: date-time, description: When the sale was paid. }
+            organization_name: { type: string, description: "The trading name, else the legal name." }
+            till:
+              type: object
+              required: [till_id, code, name]
+              properties:
+                till_id: { type: string, format: uuid }
+                code: { type: string }
+                name: { type: string }
+            reprint_count: { type: integer, minimum: 0 }
+            reprint:
+              type: [object, "null"]
+              description: "Filled in by a reprint; `null` when read."
+              required: [reprint_no, printed_at, till_code]
+              properties:
+                reprint_no: { type: integer, minimum: 1 }
+                printed_at: { type: string, format: date-time }
+                till_code: { type: string }
+    TransitHoldReason:
+      type: string
+      enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, sale_exists]
+    TransitHeldAnswer:
+      type: object
+      required: [status, sale_id, reasons, provisional_reference, made_at_ms]
+      properties:
+        status: { type: string, enum: [held_for_review] }
+        sale_id: { type: string, format: uuid }
+        reasons: { type: array, minItems: 1, items: { $ref: "#/components/schemas/TransitHoldReason" } }
+        provisional_reference: { type: string, example: P-T03-17 }
+        made_at_ms: { type: integer, format: int64 }
+    TransitHeldTicketSale:
+      type: object
+      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
+      properties:
+        sale_id: { type: string, format: uuid }
+        trip_id: { type: string, format: uuid }
+        status: { type: string, enum: [held, accepted, rejected] }
+        reasons: { type: array, items: { $ref: "#/components/schemas/TransitHoldReason" } }
+        provisional_reference: { type: string }
+        made_at_ms: { type: integer, format: int64 }
+        held_at: { type: string, format: date-time }
+        synced_by_user_id: { type: string, format: uuid }
+        till_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        payable_minor: { type: integer, format: int64 }
+        cash_received_minor: { type: integer, format: int64 }
+        change_minor: { type: integer, format: int64 }
+        tickets:
+          type: array
+          items:
+            type: object
+            required: [origin, destination, seat, amount_minor, boarded]
+            properties:
+              origin: { type: integer }
+              destination: { type: integer }
+              seat: { type: integer, nullable: true }
+              amount_minor: { type: integer, format: int64 }
+              boarded: { type: boolean }
+        resolved_by_user_id: { type: string, format: uuid, nullable: true }
+        resolved_at: { type: string, format: date-time, nullable: true }
+        reject_reason: { type: string, nullable: true }
     TransitTicketSale:
       type: object
       required: [sale_id, trip_id, till_id, till_session_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, tickets, tenders, created_by_user_id, void_reason, version, created_at, completed_at]

@@ -15,6 +15,7 @@
 use scanpay_types::{Money, ValidationError};
 
 use super::sale::{self, MAX_TENDERS, SaleRefusal, Settlement, TenderIntent, TenderKind};
+use super::transit::TicketRequest;
 
 /// At most this many tickets in one sale.
 pub const TICKETS_MAX: usize = 20;
@@ -67,6 +68,16 @@ pub enum TicketRefusal {
     RefundPending,
     #[error("the refund would exceed the cash the sale kept")]
     ExceedsCashPaid,
+    #[error("each ticket on a trip with numbered seats takes a seat")]
+    SeatRequired,
+    #[error("this trip's seats aren't numbered")]
+    SeatNotNumbered,
+    #[error("the trip has fewer seats than that")]
+    SeatOutOfRange,
+    #[error("a seat is taken once in a sale")]
+    SeatRepeated,
+    #[error("another ticket holds that seat")]
+    SeatTaken,
     #[error("a stored status is not one this build knows")]
     StatusInvalid,
 }
@@ -98,6 +109,11 @@ impl TicketRefusal {
             Self::TicketExpired => "ticket_expired",
             Self::RefundPending => "ticket_refund_pending",
             Self::ExceedsCashPaid => "exceeds_cash_paid",
+            Self::SeatRequired => "seat_required",
+            Self::SeatNotNumbered => "seat_not_numbered",
+            Self::SeatOutOfRange => "seat_out_of_range",
+            Self::SeatRepeated => "seat_repeated",
+            Self::SeatTaken => "seat_taken",
             Self::StatusInvalid => "internal_error",
         }
     }
@@ -297,6 +313,38 @@ pub fn check_may_refund(status: TicketStatus, trip_departed: bool) -> Result<(),
 /// sale's other tickets that weren't rejected (`taken`). The recorded part
 /// of a sale is refunded outside Scanpay (V25); a ticket with no cash left to
 /// give back is refused `exceeds_cash_paid`.
+/// The seats a sale's tickets ask for, against their trip: on a trip whose
+/// seats are numbered, one of its `trip_seats` for every ticket, each once;
+/// on any other trip, none. Whether a seat is free is the command's check
+/// (`seat_taken`).
+pub fn check_seats(
+    numbered: bool,
+    trip_seats: i16,
+    tickets: &[TicketRequest],
+) -> Result<(), TicketRefusal> {
+    if !numbered {
+        return match tickets.iter().any(|t| t.seat().is_some()) {
+            true => Err(TicketRefusal::SeatNotNumbered),
+            false => Ok(()),
+        };
+    }
+    let mut seats = Vec::with_capacity(tickets.len());
+    for ticket in tickets {
+        let Some(seat) = ticket.seat() else {
+            return Err(TicketRefusal::SeatRequired);
+        };
+        if seat.number() > trip_seats {
+            return Err(TicketRefusal::SeatOutOfRange);
+        }
+        seats.push(seat);
+    }
+    seats.sort_unstable();
+    if seats.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(TicketRefusal::SeatRepeated);
+    }
+    Ok(())
+}
+
 pub fn ticket_refund_amount(fare: i64, kept: i64, taken: i64) -> Result<i64, TicketRefusal> {
     let left = kept.saturating_sub(taken);
     if left <= 0 {
@@ -309,7 +357,46 @@ pub fn ticket_refund_amount(fare: i64, kept: i64, taken: i64) -> Result<i64, Tic
 mod tests {
     use scanpay_types::Currency;
 
+    use super::super::transit::{Leg, SeatNo};
     use super::*;
+
+    fn wanted(seats: &[Option<i64>]) -> Vec<TicketRequest> {
+        seats
+            .iter()
+            .map(|s| {
+                TicketRequest::new(
+                    Leg::parse(1, 2).unwrap(),
+                    s.map(|n| SeatNo::parse(n).unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_numbered_trip_takes_one_of_its_seats_for_each_ticket_once() {
+        assert_eq!(check_seats(true, 10, &wanted(&[Some(1), Some(10)])), Ok(()));
+        assert_eq!(
+            check_seats(true, 10, &wanted(&[Some(1), None])),
+            Err(TicketRefusal::SeatRequired)
+        );
+        assert_eq!(
+            check_seats(true, 10, &wanted(&[Some(11)])),
+            Err(TicketRefusal::SeatOutOfRange)
+        );
+        assert_eq!(
+            check_seats(true, 10, &wanted(&[Some(4), Some(4)])),
+            Err(TicketRefusal::SeatRepeated)
+        );
+    }
+
+    #[test]
+    fn an_unnumbered_trip_takes_no_seat() {
+        assert_eq!(check_seats(false, 10, &wanted(&[None, None])), Ok(()));
+        assert_eq!(
+            check_seats(false, 10, &wanted(&[None, Some(1)])),
+            Err(TicketRefusal::SeatNotNumbered)
+        );
+    }
 
     fn zmw(minor: i64) -> Money {
         Money::new(minor, Currency::Zmw)

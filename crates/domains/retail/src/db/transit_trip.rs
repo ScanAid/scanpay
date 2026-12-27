@@ -33,6 +33,7 @@ macro_rules! trip_object {
            'route_name', r.name, \
            'departs_at', to_char(t.departs_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'seats', t.seats, \
+           'numbered_seats', t.numbered_seats, \
            'status', t.status, \
            'version', t.version, \
            'created_at', to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
@@ -77,7 +78,7 @@ async fn shown(tx: &mut CommandTx<Retail>, trip: Uuid) -> Result<Value, sqlx::Er
 
 /// `schedule_transit_trip`: permission `transit.manage`. A trip of the route
 /// departing at `departs_at` (a whole UTC instant, already checked by the
-/// caller) with `seats`. Refusals `product_not_enabled`, `route_not_found`,
+/// caller) with `seats`, numbered or not (fixed once scheduled). Refusals `product_not_enabled`, `route_not_found`,
 /// `route_retired`, `departs_at_in_past` and `trip_exists` (the route has a
 /// trip at that time) are stored. Audited. No event: nothing consumes one.
 pub async fn schedule_transit_trip(
@@ -88,8 +89,15 @@ pub async fn schedule_transit_trip(
     route_id: Uuid,
     departs_at: &str,
     seats: Seats,
+    numbered: bool,
 ) -> Result<Completed, CommandError> {
-    let canonical = format!("{route_id}|{departs_at}|{}", seats.count());
+    // An unnumbered trip keeps the fingerprint it had before seats could be
+    // numbered.
+    let canonical = format!(
+        "{route_id}|{departs_at}|{}{}",
+        seats.count(),
+        if numbered { "|numbered" } else { "" }
+    );
     let command = Command::new(
         "schedule_transit_trip",
         key,
@@ -159,17 +167,18 @@ pub async fn schedule_transit_trip(
                 tx.execute(
                     sqlx::query(
                         "INSERT INTO retail.transit_trips \
-                         (id, organization_id, route_id, departs_at, seats, status, version, \
-                          created_by_user_id, created_at) \
-                         VALUES ($1, $2, $3, $4::text::timestamptz, $5, 'scheduled', 1, $6, \
-                                 clock_timestamp())",
+                         (id, organization_id, route_id, departs_at, seats, numbered_seats, \
+                          status, version, created_by_user_id, created_at) \
+                         VALUES ($1, $2, $3, $4::text::timestamptz, $5, $7, 'scheduled', 1, \
+                                 $6, clock_timestamp())",
                     )
                     .bind(id)
                     .bind(tx.organization_id().as_uuid())
                     .bind(route_id)
                     .bind(&departs_at)
                     .bind(seats.count())
-                    .bind(creator),
+                    .bind(creator)
+                    .bind(numbered),
                 )
                 .await?;
                 Ok(Decision::Commit {

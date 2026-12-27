@@ -59,6 +59,9 @@ struct ScheduleBody {
     route_id: Uuid,
     departs_at: String,
     seats: i64,
+    /// Whether each ticket takes a numbered seat; fixed once scheduled.
+    #[serde(default)]
+    numbered_seats: bool,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +255,7 @@ async fn schedule(
         body.route_id,
         departs_at,
         seats,
+        body.numbered_seats,
     )
     .await;
     respond(
@@ -628,6 +632,7 @@ mod tests {
         let trip = scheduled(&router, &org.manager, &route, AT).await;
         assert_eq!(trip["status"], "scheduled");
         assert_eq!(trip["seats"], 65);
+        assert_eq!(trip["numbered_seats"], false, "unnumbered unless asked");
         let id = trip["trip_id"].as_str().unwrap().to_owned();
         let later = scheduled(&router, &org.owner, &route, "2099-01-02T08:00:00Z").await;
 
@@ -679,6 +684,35 @@ mod tests {
         let cancelled = json_body(cancelled).await;
         assert_eq!(cancelled["status"], "cancelled");
         assert_eq!(cancelled["cancel_reason"], "no driver");
+    }
+
+    #[tokio::test]
+    async fn v2_a_trip_may_number_its_seats() {
+        let router = router().await;
+        let org = line(30_200).await;
+        let route = route(&router, &org.owner).await;
+        let numbered = schedule(
+            &router,
+            &org.owner,
+            &key(),
+            json!({ "route_id": route, "departs_at": AT, "seats": 40,
+                    "numbered_seats": true }),
+        )
+        .await;
+        assert_eq!(numbered.status(), StatusCode::CREATED);
+        assert_eq!(json_body(numbered).await["numbered_seats"], true);
+        let not_a_flag = schedule(
+            &router,
+            &org.owner,
+            &key(),
+            json!({ "route_id": route, "departs_at": "2099-01-02T08:00:00Z", "seats": 40,
+                    "numbered_seats": "yes" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(not_a_flag, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
     }
 
     #[tokio::test]

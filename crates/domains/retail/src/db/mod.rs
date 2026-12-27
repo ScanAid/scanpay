@@ -20,8 +20,10 @@ mod tax;
 mod till;
 mod till_session;
 mod transit_fare;
+mod transit_offline;
 mod transit_route;
 mod transit_ticket;
+mod transit_ticket_receipt;
 mod transit_ticket_refund;
 mod transit_trip;
 
@@ -71,6 +73,10 @@ pub use till_session::{
     current_till_session, open_till_session,
 };
 pub use transit_fare::{cancel_transit_fare, list_transit_fares, set_transit_fare};
+pub use transit_offline::{
+    OfflineTicket, OfflineTicketSale, accept_held_ticket_sale, list_held_ticket_sales,
+    reject_held_ticket_sale, sync_ticket_sale,
+};
 pub use transit_route::{
     create_transit_route, list_transit_routes, rename_transit_route, retire_transit_route,
 };
@@ -78,6 +84,7 @@ pub use transit_ticket::{
     create_ticket_sale, get_ticket_sale, read_ticket, tender_ticket_sale, validate_ticket,
     void_ticket_sale,
 };
+pub use transit_ticket_receipt::{read_ticket_receipt, reprint_ticket_receipt};
 pub use transit_ticket_refund::{
     execute_ticket_refund, read_ticket_refund, record_ticket_refund_decision, request_ticket_refund,
 };

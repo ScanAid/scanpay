@@ -52,3 +52,9 @@ all = { level = "warn", priority = -1 }
 # Output goes through `tracing` (crates/telemetry), never straight to the console.
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Line numbers only in debug info: much smaller objects, so linking the many
+# test binaries uses far less memory and time. Backtraces keep file and line;
+# a debugger cannot show local variables.
+[profile.dev]
+debug = "line-tables-only"

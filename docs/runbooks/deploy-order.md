@@ -36,6 +36,10 @@ A ticket refund's approval is opened by the worker when it delivers `ticket_refu
 
 A paid Transit ticket sale and a paid-out ticket refund reach the report totals through their `transit_ticket_sale.completed` and `ticket_refund.executed` events. A worker built before this migration has no consumer for them and publishes them as done, so they are never counted. Rebuild the day of any ticket sale paid or ticket refund paid out while an old worker ran (`POST /v1/reports/rebuild`), and the days of any paid before this deploy.
 
+## `20261227000009`–`0011` (Transit reprints, numbered seats, offline ticket sales) need no stop
+
+They add tables and columns an older API and worker never use, make `transit_tickets.fare_id` nullable (an older API always gives a fare) and replace three ticket triggers with versions that treat every online ticket exactly as before. Apply the migrations, then replace the APIs as usual. Until then an older API has no reprint, seat or sync routes.
+
 ## `20261227000000` (retail cancel tickets) needs no stop
 
 It changes what the API writes, not the worker. An API built before it cancels an order without telling the kitchen (no cancel ticket) and writes sends without a kind, which the column's default makes sends. Nothing it writes is refused, so apply the migration, then replace the APIs as usual. An order cancelled by an old API during the change gets no cancel ticket; nothing repairs that afterwards.

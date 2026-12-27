@@ -16,4 +16,5 @@ pub mod tax;
 pub mod till;
 pub mod till_session;
 pub mod transit;
+pub mod transit_offline;
 pub mod transit_ticket;
