@@ -1402,7 +1402,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261227000008`: Transit in the report totals
 
-- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
 - **Why:** V2 (decided 27 Dec 2026) and the reports choice the same day: a paid ticket sale counts as a sale in the sales and cashiers reports, not the products report, on the Africa/Lusaka day it was paid, credited to who took the payment; a paid-out ticket refund counts as a cash refund; plus a tickets export.
 
 | # | Evidence |
