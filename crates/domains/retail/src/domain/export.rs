@@ -19,6 +19,9 @@ pub enum Export {
     CashRefunds(ReportPeriod),
     /// Closed till sessions with their cash-up, on the day closed.
     TillSessions(ReportPeriod),
+    /// Paid Restaurant bills, one row a bill (a split part is a bill), on the
+    /// day paid (V5; Mwapsam, 27 Dec 2026).
+    RestaurantBills(ReportPeriod),
 }
 
 impl Export {
@@ -28,7 +31,8 @@ impl Export {
             Self::Sales(period)
             | Self::Returns(period)
             | Self::CashRefunds(period)
-            | Self::TillSessions(period) => Some(*period),
+            | Self::TillSessions(period)
+            | Self::RestaurantBills(period) => Some(*period),
         }
     }
 
@@ -115,6 +119,29 @@ impl Export {
                 "currency",
                 "branch_id",
             ],
+            Self::RestaurantBills(_) => &[
+                "bill_id",
+                "receipt_number",
+                "paid_at",
+                "paid_by_user_id",
+                "produced_by_user_id",
+                "order_id",
+                "call_number",
+                "table_id",
+                "table_name",
+                "split_kind",
+                "part_no",
+                "part_count",
+                "till_code",
+                "till_session_id",
+                "total_minor",
+                "currency",
+                "cash_minor",
+                "recorded_external_minor",
+                "tax_rate_percent",
+                "tax_minor",
+                "branch_id",
+            ],
         }
     }
 
@@ -127,6 +154,7 @@ impl Export {
             Self::Returns(_) => "returns",
             Self::CashRefunds(_) => "cash-refunds",
             Self::TillSessions(_) => "till-sessions",
+            Self::RestaurantBills(_) => "restaurant-bills",
         };
         match self.period() {
             Some(period) => format!("scanpay-{name}-{}-to-{}.csv", period.from(), period.to()),

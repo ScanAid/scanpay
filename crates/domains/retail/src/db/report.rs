@@ -26,19 +26,21 @@ const READ: &str = "sale.read";
 /// Owner only (Mwapsam, 25 Dec 2026).
 const REBUILD: &str = "report.rebuild";
 
-/// What one event adds to the daily totals: the sale, return or refund its
-/// id names.
+/// What one event adds to the daily totals: the sale, return, refund or paid
+/// Restaurant bill its id names. A paid bill counts as a sale (V5; Mwapsam,
+/// 27 Dec 2026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counted {
     Sale(Uuid),
     Return(Uuid),
     Refund(Uuid),
+    Bill(Uuid),
 }
 
 impl Counted {
     pub fn id(self) -> Uuid {
         match self {
-            Self::Sale(id) | Self::Return(id) | Self::Refund(id) => id,
+            Self::Sale(id) | Self::Return(id) | Self::Refund(id) | Self::Bill(id) => id,
         }
     }
 
@@ -47,6 +49,7 @@ impl Counted {
             Self::Sale(_) => "pos_sale",
             Self::Return(_) => "return",
             Self::Refund(_) => "cash_refund",
+            Self::Bill(_) => "restaurant_bill",
         }
     }
 
@@ -56,6 +59,7 @@ impl Counted {
             Self::Sale(_) => "sale",
             Self::Return(_) => "return",
             Self::Refund(_) => "refund",
+            Self::Bill(_) => "bill",
         }
     }
 
@@ -67,16 +71,19 @@ impl Counted {
             Self::Sale(_) => SALES_BY_MEMBER,
             Self::Return(_) => RETURNS_BY_MEMBER,
             Self::Refund(_) => REFUNDS_BY_MEMBER,
+            Self::Bill(_) => BILLS_BY_MEMBER,
         }
     }
 
     /// Adds `$1`'s lines to their products' day, in product order, so two
-    /// workers never wait on each other. A refund names no product.
+    /// workers never wait on each other. A refund names no product; a split's
+    /// products come with its part paid last.
     fn product_totals(self) -> Option<&'static str> {
         match self {
             Self::Sale(_) => Some(SALES_BY_PRODUCT),
             Self::Return(_) => Some(RETURNS_BY_PRODUCT),
             Self::Refund(_) => None,
+            Self::Bill(_) => Some(BILLS_BY_PRODUCT),
         }
     }
 }
@@ -142,6 +149,70 @@ const REFUNDS_BY_MEMBER: &str = "INSERT INTO retail.daily_member_totals AS d \
      ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
      SET refunds_count = d.refunds_count + excluded.refunds_count, \
          refunds_minor = d.refunds_minor + excluded.refunds_minor";
+
+/// A paid bill is a sale of the till session's opener, who took its payment
+/// (V5; Mwapsam, 27 Dec 2026), on the day it was paid.
+const BILLS_BY_MEMBER: &str = "INSERT INTO retail.daily_member_totals AS d \
+       (organization_id, day, currency, branch_ref, user_ref, sales_count, \
+        sales_minor, recorded_external_minor, taxed_sales_minor, tax_minor) \
+     SELECT b.organization_id, (b.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
+            b.currency, ts.branch_ref, ts.opened_by_user_id, count(*), \
+            sum(b.total_minor)::bigint, \
+            sum((SELECT coalesce(sum(t.amount_minor), 0) FROM retail.restaurant_bill_tenders t \
+                  WHERE t.organization_id = b.organization_id AND t.bill_id = b.id \
+                    AND t.origin = 'recorded_external'))::bigint, \
+            sum(CASE WHEN b.tax_rate_bp IS NULL THEN 0 ELSE b.total_minor END)::bigint, \
+            sum(coalesce(b.tax_minor, 0))::bigint \
+     FROM retail.restaurant_bills b \
+     JOIN retail.till_sessions ts \
+       ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
+     WHERE b.id = ANY($1::uuid[]) AND b.status = 'paid' \
+     GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5 \
+     ON CONFLICT (organization_id, day, currency, branch_ref, user_ref) DO UPDATE \
+     SET sales_count = d.sales_count + excluded.sales_count, \
+         sales_minor = d.sales_minor + excluded.sales_minor, \
+         recorded_external_minor = d.recorded_external_minor \
+                                   + excluded.recorded_external_minor, \
+         taxed_sales_minor = d.taxed_sales_minor + excluded.taxed_sales_minor, \
+         tax_minor = d.tax_minor + excluded.tax_minor";
+
+/// A whole bill's products are its lines. A split's are the order's live
+/// lines, counted once, with the part paid last (latest `completed_at`, then
+/// `part_no`) and only once every part is paid: an equal part has no lines.
+const BILLS_BY_PRODUCT: &str = "INSERT INTO retail.daily_product_totals AS d \
+       (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
+        sales_minor) \
+     SELECT x.organization_id, x.day, x.currency, x.branch_ref, x.product_ref, \
+            sum(x.quantity), sum(x.amount)::bigint \
+     FROM (SELECT b.organization_id, (b.completed_at AT TIME ZONE 'Africa/Lusaka')::date AS day, \
+                  b.currency, ts.branch_ref, l.product_ref, l.quantity, \
+                  l.line_total_minor AS amount \
+             FROM retail.restaurant_bills b \
+             JOIN retail.till_sessions ts \
+               ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
+             JOIN retail.restaurant_bill_lines l \
+               ON l.organization_id = b.organization_id AND l.bill_id = b.id \
+            WHERE b.id = ANY($1::uuid[]) AND b.status = 'paid' AND b.split_id IS NULL \
+           UNION ALL \
+           SELECT b.organization_id, (b.completed_at AT TIME ZONE 'Africa/Lusaka')::date, \
+                  b.currency, ts.branch_ref, o.product_ref, o.quantity, \
+                  o.unit_price_minor * o.quantity \
+             FROM retail.restaurant_bills b \
+             JOIN retail.till_sessions ts \
+               ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
+             CROSS JOIN LATERAL retail.restaurant_order_live_lines(b.organization_id, b.order_id) o \
+            WHERE b.id = ANY($1::uuid[]) AND b.status = 'paid' AND b.split_id IS NOT NULL \
+              AND NOT EXISTS ( \
+                  SELECT 1 FROM retail.restaurant_bills p \
+                   WHERE p.organization_id = b.organization_id AND p.split_id = b.split_id \
+                     AND p.id <> b.id \
+                     AND (p.status <> 'paid' \
+                          OR (p.completed_at, p.part_no) > (b.completed_at, b.part_no)))) x \
+     GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5 \
+     ON CONFLICT (organization_id, day, currency, branch_ref, product_ref) \
+         DO UPDATE \
+     SET quantity_sold = d.quantity_sold + excluded.quantity_sold, \
+         sales_minor = d.sales_minor + excluded.sales_minor";
 
 const SALES_BY_PRODUCT: &str = "INSERT INTO retail.daily_product_totals AS d \
        (organization_id, day, currency, branch_ref, product_ref, quantity_sold, \
@@ -280,8 +351,8 @@ pub async fn count_in_reports(
 
 /// `rebuild_report_totals` (POS-17; Mwapsam, 25 Dec 2026): permission
 /// `report.rebuild` (Owner). Rewrites the report totals of one Africa/Lusaka
-/// `day` of the organization from the completed sales, authorized returns and
-/// paid-out refunds of that day themselves: the day's totals are set to zero
+/// `day` of the organization from the completed sales, authorized returns,
+/// paid-out refunds and paid Restaurant bills of that day themselves: the day's totals are set to zero
 /// and everything of the day is counted again, in one transaction, while the
 /// worker's counting for the organization steps aside. A day bounds the
 /// work, which has to fit the transaction's time limit. Every item it counts
@@ -351,11 +422,12 @@ pub async fn rebuild_report_totals(
                     .bind(&day),
                 )
                 .await?;
-                let mut counts = Vec::with_capacity(3);
+                let mut counts = Vec::with_capacity(4);
                 for (counted, ids_sql) in [
                     (Counted::Sale(Uuid::nil()), SALES_OF_DAY),
                     (Counted::Return(Uuid::nil()), RETURNS_OF_DAY),
                     (Counted::Refund(Uuid::nil()), REFUNDS_OF_DAY),
+                    (Counted::Bill(Uuid::nil()), BILLS_OF_DAY),
                 ] {
                     let ids: Vec<(Uuid,)> =
                         tx.fetch_all(sqlx::query_as(ids_sql).bind(&day)).await?;
@@ -378,6 +450,7 @@ pub async fn rebuild_report_totals(
                     result: json!({ "rebuilt": {
                         "date": day,
                         "sales": counts[0], "returns": counts[1], "refunds": counts[2],
+                        "bills": counts[3],
                     } }),
                     audit: Audit::new("rebuild_report_totals", "report_totals", new_id()),
                     events: vec![],
@@ -396,6 +469,9 @@ const SALES_OF_DAY: &str = "SELECT id FROM retail.pos_sales WHERE state = 'compl
 const RETURNS_OF_DAY: &str = "SELECT id FROM retail.returns \
      WHERE authorized_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
        AND authorized_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";
+const BILLS_OF_DAY: &str = "SELECT id FROM retail.restaurant_bills WHERE status = 'paid' \
+       AND completed_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND completed_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";
 const REFUNDS_OF_DAY: &str = "SELECT id FROM retail.cash_refunds WHERE state = 'executed' \
        AND executed_at >= $1::date::timestamp AT TIME ZONE 'Africa/Lusaka' \
        AND executed_at < ($1::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka'";

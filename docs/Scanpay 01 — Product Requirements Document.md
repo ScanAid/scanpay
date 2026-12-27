@@ -302,7 +302,7 @@ Signaling, WebRTC, TURN/STUN, media providers, bandwidth cost and retention are 
 - **APR-02** Nobody approves their own request, including through a second account or role.
 - **APR-03** An approval authorizes one exact action, once, within a time window. Approving never moves money: the UI shows "Approved · waiting for MTN" until the provider confirms.
 - **APR-04** Thresholds, expiry times and which actions need step-up are configurable policy (DEC-23 Open).
-- **APR-05** A business with a single Owner has no second approver for its own refunds (N1 Open). Until N1 is decided, such refunds cannot be approved.
+- **APR-05** A business with a single Owner has no second approver for its own refunds. **For POS cash refunds, decided by Mwapsam 27 Dec 2026:** an organization with exactly one active member (suspended and removed members don't count) approves its own cash refunds and till variances and reviews its own held offline sales, each audited as self-approved; a second active member brings the two-person rule (R7) back. N1 stays Open for Phase 5 provider refunds.
 
 ### 3.15 Refunds and reversals through providers (Phase 5; cash refunds are POS-15)
 

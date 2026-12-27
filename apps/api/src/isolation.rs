@@ -1139,6 +1139,58 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &d_pos,
         )
         .await;
+    // C pays its bill: C's bills export holds it, and D's holds no bill of
+    // anyone's.
+    let paid = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/bills/{c_bill}/tenders"),
+            &c_pos,
+            Some(json!({"currency": "ZMW", "payable_minor": total,
+                        "cash_received_minor": total, "change_minor": 0})),
+        )
+        .await;
+    // C's receipt by number: D neither reads nor reprints it.
+    let c_number = paid["receipt_number"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/receipts/{number}",
+            (&format!("/v1/restaurant/receipts/{c_number}"), None),
+            ("/v1/restaurant/receipts/B01-T99-000001", None),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/receipts/{number}/reprints",
+            (
+                &format!("/v1/restaurant/receipts/{c_number}/reprints"),
+                None,
+            ),
+            ("/v1/restaurant/receipts/B01-T99-000001/reprints", None),
+            &d_pos,
+        )
+        .await;
+    let bills_uri = format!(
+        "/v1/exports/restaurant-bills?{}",
+        crate::contract_walk::recent_days(&pool).await
+    );
+    let own = client.send(None, "GET", &bills_uri, &c_bearer, None).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.text());
+    assert!(own.text().contains(&c_bill), "{}", own.text());
+    let empty = client
+        .send(
+            Some("/v1/exports/restaurant-bills"),
+            "GET",
+            &bills_uri,
+            &d_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(empty.text().lines().count(), 1, "{}", empty.text());
 
     // Customers: B sees none of A's, may hold the same phone, and can't read,
     // edit or erase one.

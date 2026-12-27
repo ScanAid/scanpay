@@ -678,7 +678,7 @@ mod tests {
         // out as the records say: nothing. The 9th is another day.
         assert_eq!(
             done,
-            json!({ "rebuilt": { "date": "2026-03-10", "sales": 0, "returns": 0, "refunds": 0 } })
+            json!({ "rebuilt": { "date": "2026-03-10", "sales": 0, "returns": 0, "refunds": 0, "bills": 0 } })
         );
         let (_, after) = get(&format!("/v1/reports/sales?{MARCH}"), Some(&bearer)).await;
         assert_eq!(after["days"].as_array().unwrap().len(), 1, "{after}");

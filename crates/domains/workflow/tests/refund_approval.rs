@@ -172,15 +172,66 @@ async fn pos15_a_refund_request_opens_an_approval_another_manager_decides() {
     assert_eq!(event, ("cash_refund".to_owned(), refund.to_string()));
 }
 
+/// The audit reason of the command that decided `approval`.
+async fn decision_reason(org: OrganizationId, approval: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT reason FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $2 AND outcome = 'succeeded' \
+           AND action IN ('approve_request', 'reject_request') \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(org.as_uuid())
+    .bind(approval)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-async fn r7_nobody_approves_their_own_refund_not_even_a_sole_owner() {
+async fn r7_a_sole_member_decides_their_own_refund_and_only_while_alone() {
     let pool = pool().await;
     let owner = user(10).await;
     let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
     let owner_in = bound(&pool, &owner, org).await;
 
-    // N1's safe default: the sole Owner asked, so nobody can approve it.
+    // A solo Owner (decided by Mwapsam 27 Dec 2026): with nobody else active,
+    // they approve their own refund, audited as self-approved. A suspended
+    // member is not someone who could decide it.
+    let suspended = user(12).await;
+    testing::seed_member(
+        &options().await,
+        org,
+        suspended.user_id,
+        "manager",
+        "suspended",
+    )
+    .await;
     let (approval, _) = open_request(&pool, org, owner.user_id).await;
+    assert_eq!(
+        succeeded(
+            db::decide_approval(
+                &pool,
+                &owner_in,
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        )["status"],
+        "approved"
+    );
+    assert!(
+        decision_reason(org, approval)
+            .await
+            .is_some_and(|r| r.contains("self-approved")),
+        "a self-approval says so in the audit"
+    );
+
+    // Once a second member is active, nobody decides their own again.
+    let (approval, _) = open_request(&pool, org, owner.user_id).await;
+    let manager = member(org, 11, "manager").await;
     assert_eq!(
         refused(
             db::decide_approval(
@@ -208,7 +259,6 @@ async fn r7_nobody_approves_their_own_refund_not_even_a_sole_owner() {
     );
 
     // A manager's own request, with a second member present.
-    let manager = member(org, 11, "manager").await;
     let (approval, _) = open_request(&pool, org, manager.user_id).await;
     assert_eq!(
         refused(

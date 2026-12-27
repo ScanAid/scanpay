@@ -1346,13 +1346,32 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let bill = text(&bill, "bill_id");
+    let paid = walk
+        .expect(
+            200,
+            "POST",
+            &format!("/v1/restaurant/bills/{bill}/tenders"),
+            Some(&cafe_pos),
+            Some(json!({ "currency": "ZMW", "payable_minor": 4500,
+                         "cash_received_minor": 5000, "change_minor": 500 })),
+        )
+        .await;
+    // POS-08, POS-09: its receipt by number, then a reprint at the till.
+    let number = text(&paid, "receipt_number");
     walk.expect(
         200,
+        "GET",
+        &format!("/v1/restaurant/receipts/{number}"),
+        Some(cafe_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
         "POST",
-        &format!("/v1/restaurant/bills/{bill}/tenders"),
+        &format!("/v1/restaurant/receipts/{number}/reprints"),
         Some(&cafe_pos),
-        Some(json!({ "currency": "ZMW", "payable_minor": 4500,
-                     "cash_received_minor": 5000, "change_minor": 500 })),
+        None,
     )
     .await;
     // V5: a third order of two dishes is split into two equal parts, and
@@ -1393,6 +1412,12 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
                      "cash_received_minor": 4500, "change_minor": 0 })),
     )
     .await;
+    // The paid bills as CSV (V5, POS-18), for the Restaurant only.
+    let bills_uri = format!("/v1/exports/restaurant-bills?{}", recent_days(&pool).await);
+    walk.expect(200, "GET", &bills_uri, Some(cafe_bearer), None)
+        .await;
+    walk.expect(403, "GET", &bills_uri, Some(owner_bearer), None)
+        .await;
 
     // TEAM-05: with a second Owner, a promotion to Finance needs the
     // caller's step-up for that command and key, and waits for the other

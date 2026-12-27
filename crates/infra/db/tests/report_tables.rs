@@ -261,6 +261,11 @@ async fn pos18_finished_records_are_indexed_in_the_order_they_finished() {
              WHERE (state = 'executed'::text)",
         ),
         (
+            "restaurant_bills_paid",
+            "retail.restaurant_bills USING btree (organization_id, completed_at, id) \
+             WHERE (status = 'paid'::text)",
+        ),
+        (
             "till_sessions_closed",
             "retail.till_sessions USING btree (organization_id, closed_at, id) \
              WHERE (state = 'closed'::text)",
@@ -395,7 +400,8 @@ const COUNTED: &str = "INSERT INTO retail.report_counted \
 async fn pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed() {
     let org = id(50, 0);
     let mut conn = acting_as("retail_producer", &org).await;
-    for (kind, n) in [("sale", 1), ("return", 2), ("refund", 3)] {
+    // V5: a paid Restaurant bill counts as a sale does (27 Dec 2026).
+    for (kind, n) in [("sale", 1), ("return", 2), ("refund", 3), ("bill", 5)] {
         sqlx::query(COUNTED)
             .bind(&org)
             .bind(kind)
@@ -420,7 +426,7 @@ async fn pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed(
     assert_eq!(
         code(other_kind).as_deref(),
         Some("23514"),
-        "only the three kinds"
+        "only the four kinds"
     );
     let update = sqlx::query("UPDATE retail.report_counted SET kind = 'return'")
         .execute(&mut conn)

@@ -24,6 +24,10 @@ The product an organization runs (POS-26) is stored by the worker when it delive
 
 If an old worker did deliver a founding event after the migration, that organization has no `organization.business_settings` row. No repair command exists yet: a database administrator inserts the row with the product named in that `organization.created` event (`retail` when it names none), as the schema owner, and the deploy record says which organization and why.
 
+## `20261226000017` (retail `report_counted` kind `bill`) is a fifth
+
+A paid Restaurant bill reaches the report totals through its `restaurant_bill.completed` event. A worker built before this migration has no consumer for that event and publishes it as done, so the bill is never counted. Rebuild the day of any bill paid while an old worker ran (`POST /v1/reports/rebuild`), and the day of any bill paid before this deploy.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.

@@ -1185,9 +1185,11 @@ paths:
       summary: Approve a pending request
       description: >-
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
-        a reason. Never the requester's own request (`self_approval`); for a
-        `till_variance` only, the organization's only member may approve
-        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money.
+        a reason. Never the requester's own request (`self_approval`, R7),
+        except in an organization with exactly one active member: that member
+        approves their own `till_variance` or `cash_refund`, audited as
+        self-approved (decided by Mwapsam 27 Dec 2026); a suspended member
+        doesn't count, and a second active member brings the rule back. For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money.
       operationId: approveRequest
       security: [{ bearer: [] }]
       parameters:
@@ -1242,9 +1244,9 @@ paths:
       summary: Reject a pending request
       description: >-
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
-        a reason. Never the requester's own request (`self_approval`); for a
-        `till_variance` only, the organization's only member may reject
-        their own count. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money.
+        a reason. Never the requester's own request (`self_approval`),
+        except in an organization with exactly one active member, who rejects
+        their own `till_variance` or `cash_refund`, audited as self-approved. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money.
       operationId: rejectRequest
       security: [{ bearer: [] }]
       parameters:
@@ -3616,7 +3618,9 @@ paths:
         `review_flags` are the reasons it was held. Its cash goes on the
         till's session open now: with none open the answer is
         `session_closed` and the sale stays held. Not the member who synced
-        it (`self_review`). Send an `Idempotency-Key`; a retry replays.
+        it (`self_review`), unless they are the organization's only active
+        member, audited as self-reviewed (decided by Mwapsam 27 Dec 2026).
+        Send an `Idempotency-Key`; a retry replays.
 
         **Stock (V17, decided 26 Dec 2026).** A product's opening count is
         stamped with when it was *recorded*, not when the shelf was counted.
@@ -3676,7 +3680,8 @@ paths:
         rejected it, when and why. It creates no sale, receipt, cash movement
         or stock change: the printed provisional receipt stays the
         customer's, so the shop settles it itself. Not the member who synced
-        it (`self_review`). Send an `Idempotency-Key`; a retry replays.
+        it (`self_review`), unless they are the organization's only active
+        member, audited as self-reviewed. Send an `Idempotency-Key`; a retry replays.
       operationId: rejectHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -3733,7 +3738,8 @@ paths:
         sensitive and audited (POS-22; V17, decided 26 Dec 2026). For a held
         sale whose `reasons` include `sale_exists` only (`not_a_collision`
         otherwise: accept or reject it). Not the member who synced it
-        (`self_review`). A reason of 1 to 200 characters is required. Decided
+        (`self_review`), unless they are the organization's only active
+        member, audited as self-reviewed. A reason of 1 to 200 characters is required. Decided
         once: two reviewers at once, the second gets `held_sale_not_open`.
         Send an `Idempotency-Key`; a retry replays. **No resolution voids or
         changes a paid sale**, and none records payment or stock twice.
@@ -4050,6 +4056,89 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/receipts/{number}:
+    get:
+      tags: [restaurant]
+      summary: A paid bill's receipt, found by its number
+      description: |
+        A paid Restaurant bill's receipt (POS-08; V5, decided by Mwapsam 27
+        Dec 2026), read as a sale's receipt is: a member's token with
+        `sale.read` (Owner, Manager, Finance, Viewer), or a till terminal's
+        cashier token with `sale.read`, or `sale.read_own` (Cashier) for
+        bills of till sessions its cashier opened. A receipt the reader may
+        not see, another organization's, or a number no paid bill has is
+        `receipt_not_found`. Retail sales' receipts stay at `/v1/receipts`;
+        the two share a till's number series, so a number is one or the
+        other. `reprint` is null: this records nothing. Only for an
+        organization that runs Restaurant.
+      operationId: readRestaurantReceipt
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+      responses:
+        "200":
+          description: The receipt.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillReceipt" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_revoked`, `not_permitted` (a member's token without `sale.read`) or `product_not_enabled` (the organization doesn't run Restaurant)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/receipts/{number}/reprints:
+    post:
+      tags: [restaurant]
+      summary: Record a reprint of a paid bill's receipt
+      description: |
+        By a sale receipt's rule (POS-09; V5, decided by Mwapsam 27 Dec
+        2026): permission `receipt.reprint` (Owner, Manager, Cashier), with
+        the cashier token, and the caller must be able to read the receipt:
+        `sale.read` (Owner, Manager), or `sale.read_own` (Cashier) for a bill
+        of a till session they opened; otherwise `not_permitted`. The till
+        needs no open session. Each reprint of a bill takes its next number
+        (1, 2, 3...), in `reprint.reprint_no`. It never creates a bill or a
+        new receipt number. No body. Same Idempotency-Key and number returns
+        the same reprint. Audited, refusals included. Only for an
+        organization that runs Restaurant.
+      operationId: reprintRestaurantReceipt
+      security: [{ cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each reprint.
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Recorded. A retry with the same key returns the same reprint.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillReceipt" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a member's own token is not a cashier token), or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (stored) or `product_not_enabled` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`receipt_not_found`, also another organization's (stored)."
@@ -4878,6 +4967,68 @@ paths:
           description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/restaurant-bills:
+    get:
+      tags: [exports]
+      summary: Paid Restaurant bills as CSV
+      description: |
+        Restaurant bills paid in the period, one row a bill, oldest first
+        (V5; decided by Mwapsam 27 Dec 2026). Each part of a split is a bill
+        of its own, with `split_kind`, `part_no` and `part_count`; a whole
+        bill leaves them empty. `paid_by_user_id` is the till session's
+        opener, who took the payment; `produced_by_user_id` produced the bill.
+        `table_name` is the table's name now. `tax_rate_percent` and
+        `tax_minor` are empty when no rate was in force when the bill was
+        produced. Only for an organization that runs Restaurant
+        (`product_not_enabled` otherwise).
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportRestaurantBills
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the bills of this branch (the branch of the bill's till session); without it, every branch.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `bill_id`, `receipt_number`, `paid_at`, `paid_by_user_id`,
+            `produced_by_user_id`, `order_id`, `call_number`, `table_id`, `table_name`, `split_kind`,
+            `part_no`, `part_count`, `till_code`, `till_session_id`, `total_minor`, `currency`,
+            `cash_minor`, `recorded_external_minor`, `tax_rate_percent`, `tax_minor`, `branch_id`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `data.export`) or `product_not_enabled` (the organization doesn't run Restaurant)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/reports/sales:
     get:
       tags: [reports]
@@ -4887,6 +5038,10 @@ paths:
         token. One row per day with anything on
         it, oldest first. A sale counts on the day it was completed, a return
         on the day it was recorded, a refund on the day it was paid out.
+        A paid Restaurant bill counts as a sale on the day it was paid, each
+        part of a split as one sale, credited in the cashiers report to the
+        till session's opener who took the payment; a split's products count
+        once, when its last part is paid (V5; decided 27 Dec 2026).
         `net_sales_minor` is sales less returns, and can be negative; refunds
         are the cash paid for those returns, so don't subtract them again.
         Cash sales only, no tax. Figures arrive from the worker, normally
@@ -5056,13 +5211,14 @@ paths:
                 properties:
                   rebuilt:
                     type: object
-                    description: The day, and how many records of it were counted.
-                    required: [date, sales, returns, refunds]
+                    description: The day, and how many records of it were counted. `bills` is the paid Restaurant bills (each split part one), counted as sales.
+                    required: [date, sales, returns, refunds, bills]
                     properties:
                       date: { type: string, format: date }
                       sales: { type: integer, minimum: 0 }
                       returns: { type: integer, minimum: 0 }
                       refunds: { type: integer, minimum: 0 }
+                      bills: { type: integer, minimum: 0 }
         "400":
           description: "`invalid_idempotency_key`, or `invalid_request`: no `date`, not a real day, or an unknown field."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -5840,6 +5996,39 @@ components:
         version: { type: integer, minimum: 1 }
         produced_at: { type: string, format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
+    RestaurantBillReceipt:
+      description: A paid bill (`RestaurantBill`) with what its receipt shows.
+      allOf:
+        - $ref: "#/components/schemas/RestaurantBill"
+        - type: object
+          required: [issued_at, organization_name, till, call_number, table, reprint_count, reprint]
+          properties:
+            issued_at: { type: string, format: date-time, description: When the bill was paid. }
+            organization_name: { type: string, description: "The trading name, else the legal name." }
+            till:
+              type: object
+              required: [till_id, code, name]
+              properties:
+                till_id: { type: string, format: uuid }
+                code: { type: string }
+                name: { type: string }
+            call_number: { type: integer, minimum: 1, maximum: 99999 }
+            table:
+              type: [object, "null"]
+              description: "The order's table, by its name now; `null` for a takeaway."
+              required: [table_id, name]
+              properties:
+                table_id: { type: string, format: uuid }
+                name: { type: string }
+            reprint_count: { type: integer, minimum: 0 }
+            reprint:
+              type: [object, "null"]
+              description: "Filled in by a reprint; `null` when read."
+              required: [reprint_no, printed_at, till_code]
+              properties:
+                reprint_no: { type: integer, minimum: 1 }
+                printed_at: { type: string, format: date-time }
+                till_code: { type: string }
     RestaurantKitchenTicket:
       type: object
       required: [ticket_id, order_id, ticket_no, feed_no, call_number, table_id, table_name, sent_at, lines]

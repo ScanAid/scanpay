@@ -1230,3 +1230,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 9 | A new migration; no earlier one is edited. No backfill. Deploy order as usual (`docs/runbooks/deploy-order.md`): an older API never writes a ticket, so the reason rule never applies to it |
 | 10 | Pending: complete on the pull request |
 
+### `20261226000017`: Restaurant bills in the report totals
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 and POS-17/POS-18, with this slice's choices by Mwapsam on 27 Dec 2026 (a paid bill counts as a sale in the same reports; the cashiers report credits the till session's opener, who took the payment; each paid split part is a sale on its own day and the order's products count once when its last part is paid; a new bills export).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000017_retail_report_bills.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Replaces one check constraint (`report_counted_kind_check` now allows `bill` as well as `sale`, `return` and `refund`) and adds one partial index (`restaurant_bills_paid` on `(organization_id, completed_at, id) WHERE status = 'paid'`); no table, column, function or role is created |
+| 3 | No grant changes: `retail_producer` already has SELECT and INSERT on `report_counted` and SELECT on the bill tables |
+| 4 | RLS unchanged on both tables (enabled and forced, `own_organization` through `nullif`) |
+| 5 | Rules held by the schema: a mark is still only ever added (no UPDATE or DELETE grant) and is unique per organization, kind and item, so a bill is counted at most once by the worker and a rebuild together; any kind other than the four is refused (23514) |
+| 6 | **Changes to existing objects.** The kind check is dropped and re-added in one `ALTER TABLE`, so no moment exists without it; every existing row (`sale`, `return`, `refund`) satisfies the new check. The index is built on `restaurant_bills` without `CONCURRENTLY` (a migration runs in a transaction); the table is new and small (no Restaurant organization is live) |
+| 7 | Tests: `crates/infra/db/tests/report_tables.rs` (10): `pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed` now inserts a `bill` mark and `pos18_finished_records_are_indexed_in_the_order_they_finished` names `restaurant_bills_paid`; both seen failing before the migration (23514; no index), then passing. The commands' tests, seen failing first: `crates/domains/retail/tests/restaurant_bill_reports.rs` (5, failing at runtime: no consumer mapping, no `bills` in the rebuild), `reports.rs` (22; the two rebuild answers now carry `bills`), `restaurant_bill_export.rs` (2, failing first as a compile failure: no `Export::RestaurantBills`), `export.rs` (10); all pass. The worker's dispatch test and the API tests (exports, reports, isolation, contract walk) were seen failing first, then passing (worker 8; API 18) |
+| 8 | Concurrency: unchanged. Counting a bill takes the organization's report lock shared, as for a sale, and an Owner's rebuild takes it exclusively; the mark's primary key is the backstop. A split's products are counted only by the part whose `(completed_at, part_no)` is latest among its paid parts and only once every part is paid, so two parts' events counted in either order add the products once |
+| 9 | A new migration; no earlier one is edited. No backfill: a bill paid before it (or while a worker built before it ran) was published to no consumer; an Owner's rebuild of that day counts it. **Deploy order** (`docs/runbooks/deploy-order.md`, new entry): an old worker publishes `restaurant_bill.completed` as done with no consumer, so stop every old worker before migrating |
+| 10 | Pending: complete on the pull request |
+
+### `20261226000018`: Restaurant bill reprints
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5 and POS-08/POS-09, with this slice's choices by Mwapsam on 27 Dec 2026 (Restaurant's own receipt routes, Retail's `/v1/receipts` unchanged; reading and reprinting by a sale receipt's rules).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261226000018_retail_restaurant_bill_reprints.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. One new table (`restaurant_bill_reprints`) and one trigger function (`restaurant_bill_reprints_continue`, BEFORE INSERT); owned by `scanpay_owner`; no role is created. No existing table is altered: a paid bill never changes (its transition trigger refuses any update), so no counter column is added and the count is the number of rows |
+| 3 | Grants to `retail_producer` only: SELECT and INSERT (append-only, no UPDATE or DELETE); the trigger function is revoked from PUBLIC |
+| 4 | RLS enabled and forced with the `own_organization` policy through `nullif`; `retail_tables.rs` lists the table in its RLS check, and a schema test shows another organization sees none and can't add one |
+| 5 | Rules held by the schema: a reprint is of a paid bill only, and its number is one more than the bill's highest (1 first); unique `(organization_id, bill_id, reprint_no)`; foreign keys to the bill and the till |
+| 6 | **Changes to existing objects.** None |
+| 7 | Tests: 3 schema tests in `crates/infra/db/tests/restaurant_bill_reprint_tables.rs`, seen failing before the migration existed (missing relation), then passing; `retail_tables.rs` (11) passes with the table in its list. The commands' tests (`crates/domains/retail/tests/restaurant_bill_receipts.rs`, 4, seen failing first as a compile failure) pass; the existing `receipts.rs` (6) and `restaurant_bills.rs` (14) pass. The API tests (3 in `restaurant_bills.rs`) were seen failing first (no route) |
+| 8 | Concurrency: a reprint locks the bill row `FOR UPDATE` before reading the highest number, so two reprints of one bill take consecutive numbers; the unique key is the backstop |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API never writes the table, so the deploy order is the usual one |
+| 10 | Pending: complete on the pull request |
+

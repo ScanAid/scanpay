@@ -114,9 +114,9 @@ pub fn approval_decided<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
     })
 }
 
-/// `pos_sale.completed` v1, `return.authorized` v1 and
-/// `cash_refund.executed` v1: retail's own events, added once each to the
-/// daily report totals (POS-17).
+/// `pos_sale.completed` v1, `return.authorized` v1, `cash_refund.executed`
+/// v1 and `restaurant_bill.completed` v1: retail's own events, added once
+/// each to the daily report totals (POS-17; a paid bill as a sale, V5).
 pub fn count_in_reports<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
     Box::pin(async move {
         let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
@@ -124,6 +124,7 @@ pub fn count_in_reports<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
             "pos_sale.completed" => Counted::Sale(uuid_field(&event.payload, "sale_id")?),
             "return.authorized" => Counted::Return(uuid_field(&event.payload, "return_id")?),
             "cash_refund.executed" => Counted::Refund(uuid_field(&event.payload, "refund_id")?),
+            "restaurant_bill.completed" => Counted::Bill(uuid_field(&event.payload, "bill_id")?),
             _ => return Err(ConsumeError::Malformed),
         };
         let result = db::count_in_reports(

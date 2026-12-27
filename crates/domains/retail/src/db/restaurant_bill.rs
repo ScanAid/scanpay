@@ -108,6 +108,11 @@ macro_rules! bill_json {
     };
 }
 
+/// The bill JSON query (`$1` the bill id), for the receipts module.
+pub(super) const fn bill_json_text() -> &'static str {
+    bill_json!()
+}
+
 fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }

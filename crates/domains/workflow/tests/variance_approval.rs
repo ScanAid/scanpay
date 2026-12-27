@@ -275,6 +275,17 @@ async fn dec31_the_only_member_approves_their_own_count() {
     let pool = pool().await;
     let owner = user(20).await;
     let org = shop(&owner).await;
+    // A suspended member is not someone who could decide it (a solo Owner,
+    // Mwapsam 27 Dec 2026).
+    let suspended = user(21).await;
+    testing::seed_member(
+        &options().await,
+        org,
+        suspended.user_id,
+        "manager",
+        "suspended",
+    )
+    .await;
     let (id, _) = open_request(&pool, org, Uuid::now_v7(), owner.user_id).await;
     let as_owner = bound(&pool, &owner, org).await;
     let approved = db::decide_approval(

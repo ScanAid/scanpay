@@ -424,9 +424,9 @@ impl Verdict {
 /// sensitive, with a reason. Stored refusals: `approval_not_found` (also
 /// another organization's), `approval_not_pending`, `self_approval` (the
 /// requester decides their own request, R7; a role change's own member too,
-/// unless there are exactly two Owners; for a variance only, the
-/// organization's only member may, DEC-31; never for a cash refund, N1's
-/// safe default). Publishes `approval.decided`; the decision moves no money
+/// unless there are exactly two Owners; for a variance or a cash refund, an
+/// organization with exactly one active member decides its own, audited as
+/// self-approved, Mwapsam 27 Dec 2026). Publishes `approval.decided`; the decision moves no money
 /// (R4).
 pub async fn decide_approval(
     pool: &PgPool,
@@ -542,15 +542,15 @@ pub async fn decide_approval(
                         });
                     }
                 }
-                if requester == approver && kind == "cash_refund" {
-                    return Ok(Decision::Refuse {
-                        code: "self_approval",
-                    });
-                }
-                if requester == approver {
+                // R7 with one exception (Mwapsam, 27 Dec 2026): a business with
+                // exactly one active member decides its own requests, marked as
+                // self-approved; a second active member brings the rule back.
+                let self_approved = requester == approver;
+                if self_approved {
                     let members: i64 = tx
                         .fetch_scalar(sqlx::query_scalar(
-                            "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1",
+                            "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1 \
+                             WHERE membership_status = 'active'",
                         ))
                         .await?;
                     if members > 1 {
@@ -574,7 +574,12 @@ pub async fn decide_approval(
                 .await?;
                 Ok(Decision::Commit {
                     result: json!({ "approval_id": approval_id, "status": decided }),
-                    audit: Audit::new(verdict.command(), "approval_request", approval_id),
+                    audit: if self_approved {
+                        Audit::new(verdict.command(), "approval_request", approval_id)
+                            .reason("self-approved: sole active member".into())
+                    } else {
+                        Audit::new(verdict.command(), "approval_request", approval_id)
+                    },
                     events: vec![Event::new(
                         "approval.decided",
                         1,

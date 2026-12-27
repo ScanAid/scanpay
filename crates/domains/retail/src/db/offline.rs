@@ -533,6 +533,22 @@ pub async fn sync_sale_at(
 /// Takes the transaction-scoped lock of a device's provisional references:
 /// every path that creates or accepts one takes it before reading either
 /// `offline_sales` or `held_sales`, and keeps it until commit.
+/// The audit reason of a review by the member who synced the sale.
+const SELF_REVIEWED: &str = "self-reviewed: sole active member";
+
+/// Whether the organization has exactly one active member, who then reviews
+/// their own held sales (decided by Mwapsam 27 Dec 2026): with a second
+/// active member, nobody reviews a sale they synced (R7).
+async fn sole_active_member(tx: &mut CommandTx<Retail>) -> Result<bool, sqlx::Error> {
+    let members: i64 = tx
+        .fetch_scalar(sqlx::query_scalar(
+            "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1 \
+             WHERE membership_status = 'active'",
+        ))
+        .await?;
+    Ok(members == 1)
+}
+
 async fn lock_device_references(
     tx: &mut CommandTx<Retail>,
     device_id: Uuid,
@@ -727,7 +743,8 @@ async fn make_sale_from_held(
 /// a receipt, and its reasons are kept as its `review_flags`. Its cash goes
 /// on the till's session open now. Stored refusals: `held_sale_not_found`
 /// (also another organization's), `held_sale_not_open` (already accepted or
-/// rejected), `self_review` (the member who synced it), `session_closed` (the
+/// rejected), `self_review` (the member who synced it, unless the only active
+/// member), `session_closed` (the
 /// till has no open session: open one, then accept) and
 /// `stock_decision_required`: a product it sells was counted (an opening
 /// count recorded) after the sale was made, so the reviewer says whether the
@@ -778,7 +795,8 @@ pub async fn accept_held_sale(
                 if held.status != "held" {
                     return refuse("held_sale_not_open");
                 }
-                if held.synced_by_user_id == reviewer {
+                let self_reviewed = held.synced_by_user_id == reviewer;
+                if self_reviewed && !sole_active_member(tx).await? {
                     return refuse("self_review");
                 }
                 lock_device_references(tx, held.device_ref).await?;
@@ -818,7 +836,11 @@ pub async fn accept_held_sale(
                 .await?;
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
-                    audit,
+                    audit: if self_reviewed {
+                        audit.reason(SELF_REVIEWED.into())
+                    } else {
+                        audit
+                    },
                     events,
                 })
             })
@@ -874,7 +896,8 @@ pub async fn reject_held_sale(
                 if held.status != "held" {
                     return refuse("held_sale_not_open");
                 }
-                if held.synced_by_user_id == reviewer {
+                let self_reviewed = held.synced_by_user_id == reviewer;
+                if self_reviewed && !sole_active_member(tx).await? {
                     return refuse("self_review");
                 }
                 tx.execute(
@@ -896,7 +919,12 @@ pub async fn reject_held_sale(
                         "provisional_reference": held.provisional_ref,
                         "reasons": held.reasons,
                     }),
-                    audit: Audit::new("reject_held_sale", "held_sale", sale_id),
+                    audit: if self_reviewed {
+                        Audit::new("reject_held_sale", "held_sale", sale_id)
+                            .reason(SELF_REVIEWED.into())
+                    } else {
+                        Audit::new("reject_held_sale", "held_sale", sale_id)
+                    },
                     events: vec![],
                 })
             })
@@ -1078,7 +1106,8 @@ pub async fn resolve_held_sale(
                 if held.status != "held" {
                     return refuse("held_sale_not_open");
                 }
-                if held.synced_by_user_id == reviewer {
+                let self_reviewed = held.synced_by_user_id == reviewer;
+                if self_reviewed && !sole_active_member(tx).await? {
                     return refuse("self_review");
                 }
                 if !held.reasons.iter().any(|r| r == "sale_exists") {
@@ -1232,7 +1261,11 @@ pub async fn resolve_held_sale(
                 }
                 Ok(Decision::Commit {
                     result,
-                    audit: audit.reason(reason),
+                    audit: audit.reason(if self_reviewed {
+                        format!("{SELF_REVIEWED}; {reason}")
+                    } else {
+                        reason
+                    }),
                     events,
                 })
             })

@@ -391,6 +391,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 1. Record a reprint: `POST /v1/receipts/{number}/reprints`.
 2. The server records who, when and which till, and returns the receipt data flagged as a reprint, with the original reference. No new sale and no new number.
 3. **Built 18 Dec 2026** (decided by Mwapsam the same day): only with the cashier token, so the till is the device's; the till needs no open session. An Owner or Manager reprints any receipt of the organization, a Cashier only receipts from till sessions they opened (`not_permitted`). Each reprint of a receipt takes its next number, returned as `reprint.reprint_no` (print "REPRINT 2"); a retry with the same Idempotency-Key returns the same reprint. `GET /v1/receipts/{number}` reads the receipt without recording anything, and `GET /v1/sales` lists sale summaries, newest first.
+4. **A Restaurant bill's receipt (built 27 Dec 2026, decided by Mwapsam the same day):** `GET /v1/restaurant/receipts/{number}` reads a paid bill's receipt and `POST /v1/restaurant/receipts/{number}/reprints` records a reprint, by the same rules as a sale's receipt (the session opener with `sale.read_own`, or `sale.read`); Retail's `/v1/receipts` is unchanged, and the two share a till's number series. Refused `product_not_enabled` outside Restaurant.
 
 ### 6.5 Return and cash refund (Phase 2, built 19 Dec 2026): three separately audited steps
 
@@ -399,7 +400,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
    - The return is authorized as it is recorded. It never creates a refund by itself. There is no return window (the refund policy is Open).
 2. **Refund authorization:** at a till, an Owner, Manager or Cashier (`refund.request`) sends `POST /v1/cash-refunds` with the return and the amount. The refund is `requested`.
    - Refusals: `return_not_found`, `currency_mismatch`, `amount_invalid`, `exceeds_refundable` (more than the return is worth, counting its other refunds; checked under lock).
-   - workflow opens a `cash_refund` approval request: `GET /v1/approvals`. An Owner or Manager who isn't the requester approves or rejects it with a reason through `/v1/approvals/{id}/approve` or `/reject` (`self_approval` otherwise, even for a sole Owner: R7, N1's safe default). Every refund needs approval until DEC-37 is decided.
+   - workflow opens a `cash_refund` approval request: `GET /v1/approvals`. An Owner or Manager who isn't the requester approves or rejects it with a reason through `/v1/approvals/{id}/approve` or `/reject` (`self_approval` otherwise, R7). An organization with exactly one active member approves its own refund, audited as self-approved (decided by Mwapsam 27 Dec 2026); a second active member brings the rule back. Every refund needs approval until DEC-37 is decided.
    - On the decision the worker marks the refund `authorized` or `rejected` (`GET /v1/cash-refunds/{id}`). Approval moves no money (R4).
 3. **Cash execution:** the cashier who opened the till's open session sends `POST /v1/cash-refunds/{id}/execute`, which records a `refund_out` cash movement in that session.
    - Refusals: `refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `not_permitted` (not the session's opener), `insufficient_cash` (the till's expected cash is less than the refund; nothing is paid, and the refund stays `authorized`).
@@ -421,7 +422,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 
 ### 6.6B Data export (Phase 2, built 21 Dec 2026)
 
-1. An Owner, Manager or Finance member (`data.export`, a member's token) asks for a CSV file: `GET /v1/exports/sales`, `/returns`, `/cash-refunds` or `/till-sessions` with `from` and `to`, or `/products` for the whole catalogue.
+1. An Owner, Manager or Finance member (`data.export`, a member's token) asks for a CSV file: `GET /v1/exports/sales`, `/returns`, `/cash-refunds` or `/till-sessions` with `from` and `to`, or `/products` for the whole catalogue. A Restaurant organization also has `/restaurant-bills`, one row a paid bill (27 Dec 2026; `product_not_enabled` for any other product).
 2. The export is audited first (who, what and which period), then streamed. It holds records that finished in the period, on the same days as the reports: completed sales, recorded returns, paid-out refunds and closed till sessions. Open and voided sales are left out.
 3. **Refusals:** `invalid_request` (a bad period, or any period for products), `not_permitted` (a Viewer or Cashier; audited too).
 4. **Failure part-way:** the download breaks off. It is not a complete export; the member asks again. If they lose their access while it runs, it stops at the next page.
@@ -526,6 +527,6 @@ Whether MTN Zambia supports refunds through its API is still being confirmed (MT
 - [ ] Phase 5 legal and provider conditions (V6, V7): eligibility, limits, disclosures, consent, complaints and reporting.
 
 * One vocabulary for states and for refund and reversal (N13, above).
-* Who approves a refund in a business with a single Owner (N1).
+* Who approves a provider refund in a business with a single Owner (N1, Phase 5; POS cash refunds decided 27 Dec 2026).
 
 **Cross-references:** requirements in 01 §3 · API contract in 05 §2 · client screens in the client repos (03) · state enums and tables in 04 §3 · idempotency, callbacks and enquiry design in 05 §2–3 · test cases for every row of the failure tables in 06 §5.

@@ -6,7 +6,10 @@
 //! bill; only the till session's opener takes its tenders, with a
 //! sale tender's body and rules; the bill's producer, or anyone at the till
 //! holding `till.manage`, voids it before any tender. An organization that
-//! doesn't run Restaurant is refused `product_not_enabled` (POS-26). The
+//! doesn't run Restaurant is refused `product_not_enabled` (POS-26).
+//! A paid bill's receipt is read by its number (`/v1/restaurant/receipts`)
+//! and reprinted at a till, by the same rule as a sale's receipt (POS-08,
+//! POS-09; decided by Mwapsam 27 Dec 2026); receipt numbers are never logged. The
 //! handler authenticates, then parses, then calls retail. Nothing here logs
 //! an amount, a reference or a reason.
 
@@ -20,7 +23,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use scanpay_retail::{db, domain::restaurant_bill::BillSplit};
+use scanpay_retail::{
+    db::{self, SaleReader},
+    domain::restaurant_bill::BillSplit,
+};
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use tracing::info;
@@ -28,10 +34,13 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, cashier},
+    caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
     sales::{TenderBody, tender_intent_with},
 };
+
+/// Longer than any receipt number; refused unread.
+const NUMBER_MAX: usize = 40;
 
 /// A tender's figures or a reason; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 4 * 1024;
@@ -51,6 +60,8 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/restaurant/bills/{id}", get(read))
         .route("/v1/restaurant/bills/{id}/tenders", post(tender))
         .route("/v1/restaurant/bills/{id}/void", post(void))
+        .route("/v1/restaurant/receipts/{number}", get(receipt))
+        .route("/v1/restaurant/receipts/{number}/reprints", post(reprint))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(RecordedTenders(recorded_tenders)))
         .with_state(api)
@@ -99,6 +110,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "this device isn't enrolled in this organization",
         ),
         "device_revoked" => (StatusCode::FORBIDDEN, "this device has been revoked"),
+        "receipt_not_found" => (StatusCode::NOT_FOUND, "no such receipt here"),
         "void_not_allowed" => (
             StatusCode::FORBIDDEN,
             "only the cashier who produced the bill, or a manager at this till, can void it",
@@ -371,6 +383,83 @@ async fn void(
     )
     .await;
     command_response(&headers, "void_bill", bill_id, voided, StatusCode::OK)
+}
+
+async fn receipt(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    Path(number): Path<String>,
+) -> Response {
+    let reader = match reader(&pool, &limits, &headers).await {
+        Ok(reader) => reader,
+        Err(response) => return *response,
+    };
+    if number.len() > NUMBER_MAX {
+        return refusal(&headers, "receipt_not_found");
+    }
+    let found = match &reader {
+        Reader::Member(signed_in) => {
+            db::read_bill_receipt(&pool, SaleReader::Member(signed_in), &number).await
+        }
+        Reader::Terminal(cashier) => {
+            db::read_bill_receipt(&pool, SaleReader::Terminal(cashier), &number).await
+        }
+    };
+    match found {
+        Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
+        Ok(None) => refusal(&headers, "receipt_not_found"),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "read_bill_receipt"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+async fn reprint(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    Path(number): Path<String>,
+) -> Response {
+    const COMMAND_KEY: &str = "reprint_bill_receipt";
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    if number.len() > NUMBER_MAX {
+        return refusal(&headers, "receipt_not_found");
+    }
+    let result =
+        db::reprint_bill_receipt(&pool, &cashier, key, request_id(&headers), &number).await;
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(command_key = COMMAND_KEY, outcome = "succeeded", replayed);
+            (StatusCode::CREATED, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            info!(command_key = COMMAND_KEY, refusal = code.as_str());
+            refusal(&headers, &code)
+        }
+        Err(CommandError::Refused(code)) => {
+            info!(command_key = COMMAND_KEY, refusal = code);
+            refusal(&headers, code)
+        }
+        Err(CommandError::IdempotencyConflict) => {
+            info!(command_key = COMMAND_KEY, refusal = "idempotency_conflict");
+            refusal(&headers, "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(&headers),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, COMMAND_KEY),
+    }
 }
 
 #[cfg(test)]
@@ -1339,5 +1428,141 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(close().await.status(), StatusCode::OK);
+    }
+
+    /// Pays a new bill of two sodas at the host's till: its receipt number.
+    async fn paid_number(router: &Router, cafe: &Cafe) -> String {
+        let bill = billed(router, cafe, 2).await;
+        let paid = tender(router, &cafe.host, bill, cash(3_000, 3_000, 0)).await;
+        assert_eq!(paid.status(), StatusCode::OK);
+        json_body(paid).await["receipt_number"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn pos08_a_paid_bills_receipt_is_read_by_its_number() {
+        let router = router().await;
+        let cafe = restaurant(740).await;
+        let number = paid_number(&router, &cafe).await;
+        let uri = format!("/v1/restaurant/receipts/{number}");
+        for bearer in [&cafe.owner, &cafe.host] {
+            let read = send(&router, "GET", &uri, Some(bearer), None, None).await;
+            assert_eq!(read.status(), StatusCode::OK);
+            let receipt = json_body(read).await;
+            assert_eq!(receipt["receipt_number"], number.as_str());
+            assert_eq!(receipt["reprint_count"], 0);
+        }
+        // The waiter didn't open the session: nothing to see.
+        let theirs = send(&router, "GET", &uri, Some(&cafe.waiter), None, None).await;
+        assert_eq!(
+            refusal(theirs, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        let unknown = send(
+            &router,
+            "GET",
+            "/v1/restaurant/receipts/B01-T99-000001",
+            Some(&cafe.owner),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(unknown, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        let nobody = send(&router, "GET", &uri, None, None, None).await;
+        assert_eq!(
+            refusal(nobody, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn pos09_a_bills_receipt_is_reprinted_at_the_till() {
+        let router = router().await;
+        let cafe = restaurant(750).await;
+        let number = paid_number(&router, &cafe).await;
+        let uri = format!("/v1/restaurant/receipts/{number}/reprints");
+        let same = key();
+        let first = send(&router, "POST", &uri, Some(&cafe.host), Some(&same), None).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = json_body(first).await;
+        assert_eq!(first["reprint"]["reprint_no"], 1);
+        let again = send(&router, "POST", &uri, Some(&cafe.host), Some(&same), None).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await, first, "a retry replays");
+
+        let no_key = send(&router, "POST", &uri, Some(&cafe.host), None, None).await;
+        assert_eq!(
+            refusal(no_key, StatusCode::BAD_REQUEST).await,
+            "invalid_idempotency_key"
+        );
+        let waiter = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&cafe.waiter),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(waiter, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let unknown = send(
+            &router,
+            "POST",
+            "/v1/restaurant/receipts/B01-T99-000001/reprints",
+            Some(&cafe.host),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(unknown, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        // A member's own token is not a till.
+        let member = send(&router, "POST", &uri, Some(&cafe.owner), Some(&key()), None).await;
+        assert_eq!(
+            refusal(member, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn v5_bill_receipts_are_refused_outside_restaurant() {
+        let router = router().await;
+        let shop = cafe(760, Product::Retail).await;
+        let read = send(
+            &router,
+            "GET",
+            "/v1/restaurant/receipts/B01-T01-000001",
+            Some(&shop.owner),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(read, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+        let reprint = send(
+            &router,
+            "POST",
+            "/v1/restaurant/receipts/B01-T01-000001/reprints",
+            Some(&shop.host),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(reprint, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
     }
 }
