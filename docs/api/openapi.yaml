@@ -2236,6 +2236,54 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/orders:
+    get:
+      tags: [restaurant]
+      summary: List the open orders of this till's branch, oldest first
+      description: |
+        With the cashier token of any till (V5, decided by Mwapsam 27 Dec
+        2026): the orders still `open` in every open till session of that
+        till's branch, so a host sees which tables are taken and a waiter
+        finds a colleague's order. Billed, paid and cancelled orders are left
+        out. Each entry is a summary; the full order is read by id, at its own
+        till only, and changed only there. Oldest first; pass `next_cursor`
+        back as `cursor` until it is `null`. An unknown cursor returns an
+        empty page. Refused `product_not_enabled` outside Restaurant.
+      operationId: listOpenRestaurantOrders
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Orders per page, 1 to 100 (default 50).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orders, next_cursor]
+                properties:
+                  orders:
+                    type: array
+                    items: { $ref: "#/components/schemas/RestaurantOrderSummary" }
+                  next_cursor: { type: string, format: uuid, nullable: true, description: "`null` on the last page." }
+        "400":
+          description: "`invalid_request`: a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first; a member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [restaurant]
       summary: Open a Restaurant order at this till
@@ -2504,13 +2552,18 @@ paths:
       description: |
         At the order's till, its opener cancels it, or anyone there holding
         `till.manage` (Owner, Manager) with their cashier token, so a till
-        session left with a departed waiter's order can still close. Cancelling
-        from the business workspace with a member token is not built. It needs
-        a reason of 1
-        to 200 characters; the order stays on record as `cancelled`, is final
-        and never becomes a bill. The reason is never logged.
+        session left with a departed waiter's order can still close. An Owner
+        or Manager may also cancel any branch's open order from the business
+        workspace with their own member token (permission `till.manage`; V5,
+        decided by Mwapsam 27 Dec 2026). It needs a reason of 1 to 200
+        characters; the order stays on record as `cancelled`, is final and
+        never becomes a bill. If the kitchen has any of the order (it was on a
+        ticket and not since removed there), the cancel records one last
+        ticket in the same transaction, `kind` `cancel` with this reason,
+        removing every line the kitchen has; an order the kitchen never saw
+        gets none. The reason is never logged.
       operationId: cancelRestaurantOrder
-      security: [{ cashier: [] }]
+      security: [{ cashier: [] }, { bearer: [] }]
       parameters:
         - name: id
           in: path
@@ -2539,10 +2592,10 @@ paths:
           description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first; a member's own token is not a cashier token."
+          description: "`unauthenticated` or `session_not_active`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `cancel_not_allowed` (stored): only the order's opener, or someone at its till holding `till.manage` (Owner, Manager), cancels it."
+          description: "`organization_not_selected` (member token), `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (a member token without `till.manage`) or `product_not_enabled` (stored), or `cancel_not_allowed` (stored): only the order's opener, or someone at its till holding `till.manage` (Owner, Manager), cancels it."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`order_not_found` (stored)."
@@ -5876,6 +5929,23 @@ components:
             printed_at: { type: string, format: date-time }
             till_id: { type: string, format: uuid, description: The till where it was reprinted. }
             till_code: { type: string, example: T03 }
+    RestaurantOrderSummary:
+      type: object
+      description: "One open order in a branch's list (V5): its total and line count, not its lines."
+      required: [order_id, status, call_number, table_id, table_name, till_session_id, till_code, opened_by_user_id, created_at, currency, line_count, total_minor]
+      properties:
+        order_id: { type: string, format: uuid }
+        status: { type: string, enum: [open] }
+        call_number: { type: integer, minimum: 1, maximum: 99999, description: "The order's number in its till session, for staff to call out." }
+        table_id: { type: string, format: uuid, nullable: true, description: "`null` for takeaway." }
+        table_name: { type: string, nullable: true, description: "The table's name now; `null` for takeaway." }
+        till_session_id: { type: string, format: uuid }
+        till_code: { type: string, description: "The code of the till the order sits at, where it is read and changed." }
+        opened_by_user_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        line_count: { type: integer, minimum: 0, description: "Lines on the order now, removed ones left out." }
+        total_minor: { type: integer, format: int64, minimum: 0, description: "What the live lines come to, modifiers included, in minor units." }
     RestaurantOrder:
       type: object
       required: [order_id, status, call_number, table_id, till_session_id, currency, cancel_reason, version, created_at, lines, total_minor]
@@ -6031,11 +6101,13 @@ components:
                 till_code: { type: string }
     RestaurantKitchenTicket:
       type: object
-      required: [ticket_id, order_id, ticket_no, feed_no, call_number, table_id, table_name, sent_at, lines]
+      required: [ticket_id, order_id, ticket_no, kind, cancel_reason, feed_no, call_number, table_id, table_name, sent_at, lines]
       properties:
         ticket_id: { type: string, format: uuid }
         order_id: { type: string, format: uuid }
         ticket_no: { type: integer, minimum: 1, description: Numbered per order. }
+        kind: { type: string, enum: [send, cancel], description: "`send`: what changed since the last ticket. `cancel` (27 Dec 2026): the order was cancelled; every line is `removed`, against what the kitchen had. An order has at most one, and it is its last." }
+        cancel_reason: { type: [string, "null"], description: "Why the order was cancelled, on a `cancel` ticket; `null` on a `send`." }
         feed_no: { type: integer, format: int64, minimum: 1, description: "Numbered per branch, in the order tickets commit; pass the highest you have as `after`." }
         call_number: { type: integer, minimum: 1, maximum: 99999 }
         table_id: { type: [string, "null"], format: uuid }
@@ -6055,7 +6127,7 @@ components:
               previous_quantity: { type: [integer, "null"], minimum: 1, maximum: 9999, description: "What the kitchen had; `null` when new." }
               modifiers:
                 type: array
-                description: The line's modifiers now; none when removed.
+                description: The line's modifiers now; none when removed, except on a `cancel` ticket, where they are the line's at the cancel.
                 items:
                   type: object
                   required: [modifier_id, name]

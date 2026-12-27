@@ -172,7 +172,7 @@ async fn pos09_a_reprint_is_numbered_per_bill_and_a_retry_replays() {
     let cafe = cafe(20).await;
     let (bill, number) = paid_bill(&cafe).await;
     let first_key = key();
-    let first = succeeded(reprint_with(&cafe.host, first_key.clone(), &number).await);
+    let first = succeeded(reprint_with(&cafe.host, first_key, &number).await);
     assert_eq!(uuid(&first, "bill_id"), bill);
     assert_eq!(first["reprint"]["reprint_no"], 1);
     assert_eq!(first["reprint"]["till_code"], cafe.till_code.as_str());
@@ -208,7 +208,7 @@ async fn pos09_only_the_sessions_opener_or_sale_read_reprints_and_refusals_are_s
     let (_, number) = paid_bill(&cafe).await;
     let waiter_key = key();
     assert_eq!(
-        refused(reprint_with(&cafe.waiter, waiter_key.clone(), &number).await),
+        refused(reprint_with(&cafe.waiter, waiter_key, &number).await),
         "not_permitted"
     );
     assert_eq!(

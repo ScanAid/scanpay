@@ -7,15 +7,16 @@
 //! each line. Every command first checks the organization runs Restaurant
 //! (POS-26). A line carries up to 10 modifiers from the organization's list,
 //! each priced as the list had it then; a new record changes them, and a
-//! quantity change keeps them. Editing through a member token is a later
-//! slice.
+//! quantity change keeps them. An Owner or Manager may also cancel from the
+//! workspace with a member token (27 Dec 2026); lines change only at the
+//! till. A cancel tells the kitchen when it has seen the order.
 //!
 //! Lock order (TX-6): the till session, then the order, then (for an order
 //! at a table) never the table again: the table is locked first, only to open.
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    domain::Retail,
+    SignedIn, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, Product};
 use serde_json::Value;
@@ -23,6 +24,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::restaurant_kitchen::tell_kitchen_cancelled;
 use crate::domain::restaurant_kitchen::check_cut;
 use crate::domain::restaurant_modifier::{check_modifier_ids, unit_price_with};
 use crate::domain::restaurant_order::{
@@ -1036,6 +1038,90 @@ pub async fn cancel_order(
                     .bind(user),
                 )
                 .await?;
+                tell_kitchen_cancelled(
+                    tx,
+                    order_id,
+                    &reason,
+                    user,
+                    Some(actor.device),
+                    Some(actor.session),
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: shown(tx, order_id).await?,
+                    audit: Audit::new("cancel_order", "restaurant_order", order_id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// `cancel_order_as_member` (V5, decided by Mwapsam 27 Dec 2026): permission
+/// `till.manage` (Owner, Manager), with a member's own token from the
+/// business workspace, so a manager away from the till clears a stuck order
+/// and its till session can close. Any branch's open order, with a reason;
+/// the kitchen is told as for a cancel at the till. Refusals: `reason_*`
+/// (not stored), and stored `product_not_enabled`, `order_not_found` (also
+/// another organization's), `order_not_open`. Audited.
+pub async fn cancel_order_as_member(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    order_id: Uuid,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let reason = cancel_reason(reason).map_err(refused)?;
+    let canonical = format!("{order_id}|{reason}");
+    let command = Command::new(
+        "cancel_order_as_member",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = signed_in.user_id();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        "till.manage",
+        command,
+        |tx: &mut CommandTx<Retail>| {
+            let reason = reason.clone();
+            Box::pin(async move {
+                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+                    return Ok(refusal);
+                }
+                let status: Option<(String,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT status FROM retail.restaurant_orders WHERE id = $1 FOR UPDATE",
+                        )
+                        .bind(order_id),
+                    )
+                    .await?;
+                let Some((status,)) = status else {
+                    return refuse("order_not_found");
+                };
+                let status = OrderStatus::parse(&status)
+                    .map_err(|_| sqlx::Error::Protocol("an order has an unknown status".into()))?;
+                if let Err(refusal) = check_open(status) {
+                    return refuse(refusal.code());
+                }
+                tx.execute(
+                    sqlx::query(
+                        "UPDATE retail.restaurant_orders \
+                         SET status = 'cancelled', cancel_reason = $2, cancelled_by_user_id = $3, \
+                             cancelled_at = clock_timestamp(), version = version + 1 \
+                         WHERE id = $1",
+                    )
+                    .bind(order_id)
+                    .bind(&reason)
+                    .bind(user),
+                )
+                .await?;
+                tell_kitchen_cancelled(tx, order_id, &reason, user, None, None).await?;
                 Ok(Decision::Commit {
                     result: shown(tx, order_id).await?,
                     audit: Audit::new("cancel_order", "restaurant_order", order_id),
@@ -1068,4 +1154,80 @@ pub async fn get_order(
     text.map(|(text,)| serde_json::from_str(&text))
         .transpose()
         .map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))
+}
+
+/// A page of a branch's open orders.
+#[derive(Debug)]
+pub struct OrderPage {
+    pub orders: Vec<Value>,
+    pub next_cursor: Option<Uuid>,
+}
+
+/// `list_open_orders` (V5, decided by Mwapsam 27 Dec 2026): at a till, the
+/// open orders of every till session in that till's branch, oldest first,
+/// as summaries (the full order is read by id, at its own till), a page at
+/// a time after the order `after`. Billed, paid and cancelled orders are
+/// left out. Refused `product_not_enabled` outside Restaurant.
+pub async fn list_open_orders(
+    pool: &PgPool,
+    cashier: &Cashier,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<OrderPage, CommandError> {
+    let mut tx = ReadTx::<Retail>::begin_pos(pool, cashier, None).await?;
+    require_product_for_read(&mut tx, Product::Restaurant).await?;
+    let rows: Vec<(Uuid, String)> = tx
+        .fetch_all(
+            sqlx::query_as(concat!(
+                "SELECT o.id, json_build_object( \
+                   'order_id', o.id, \
+                   'status', o.status, \
+                   'call_number', o.call_number, \
+                   'table_id', o.table_id, \
+                   'table_name', rt.name, \
+                   'till_session_id', o.till_session_id, \
+                   'till_code', t.code, \
+                   'opened_by_user_id', o.created_by_user_id, \
+                   'created_at', to_char(o.created_at AT TIME ZONE 'UTC', \
+                                         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                   'currency', ts.currency::text, \
+                   'line_count', s.line_count, \
+                   'total_minor', s.total_minor)::text \
+                 FROM retail.till_sessions ts \
+                 JOIN retail.tills t ON t.id = ts.till_id AND t.organization_id = ts.organization_id \
+                 JOIN retail.restaurant_orders o \
+                   ON o.organization_id = ts.organization_id AND o.till_session_id = ts.id \
+                  AND o.status = 'open' \
+                 LEFT JOIN retail.restaurant_tables rt \
+                   ON rt.organization_id = o.organization_id AND rt.id = o.table_id \
+                 CROSS JOIN LATERAL (SELECT count(*)::int AS line_count, \
+                     COALESCE(sum((l.unit_price_minor + mm.changes) * l.quantity), 0)::bigint \
+                       AS total_minor \
+                   FROM ",
+                active_lines!(),
+                line_modifiers!(),
+                " WHERE l.action <> 'remove') s \
+                 WHERE ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $1) \
+                   AND ($2::uuid IS NULL OR (o.created_at, o.id) > \
+                        (SELECT a.created_at, a.id FROM retail.restaurant_orders a \
+                          WHERE a.id = $2)) \
+                 ORDER BY o.created_at, o.id LIMIT $3"
+            ))
+            .bind(cashier.till_id())
+            .bind(after)
+            .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    tx.finish().await?;
+    let more = rows.len() > usize::from(limit);
+    let mut orders = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for (id, text) in rows.into_iter().take(usize::from(limit)) {
+        orders.push(parse(&text).map_err(CommandError::Database)?);
+        last = Some(id);
+    }
+    Ok(OrderPage {
+        orders,
+        next_cursor: if more { last } else { None },
+    })
 }

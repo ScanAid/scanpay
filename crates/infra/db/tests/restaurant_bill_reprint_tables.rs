@@ -238,3 +238,16 @@ async fn r08_another_organization_sees_no_reprint_and_cannot_add_one() {
     .await;
     assert!(failed(theirs), "row-level security");
 }
+
+#[tokio::test]
+async fn pos09_a_voided_bill_is_never_reprinted() {
+    seed(5).await;
+    let mut conn = producer(&org(5)).await;
+    run(&mut conn, 5, &[PRODUCE, LINE, BILLED, VOIDED, REOPENED])
+        .await
+        .unwrap();
+    assert!(
+        failed(reprint(&mut conn, 5, 1).await),
+        "a voided bill has no receipt to reprint"
+    );
+}

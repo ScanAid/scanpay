@@ -5,7 +5,9 @@
 //! lines since removed are removed. A line removed before it was ever sent
 //! never reaches the kitchen. Cutting a sent line (removing it, or lowering
 //! its quantity below what was sent) needs a reason and a caller holding
-//! `till.manage`. Printing, screens and course timing stay with clients.
+//! `till.manage`. Cancelling an order the kitchen has seen sends one last
+//! ticket, marked cancelled, removing everything the kitchen has. Printing,
+//! screens and course timing stay with clients.
 
 use uuid::Uuid;
 
@@ -114,6 +116,29 @@ pub fn changes(now: &[LineNow], sent: &[LineSent]) -> Vec<Change> {
     out
 }
 
+/// What a cancelled order's last ticket holds (V5, decided by Mwapsam 27 Dec
+/// 2026): every line the kitchen has, reported removed against what it had,
+/// at the line's latest record. A line the kitchen never had, or was already
+/// told was removed, is not on it; an order the kitchen never saw gets none.
+pub fn cancel_changes(now: &[LineNow], sent: &[LineSent]) -> Vec<Change> {
+    let mut out: Vec<Change> = sent
+        .iter()
+        .filter(|last| last.quantity.is_some())
+        .filter_map(|last| {
+            let line = now.iter().find(|l| l.line_no == last.line_no)?;
+            Some(Change {
+                line_no: last.line_no,
+                seq: line.seq,
+                kind: ChangeKind::Removed,
+                quantity: None,
+                previous_quantity: last.quantity,
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| c.line_no);
+    out
+}
+
 fn same_set(a: &[Uuid], b: &[Uuid]) -> bool {
     let mut a = a.to_vec();
     let mut b = b.to_vec();
@@ -170,6 +195,56 @@ mod tests {
             quantity,
             modifiers: modifiers.iter().copied().map(m).collect(),
         }
+    }
+
+    #[test]
+    fn a_cancel_ticket_removes_every_line_the_kitchen_has_against_what_it_had() {
+        let lines = [
+            now(1, 1, Some(2), &[]),
+            now(2, 5, Some(4), &[7]),
+            now(3, 6, None, &[]),
+            now(4, 4, None, &[]),
+            now(5, 8, Some(1), &[]),
+        ];
+        let kitchen = [
+            sent(1, 1, Some(2), &[]),
+            sent(2, 2, Some(3), &[]),
+            sent(3, 3, Some(1), &[]),
+            sent(4, 4, None, &[]),
+        ];
+        assert_eq!(
+            cancel_changes(&lines, &kitchen),
+            vec![
+                Change {
+                    line_no: 1,
+                    seq: 1,
+                    kind: ChangeKind::Removed,
+                    quantity: None,
+                    previous_quantity: Some(2),
+                },
+                Change {
+                    line_no: 2,
+                    seq: 5,
+                    kind: ChangeKind::Removed,
+                    quantity: None,
+                    previous_quantity: Some(3),
+                },
+                Change {
+                    line_no: 3,
+                    seq: 6,
+                    kind: ChangeKind::Removed,
+                    quantity: None,
+                    previous_quantity: Some(1),
+                },
+            ],
+            "line 4 the kitchen knows is gone and line 5 it never had are not on it"
+        );
+    }
+
+    #[test]
+    fn an_order_the_kitchen_never_saw_gets_no_cancel_ticket() {
+        assert!(cancel_changes(&[now(1, 1, Some(2), &[])], &[]).is_empty());
+        assert!(cancel_changes(&[now(1, 2, None, &[])], &[sent(1, 2, None, &[])]).is_empty());
     }
 
     #[test]

@@ -919,6 +919,22 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &d_pos,
         )
         .await;
+    // Nor can D's Owner from the workspace (V5, 27 Dec 2026).
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/cancel",
+            (
+                &format!("/v1/restaurant/orders/{order}/cancel"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{}/cancel", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &d_bearer,
+        )
+        .await;
 
     // Restaurant modifiers: D sees none of C's, can't retire one, and can't
     // put one on a line of its own order; each answers as for an unknown one.
@@ -1041,6 +1057,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/restaurant/tickets",
             &d_pos,
             &[&c_ticket],
+        )
+        .await;
+
+    // Open orders: C's terminal lists C's open order; D's lists none of C's.
+    let c_open = client
+        .own("GET", "/v1/restaurant/orders", &c_pos, None)
+        .await;
+    assert!(c_open.to_string().contains(&order), "{c_open}");
+    client
+        .lists_none(
+            "/v1/restaurant/orders",
+            "/v1/restaurant/orders",
+            &d_pos,
+            &[&order],
         )
         .await;
 

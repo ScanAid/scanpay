@@ -1197,7 +1197,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "version": 1 })),
     )
     .await;
-    // V5: a takeaway order at the cafe's till: opened, read, a line added,
+    // V5: a takeaway order at the cafe's till: opened, read, listed, a line added,
     // changed and removed, a line with a modifier whose modifiers are then
     // cleared, then cancelled by its opener.
     let order = Uuid::now_v7();
@@ -1213,6 +1213,14 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         200,
         "GET",
         &format!("/v1/restaurant/orders/{order}"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/restaurant/orders?limit=10",
         Some(&cafe_pos),
         None,
     )
@@ -1289,6 +1297,33 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("/v1/restaurant/orders/{order}/cancel"),
         Some(&cafe_pos),
         Some(json!({ "reason": "customer left" })),
+    )
+    .await;
+    // The kitchen had it, so it is told: the order's last ticket is a cancel.
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/orders/{order}/tickets"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    // V5 (27 Dec 2026): the Owner cancels another order from the workspace.
+    let stuck = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": stuck })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/orders/{stuck}/cancel"),
+        Some(cafe_bearer),
+        Some(json!({ "reason": "stuck" })),
     )
     .await;
     // V5: another order is billed, its bill read and voided (the order is

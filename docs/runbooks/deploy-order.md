@@ -28,6 +28,10 @@ If an old worker did deliver a founding event after the migration, that organiza
 
 A paid Restaurant bill reaches the report totals through its `restaurant_bill.completed` event. A worker built before this migration has no consumer for that event and publishes it as done, so the bill is never counted. Rebuild the day of any bill paid while an old worker ran (`POST /v1/reports/rebuild`), and the day of any bill paid before this deploy.
 
+## `20261227000000` (retail cancel tickets) needs no stop
+
+It changes what the API writes, not the worker. An API built before it cancels an order without telling the kitchen (no cancel ticket) and writes sends without a kind, which the column's default makes sends. Nothing it writes is refused, so apply the migration, then replace the APIs as usual. An order cancelled by an old API during the change gets no cancel ticket; nothing repairs that afterwards.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.

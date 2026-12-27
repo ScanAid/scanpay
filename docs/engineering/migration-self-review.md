@@ -1266,3 +1266,20 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 9 | A new migration; no earlier one is edited. No backfill. An older API never writes the table, so the deploy order is the usual one |
 | 10 | Pending: complete on the pull request |
 
+### `20261227000000`: Restaurant cancel tickets
+
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Why:** V5, with this slice's choice by Mwapsam on 27 Dec 2026: when an order the kitchen has is cancelled, one last ticket, marked cancelled, removes every line the kitchen has, with the reason; an order the kitchen never saw gets none.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261227000000_retail_restaurant_kitchen_cancel_tickets.sql`, in the `retail` schema only. No cross-schema key |
+| 2 | Opens with the guard. Alters one table (`restaurant_kitchen_tickets`: columns `kind` and `cancel_reason`, one check constraint), adds one partial unique index, and replaces three trigger functions from `20261226000016` in place (`restaurant_kitchen_tickets_continue`, `restaurant_kitchen_ticket_lines_fit`, `restaurant_kitchen_ticket_is_whole`); owned by `scanpay_owner`; no role is created |
+| 3 | No grant changes: `retail_producer` keeps SELECT and INSERT on both ticket tables (append-only). `CREATE OR REPLACE` keeps each function's owner, its PUBLIC revoke and its triggers |
+| 4 | RLS unchanged (enabled and forced, `own_organization` through `nullif`); the existing schema test that another organization sees no ticket still passes |
+| 5 | Rules held by the schema: a ticket is a `send` or a `cancel`; a cancel has a trimmed reason of 1 to 200 characters and a send has none; a send is never for a cancelled order and a cancel only for one; at most one cancel an order (partial unique index); each cancel line is `removed`, at its line's latest record, against what the kitchen last had, and only for a line the kitchen has; at commit a cancel ticket has a line and leaves nothing in the kitchen. Numbering per order and the branch feed are unchanged |
+| 6 | **Changes to existing objects.** `kind` is added `NOT NULL DEFAULT 'send'` (a constant default, so no table rewrite; every existing ticket becomes a send, which it was) and keeps its default, so an API built before this migration still writes valid sends. The three functions keep every rule of `20261226000016` for a send; the only change for a send is that "what the kitchen last had" now leaves out the ticket being written, which a send never held before (a line appears once a ticket) |
+| 7 | Full workspace on the final code (27 Dec 2026): 1297 passed, 0 failed, 125 binaries; fmt and Clippy (`-D warnings`) clean. Tests: 5 new schema tests in `crates/infra/db/tests/restaurant_kitchen_ticket_tables.rs`. The 3 that write a valid cancel ticket were seen failing before the migration existed; the refusal cases passed before the migration only because every insert failed then (no `kind` column), so they were not seen failing for the right reason. One setup bug in a test (unsent changes in the first ticket's transaction) was fixed. With the migration: 14 of 14 pass. The commands' tests (`crates/domains/retail/tests/restaurant_kitchen_tickets.rs`, 3 new, and `restaurant_orders.rs`, 2 new) were seen failing first only as a compile failure, then pass (10 and 29); a pure unit test of `cancel_changes` was seen failing first, then passes |
+| 8 | Concurrency: the cancel locks the order row `FOR UPDATE`, then takes the branch feed's transaction lock, as a send does, so feed numbers commit in order; the partial unique index is the backstop against two cancel tickets |
+| 9 | A new migration; no earlier one is edited. No backfill. An API built before this migration cancels without telling the kitchen (no cancel ticket) until it is replaced; nothing it writes is refused. The worker is not involved. See `docs/runbooks/deploy-order.md` |
+| 10 | Pending: complete on the pull request |

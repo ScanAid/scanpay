@@ -5,7 +5,8 @@
 //! reading after its last feed number misses none. The API records and lists
 //! tickets; printing, screens and course timing stay with clients. Billing
 //! doesn't depend on tickets, so an order is sent whatever its status, except
-//! cancelled.
+//! cancelled. Cancelling an order the kitchen has seen sends one last
+//! ticket, marked `cancel` (27 Dec 2026).
 //!
 //! Lock order (TX-6): the order, then the branch's feed (a transaction lock
 //! held to commit).
@@ -20,7 +21,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
-use crate::domain::restaurant_kitchen::{KitchenRefusal, LineNow, LineSent, changes};
+use crate::domain::restaurant_kitchen::{
+    Change, KitchenRefusal, LineNow, LineSent, cancel_changes, changes,
+};
 
 const CREATE: &str = "sale.create";
 
@@ -48,6 +51,8 @@ macro_rules! ticket_object {
                'ticket_id', t.id, \
                'order_id', t.order_id, \
                'ticket_no', t.ticket_no, \
+               'kind', t.kind, \
+               'cancel_reason', t.cancel_reason, \
                'feed_no', t.feed_no, \
                'call_number', o.call_number, \
                'table_id', o.table_id, \
@@ -72,7 +77,8 @@ macro_rules! ticket_object {
                   AND r.seq = k.seq \
                  LEFT JOIN LATERAL (SELECT p.seq FROM retail.restaurant_kitchen_ticket_lines p \
                      WHERE p.organization_id = k.organization_id AND p.order_id = k.order_id \
-                       AND p.line_no = k.line_no AND p.seq < k.seq \
+                       AND p.line_no = k.line_no AND p.ticket_id <> k.ticket_id \
+                       AND p.seq <= k.seq \
                      ORDER BY p.seq DESC LIMIT 1) prev ON true \
                 WHERE k.organization_id = t.organization_id AND k.ticket_id = t.id))"
         )
@@ -161,122 +167,26 @@ pub async fn send_order(
                         code: KitchenRefusal::OrderCancelled.code(),
                     });
                 }
-                let now: Vec<LineRow> = tx
-                    .fetch_all(
-                        sqlx::query_as(
-                            "SELECT l.line_no, l.seq, l.quantity, \
-                                    retail.restaurant_order_record_modifiers($1, $2, l.seq) \
-                             FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
-                                     FROM retail.restaurant_order_lines \
-                                    WHERE order_id = $2 ORDER BY line_no, seq DESC) l",
-                        )
-                        .bind(organization)
-                        .bind(order_id),
-                    )
-                    .await?;
-                let sent: Vec<LineRow> = tx
-                    .fetch_all(
-                        sqlx::query_as(
-                            "SELECT k.line_no, k.seq, k.quantity, \
-                                    retail.restaurant_order_record_modifiers($1, $2, k.seq) \
-                             FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
-                                     FROM retail.restaurant_kitchen_ticket_lines \
-                                    WHERE order_id = $2 ORDER BY line_no, seq DESC) k",
-                        )
-                        .bind(organization)
-                        .bind(order_id),
-                    )
-                    .await?;
-                let now: Vec<LineNow> = now
-                    .into_iter()
-                    .map(|(line_no, seq, quantity, modifiers)| LineNow {
-                        line_no,
-                        seq,
-                        quantity,
-                        modifiers,
-                    })
-                    .collect();
-                let sent: Vec<LineSent> = sent
-                    .into_iter()
-                    .map(|(line_no, seq, quantity, modifiers)| LineSent {
-                        line_no,
-                        seq,
-                        quantity,
-                        modifiers,
-                    })
-                    .collect();
+                let (now, sent) = lines_of(tx, organization, order_id).await?;
                 let lines = changes(&now, &sent);
                 if lines.is_empty() {
                     return Ok(Decision::Refuse {
                         code: KitchenRefusal::NothingToSend.code(),
                     });
                 }
-                // The branch's feed numbers commit in order: one sender at a
-                // time per branch, to commit.
-                tx.execute(
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                        .bind(format!("restaurant_kitchen_feed:{organization}:{branch}")),
-                )
-                .await?;
-                let (ticket_no, feed_no): (i32, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT (SELECT COALESCE(max(ticket_no), 0) + 1 \
-                                       FROM retail.restaurant_kitchen_tickets \
-                                      WHERE order_id = $1)::int, \
-                                    (SELECT COALESCE(max(feed_no), 0) + 1 \
-                                       FROM retail.restaurant_kitchen_tickets \
-                                      WHERE branch_ref = $2)::bigint",
-                        )
-                        .bind(order_id)
-                        .bind(branch),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
-                let ticket = Uuid::now_v7();
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.restaurant_kitchen_tickets \
-                           (organization_id, id, order_id, ticket_no, branch_ref, feed_no, \
-                            till_session_ref, sent_by_user_id, device_ref, cashier_session_ref, \
-                            sent_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp())",
-                    )
-                    .bind(organization)
-                    .bind(ticket)
-                    .bind(order_id)
-                    .bind(ticket_no)
-                    .bind(branch)
-                    .bind(feed_no)
-                    .bind(session)
-                    .bind(user)
-                    .bind(device)
-                    .bind(cashier_session),
-                )
-                .await?;
-                let line_nos: Vec<i16> = lines.iter().map(|c| c.line_no).collect();
-                let kinds: Vec<&str> = lines.iter().map(|c| c.kind.as_str()).collect();
-                let seqs: Vec<i32> = lines.iter().map(|c| c.seq).collect();
-                let quantities: Vec<Option<i32>> = lines.iter().map(|c| c.quantity).collect();
-                let previous: Vec<Option<i32>> =
-                    lines.iter().map(|c| c.previous_quantity).collect();
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.restaurant_kitchen_ticket_lines \
-                           (organization_id, ticket_id, order_id, line_no, change, seq, \
-                            quantity, previous_quantity) \
-                         SELECT $1, $2, $3, x.line_no, x.change, x.seq, x.quantity, x.previous \
-                         FROM unnest($4::smallint[], $5::text[], $6::int[], $7::int[], \
-                                     $8::int[]) AS x(line_no, change, seq, quantity, previous)",
-                    )
-                    .bind(organization)
-                    .bind(ticket)
-                    .bind(order_id)
-                    .bind(&line_nos)
-                    .bind(&kinds)
-                    .bind(&seqs)
-                    .bind(&quantities)
-                    .bind(&previous),
+                let ticket = write_ticket(
+                    tx,
+                    &Ticket {
+                        organization,
+                        order_id,
+                        session,
+                        branch,
+                        user,
+                        device: Some(device),
+                        cashier_session: Some(cashier_session),
+                        cancel_reason: None,
+                    },
+                    &lines,
                 )
                 .await?;
                 let text: String = tx
@@ -300,6 +210,209 @@ pub async fn send_order(
         },
     )
     .await
+}
+
+/// Each line of the order as it stands and as the kitchen last had it.
+async fn lines_of(
+    tx: &mut CommandTx<Retail>,
+    organization: Uuid,
+    order_id: Uuid,
+) -> Result<(Vec<LineNow>, Vec<LineSent>), sqlx::Error> {
+    let now: Vec<LineRow> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT l.line_no, l.seq, l.quantity, \
+                        retail.restaurant_order_record_modifiers($1, $2, l.seq) \
+                 FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
+                         FROM retail.restaurant_order_lines \
+                        WHERE order_id = $2 ORDER BY line_no, seq DESC) l",
+            )
+            .bind(organization)
+            .bind(order_id),
+        )
+        .await?;
+    let sent: Vec<LineRow> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT k.line_no, k.seq, k.quantity, \
+                        retail.restaurant_order_record_modifiers($1, $2, k.seq) \
+                 FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
+                         FROM retail.restaurant_kitchen_ticket_lines \
+                        WHERE order_id = $2 ORDER BY line_no, seq DESC) k",
+            )
+            .bind(organization)
+            .bind(order_id),
+        )
+        .await?;
+    let now = now
+        .into_iter()
+        .map(|(line_no, seq, quantity, modifiers)| LineNow {
+            line_no,
+            seq,
+            quantity,
+            modifiers,
+        })
+        .collect();
+    let sent = sent
+        .into_iter()
+        .map(|(line_no, seq, quantity, modifiers)| LineSent {
+            line_no,
+            seq,
+            quantity,
+            modifiers,
+        })
+        .collect();
+    Ok((now, sent))
+}
+
+/// Who sends a ticket, for which order, and (for a cancel) why.
+struct Ticket {
+    organization: Uuid,
+    order_id: Uuid,
+    session: Uuid,
+    branch: Uuid,
+    user: Uuid,
+    device: Option<Uuid>,
+    cashier_session: Option<Uuid>,
+    /// `Some` makes it the order's cancel ticket.
+    cancel_reason: Option<String>,
+}
+
+/// Writes a ticket of `lines`, next in its order and its branch's feed, and
+/// returns its id.
+async fn write_ticket(
+    tx: &mut CommandTx<Retail>,
+    ticket: &Ticket,
+    lines: &[Change],
+) -> Result<Uuid, sqlx::Error> {
+    // The branch's feed numbers commit in order: one sender at a time per
+    // branch, to commit.
+    tx.execute(
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(format!(
+            "restaurant_kitchen_feed:{}:{}",
+            ticket.organization, ticket.branch
+        )),
+    )
+    .await?;
+    let (ticket_no, feed_no): (i32, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT (SELECT COALESCE(max(ticket_no), 0) + 1 \
+                           FROM retail.restaurant_kitchen_tickets \
+                          WHERE order_id = $1)::int, \
+                        (SELECT COALESCE(max(feed_no), 0) + 1 \
+                           FROM retail.restaurant_kitchen_tickets \
+                          WHERE branch_ref = $2)::bigint",
+            )
+            .bind(ticket.order_id)
+            .bind(ticket.branch),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let id = Uuid::now_v7();
+    let kind = if ticket.cancel_reason.is_some() {
+        "cancel"
+    } else {
+        "send"
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.restaurant_kitchen_tickets \
+               (organization_id, id, order_id, ticket_no, branch_ref, feed_no, \
+                till_session_ref, sent_by_user_id, device_ref, cashier_session_ref, \
+                sent_at, kind, cancel_reason) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp(), $11, $12)",
+        )
+        .bind(ticket.organization)
+        .bind(id)
+        .bind(ticket.order_id)
+        .bind(ticket_no)
+        .bind(ticket.branch)
+        .bind(feed_no)
+        .bind(ticket.session)
+        .bind(ticket.user)
+        .bind(ticket.device)
+        .bind(ticket.cashier_session)
+        .bind(kind)
+        .bind(ticket.cancel_reason.as_deref()),
+    )
+    .await?;
+    let line_nos: Vec<i16> = lines.iter().map(|c| c.line_no).collect();
+    let kinds: Vec<&str> = lines.iter().map(|c| c.kind.as_str()).collect();
+    let seqs: Vec<i32> = lines.iter().map(|c| c.seq).collect();
+    let quantities: Vec<Option<i32>> = lines.iter().map(|c| c.quantity).collect();
+    let previous: Vec<Option<i32>> = lines.iter().map(|c| c.previous_quantity).collect();
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.restaurant_kitchen_ticket_lines \
+               (organization_id, ticket_id, order_id, line_no, change, seq, \
+                quantity, previous_quantity) \
+             SELECT $1, $2, $3, x.line_no, x.change, x.seq, x.quantity, x.previous \
+             FROM unnest($4::smallint[], $5::text[], $6::int[], $7::int[], \
+                         $8::int[]) AS x(line_no, change, seq, quantity, previous)",
+        )
+        .bind(ticket.organization)
+        .bind(id)
+        .bind(ticket.order_id)
+        .bind(&line_nos)
+        .bind(&kinds)
+        .bind(&seqs)
+        .bind(&quantities)
+        .bind(&previous),
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Tells the kitchen an order was just cancelled (V5, decided by Mwapsam 27
+/// Dec 2026): in the cancel's own transaction, one last ticket marked
+/// `cancel` with `reason`, removing every line the kitchen has against what
+/// it had. Nothing for an order the kitchen never saw or no longer has
+/// anything of. `device` and `cashier_session` are `None` for a member
+/// cancelling from the workspace.
+pub(super) async fn tell_kitchen_cancelled(
+    tx: &mut CommandTx<Retail>,
+    order_id: Uuid,
+    reason: &str,
+    user: Uuid,
+    device: Option<Uuid>,
+    cashier_session: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let organization = tx.organization_id().as_uuid();
+    let (session, branch): (Uuid, Uuid) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT s.id, s.branch_ref \
+                 FROM retail.restaurant_orders o \
+                 JOIN retail.till_sessions s \
+                   ON s.id = o.till_session_id AND s.organization_id = o.organization_id \
+                 WHERE o.id = $1",
+            )
+            .bind(order_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let (now, sent) = lines_of(tx, organization, order_id).await?;
+    let lines = cancel_changes(&now, &sent);
+    if lines.is_empty() {
+        return Ok(());
+    }
+    write_ticket(
+        tx,
+        &Ticket {
+            organization,
+            order_id,
+            session,
+            branch,
+            user,
+            device,
+            cashier_session,
+            cancel_reason: Some(reason.to_owned()),
+        },
+        &lines,
+    )
+    .await?;
+    Ok(())
 }
 
 /// One order's tickets, by number, at the order's till; none for another

@@ -402,3 +402,101 @@ async fn v5_tickets_are_refused_outside_restaurant() {
         Err(CommandError::Refused("product_not_enabled"))
     ));
 }
+
+// V5 (decided by Mwapsam 27 Dec 2026): cancelling an order the kitchen has
+// seen sends one last ticket, marked `cancel` with the reason, removing
+// every line the kitchen has against what it had; an order the kitchen never
+// saw gets none. A member cancelling from the workspace tells it too.
+
+async fn tickets(who: &Cashier, order: Uuid) -> Vec<Value> {
+    db::list_order_tickets(&pool().await, who, order)
+        .await
+        .unwrap()
+        .unwrap()["tickets"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn v5_cancelling_an_order_the_kitchen_has_sends_a_cancel_ticket() {
+    let kitchen = kitchen(170, Product::Restaurant).await;
+    let pool = pool().await;
+    let order = open(&kitchen).await;
+    add(&kitchen, order, kitchen.burger, 2, &[]).await;
+    add(&kitchen, order, kitchen.soda, 1, &[]).await;
+    succeeded(send(&kitchen.waiter, order).await);
+    succeeded(set_quantity(&kitchen.waiter, order, 1, 3, None).await);
+    add(&kitchen, order, kitchen.soda, 4, &[]).await;
+
+    let key = key();
+    let cancelled =
+        succeeded(db::cancel_order(&pool, &kitchen.waiter, key, "req", order, "guest left").await);
+    assert_eq!(cancelled["status"], "cancelled");
+    let again =
+        succeeded(db::cancel_order(&pool, &kitchen.waiter, key, "req", order, "guest left").await);
+    assert_eq!(again, cancelled);
+
+    let all = tickets(&kitchen.waiter, order).await;
+    assert_eq!(all.len(), 2, "one cancel ticket, even after a retry");
+    assert_eq!(all[0]["kind"], "send");
+    assert_eq!(all[0]["cancel_reason"], Value::Null);
+    let last = &all[1];
+    assert_eq!(last["kind"], "cancel");
+    assert_eq!(last["cancel_reason"], "guest left");
+    assert_eq!(last["ticket_no"], 2);
+    assert_eq!(
+        summary(last),
+        vec![
+            (1, "removed".into(), None, Some(2)),
+            (2, "removed".into(), None, Some(1)),
+        ],
+        "what the kitchen had; line 3 never reached it"
+    );
+    let feed = db::kitchen_feed(&pool, &kitchen.waiter, 0, 100)
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = feed["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["send", "cancel"]);
+}
+
+#[tokio::test]
+async fn v5_an_order_the_kitchen_never_saw_or_no_longer_has_is_cancelled_without_a_ticket() {
+    let kitchen = kitchen(180, Product::Restaurant).await;
+    let pool = pool().await;
+    let unseen = open(&kitchen).await;
+    add(&kitchen, unseen, kitchen.burger, 1, &[]).await;
+    succeeded(db::cancel_order(&pool, &kitchen.waiter, key(), "req", unseen, "left").await);
+    assert!(tickets(&kitchen.waiter, unseen).await.is_empty());
+
+    let emptied = open(&kitchen).await;
+    add(&kitchen, emptied, kitchen.soda, 1, &[]).await;
+    succeeded(send(&kitchen.waiter, emptied).await);
+    succeeded(remove(&kitchen.manager, emptied, 1, Some("spilt")).await);
+    succeeded(send(&kitchen.waiter, emptied).await);
+    succeeded(db::cancel_order(&pool, &kitchen.waiter, key(), "req", emptied, "left").await);
+    let all = tickets(&kitchen.waiter, emptied).await;
+    assert_eq!(all.len(), 2, "the kitchen has nothing left to remove");
+    assert!(all.iter().all(|t| t["kind"] == "send"));
+}
+
+#[tokio::test]
+async fn v5_a_member_cancelling_from_the_workspace_tells_the_kitchen() {
+    let kitchen = kitchen(190, Product::Restaurant).await;
+    let pool = pool().await;
+    let order = open(&kitchen).await;
+    add(&kitchen, order, kitchen.burger, 1, &[]).await;
+    succeeded(send(&kitchen.waiter, order).await);
+    succeeded(
+        db::cancel_order_as_member(&pool, &kitchen.owner, key(), "req", order, "stuck").await,
+    );
+    let all = tickets(&kitchen.waiter, order).await;
+    assert_eq!(all[1]["kind"], "cancel");
+    assert_eq!(all[1]["cancel_reason"], "stuck");
+    assert_eq!(summary(&all[1]), vec![(1, "removed".into(), None, Some(1))]);
+}

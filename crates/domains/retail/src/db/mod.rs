@@ -43,9 +43,9 @@ pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
 pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
 pub use restaurant_modifier::{create_modifier, list_modifiers, retire_modifier};
 pub use restaurant_order::{
-    add_order_line, add_order_line_with_modifiers, cancel_order, get_order, open_order,
-    remove_order_line, remove_order_line_with_reason, set_order_line_modifiers,
-    set_order_line_quantity, set_order_line_quantity_with_reason,
+    OrderPage, add_order_line, add_order_line_with_modifiers, cancel_order, cancel_order_as_member,
+    get_order, list_open_orders, open_order, remove_order_line, remove_order_line_with_reason,
+    set_order_line_modifiers, set_order_line_quantity, set_order_line_quantity_with_reason,
 };
 pub use restaurant_table::{
     close_restaurant_table, create_restaurant_table, list_restaurant_tables,

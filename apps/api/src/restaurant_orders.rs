@@ -5,7 +5,8 @@
 //! `POST /v1/restaurant/orders` opens an order (the device's order id is its
 //! key, so a retry returns the same order); lines are added, changed and
 //! removed as records (R3); an order is cancelled by its opener with a
-//! reason. An organization that doesn't run Restaurant is refused
+//! reason (or, 27 Dec 2026, by an Owner or Manager with their member token); `GET /v1/restaurant/orders` lists the till's branch's open
+//! orders. An organization that doesn't run Restaurant is refused
 //! `product_not_enabled` (POS-26). The handler authenticates, then parses,
 //! then calls retail. Nothing here logs a name or a reason.
 
@@ -28,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, cashier},
+    caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -41,7 +42,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 #[rustfmt::skip]
 pub fn routes(api: Api) -> Router {
     Router::new()
-        .route("/v1/restaurant/orders", post(open))
+        .route("/v1/restaurant/orders", post(open).get(list))
         .route("/v1/restaurant/orders/{id}", get(read))
         .route("/v1/restaurant/orders/{id}/lines", post(add_line))
         .route("/v1/restaurant/orders/{id}/lines/{line_no}", patch(change_line))
@@ -98,6 +99,16 @@ struct FeedQuery {
     after: Option<i64>,
     limit: Option<u32>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+}
+
+const LIST_LIMIT: u16 = 50;
+const LIST_LIMIT_MAX: u16 = 100;
 
 const FEED_LIMIT: u32 = 100;
 const FEED_LIMIT_MAX: u32 = 200;
@@ -432,8 +443,8 @@ async fn cancel(
     path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<CancelBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &limits, &headers).await {
-        Ok(cashier) => cashier,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -445,15 +456,32 @@ async fn cancel(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let cancelled = db::cancel_order(
-        &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        order_id,
-        &body.reason,
-    )
-    .await;
+    // At the till with a cashier token, or (V5, 27 Dec 2026) from the
+    // workspace with a member's own token holding `till.manage`.
+    let cancelled = match &caller {
+        Reader::Terminal(cashier) => {
+            db::cancel_order(
+                &pool,
+                cashier,
+                key,
+                request_id(&headers),
+                order_id,
+                &body.reason,
+            )
+            .await
+        }
+        Reader::Member(signed_in) => {
+            db::cancel_order_as_member(
+                &pool,
+                signed_in,
+                key,
+                request_id(&headers),
+                order_id,
+                &body.reason,
+            )
+            .await
+        }
+    };
     command_response(
         &headers,
         "cancel_order",
@@ -513,6 +541,32 @@ async fn tickets(
     };
     let listed = db::list_order_tickets(&pool, &cashier, order_id).await;
     read_response(&headers, "list_order_tickets", listed)
+}
+
+/// `GET /v1/restaurant/orders`: the till's branch's open orders, oldest
+/// first, as summaries, a page at a time.
+async fn list(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(LIST_LIMIT);
+    if !(1..=LIST_LIMIT_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    let page = db::list_open_orders(&pool, &cashier, query.cursor, limit)
+        .await
+        .map(|page| {
+            Some(serde_json::json!({ "orders": page.orders, "next_cursor": page.next_cursor }))
+        });
+    read_response(&headers, "list_open_orders", page)
 }
 
 async fn feed(
@@ -1698,6 +1752,222 @@ mod tests {
             )
             .await,
             "product_not_enabled"
+        );
+    }
+
+    async fn list(router: &Router, bearer: Option<&str>, query: &str) -> Response<Body> {
+        send(
+            router,
+            "GET",
+            &format!("/v1/restaurant/orders{query}"),
+            bearer,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn v5_a_till_lists_its_branchs_open_orders_a_page_at_a_time() {
+        let router = router().await;
+        let cafe = restaurant(800).await;
+        let theirs = restaurant(810).await;
+        let first = opened(&router, &cafe.waiter).await;
+        add(&router, &cafe.waiter, first, cafe.soda, 2).await;
+        let second = opened(&router, &cafe.colleague).await;
+        let cancelled = opened(&router, &cafe.waiter).await;
+        cancel(&router, &cafe.waiter, cancelled, "mistake").await;
+
+        let all = list(&router, Some(&cafe.colleague), "").await;
+        assert_eq!(all.status(), StatusCode::OK);
+        let all = json_body(all).await;
+        let orders = all["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0]["order_id"], first.to_string());
+        assert_eq!(orders[0]["line_count"], 1);
+        assert_eq!(orders[0]["total_minor"], 3000);
+        assert_eq!(orders[0]["till_session_id"], cafe.till_session.to_string());
+        assert_eq!(orders[1]["order_id"], second.to_string());
+        assert_eq!(all["next_cursor"], Value::Null);
+
+        let page = json_body(list(&router, Some(&cafe.waiter), "?limit=1").await).await;
+        assert_eq!(page["orders"].as_array().unwrap().len(), 1);
+        assert_eq!(page["next_cursor"], first.to_string());
+        let rest = json_body(
+            list(
+                &router,
+                Some(&cafe.waiter),
+                &format!("?limit=1&cursor={first}"),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(rest["orders"][0]["order_id"], second.to_string());
+        assert_eq!(rest["next_cursor"], Value::Null);
+
+        let other = json_body(list(&router, Some(&theirs.waiter), "").await).await;
+        assert_eq!(other["orders"], json!([]));
+        assert_eq!(
+            list(&router, None, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            list(&router, Some(&cafe.owner), "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let _ = (cafe.org, cafe.till);
+    }
+
+    #[tokio::test]
+    async fn v5_open_order_list_refusals() {
+        let router = router().await;
+        let ours = restaurant(820).await;
+        for query in ["?limit=0", "?limit=101", "?cursor=nope", "?status=open"] {
+            assert_eq!(
+                refusal(
+                    list(&router, Some(&ours.waiter), query).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request",
+                "{query}"
+            );
+        }
+        let shop = cafe(830, Some(Product::Retail)).await;
+        assert_eq!(
+            refusal(
+                list(&router, Some(&shop.waiter), "").await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
+    }
+
+    /// A member's own token for a new member of `cafe` with `role`.
+    async fn member_bearer(cafe: &Cafe, n: u32, role: &str) -> String {
+        let options = options().await;
+        let who = user(n).await;
+        testing::seed_member(&options, cafe.org, who.user_id, role, "active").await;
+        testing::seed_bound_bearer(&options, &who, cafe.org).await
+    }
+
+    #[tokio::test]
+    async fn v5_an_owner_cancels_an_order_from_the_workspace_and_the_kitchen_is_told() {
+        let router = router().await;
+        let cafe = restaurant(840).await;
+        let order = opened(&router, &cafe.waiter).await;
+        add(&router, &cafe.waiter, order, cafe.soda, 2).await;
+        assert_eq!(
+            send_ticket(&router, &cafe.waiter, order, &key())
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let retry = key();
+        let uri = format!("/v1/restaurant/orders/{order}/cancel");
+        let body = json!({ "reason": "stuck" });
+        let cancelled = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&cafe.owner),
+            Some(&retry),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        let cancelled = json_body(cancelled).await;
+        assert_eq!(cancelled["status"], "cancelled");
+        let again = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&cafe.owner),
+            Some(&retry),
+            Some(body),
+        )
+        .await;
+        assert_eq!(json_body(again).await, cancelled);
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &uri,
+                    Some(&cafe.owner),
+                    Some(&retry),
+                    Some(json!({ "reason": "other" }))
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+
+        let tickets = send(
+            &router,
+            "GET",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            Some(&cafe.waiter),
+            None,
+            None,
+        )
+        .await;
+        let tickets = json_body(tickets).await;
+        let last = &tickets["tickets"][1];
+        assert_eq!(last["kind"], "cancel");
+        assert_eq!(last["cancel_reason"], "stuck");
+        assert_eq!(last["lines"][0]["change"], "removed");
+        assert_eq!(last["lines"][0]["previous_quantity"], 2);
+        let _ = cafe.till_session;
+    }
+
+    #[tokio::test]
+    async fn v5_member_cancel_refusals() {
+        let router = router().await;
+        let ours = restaurant(850).await;
+        let theirs = restaurant(860).await;
+        let order = opened(&router, &ours.waiter).await;
+        let cashier_member = member_bearer(&ours, 857, "cashier").await;
+        assert_eq!(
+            refusal(
+                cancel(&router, &cashier_member, order, "mine now").await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                cancel(&router, &theirs.owner, order, "not ours").await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "order_not_found"
+        );
+        assert_eq!(
+            refusal(
+                cancel(&router, &ours.owner, order, " ").await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "reason_required"
+        );
+        let shop = cafe(870, Some(Product::Retail)).await;
+        assert_eq!(
+            refusal(
+                cancel(&router, &shop.owner, Uuid::now_v7(), "no").await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
+        let manager = member_bearer(&ours, 858, "manager").await;
+        assert_eq!(
+            cancel(&router, &manager, order, "duplicate").await.status(),
+            StatusCode::OK
         );
     }
 }

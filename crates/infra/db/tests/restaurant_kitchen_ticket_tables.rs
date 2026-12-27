@@ -457,3 +457,221 @@ async fn v5_another_organization_sees_no_ticket() {
     .unwrap();
     assert_eq!(seen, 0);
 }
+
+// V5 (decided by Mwapsam 27 Dec 2026): cancelling an order the kitchen has
+// seen sends one last ticket, marked `cancel` with the reason, removing every
+// line the kitchen has against what it had.
+
+/// A cancel ticket: id, ticket number, feed number and the reason (SQL).
+macro_rules! cancel_ticket {
+    ($id:literal, $no:literal, $feed:literal, $reason:literal) => {
+        concat!(
+            "INSERT INTO retail.restaurant_kitchen_tickets (organization_id, id, order_id, \
+               ticket_no, branch_ref, feed_no, till_session_ref, sent_by_user_id, device_ref, \
+               cashier_session_ref, sent_at, kind, cancel_reason) \
+             VALUES ($1::uuid, ",
+            $id,
+            ", $5::uuid, ",
+            $no,
+            ", $8::uuid, ",
+            $feed,
+            ", $3::uuid, $2::uuid, NULL, NULL, clock_timestamp(), 'cancel', ",
+            $reason,
+            ")"
+        )
+    };
+}
+
+const CANCELLED: &str = "UPDATE retail.restaurant_orders SET status = 'cancelled', \
+       cancel_reason = 'guest left', cancelled_by_user_id = $2::uuid, \
+       cancelled_at = clock_timestamp(), version = version + 1 \
+     WHERE id = $5::uuid";
+const CANCEL: &str = cancel_ticket!("$7::uuid", "2", "2", "'guest left'");
+const CANCEL_LINE_1: &str = ticket_line!("$7::uuid", "1", "removed", "1", "NULL", "2");
+
+#[tokio::test]
+async fn v5_a_cancelled_order_sends_one_cancel_ticket_removing_what_the_kitchen_has() {
+    seed(10).await;
+    as_producer(10, &[FIRST, FIRST_LINE_1]).await.unwrap();
+    as_producer(10, &[CANCELLED, CANCEL, CANCEL_LINE_1])
+        .await
+        .unwrap();
+    refused(
+        as_producer(
+            10,
+            &[
+                cancel_ticket!("gen_random_uuid()", "3", "3", "'again'"),
+                ticket_line!("$7::uuid", "1", "removed", "1", "NULL", "2"),
+            ],
+        )
+        .await,
+        "an order has one cancel ticket",
+    );
+    let kinds: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, cancel_reason FROM retail.restaurant_kitchen_tickets \
+         WHERE organization_id = $1::uuid ORDER BY ticket_no",
+    )
+    .bind(org(10))
+    .fetch_all(&mut producer(&org(10)).await)
+    .await
+    .unwrap();
+    assert_eq!(
+        kinds,
+        vec![
+            ("send".to_owned(), None),
+            ("cancel".to_owned(), Some("guest left".to_owned()))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn v5_a_cancel_ticket_is_only_for_a_cancelled_order() {
+    seed(11).await;
+    as_producer(11, &[FIRST, FIRST_LINE_1]).await.unwrap();
+    refused(
+        as_producer(11, &[CANCEL, CANCEL_LINE_1]).await,
+        "an open order is not cancelled to the kitchen",
+    );
+}
+
+#[tokio::test]
+async fn v5_a_cancel_ticket_lists_every_line_the_kitchen_has() {
+    seed(12).await;
+    as_producer(
+        12,
+        &[
+            record!("2", "2", "add", "1", "NULL"),
+            FIRST,
+            FIRST_LINE_1,
+            ticket_line!("$6::uuid", "2", "new", "2", "1", "NULL"),
+        ],
+    )
+    .await
+    .unwrap();
+    refused(
+        as_producer(12, &[CANCELLED, CANCEL, CANCEL_LINE_1]).await,
+        "line 2 is still in the kitchen",
+    );
+    refused(
+        as_producer(12, &[CANCELLED, CANCEL]).await,
+        "a cancel ticket has a line",
+    );
+    as_producer(
+        12,
+        &[
+            CANCELLED,
+            CANCEL,
+            CANCEL_LINE_1,
+            ticket_line!("$7::uuid", "2", "removed", "2", "NULL", "1"),
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v5_a_cancel_ticket_reports_each_line_removed_against_what_the_kitchen_had() {
+    seed(13).await;
+    as_producer(13, &[FIRST, FIRST_LINE_1]).await.unwrap();
+    as_producer(
+        13,
+        &[
+            record!("2", "1", "set_quantity", "3", "NULL"),
+            record!("3", "2", "add", "1", "NULL"),
+        ],
+    )
+    .await
+    .unwrap();
+    for (line, why) in [
+        (
+            ticket_line!("$7::uuid", "1", "removed", "1", "NULL", "2"),
+            "a cancel line is at the line's latest record",
+        ),
+        (
+            ticket_line!("$7::uuid", "1", "changed", "2", "3", "2"),
+            "a cancel line is removed",
+        ),
+        (
+            ticket_line!("$7::uuid", "1", "removed", "2", "NULL", "3"),
+            "against what the kitchen had",
+        ),
+    ] {
+        refused(as_producer(13, &[CANCELLED, CANCEL, line]).await, why);
+    }
+    refused(
+        as_producer(
+            13,
+            &[
+                CANCELLED,
+                CANCEL,
+                ticket_line!("$7::uuid", "1", "removed", "2", "NULL", "2"),
+                ticket_line!("$7::uuid", "2", "removed", "3", "NULL", "1"),
+            ],
+        )
+        .await,
+        "line 2 never reached the kitchen",
+    );
+    as_producer(
+        13,
+        &[
+            CANCELLED,
+            CANCEL,
+            ticket_line!("$7::uuid", "1", "removed", "2", "NULL", "2"),
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v5_a_cancel_ticket_says_why_and_a_send_ticket_doesnt() {
+    seed(14).await;
+    as_producer(14, &[FIRST, FIRST_LINE_1]).await.unwrap();
+    for (ticket, why) in [
+        (
+            cancel_ticket!("$7::uuid", "2", "2", "NULL"),
+            "a cancel ticket has a reason",
+        ),
+        (
+            cancel_ticket!("$7::uuid", "2", "2", "' padded '"),
+            "a reason is trimmed",
+        ),
+    ] {
+        refused(
+            as_producer(14, &[CANCELLED, ticket, CANCEL_LINE_1]).await,
+            why,
+        );
+    }
+    refused(
+        as_producer(
+            14,
+            &[
+                record!("2", "1", "set_quantity", "3", "NULL"),
+                "INSERT INTO retail.restaurant_kitchen_tickets (organization_id, id, order_id, \
+                   ticket_no, branch_ref, feed_no, till_session_ref, sent_by_user_id, sent_at, \
+                   kind, cancel_reason) \
+                 VALUES ($1::uuid, $7::uuid, $5::uuid, 2, $8::uuid, 2, $3::uuid, $2::uuid, \
+                   clock_timestamp(), 'send', 'why')",
+                ticket_line!("$7::uuid", "1", "changed", "2", "3", "2"),
+            ],
+        )
+        .await,
+        "a send ticket has no cancel reason",
+    );
+    refused(
+        as_producer(
+            14,
+            &[
+                record!("2", "1", "set_quantity", "3", "NULL"),
+                "INSERT INTO retail.restaurant_kitchen_tickets (organization_id, id, order_id, \
+                   ticket_no, branch_ref, feed_no, till_session_ref, sent_by_user_id, sent_at, \
+                   kind) \
+                 VALUES ($1::uuid, $7::uuid, $5::uuid, 2, $8::uuid, 2, $3::uuid, $2::uuid, \
+                   clock_timestamp(), 'other')",
+                ticket_line!("$7::uuid", "1", "changed", "2", "3", "2"),
+            ],
+        )
+        .await,
+        "a ticket is a send or a cancel",
+    );
+}

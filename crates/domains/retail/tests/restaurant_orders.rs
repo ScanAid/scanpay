@@ -609,3 +609,250 @@ async fn v5_a_manager_at_the_till_cancels_another_cashiers_order_and_the_session
         db::close_till_session(&pool, &manager, key(), "req", cafe.till_session, k(10_000)).await,
     );
 }
+
+// V5 (decided by Mwapsam 27 Dec 2026): a till lists its branch's open
+// orders, oldest first, as summaries, a page at a time.
+
+async fn open_orders(who: &Cashier, after: Option<Uuid>, limit: u16) -> db::OrderPage {
+    db::list_open_orders(&pool().await, who, after, limit)
+        .await
+        .unwrap()
+}
+
+fn ids(page: &db::OrderPage) -> Vec<Uuid> {
+    page.orders.iter().map(|o| uuid(o, "order_id")).collect()
+}
+
+/// Another till in the cafe's default branch, with its own open session.
+async fn second_till(cafe: &Cafe, n: u32) -> Cashier {
+    let pool = pool().await;
+    let options = options().await;
+    let till = testing::seed_till(&options, cafe.org).await;
+    let user = member(cafe.org, n, "cashier").await;
+    let cashier = at_till(&pool, &user, cafe.org, till).await;
+    succeeded(db::open_till_session(&pool, &cashier, key(), "req", till, k(0)).await);
+    cashier
+}
+
+#[tokio::test]
+async fn v5_a_till_lists_its_branchs_open_orders_oldest_first_as_summaries() {
+    let cafe = cafe(700).await;
+    let t1 = table(&cafe, "T1").await;
+    let first = new_order_id();
+    succeeded(open(&cafe.waiter, first, Some(t1)).await);
+    succeeded(add(&cafe.waiter, first, cafe.soda, 2).await);
+    let second = new_order_id();
+    succeeded(open(&cafe.colleague, second, None).await);
+    succeeded(add(&cafe.colleague, second, cafe.bread, 1).await);
+    let there = second_till(&cafe, 709).await;
+    let third = new_order_id();
+    succeeded(open(&there, third, None).await);
+    let cancelled = new_order_id();
+    succeeded(open(&cafe.waiter, cancelled, None).await);
+    succeeded(cancel(&cafe.waiter, cancelled, "wrong table").await);
+
+    let page = open_orders(&cafe.waiter, None, 50).await;
+    assert_eq!(ids(&page), vec![first, second, third]);
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(
+        ids(&open_orders(&there, None, 50).await),
+        vec![first, second, third]
+    );
+
+    let summary = &page.orders[0];
+    assert_eq!(summary["status"], "open");
+    assert_eq!(summary["call_number"], 1);
+    assert_eq!(uuid(summary, "table_id"), t1);
+    assert_eq!(summary["table_name"], "T1");
+    assert_eq!(uuid(summary, "till_session_id"), cafe.till_session);
+    assert!(summary["till_code"].is_string());
+    assert_eq!(uuid(summary, "opened_by_user_id"), cafe.waiter.user_id());
+    assert!(summary["created_at"].is_string());
+    assert_eq!(summary["line_count"], 1);
+    assert_eq!(summary["total_minor"], 3_000);
+    assert_eq!(summary["currency"], "ZMW");
+    assert!(summary.get("lines").is_none());
+    assert_eq!(page.orders[1]["table_id"], Value::Null);
+    assert_eq!(page.orders[1]["table_name"], Value::Null);
+    assert_eq!(page.orders[1]["total_minor"], 2_500);
+    assert_eq!(page.orders[2]["line_count"], 0);
+    assert_eq!(page.orders[2]["total_minor"], 0);
+}
+
+#[tokio::test]
+async fn v5_open_orders_leave_out_billed_orders_and_other_branches() {
+    let cafe = cafe(710).await;
+    let billed = new_order_id();
+    succeeded(open(&cafe.waiter, billed, None).await);
+    succeeded(add(&cafe.waiter, billed, cafe.soda, 1).await);
+    succeeded(db::produce_bill(&pool().await, &cafe.waiter, key(), "req", billed).await);
+    let open_here = new_order_id();
+    succeeded(open(&cafe.waiter, open_here, None).await);
+
+    let pool = pool().await;
+    let options = options().await;
+    let branch = Uuid::now_v7();
+    let mut conn = superuser().await;
+    sqlx::query(
+        "INSERT INTO shared.branches \
+         (id, organization_id, code, name, status, is_default, created_by_user_id, created_at, \
+          version) \
+         VALUES ($1, $2, 'B02', 'Patio', 'active', false, $2, clock_timestamp(), 1)",
+    )
+    .bind(branch)
+    .bind(cafe.org.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let patio_till = testing::seed_till(&options, cafe.org).await;
+    sqlx::query("UPDATE retail.tills SET branch_ref = $1 WHERE id = $2")
+        .bind(branch)
+        .bind(patio_till)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let patio_user = member(cafe.org, 719, "cashier").await;
+    let patio = at_till(&pool, &patio_user, cafe.org, patio_till).await;
+    succeeded(db::open_till_session(&pool, &patio, key(), "req", patio_till, k(0)).await);
+    let patio_order = new_order_id();
+    succeeded(open(&patio, patio_order, None).await);
+
+    assert_eq!(
+        ids(&open_orders(&cafe.waiter, None, 50).await),
+        vec![open_here]
+    );
+    assert_eq!(ids(&open_orders(&patio, None, 50).await), vec![patio_order]);
+}
+
+#[tokio::test]
+async fn v5_open_orders_come_a_page_at_a_time() {
+    let cafe = cafe(720).await;
+    let mut opened = Vec::new();
+    for _ in 0..3 {
+        let order = new_order_id();
+        succeeded(open(&cafe.waiter, order, None).await);
+        opened.push(order);
+    }
+    let first = open_orders(&cafe.waiter, None, 2).await;
+    assert_eq!(ids(&first), opened[..2].to_vec());
+    assert_eq!(first.next_cursor, Some(opened[1]));
+    let rest = open_orders(&cafe.waiter, first.next_cursor, 2).await;
+    assert_eq!(ids(&rest), opened[2..].to_vec());
+    assert_eq!(rest.next_cursor, None);
+}
+
+#[tokio::test]
+async fn v5_open_orders_are_refused_outside_restaurant_and_another_organizations_are_not_listed() {
+    let shop = cafe_running(730, None).await;
+    let refusal = db::list_open_orders(&pool().await, &shop.waiter, None, 50).await;
+    assert!(matches!(
+        refusal,
+        Err(CommandError::Refused("product_not_enabled"))
+    ));
+
+    let ours = cafe(740).await;
+    let theirs = cafe(750).await;
+    succeeded(open(&theirs.waiter, new_order_id(), None).await);
+    assert!(open_orders(&ours.waiter, None, 50).await.orders.is_empty());
+}
+
+// V5 (decided by Mwapsam 27 Dec 2026): an Owner or a Manager cancels an open
+// order from the business workspace with their own member token
+// (`till.manage`), with a reason; lines still change only at the till.
+
+async fn cancel_as(
+    who: &SignedIn,
+    key: scanpay_types::IdempotencyKey,
+    order: Uuid,
+    reason: &str,
+) -> Result<scanpay_tx::Completed, CommandError> {
+    db::cancel_order_as_member(&pool().await, who, key, "req", order, reason).await
+}
+
+#[tokio::test]
+async fn v5_an_owner_or_a_manager_cancels_an_order_with_a_member_token() {
+    let cafe = cafe(760).await;
+    let pool = pool().await;
+    let order = new_order_id();
+    succeeded(open(&cafe.waiter, order, None).await);
+    succeeded(add(&cafe.waiter, order, cafe.soda, 1).await);
+    let retry = key();
+    let cancelled = succeeded(cancel_as(&cafe.owner, retry, order, " stuck ").await);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["cancel_reason"], "stuck");
+    assert_eq!(
+        succeeded(cancel_as(&cafe.owner, retry, order, "stuck").await),
+        cancelled,
+        "a retry returns the stored result"
+    );
+    assert!(matches!(
+        cancel_as(&cafe.owner, retry, order, "other").await,
+        Err(CommandError::IdempotencyConflict)
+    ));
+    let cancelled_by: Uuid = sqlx::query_scalar(
+        "SELECT cancelled_by_user_id FROM retail.restaurant_orders WHERE id = $1",
+    )
+    .bind(order)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(cancelled_by, cafe.owner.user_id());
+
+    let manager_user = member(cafe.org, 769, "manager").await;
+    let manager = signed_in(&pool, &manager_user, cafe.org).await;
+    let second = new_order_id();
+    succeeded(open(&cafe.waiter, second, None).await);
+    succeeded(cancel_as(&manager, key(), second, "duplicate").await);
+    // Both gone, the waiter's till session closes.
+    succeeded(
+        db::close_till_session(
+            &pool,
+            &cafe.waiter,
+            key(),
+            "req",
+            cafe.till_session,
+            k(10_000),
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn v5_member_cancel_refusals() {
+    let ours = cafe(770).await;
+    let pool = pool().await;
+    let order = new_order_id();
+    succeeded(open(&ours.waiter, order, None).await);
+    assert_eq!(
+        refused(cancel_as(&ours.owner, key(), order, "  ").await),
+        "reason_required"
+    );
+    let cashier_user = member(ours.org, 779, "cashier").await;
+    let cashier = signed_in(&pool, &cashier_user, ours.org).await;
+    assert_eq!(
+        refused(cancel_as(&cashier, key(), order, "mine now").await),
+        "not_permitted"
+    );
+    assert_eq!(
+        refused(cancel_as(&ours.owner, key(), Uuid::now_v7(), "who").await),
+        "order_not_found"
+    );
+    succeeded(cancel_as(&ours.owner, key(), order, "stuck").await);
+    assert_eq!(
+        refused(cancel_as(&ours.owner, key(), order, "again").await),
+        "order_not_open"
+    );
+
+    let theirs = cafe(780).await;
+    let their_order = new_order_id();
+    succeeded(open(&theirs.waiter, their_order, None).await);
+    assert_eq!(
+        refused(cancel_as(&ours.owner, key(), their_order, "not ours").await),
+        "order_not_found"
+    );
+    let shop = cafe_running(790, None).await;
+    assert_eq!(
+        refused(cancel_as(&shop.owner, key(), Uuid::now_v7(), "no").await),
+        "product_not_enabled"
+    );
+}
