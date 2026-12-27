@@ -1419,7 +1419,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261227000009`: Transit receipt reprints
 
-- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
 - **Why:** V2 receipts (decided by Mwapsam 27 Dec 2026, "like Restaurant bills"): a paid ticket sale's receipt is read by its number and reprinted at a till, each reprint numbered per sale and audited.
 
 | # | Evidence |
@@ -1436,7 +1436,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261227000010`: numbered seats
 
-- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
 - **Why:** V2 seats (decided by Mwapsam 27 Dec 2026, "optional, per trip"): a trip's seats may be numbered when it is scheduled; then every ticket takes a free seat from 1 to the trip's seats.
 
 | # | Evidence |
@@ -1453,7 +1453,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261227000011`: offline ticket sales
 
-- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.** Item 10 is open: there is no pull request.
+- **Status:** drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 is open: there is no pull request.
 - **Why:** V17 for Transit (decided by Mwapsam 27 Dec 2026, "sync, hold doubtful sales", with sold on board or at offices with `boarded`, a departed trip accepted when every ticket was boarded before it left, a full trip or taken seat held but acceptable, and the fare in force when the sale was made).
 
 | # | Evidence |

@@ -81,6 +81,7 @@ async fn shown(tx: &mut CommandTx<Retail>, trip: Uuid) -> Result<Value, sqlx::Er
 /// caller) with `seats`, numbered or not (fixed once scheduled). Refusals `product_not_enabled`, `route_not_found`,
 /// `route_retired`, `departs_at_in_past` and `trip_exists` (the route has a
 /// trip at that time) are stored. Audited. No event: nothing consumes one.
+#[allow(clippy::too_many_arguments)]
 pub async fn schedule_transit_trip(
     pool: &PgPool,
     signed_in: &SignedIn,
