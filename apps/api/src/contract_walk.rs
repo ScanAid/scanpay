@@ -1454,6 +1454,291 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(403, "GET", &bills_uri, Some(owner_bearer), None)
         .await;
 
+    // V2 in a Transit organization of its own (POS-26): a route is created
+    // with its stops, listed (by a member and by a till), renamed and retired.
+    let line_owner = testing::seed_user(&options, 7).await;
+    let line = testing::seed_organization(&options, line_owner.user_id, "active").await;
+    testing::seed_product(&options, line, scanpay_types::Product::Transit).await;
+    let line_bearer = testing::seed_bound_bearer(&options, &line_owner, line).await;
+    let line_bearer = line_bearer.as_str();
+    let line_till = testing::seed_till(&options, line).await;
+    let line_device =
+        testing::seed_device(&options, line, line_till, Uuid::now_v7().as_bytes()).await;
+    let line_pos = testing::seed_cashier_session(&options, &line_owner, line, line_device)
+        .await
+        .bearer;
+    let route = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/transit/routes",
+            Some(line_bearer),
+            Some(json!({ "name": "Lusaka - Kitwe",
+                         "stops": ["Lusaka", "Kabwe", "Kapiri Mposhi", "Kitwe"] })),
+        )
+        .await;
+    let route = text(&route, "route_id");
+    walk.expect(200, "GET", "/v1/transit/routes", Some(line_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/transit/routes?include_retired=true",
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    walk.expect(403, "GET", "/v1/transit/routes", Some(owner_bearer), None)
+        .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/transit/routes/{route}"),
+        Some(line_bearer),
+        Some(json!({ "name": "Lusaka - Kitwe express", "version": 1 })),
+    )
+    .await;
+    // V2: a fare in force now and a scheduled one, listed by a till, and the
+    // scheduled one cancelled.
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/transit/routes/{route}/fares"),
+        Some(line_bearer),
+        Some(json!({ "origin": 1, "destination": 4, "amount_minor": 15000, "currency": "ZMW" })),
+    )
+    .await;
+    let later_fare = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/transit/routes/{route}/fares"),
+            Some(line_bearer),
+            Some(
+                json!({ "origin": 1, "destination": 4, "amount_minor": 17500,
+                         "currency": "ZMW", "effective_from": "2099-01-01T00:00:00Z" }),
+            ),
+        )
+        .await;
+    let later_fare = text(&later_fare, "fare_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/routes/{route}/fares"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/fares/{later_fare}/cancel"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    // V2: two trips are scheduled, listed and read (by a till); one departs
+    // at the till, the other is cancelled, so the route can be retired.
+    let first_trip = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/transit/trips",
+            Some(line_bearer),
+            Some(json!({ "route_id": route, "departs_at": "2099-01-01T08:00:00Z", "seats": 65 })),
+        )
+        .await;
+    let first_trip = text(&first_trip, "trip_id");
+    let second_trip = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/transit/trips",
+            Some(line_bearer),
+            Some(json!({ "route_id": route, "departs_at": "2099-01-02T08:00:00Z", "seats": 65 })),
+        )
+        .await;
+    let second_trip = text(&second_trip, "trip_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/trips?route_id={route}&limit=10"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/trips/{first_trip}"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    // V2: tickets on the first trip: one sale is paid at the till and its
+    // ticket read (by a member) and validated; another is voided.
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/tills/{line_till}/sessions"),
+        Some(&line_pos),
+        Some(json!({ "currency": "ZMW", "float_minor": 0 })),
+    )
+    .await;
+    let ticket_sale = Uuid::now_v7();
+    let sold = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/transit/ticket-sales",
+            Some(&line_pos),
+            Some(json!({ "sale_id": ticket_sale, "trip_id": first_trip,
+                         "tickets": [{ "origin": 1, "destination": 4 }] })),
+        )
+        .await;
+    let ticket = sold["tickets"][0]["ticket_id"].as_str().unwrap().to_owned();
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/ticket-sales/{ticket_sale}"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+        Some(&line_pos),
+        Some(json!({ "currency": "ZMW", "payable_minor": 15000,
+                     "cash_received_minor": 20000, "change_minor": 5000 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/tickets/{ticket}"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/tickets/{ticket}/validate"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    // V2: a second paid ticket is cancelled by an approved refund: asked for
+    // at the till, read, decided (as workflow's approval would), paid out.
+    let refunded_sale = Uuid::now_v7();
+    let refunded = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/transit/ticket-sales",
+            Some(&line_pos),
+            Some(json!({ "sale_id": refunded_sale, "trip_id": first_trip,
+                         "tickets": [{ "origin": 1, "destination": 4 }] })),
+        )
+        .await;
+    let refunded_ticket = refunded["tickets"][0]["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/ticket-sales/{refunded_sale}/tenders"),
+        Some(&line_pos),
+        Some(json!({ "currency": "ZMW", "payable_minor": 15000,
+                     "cash_received_minor": 15000, "change_minor": 0 })),
+    )
+    .await;
+    let ticket_refund = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/transit/tickets/{refunded_ticket}/refunds"),
+            Some(&line_pos),
+            None,
+        )
+        .await;
+    let ticket_refund = text(&ticket_refund, "refund_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/transit/ticket-refunds/{ticket_refund}"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    scanpay_retail::db::record_ticket_refund_decision(
+        &pool,
+        line,
+        Uuid::now_v7(),
+        "contract-walk",
+        scanpay_retail::db::DecidedRefund {
+            approval_id: Uuid::now_v7(),
+            refund_id: ticket_refund.parse().unwrap(),
+            approved: true,
+            approver_user_id: line_owner.user_id,
+        },
+    )
+    .await
+    .unwrap();
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/ticket-refunds/{ticket_refund}/execute"),
+        Some(&line_pos),
+        None,
+    )
+    .await;
+    let voided_sale = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/transit/ticket-sales",
+        Some(&line_pos),
+        Some(json!({ "sale_id": voided_sale, "trip_id": first_trip,
+                     "tickets": [{ "origin": 1, "destination": 4 }] })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/ticket-sales/{voided_sale}/void"),
+        Some(&line_pos),
+        Some(json!({ "reason": "Wrong trip" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/trips/{first_trip}/depart"),
+        Some(&line_pos),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/trips/{second_trip}/cancel"),
+        Some(line_bearer),
+        Some(json!({ "version": 1, "reason": "No driver" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/routes/{route}/retire"),
+        Some(line_bearer),
+        Some(json!({ "version": 2 })),
+    )
+    .await;
+
     // TEAM-05: with a second Owner, a promotion to Finance needs the
     // caller's step-up for that command and key, and waits for the other
     // Owner; its requester withdraws it.

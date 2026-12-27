@@ -79,6 +79,12 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_workflow::consumers::cash_refund_requested,
         },
         Consumer {
+            event_type: "ticket_refund.requested",
+            event_version: 1,
+            name: "workflow.request_ticket_refund_approval",
+            consume: scanpay_workflow::consumers::ticket_refund_requested,
+        },
+        Consumer {
             event_type: "pos_sale.completed",
             event_version: 1,
             name: "retail.count_in_reports",
@@ -322,5 +328,15 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert_eq!(matching, ["workflow.request_refund_approval"]);
+    }
+
+    #[test]
+    fn v2_a_ticket_refund_request_reaches_workflow() {
+        let matching: Vec<&str> = consumers()
+            .iter()
+            .filter(|c| c.event_type == "ticket_refund.requested" && c.event_version == 1)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(matching, ["workflow.request_ticket_refund_approval"]);
     }
 }

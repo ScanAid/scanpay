@@ -182,12 +182,76 @@ pub async fn request_refund_approval(
     correlation_id: &str,
     refund: RequestedRefund,
 ) -> Result<Completed, CommandError> {
+    open_refund_approval(
+        pool,
+        organization_id,
+        event_id,
+        correlation_id,
+        refund,
+        RefundKind::Cash,
+    )
+    .await
+}
+
+/// `request_ticket_refund_approval`: a system command keyed by the
+/// `ticket_refund.requested` event's id. Opens one pending `ticket_refund`
+/// request for a Transit ticket's refund (V2, decided by Mwapsam 27 Dec
+/// 2026), decided as a cash refund is.
+pub async fn request_ticket_refund_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    refund: RequestedRefund,
+) -> Result<Completed, CommandError> {
+    open_refund_approval(
+        pool,
+        organization_id,
+        event_id,
+        correlation_id,
+        refund,
+        RefundKind::Ticket,
+    )
+    .await
+}
+
+/// Which refund an approval request is for.
+#[derive(Debug, Clone, Copy)]
+enum RefundKind {
+    Cash,
+    Ticket,
+}
+
+impl RefundKind {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Cash => "cash_refund",
+            Self::Ticket => "ticket_refund",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Cash => "request_refund_approval",
+            Self::Ticket => "request_ticket_refund_approval",
+        }
+    }
+}
+
+async fn open_refund_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    refund: RequestedRefund,
+    kind: RefundKind,
+) -> Result<Completed, CommandError> {
     let mut canonical = refund.refund_id.as_bytes().to_vec();
     canonical.extend_from_slice(refund.currency.as_bytes());
     canonical.extend_from_slice(&refund.amount_minor.to_be_bytes());
     canonical.extend_from_slice(refund.requested_by_user_id.as_bytes());
     let command = SystemCommand::new(
-        "request_refund_approval",
+        kind.command(),
         event_id,
         Fingerprint::new(1, &canonical),
         correlation_id,
@@ -205,7 +269,7 @@ pub async fn request_refund_approval(
                         "INSERT INTO workflow.approval_requests \
                          (id, organization_id, kind, subject_id, subject_ref, currency, \
                           amount_minor, requested_by_user_id, status, created_at, version) \
-                         VALUES ($1, $2, 'cash_refund', $3, $3, $4, $5, $6, 'pending', \
+                         VALUES ($1, $2, $7, $3, $3, $4, $5, $6, 'pending', \
                                  clock_timestamp(), 1)",
                     )
                     .bind(id)
@@ -213,7 +277,8 @@ pub async fn request_refund_approval(
                     .bind(refund.refund_id)
                     .bind(&refund.currency)
                     .bind(refund.amount_minor)
-                    .bind(refund.requested_by_user_id),
+                    .bind(refund.requested_by_user_id)
+                    .bind(kind.kind()),
                 )
                 .await?;
                 Ok(Decision::Commit {

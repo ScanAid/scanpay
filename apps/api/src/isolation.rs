@@ -1957,6 +1957,377 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .await;
     assert_eq!(live["till_session_id"], till_session.as_str(), "{live}");
 
+    // Transit routes need organizations that run Transit (POS-26), so two
+    // more: E with a route, F the outsider. F's member and till see none of
+    // E's routes, F may use the same name, and can't rename or retire E's.
+    let mut lines = Vec::new();
+    for n in [7, 8] {
+        let owner = testing::seed_user(&options, n).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        testing::seed_product(&options, org, scanpay_types::Product::Transit).await;
+        let bearer = testing::seed_bound_bearer(&options, &owner, org).await;
+        let till = testing::seed_till(&options, org).await;
+        let (pos, _, _) = at_till(&options, &owner, org, till).await;
+        lines.push((bearer, pos, till));
+    }
+    let (f_bearer, f_pos, f_till) = lines.pop().unwrap();
+    let (e_bearer, e_pos, e_till) = lines.pop().unwrap();
+    let stops = json!(["Lusaka", "Kabwe", "Kitwe"]);
+    let route = client
+        .own(
+            "POST",
+            "/v1/transit/routes",
+            &e_bearer,
+            Some(json!({"name": "Lusaka - Kitwe", "stops": stops})),
+        )
+        .await["route_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for bearer in [&f_bearer, &f_pos] {
+        client
+            .lists_none(
+                "/v1/transit/routes",
+                "/v1/transit/routes?include_retired=true",
+                bearer,
+                &[&route],
+            )
+            .await;
+    }
+    let same_route = client
+        .send(
+            Some("/v1/transit/routes"),
+            "POST",
+            "/v1/transit/routes",
+            &f_bearer,
+            Some(json!({"name": "Lusaka - Kitwe", "stops": stops})),
+        )
+        .await;
+    assert_eq!(
+        same_route.status,
+        StatusCode::CREATED,
+        "{}",
+        same_route.text()
+    );
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/transit/routes/{id}",
+            (
+                &format!("/v1/transit/routes/{route}"),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            (
+                &format!("/v1/transit/routes/{}", nobody()),
+                Some(json!({"name": "Mine now", "version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    // Transit fares: F neither reads E's route's fares, prices E's route,
+    // nor cancels E's fare.
+    let later_fare = client
+        .own(
+            "POST",
+            &format!("/v1/transit/routes/{route}/fares"),
+            &e_bearer,
+            Some(json!({"origin": 1, "destination": 3, "amount_minor": 9000,
+                        "currency": "ZMW", "effective_from": "2099-01-01T00:00:00Z"})),
+        )
+        .await["fare_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/routes/{id}/fares",
+            (&format!("/v1/transit/routes/{route}/fares"), None),
+            (&format!("/v1/transit/routes/{}/fares", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let price = json!({"origin": 1, "destination": 2, "amount_minor": 1, "currency": "ZMW"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/routes/{id}/fares",
+            (
+                &format!("/v1/transit/routes/{route}/fares"),
+                Some(price.clone()),
+            ),
+            (
+                &format!("/v1/transit/routes/{}/fares", nobody()),
+                Some(price),
+            ),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/fares/{id}/cancel",
+            (&format!("/v1/transit/fares/{later_fare}/cancel"), None),
+            (&format!("/v1/transit/fares/{}/cancel", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    // Transit trips: F neither lists, reads, departs nor cancels E's trip,
+    // nor schedules one on E's route.
+    let trip = client
+        .own(
+            "POST",
+            "/v1/transit/trips",
+            &e_bearer,
+            Some(json!({"route_id": route, "departs_at": "2099-01-01T08:00:00Z", "seats": 65})),
+        )
+        .await["trip_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .lists_none(
+            "/v1/transit/trips",
+            "/v1/transit/trips?limit=100",
+            &f_pos,
+            &[&trip],
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/trips/{id}",
+            (&format!("/v1/transit/trips/{trip}"), None),
+            (&format!("/v1/transit/trips/{}", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/trips/{id}/depart",
+            (
+                &format!("/v1/transit/trips/{trip}/depart"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/transit/trips/{}/depart", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/trips/{id}/cancel",
+            (
+                &format!("/v1/transit/trips/{trip}/cancel"),
+                Some(json!({"version": 1, "reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/transit/trips/{}/cancel", nobody()),
+                Some(json!({"version": 1, "reason": "not mine"})),
+            ),
+            &f_bearer,
+        )
+        .await;
+    // Transit tickets: F neither reads, tenders nor voids E's ticket sale,
+    // nor reads or validates E's ticket, nor sells a ticket on E's trip.
+    client
+        .own(
+            "POST",
+            &format!("/v1/transit/routes/{route}/fares"),
+            &e_bearer,
+            Some(json!({"origin": 1, "destination": 2, "amount_minor": 9000, "currency": "ZMW"})),
+        )
+        .await;
+    client
+        .own(
+            "POST",
+            &format!("/v1/tills/{e_till}/sessions"),
+            &e_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await;
+    let ticket_sale = Uuid::now_v7();
+    let sold = client
+        .own(
+            "POST",
+            "/v1/transit/ticket-sales",
+            &e_pos,
+            Some(json!({"sale_id": ticket_sale, "trip_id": trip,
+                        "tickets": [{"origin": 1, "destination": 2}]})),
+        )
+        .await;
+    let ticket = sold["tickets"][0]["ticket_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/ticket-sales/{id}",
+            (&format!("/v1/transit/ticket-sales/{ticket_sale}"), None),
+            (&format!("/v1/transit/ticket-sales/{}", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let pay = json!({"currency": "ZMW", "payable_minor": 9000,
+                     "cash_received_minor": 9000, "change_minor": 0});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-sales/{id}/tenders",
+            (
+                &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+                Some(pay.clone()),
+            ),
+            (
+                &format!("/v1/transit/ticket-sales/{}/tenders", nobody()),
+                Some(pay),
+            ),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-sales/{id}/void",
+            (
+                &format!("/v1/transit/ticket-sales/{ticket_sale}/void"),
+                Some(json!({"reason": "not mine"})),
+            ),
+            (
+                &format!("/v1/transit/ticket-sales/{}/void", nobody()),
+                Some(json!({"reason": "not mine"})),
+            ),
+            &f_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/tickets/{id}",
+            (&format!("/v1/transit/tickets/{ticket}"), None),
+            (&format!("/v1/transit/tickets/{}", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/tickets/{id}/validate",
+            (&format!("/v1/transit/tickets/{ticket}/validate"), None),
+            (&format!("/v1/transit/tickets/{}/validate", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    // E pays for its ticket and asks for its refund: F never reaches either.
+    client
+        .own(
+            "POST",
+            &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+            &e_pos,
+            Some(json!({"currency": "ZMW", "payable_minor": 9000,
+                        "cash_received_minor": 9000, "change_minor": 0})),
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/tickets/{id}/refunds",
+            (&format!("/v1/transit/tickets/{ticket}/refunds"), None),
+            (&format!("/v1/transit/tickets/{}/refunds", nobody()), None),
+            &f_pos,
+        )
+        .await;
+    let ticket_refund = client
+        .own(
+            "POST",
+            &format!("/v1/transit/tickets/{ticket}/refunds"),
+            &e_pos,
+            None,
+        )
+        .await;
+    let ticket_refund = ticket_refund["refund_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/transit/ticket-refunds/{id}",
+            (&format!("/v1/transit/ticket-refunds/{ticket_refund}"), None),
+            (&format!("/v1/transit/ticket-refunds/{}", nobody()), None),
+            &f_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/ticket-refunds/{id}/execute",
+            (
+                &format!("/v1/transit/ticket-refunds/{ticket_refund}/execute"),
+                None,
+            ),
+            (
+                &format!("/v1/transit/ticket-refunds/{}/execute", nobody()),
+                None,
+            ),
+            &f_pos,
+        )
+        .await;
+    // With its own session open, so the refusal is about the trip.
+    client
+        .own(
+            "POST",
+            &format!("/v1/tills/{f_till}/sessions"),
+            &f_pos,
+            Some(json!({"currency": "ZMW", "float_minor": 0})),
+        )
+        .await;
+    let on_their_trip = client
+        .send(
+            Some("/v1/transit/ticket-sales"),
+            "POST",
+            "/v1/transit/ticket-sales",
+            &f_pos,
+            Some(json!({"sale_id": Uuid::now_v7(), "trip_id": trip,
+                        "tickets": [{"origin": 1, "destination": 2}]})),
+        )
+        .await;
+    assert_eq!(
+        on_their_trip.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        on_their_trip.text()
+    );
+    let on_theirs = client
+        .send(
+            Some("/v1/transit/trips"),
+            "POST",
+            "/v1/transit/trips",
+            &f_bearer,
+            Some(json!({"route_id": route, "departs_at": "2099-01-01T08:00:00Z", "seats": 65})),
+        )
+        .await;
+    assert_eq!(
+        on_theirs.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        on_theirs.text()
+    );
+    client
+        .as_unknown(
+            "POST",
+            "/v1/transit/routes/{id}/retire",
+            (
+                &format!("/v1/transit/routes/{route}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/transit/routes/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &f_bearer,
+        )
+        .await;
+
     // Every documented operation was exercised or is exempt.
     let exempt: BTreeSet<_> = EXEMPT
         .iter()

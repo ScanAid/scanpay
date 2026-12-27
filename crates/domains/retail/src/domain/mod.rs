@@ -15,3 +15,5 @@ pub mod stock;
 pub mod tax;
 pub mod till;
 pub mod till_session;
+pub mod transit;
+pub mod transit_ticket;

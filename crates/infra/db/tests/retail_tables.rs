@@ -123,7 +123,15 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
             "tenders",
             "till_session_counts",
             "till_sessions",
-            "tills"
+            "tills",
+            "transit_fares",
+            "transit_route_stops",
+            "transit_routes",
+            "transit_ticket_refunds",
+            "transit_ticket_sales",
+            "transit_ticket_tenders",
+            "transit_tickets",
+            "transit_trips"
         ]
     );
     assert!(

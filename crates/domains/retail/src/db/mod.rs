@@ -19,6 +19,11 @@ mod stock;
 mod tax;
 mod till;
 mod till_session;
+mod transit_fare;
+mod transit_route;
+mod transit_ticket;
+mod transit_ticket_refund;
+mod transit_trip;
 
 pub use export::RunningExport;
 pub use offline::{
@@ -64,4 +69,19 @@ pub use till::{Till, create_till, list_tills, move_till};
 pub use till_session::{
     ApprovedVariance, TillSession, close_approved_variance, close_till_session,
     current_till_session, open_till_session,
+};
+pub use transit_fare::{cancel_transit_fare, list_transit_fares, set_transit_fare};
+pub use transit_route::{
+    create_transit_route, list_transit_routes, rename_transit_route, retire_transit_route,
+};
+pub use transit_ticket::{
+    create_ticket_sale, get_ticket_sale, read_ticket, tender_ticket_sale, validate_ticket,
+    void_ticket_sale,
+};
+pub use transit_ticket_refund::{
+    execute_ticket_refund, read_ticket_refund, record_ticket_refund_decision, request_ticket_refund,
+};
+pub use transit_trip::{
+    TripActor, TripPage, cancel_transit_trip, depart_transit_trip, list_transit_trips,
+    read_transit_trip, schedule_transit_trip,
 };

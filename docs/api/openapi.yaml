@@ -57,6 +57,12 @@ tags:
       Restaurant (V5, decided 26 Dec 2026; POS-26). Only for an organization that runs
       Restaurant: any other is refused `product_not_enabled`. Tables are named places
       in a branch; Owners and Managers manage them and every member reads them.
+  - name: transit
+    description: |
+      Transit (V2, decided 27 Dec 2026: a module inside `retail`; POS-26). Only for an
+      organization that runs Transit: any other is refused `product_not_enabled`.
+      Routes are organization-wide, each with its stops fixed when it was created;
+      Owners and Managers manage them, every member and any till reads them.
   - name: tax
     description: |
       Sales tax (V23, decided 25 Dec 2026). Prices include tax. An organization
@@ -1146,7 +1152,7 @@ paths:
     get:
       tags: [approvals]
       summary: The organization's pending approval requests
-      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund. A `member_role_change` request (TEAM-05) names the role-change request in both and has no `currency` or `amount_minor`; it is listed only to a caller who also holds `team.approve` (Owner).
+      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund. A `ticket_refund` request (V2) names a Transit ticket's refund the same way. A `member_role_change` request (TEAM-05) names the role-change request in both and has no `currency` or `amount_minor`; it is listed only to a caller who also holds `team.approve` (Owner).
       operationId: listApprovals
       security: [{ bearer: [] }]
       responses:
@@ -1165,7 +1171,7 @@ paths:
                       required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
                       properties:
                         approval_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [till_variance, cash_refund, member_role_change] }
+                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund, member_role_change] }
                         subject_id: { type: string, format: uuid }
                         subject_ref: { type: string, format: uuid }
                         currency: { type: [string, "null"] }
@@ -4657,8 +4663,9 @@ paths:
         Permission `till.operate`, with the cashier token; the caller opened
         the session or holds `till.manage`. Refused `open_sales_remain` while
         the session has an open sale: tender or void each one first; refused
-        `open_orders_remain` while it has an open Restaurant order, and
-        `open_bills_remain` while it has an unpaid Restaurant bill. Expected
+        `open_orders_remain` while it has an open Restaurant order,
+        `open_bills_remain` while it has an unpaid Restaurant bill, and
+        `open_ticket_sales_remain` while it has an open Transit ticket sale. Expected
         cash is the float plus the cash received by tenders, less the change
         given. Every count is kept. With no variance the session
         closes (200). With a variance it is held in `counting` and the answer
@@ -4711,7 +4718,7 @@ paths:
           description: "`till_session_not_found`, also for another till's or organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `open_bills_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `open_bills_remain` (stored), `open_ticket_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
           content:
             application/json:
               schema:
@@ -5569,6 +5576,987 @@ paths:
           description: "`refund_not_authorized`: requested, rejected or already paid out (stored). `session_closed`: the till has no open session (stored). `insufficient_cash`: the session's expected cash is less than the refund; nothing is paid or recorded, and the refund stays `authorized` (stored: retry with a new key once the till holds the cash). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/routes:
+    get:
+      tags: [transit]
+      summary: List the organization's Transit routes, by name
+      description: |
+        Any active member with their own token, or a till's cashier token (to
+        sell tickets, a later slice). Routes are organization-wide, so any
+        branch's till reads them. Retired routes are left out unless
+        `include_retired` is `true`. At most 500, unpaged (Proposed). An
+        organization that doesn't run Transit is refused `product_not_enabled`.
+      operationId: listTransitRoutes
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: include_retired
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The routes, by name, each with its stops in order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [routes]
+                properties:
+                  routes:
+                    type: array
+                    items: { $ref: "#/components/schemas/TransitRoute" }
+        "400":
+          description: "`invalid_request`: a bad `include_retired`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [transit]
+      summary: Create a Transit route
+      description: |
+        Permission `transit.manage` (Owner, Manager), with a member's own
+        token. A route is a name and 2 to 50 stops in order, each a name
+        unique on the route, ignoring case. The stops are fixed: a route
+        never gains, loses or reorders a stop, since fares and tickets point
+        at them; a different list is a new route. An active route's name is
+        unique in the organization, ignoring case; a retired route's can be
+        used again. Audited by id. An organization that doesn't run Transit
+        is refused `product_not_enabled`.
+      operationId: createTransitRoute
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each route. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, stops]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, example: Lusaka - Kitwe }
+                stops:
+                  type: array
+                  minItems: 2
+                  maxItems: 50
+                  items: { type: string, minLength: 1, maxLength: 80 }
+                  example: [Lusaka, Kabwe, Kapiri Mposhi, Kitwe]
+      responses:
+        "201":
+          description: Created. A retry with the same key and body returns the same route.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitRoute" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `route_name_required`, `route_name_too_long`, `route_name_has_control_character`, `stop_name_required`, `stop_name_too_long`, `stop_name_has_control_character`, `stops_count_invalid` or `stops_duplicate`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till's cashier token included). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`route_name_taken` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/routes/{id}:
+    patch:
+      tags: [transit]
+      summary: Rename a Transit route
+      description: |
+        Permission `transit.manage` (Owner, Manager). Only the name changes;
+        the stops never do. Send the route's current `version`; a route that
+        changed since is refused `version_conflict`. A retired route can't
+        change. Audited by id.
+      operationId: renameTransitRoute
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each rename. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, version]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Renamed. A retry with the same key and body returns the same route.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitRoute" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `route_name_required`, `route_name_too_long` or `route_name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`route_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`route_name_taken`, `route_retired` or `version_conflict` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/routes/{id}/retire:
+    post:
+      tags: [transit]
+      summary: Retire a Transit route
+      description: |
+        Permission `transit.manage` (Owner, Manager). Final: a retired route
+        is never renamed or used again, stays on record, and its name is free
+        for a new route. A route with a scheduled trip isn't retired. Send its
+        current `version`. Audited by id.
+      operationId: retireTransitRoute
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each retirement. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Retired. A retry with the same key and body returns the same route.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitRoute" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`route_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`route_retired`, `version_conflict` or `route_has_scheduled_trips` (stored: depart or cancel its scheduled trips first). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/routes/{id}/fares:
+    get:
+      tags: [transit]
+      summary: List a Transit route's fares in force and scheduled
+      description: |
+        Any active member with their own token, or a till's cashier token (to
+        sell tickets). Each fare prices a journey forward from stop `origin` to
+        the later stop `destination` (positions on the route). Listed: for each
+        pair the fare in force now, and every fare scheduled to start later, by
+        origin, destination and start. Cancelled and superseded fares are left
+        out. Unpaged: a route has at most 1,225 pairs. An organization that
+        doesn't run Transit is refused `product_not_enabled`.
+      operationId: listTransitFares
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The fares.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fares]
+                properties:
+                  fares:
+                    type: array
+                    items: { $ref: "#/components/schemas/TransitFare" }
+        "400":
+          description: "`invalid_request`: a malformed route id."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`route_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [transit]
+      summary: Set a Transit fare
+      description: |
+        Permission `transit.manage` (Owner, Manager), with a member's own
+        token. A new fare for a journey forward along the route, from stop
+        `origin` to the later stop `destination`, starting at
+        `effective_from` or now. Nothing is edited: each change is a new row,
+        and the fare in force is the latest that has started and isn't
+        cancelled (a later-created row wins a tie). A ticket keeps the fare in
+        force when it was sold. Only on an active route. Audited by id.
+      operationId: setTransitFare
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each fare. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [origin, destination, amount_minor, currency]
+              properties:
+                origin: { type: integer, minimum: 1, maximum: 49, description: The origin stop's position on the route. }
+                destination: { type: integer, minimum: 2, maximum: 50, description: The destination stop's position; after the origin. }
+                amount_minor: { type: integer, format: int64, minimum: 1, maximum: 100000000, example: 15000 }
+                currency: { type: string, enum: [ZMW] }
+                effective_from: { type: string, format: date-time, description: "`YYYY-MM-DDTHH:MM:SSZ`, now or later; now when left out.", example: "2027-01-01T00:00:00Z" }
+      responses:
+        "201":
+          description: Set. A retry with the same key and body returns the same fare.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitFare" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `stop_position_invalid`, `stops_not_forward`, `fare_amount_invalid`, `unsupported_currency`, `effective_from_invalid`, or `stop_not_on_route` (stored: the route has fewer stops)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till's cashier token included). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`route_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`route_retired` or `effective_from_in_past` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/fares/{id}/cancel:
+    post:
+      tags: [transit]
+      summary: Cancel a scheduled Transit fare
+      description: |
+        Permission `transit.manage` (Owner, Manager). Only a fare that hasn't
+        started, and only once; a fare that has started is replaced by setting
+        a new one. No body. Audited by id.
+      operationId: cancelTransitFare
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each cancellation. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Cancelled. A retry with the same key returns the same fare.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitFare" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`fare_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`fare_cancelled` or `fare_already_started` (stored). `idempotency_conflict`: this key was used for a different fare."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/trips:
+    get:
+      tags: [transit]
+      summary: List Transit trips by departure, a page at a time
+      description: |
+        Any active member with their own token, or a till's cashier token (to
+        sell tickets). Trips in `status` (default `scheduled`), optionally of
+        one route, by departure time then id. Pass `next_cursor` as `cursor`
+        for the next page; a cursor this organization doesn't have gives an
+        empty page. An organization that doesn't run Transit is refused
+        `product_not_enabled`.
+      operationId: listTransitTrips
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [scheduled, departed, cancelled], default: scheduled }
+        - name: route_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: A page of trips.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [trips, next_cursor]
+                properties:
+                  trips:
+                    type: array
+                    items: { $ref: "#/components/schemas/TransitTrip" }
+                  next_cursor: { type: [string, "null"], format: uuid }
+        "400":
+          description: "`invalid_request`: a bad `status`, `route_id`, `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [transit]
+      summary: Schedule a Transit trip
+      description: |
+        Permission `transit.manage` (Owner, Manager), with a member's own
+        token. A trip is one departure of an active route at `departs_at`
+        (later than now) with `seats` (1 to 200), which will bound its valid
+        tickets. One trip per route per departure time; a cancelled one frees
+        it. Nothing departs by the clock. Audited by id.
+      operationId: scheduleTransitTrip
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each trip. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [route_id, departs_at, seats]
+              properties:
+                route_id: { type: string, format: uuid }
+                departs_at: { type: string, format: date-time, description: "`YYYY-MM-DDTHH:MM:SSZ`, later than now.", example: "2027-01-05T06:00:00Z" }
+                seats: { type: integer, minimum: 1, maximum: 200, example: 65 }
+      responses:
+        "201":
+          description: Scheduled. A retry with the same key and body returns the same trip.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTrip" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `seats_invalid` or `departs_at_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till's cashier token included). Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`route_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`route_retired`, `departs_at_in_past` or `trip_exists` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/trips/{id}:
+    get:
+      tags: [transit]
+      summary: Read one Transit trip
+      description: |
+        Any active member, or a till's cashier token. A trip this organization
+        doesn't have answers `trip_not_found`.
+      operationId: readTransitTrip
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The trip.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTrip" } } }
+        "400":
+          description: "`invalid_request`: a malformed trip id."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`trip_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/trips/{id}/depart:
+    post:
+      tags: [transit]
+      summary: Mark a Transit trip departed
+      description: |
+        Permission `till.manage` (Owner, Manager), with a member's own token
+        or at a till with a cashier token. Final: ticket sales for the trip
+        stop, and its valid tickets that weren't validated show `expired`.
+        Send its current `version`. Audited by id.
+      operationId: departTransitTrip
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each departure. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Departed. A retry with the same key and body returns the same trip.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTrip" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`trip_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`trip_departed`, `trip_cancelled` or `version_conflict` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/trips/{id}/cancel:
+    post:
+      tags: [transit]
+      summary: Cancel a scheduled Transit trip
+      description: |
+        Permission `transit.manage` (Owner, Manager), with a member's own
+        token. Only before departure, with a reason, and only while the trip
+        holds no live ticket (`trip_has_tickets`: void its open sales first);
+        final, and the departure time is free for a new trip. Send its
+        current `version`. Audited by id.
+      operationId: cancelTransitTrip
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each cancellation. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version, reason]
+              properties:
+                version: { type: integer, minimum: 1 }
+                reason: { type: string, minLength: 1, maxLength: 200, example: Bus broke down }
+      responses:
+        "200":
+          description: Cancelled. A retry with the same key and body returns the same trip.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTrip" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`trip_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`trip_departed`, `trip_cancelled`, `version_conflict` or `trip_has_tickets` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-sales:
+    post:
+      tags: [transit]
+      summary: Create an open Transit ticket sale for one trip; it holds its seats
+      description: |
+        Permission `sale.create`, with the cashier token, at a till with an
+        open session. The `sale_id` is the device's UUID v7, made now, and is
+        the sale's idempotency key: the same id and body returns the stored
+        answer, the same id with another body is `idempotency_conflict`. 1 to
+        20 tickets for one scheduled trip, each a forward stop pair on its
+        route, priced by the server from the fare in force for that pair now,
+        in the session's currency; the sale keeps the tax rate in force (V23)
+        and its tickets are `pending`. The sale holds its seats at once: a
+        trip's live tickets never pass its seats (`trip_full`). The till
+        session's opener tenders it; until then its creator, or a Manager or
+        Owner at the till, can void it. Audited as `create_ticket_sale`.
+      operationId: createTransitTicketSale
+      security: [{ cashier: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sale_id, trip_id, tickets]
+              properties:
+                sale_id: { type: string, format: uuid, description: The device's UUID v7; the sale's key. }
+                trip_id: { type: string, format: uuid }
+                tickets:
+                  type: array
+                  description: 1 to 20; each a forward stop pair on the trip's route.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [origin, destination]
+                    properties:
+                      origin: { type: integer, minimum: 1, maximum: 49 }
+                      destination: { type: integer, minimum: 2, maximum: 50 }
+      responses:
+        "201":
+          description: The open sale with its pending tickets. A retry with the same sale id and body returns the same sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "400":
+          description: "`invalid_request`, `stop_position_invalid` or `stops_not_forward` (not stored); `ticket_sale_id_invalid`, `ticket_count_invalid` or `stop_not_on_route` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted`, or `product_not_enabled` (stored) when the organization doesn't run Transit."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`trip_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`session_closed`, `trip_departed`, `trip_cancelled`, `fare_not_set` (no fare in force for a pair), `trip_full` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-sales/{id}:
+    get:
+      tags: [transit]
+      summary: Read a Transit ticket sale at its till
+      description: |
+        With the cashier token of a cashier at the sale's till. Another
+        till's or another organization's sale is `ticket_sale_not_found`.
+      operationId: readTransitTicketSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The sale as it stands.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, or `product_not_enabled` when the organization doesn't run Transit."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_sale_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-sales/{id}/tenders:
+    post:
+      tags: [transit]
+      summary: Tender a Transit ticket sale; the tender that covers it pays it and makes its tickets valid
+      description: |
+        Permission `sale.create`, with the cashier token, only by the till
+        session's opener at the sale's till, so one person answers for the
+        drawer at cash-up. The body and rules are a sale tender's: cash
+        (`origin` `cash`, the default) or `recorded_external` (never
+        verified, never till cash), `amount_minor` for a part or left out
+        for everything left, the till's figures compared and never trusted,
+        at most 10 tenders, and anything but one cash tender for the whole
+        sale only when the deployment enables it (`POS_RECORDED_TENDERS`).
+        Only while the trip is scheduled. A cash tender puts what the till
+        keeps (received less change) on the till session as one `ticket_in`
+        movement. The tender that covers the sale pays it, issues its receipt
+        number from the till's series (shared with sales and bills), makes
+        its tickets `valid` and publishes `transit_ticket_sale.completed`, in
+        one transaction. Audited as `tender_ticket_sale`, or
+        `record_external_ticket_tender`.
+      operationId: tenderTransitTicketSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each tender attempt.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currency, payable_minor]
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, minimum: 0, description: The sale's total. }
+                origin: { type: string, enum: [cash, recorded_external], default: cash }
+                amount_minor: { type: integer, format: int64, description: "The part of the sale this tender covers; omitted: everything left." }
+                cash_received_minor: { type: integer, format: int64, minimum: 0, description: Cash tenders only; required for them. }
+                change_minor: { type: integer, format: int64, minimum: 0, description: Cash tenders only; required for them. }
+                method: { type: string, enum: [mobile_money, card, bank_transfer, other], description: Recorded tenders only; required for them. }
+                reference: { type: string, minLength: 1, maxLength: 64, description: Recorded tenders only; optional. }
+      responses:
+        "200":
+          description: The sale with this tender on it, `open` or, if it covered the rest, `paid` with its receipt number and valid tickets.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "400":
+          description: "`invalid_request` (including fields of the other origin), `invalid_idempotency_key`, `amount_negative`, `unsupported_currency`, `currency_mismatch`, `tender_amount_invalid`, `method_invalid` or `reference_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`; `not_permitted` (stored when the caller isn't the till session's opener); `product_not_enabled` (stored) when the organization doesn't run Transit."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_sale_not_found`, also another till's or another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`total_mismatch` or `change_mismatch` (stored; nothing recorded). `ticket_sale_not_open`: paid or voided (stored). `too_many_tenders`, `session_closed`, `trip_departed` or `trip_cancelled` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`underpaid` (stored; nothing recorded). `amount_exceeds_remaining` (stored). `tender_kind_disabled`: not enabled here (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-sales/{id}/void:
+    post:
+      tags: [transit]
+      summary: Void an open Transit ticket sale, freeing its seats
+      description: |
+        Permission `sale.create`, with the cashier token, at the sale's till,
+        by the cashier who created it or by anyone there holding
+        `till.manage` (Owner, Manager), only before any tender, with a
+        reason of 1 to 200 characters. The sale and its tickets stay on
+        record as `voided` and their seats are free. The reason is never
+        logged. Audited as `void_ticket_sale`.
+      operationId: voidTransitTicketSale
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: Voided; the body is the sale.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `void_not_allowed` (stored): only the sale's creator, or someone at its till holding `till.manage`, voids it."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_sale_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`ticket_sale_not_open` (stored). `ticket_sale_has_tender`: a tender is on it (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/tickets/{id}:
+    get:
+      tags: [transit]
+      summary: Read a Transit ticket
+      description: |
+        A member holding `sale.read` (Owner, Manager, Finance, Viewer) with
+        their own token, or any till of the organization with a cashier
+        token, so a conductor can check a ticket before validating it. A
+        valid ticket whose trip has departed shows `expired`. Another
+        organization's ticket is `ticket_not_found`.
+      operationId: readTransitTicket
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The ticket as it stands.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicket" } } }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` (a member without `sale.read`) or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/tickets/{id}/validate:
+    post:
+      tags: [transit]
+      summary: Validate a Transit ticket at boarding
+      description: |
+        Permission `sale.create`, with the cashier token of any till of the
+        organization (a conductor's device). A `valid` ticket becomes
+        `validated` once, only while its trip is scheduled; the ticket
+        records who validated it, on which device and when. Audited as
+        `validate_ticket`.
+      operationId: validateTransitTicket
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each validation. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Validated; the body is the ticket.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicket" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`ticket_already_validated`, `ticket_not_valid` (its sale is open or voided, or the ticket was cancelled), `ticket_expired` (its trip has departed) or `ticket_refund_pending` (a refund of it is waiting for approval or payout) (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/tickets/{id}/refunds:
+    post:
+      tags: [transit]
+      summary: Ask to cancel a paid Transit ticket for a refund
+      description: |
+        Permission `refund.request` (Owner, Manager, Cashier), with the
+        cashier token of any till of the organization. Sensitive; no body.
+        For a `valid` ticket while its trip is scheduled (V2, decided by
+        Mwapsam 27 Dec 2026): the refund is the ticket's fare, but never more
+        than the cash its sale kept less the sale's other refunds that weren't
+        rejected. The part paid by a recorded tender is refunded outside
+        Scanpay (V25). While the refund is requested or authorized the ticket
+        can't be validated or asked for again. The refund is `requested`;
+        workflow opens a `ticket_refund` approval (`/v1/approvals`), decided
+        by another member holding `cash.approve` (never the requester, unless
+        they are the organization's only active member, audited as
+        self-approved). An approval moves no money (R4). Audited as
+        `request_ticket_refund`.
+      operationId: requestTransitTicketRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The ticket.
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each request. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Requested; the body is the refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketRefund" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`ticket_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`ticket_refund_pending` (one is requested or authorized), `ticket_already_validated`, `ticket_not_valid` (its sale is open or voided, or it was cancelled), `ticket_expired` (its trip has departed) or `exceeds_cash_paid` (no cash of the sale is left to give back) (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-refunds/{id}:
+    get:
+      tags: [transit]
+      summary: One Transit ticket refund
+      description: Permission `sale.read` with a member token, or `refund.request` with a cashier token. Another organization's refund is `refund_not_found`.
+      operationId: readTransitTicketRefund
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketRefund" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/transit/ticket-refunds/{id}/execute:
+    post:
+      tags: [transit]
+      summary: Pay out an approved Transit ticket refund
+      description: |
+        Permission `till.operate`, sensitive, by the cashier who opened the
+        open till session on this device's till (any till of the
+        organization); no body. Only an `authorized` refund, once, while its
+        ticket's trip is scheduled and the session's expected cash covers it.
+        Records a `refund_out` cash movement of the refund's amount in that
+        session, which cash-up subtracts; the refund is `executed` and the
+        ticket `cancelled` in the same transaction, freeing its seat.
+        Publishes `ticket_refund.executed`. Audited as
+        `execute_ticket_refund`.
+      operationId: executeTransitTicketRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each payout. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paid out; the body is the refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketRefund" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (someone else opened the session, or the role can't operate a till) or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`refund_not_authorized` (requested, rejected or already paid out), `session_closed`, `trip_departed`, `trip_cancelled` or `insufficient_cash` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
 components:
   securitySchemes:
     bearer:
@@ -6165,6 +7153,146 @@ components:
         status: { type: string, enum: [active, closed] }
         version: { type: integer, minimum: 1, description: Send it back when renaming or closing. }
         created_at: { type: string, format: date-time }
+    TransitFare:
+      type: object
+      required: [fare_id, route_id, origin, destination, amount_minor, currency, effective_from, created_at, cancelled_at, status]
+      properties:
+        fare_id: { type: string, format: uuid }
+        route_id: { type: string, format: uuid }
+        origin: { type: integer, minimum: 1, maximum: 49 }
+        destination: { type: integer, minimum: 2, maximum: 50 }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        currency: { type: string, enum: [ZMW] }
+        effective_from: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        cancelled_at: { type: [string, "null"], format: date-time }
+        status:
+          type: string
+          enum: [scheduled, in_force, superseded, cancelled]
+          description: "`superseded`: started, with a later-started fare for the same pair in force."
+    TransitTrip:
+      type: object
+      required: [trip_id, route_id, route_name, departs_at, seats, status, version, created_at, departed_at, cancelled_at, cancel_reason]
+      properties:
+        trip_id: { type: string, format: uuid }
+        route_id: { type: string, format: uuid }
+        route_name: { type: string }
+        departs_at: { type: string, format: date-time }
+        seats: { type: integer, minimum: 1, maximum: 200 }
+        status: { type: string, enum: [scheduled, departed, cancelled], description: Departed and cancelled are final. }
+        version: { type: integer, minimum: 1, description: Send it back when departing or cancelling. }
+        created_at: { type: string, format: date-time }
+        departed_at: { type: [string, "null"], format: date-time }
+        cancelled_at: { type: [string, "null"], format: date-time }
+        cancel_reason: { type: [string, "null"] }
+    TransitTicket:
+      type: object
+      required: [ticket_id, sale_id, ticket_no, trip_id, route_id, route_name, departs_at, origin, origin_name, destination, destination_name, fare_id, currency, amount_minor, status, validated_at]
+      properties:
+        ticket_id: { type: string, format: uuid }
+        sale_id: { type: string, format: uuid }
+        ticket_no: { type: integer, minimum: 1, maximum: 20 }
+        trip_id: { type: string, format: uuid }
+        route_id: { type: string, format: uuid }
+        route_name: { type: string }
+        departs_at: { type: string, format: date-time }
+        origin: { type: integer, minimum: 1, maximum: 49 }
+        origin_name: { type: string }
+        destination: { type: integer, minimum: 2, maximum: 50 }
+        destination_name: { type: string }
+        fare_id: { type: string, format: uuid, description: The fare in force when the ticket was sold. }
+        currency: { type: string, enum: [ZMW] }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        status:
+          type: string
+          enum: [pending, valid, validated, voided, cancelled, expired]
+          description: "`pending` while its sale is open; `valid` once paid; `validated` at boarding; `voided` with its sale; `cancelled` when an approved refund of it was paid out (its seat is free); `expired`: valid, but its trip has departed (read, never stored)."
+        validated_at: { type: [string, "null"], format: date-time }
+    TransitTicketRefund:
+      type: object
+      required: [refund_id, ticket_id, sale_id, currency, amount_minor, state, requested_by_user_id, requested_at, approval_id, decided_at, executed_by_user_id, executed_at, till_session_id]
+      properties:
+        refund_id: { type: string, format: uuid }
+        ticket_id: { type: string, format: uuid }
+        sale_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        amount_minor: { type: integer, format: int64, minimum: 1, description: "The ticket's fare, or less: never more than the cash its sale kept less the sale's other refunds." }
+        state: { type: string, enum: [requested, authorized, rejected, executed], description: "`authorized` means approved, not paid; only `executed` means the cash left the till and the ticket is cancelled." }
+        requested_by_user_id: { type: string, format: uuid }
+        requested_at: { type: string, format: date-time }
+        approval_id: { type: [string, "null"], format: uuid, description: The workflow approval request that decided it. }
+        decided_at: { type: [string, "null"], format: date-time }
+        executed_by_user_id: { type: [string, "null"], format: uuid }
+        executed_at: { type: [string, "null"], format: date-time }
+        till_session_id: { type: [string, "null"], format: uuid, description: The till session the cash was paid out of. }
+    TransitTicketSale:
+      type: object
+      required: [sale_id, trip_id, till_id, till_session_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, tickets, tenders, created_by_user_id, void_reason, version, created_at, completed_at]
+      properties:
+        sale_id: { type: string, format: uuid }
+        trip_id: { type: string, format: uuid }
+        till_id: { type: string, format: uuid }
+        till_session_id: { type: string, format: uuid }
+        status: { type: string, enum: [open, paid, voided], description: Paid and voided are final. }
+        currency: { type: string, enum: [ZMW] }
+        total_minor: { type: integer, format: int64, minimum: 1 }
+        paid_minor: { type: integer, format: int64, minimum: 0 }
+        remaining_minor: { type: integer, format: int64, minimum: 0 }
+        tax:
+          type: [object, "null"]
+          description: The tax part at the rate in force when the sale was created (prices include tax); null when no rate was set.
+          required: [rate_percent, tax_minor, net_minor]
+          properties:
+            rate_percent: { type: string, example: "16.00" }
+            tax_minor: { type: integer, format: int64 }
+            net_minor: { type: integer, format: int64 }
+        receipt_number: { type: [string, "null"], description: "Issued when the sale is paid, from the till's series." }
+        tickets:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: "#/components/schemas/TransitTicket" }
+        tenders:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            required: [tender_id, origin, amount_minor, cash_received_minor, change_minor, method, reference, recorded_at]
+            properties:
+              tender_id: { type: string, format: uuid }
+              origin: { type: string, enum: [cash, recorded_external] }
+              amount_minor: { type: integer, format: int64, minimum: 1 }
+              cash_received_minor: { type: integer, format: int64, minimum: 0 }
+              change_minor: { type: integer, format: int64, minimum: 0 }
+              method: { type: [string, "null"], enum: [mobile_money, card, bank_transfer, other, null] }
+              reference: { type: [string, "null"] }
+              recorded_at: { type: string, format: date-time }
+        created_by_user_id: { type: string, format: uuid }
+        void_reason: { type: [string, "null"] }
+        version: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+    TransitRoute:
+      type: object
+      required: [route_id, name, status, version, created_at, retired_at, stops]
+      properties:
+        route_id: { type: string, format: uuid }
+        name: { type: string, example: Lusaka - Kitwe }
+        status: { type: string, enum: [active, retired], description: "Retired is final." }
+        version: { type: integer, minimum: 1, description: Send it back when renaming or retiring. }
+        created_at: { type: string, format: date-time }
+        retired_at: { type: [string, "null"], format: date-time }
+        stops:
+          type: array
+          minItems: 2
+          maxItems: 50
+          description: The route's stops in order, fixed when it was created.
+          items:
+            type: object
+            required: [position, name]
+            properties:
+              position: { type: integer, minimum: 1, maximum: 50 }
+              name: { type: string, example: Kabwe }
     Till:
       type: object
       required: [till_id, code, name, status, branch_id]
