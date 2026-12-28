@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Deploys one reviewed commit of main to the staging host. Run ON the host, in
+# the compose directory's parent shell, by .github/workflows/deploy.yml:
+#   ssh <host> bash -s -- <commit> <deploy dir> < ops/deploy/staging.sh
+# so the script that runs is the one in the commit being deployed.
+#
+# It scripts the safe manual deploy (docs/engineering/staging-verification-checklist.md
+# §A, docs/runbooks/staging-deploy.md) and always takes the order
+# docs/runbooks/deploy-order.md requires: stop every worker, migrate, start the
+# new workers, then the new API.
+#
+# Prints the deploy record to stdout. Never prints .env values, connection
+# strings or container logs.
+set -euo pipefail
+
+commit="${1:?usage: staging.sh <commit sha> <deploy dir>}"
+deploy_dir="${2:?usage: staging.sh <commit sha> <deploy dir>}"
+backup_dir="${SCANPAY_BACKUP_DIR:-$HOME/scanpay-backups}"
+
+case "$commit" in
+  *[!0-9a-f]*|'') echo "error: commit must be a full lowercase SHA" >&2; exit 2 ;;
+esac
+test "${#commit}" -eq 40 || { echo "error: commit must be a full 40-character SHA" >&2; exit 2; }
+
+log() { printf '%s  %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+fail() { log "FAILED: $*"; exit 1; }
+
+cd "$deploy_dir"
+compose() { docker compose --profile staging "$@"; }
+
+# One query as the postgres container's own user, over its local socket. The
+# user and database names come from the container's environment.
+pg_query() {
+  compose exec -T postgres sh -c \
+    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "$1"' sh "$1"
+}
+
+# Applied migration versions, one per line (empty on a database never migrated).
+applied_migrations() {
+  local exists
+  exists="$(pg_query "SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")" || return 1
+  [ "$exists" = t ] || return 0
+  pg_query "SELECT version FROM public._sqlx_migrations WHERE success ORDER BY version" || return 1
+}
+
+container_of() { compose ps -q "$1"; }
+
+# ---------------------------------------------------------------- preflight
+log "deploy of $commit to $deploy_dir"
+test -f .env || fail ".env is missing in $deploy_dir"
+grep -Eq '^SCANPAY_ENV=staging[[:space:]]*$' .env || fail ".env must set SCANPAY_ENV=staging"
+grep -Eq '^LOG_FORMAT=json[[:space:]]*$' .env || fail ".env must set LOG_FORMAT=json"
+grep -Eq '^API_TRUSTED_PROXIES=.+' .env || fail ".env must set API_TRUSTED_PROXIES (docs/api/README.md, Behind a proxy)"
+test -z "$(git status --porcelain --untracked-files=no)" || fail "the checkout has local changes; deploy only reviewed code"
+# The deploy never recreates PostgreSQL: a change to its service (for example
+# WAL archiving) is applied on its own, deliberately (backup-and-restore.md).
+test -n "$(compose ps -q --status running postgres)" || fail "postgres is not running"
+
+previous_image="$(docker inspect --format '{{.Config.Image}}' "$(container_of api)" 2>/dev/null || true)"
+previous_tag="${previous_image##*:}"
+previous_commit="$(git rev-parse HEAD)"
+log "running now: commit $previous_commit, image ${previous_image:-none}"
+
+# ---------------------------------------------------------------- 1. checkout
+git fetch --quiet origin main
+git merge-base --is-ancestor "$commit" origin/main || fail "$commit is not on origin/main"
+git checkout --quiet --detach "$commit"
+test "$(git rev-parse HEAD)" = "$commit" || fail "checkout did not land on $commit"
+
+# ---------------------------------------------------------------- 2-3. build
+export SCANPAY_IMAGE_TAG="${commit:0:12}"
+log "building image scanpay:$SCANPAY_IMAGE_TAG"
+compose build --quiet migrate
+
+# ---------------------------------------------------------------- backup
+# Migrations are forward-only (V21) and no other backups exist yet. The dump
+# stays on this host; copying it off the host is still a manual step.
+umask 077
+mkdir -p "$backup_dir"
+dump="$backup_dir/pre-deploy-$(date -u +%Y%m%dT%H%M%SZ)-${commit:0:12}.dump"
+log "dumping the database to $dump"
+compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' > "$dump" \
+  || fail "pg_dump failed; nothing was changed"
+test -s "$dump" || fail "the dump is empty; nothing was changed"
+
+before="$(applied_migrations)" || fail "could not read the applied migrations; nothing was changed"
+
+# ---------------------------------------------------------------- 4. stop workers
+log "stopping every worker"
+compose stop worker
+test -z "$(compose ps -q --status running worker)" || fail "a worker is still running"
+worker_stopped_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# ---------------------------------------------------------------- 5. migrate
+log "running migrate"
+if ! compose run --rm --no-deps migrate; then
+  after="$(applied_migrations || true)"
+  if [ "$after" = "$before" ] && [ -n "$previous_tag" ]; then
+    log "migrate failed and applied nothing: restarting the previous worker (scanpay:$previous_tag)"
+    SCANPAY_IMAGE_TAG="$previous_tag" compose up -d --no-deps worker
+    fail "migrate failed; the previous build is running again"
+  fi
+  fail "migrate failed after applying some migrations. The worker is left STOPPED. Fix forward, or restore $dump with Mwapsam's approval (staging-verification-checklist.md §A, After)"
+fi
+after="$(applied_migrations)"
+applied="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$after" | sed '/^$/d'))"
+
+# ---------------------------------------------------------------- 6. new workers
+log "starting the new worker"
+compose up -d --no-deps worker
+worker_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+sleep 10
+state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(container_of worker)")"
+[ "$state" = "true 0" ] || fail "the new worker is not running steadily (running, restarts: $state). The API was not replaced"
+
+# ---------------------------------------------------------------- 7. new API
+log "starting the new API"
+compose up -d --no-deps api
+api_addr="$(compose port api 3000)"
+healthy=no
+for _ in $(seq 1 30); do
+  if curl -fsS -o /dev/null "http://$api_addr/health"; then healthy=yes; break; fi
+  sleep 2
+done
+[ "$healthy" = yes ] || fail "the new API does not answer /health"
+
+# ---------------------------------------------------------------- record
+cat <<RECORD
+
+## Deploy record
+
+| | |
+| --- | --- |
+| Commit | \`$commit\` |
+| Image | \`scanpay:$SCANPAY_IMAGE_TAG\` |
+| Previous | commit \`$previous_commit\`, image \`${previous_image:-none}\` |
+| Database dump (on the host) | \`$dump\` |
+| Worker stopped | $worker_stopped_at |
+| Worker started | $worker_started_at |
+| API | answers /health |
+
+Migrations applied:
+
+\`\`\`
+${applied:-none}
+\`\`\`
+
+Still to do by hand: copy the dump off the host, and any post-deploy step
+docs/runbooks/deploy-order.md names for the migrations above (for example,
+rebuilding report days).
+RECORD

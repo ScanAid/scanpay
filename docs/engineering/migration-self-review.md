@@ -1470,7 +1470,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000000`: ScanPay staff grants
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** decided by Mwapsam 27 Dec 2026: ScanPay registers businesses and nobody signs up alone (`docs/decisions/2026-12-27-android-design-alignment.md`, slice R); 04 §8.0.2's `staff_grants` (CR-11).
 
 | # | Evidence |
@@ -1488,7 +1488,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000001`: founding claims and the TPIN
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** decided by Mwapsam 27 Dec 2026: ScanPay staff register the business with its owner's phone and TPIN, and the owner accepts at first sign-in (slice R).
 
 | # | Evidence |
@@ -1506,7 +1506,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000002`: correcting a registration
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice R2 (decided by Mwapsam 27 Dec 2026): until the owner accepts, ScanPay staff holding `register_business` cancel a founding claim with a reason, issue a new one (also after an expiry) and correct the registered names, product and TPIN.
 
 | # | Evidence |
@@ -1524,7 +1524,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000003`: staff invitations
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice R2b (decided by Mwapsam 27 Dec 2026: invitations only). A staff member invites a phone to a scope they hold; the person accepts, which writes their grant. Staff list and revoke grants and invitations in their scopes.
 
 | # | Evidence |
@@ -1542,7 +1542,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000004`: pending invitation phones for sign-in
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice 1a (closed sign-up; ScanPay registers businesses, decided by Mwapsam 27 Dec 2026). Sign-in must know whether a number someone has invited may get a code and become a user, without shared reading organization's tables.
 
 | # | Evidence |
@@ -1560,7 +1560,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000005`: who may sign in
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice 1a. `POST /v1/auth/otp` sends a code only to a number that may sign in, answering every number alike, and `POST /v1/auth/otp/verify` creates a user only for such a number, so nobody signs up on their own and nobody can learn which numbers are registered.
 
 | # | Evidence |
@@ -1578,7 +1578,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000006`: members' home branches for the till's sign-in list
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice 1 (PIN sign-in; decided by Mwapsam 27 Dec 2026: the till's "Who is selling?" list shows everyone who can operate tills, those whose home branch is the till's branch first). Shared builds the list and must not read organization's tables.
 
 | # | Evidence |
@@ -1596,7 +1596,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000007`: PIN sign-in
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance).** Item 10 (pull request, CI) is open.
 - **Why:** slice 1 (ADR-018, decided by Mwapsam 26 Dec 2026; details decided 27 Dec 2026: a device-signed challenge, one PIN per person, 10 wrong PINs on a till within 15 minutes pause it for 15 minutes, everyone who can operate tills on the list). A member signs in at a shared till with a 4-digit PIN; the PIN's security rules are in `docs/decisions/2026-12-27-android-design-alignment.md` §3.
 
 | # | Evidence |
@@ -1614,7 +1614,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000008`: the cashier session view for workflow
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session, once three things were checked (not independent assurance):** SELECT only, on that one view, to workflow only, and the view still limits rows to the same business (items 3 and 4). Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session, once three things were checked (not independent assurance):** SELECT only, on that one view, to workflow only, and the view still limits rows to the same business (items 3 and 4). Item 10 (pull request, CI) is open.
 - **Why:** slice 2 (ADR-018, decided by Mwapsam 26 Dec 2026: a manager's PIN at an enrolled terminal is a step-up for one command; R7 kept). A manager decides an approval at a till where a cashier is signed in. Workflow's command (`CommandTx::run_terminal` with the till's cashier session) and its till listing (`ReadTx::begin_pos`) check, inside their transaction, that the till's cashier session is still live and its device active, exactly as retail's POS commands do. Workflow couldn't read the view (`42501`).
 
 | # | Evidence |
@@ -1632,7 +1632,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000009`: unlocking a PIN at a till
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance), including the widened grant in item 3.** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026, on their instruction to Claude in that session (not independent assurance), including the widened grant in item 3.** Item 10 (pull request, CI) is open.
 - **Why:** slice 2 part 3 (ADR-018; rules decided by Mwapsam 27 Dec 2026): a Manager or Owner unlocks another member's locked PIN at a connected till with their own PIN, usually with nobody signed in there. Managers unlock Cashiers and other Managers, only an Owner unlocks an Owner, nobody unlocks their own PIN, and a sole Owner sets a new PIN on their own phone. `member_pins` is written only through `shared_auth`'s definer functions, so clearing a lock needs one.
 
 | # | Evidence |
@@ -1650,7 +1650,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261228000010`: connect references and 6-digit enrollment codes
 
-- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **the approval below was given before the renumbering, so it needs Mwapsam's re-approval** against the schema Transit leaves (Claude checked that no Transit migration touches an object this one alters). drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026.** Item 10 (pull request, CI) is open.
+- **Status:** **Renumbered 28 Dec 2026** from `20261227…` (Transit's migrations already had that number) so it runs after Transit's twelve, SQL unchanged; **Re-approved by Mwapsam 28 Dec 2026** against the schema Transit leaves (Claude had checked that no Transit migration touches an object this one alters; not independent assurance). The first approval follows. drafted by Claude on 27 Dec 2026 from the evidence below. **Approved by Mwapsam 27 Dec 2026.** Item 10 (pull request, CI) is open.
 - **Why:** slice 2b (decided by Mwapsam 27 Dec 2026): a terminal connects with its branch's connect reference plus a 6-digit code; five wrong codes at a branch cancel its codes and pause new ones for 15 minutes; 30 wrong per client address in 15 minutes; a system-wide alarm; a code can be checked without being used, with one answer for an unknown reference and a wrong code; the Owner changes a reference to cancel codes and end a pause; a device has a name and a kind (phones are tills in the pilot).
 
 | # | Evidence |

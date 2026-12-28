@@ -86,6 +86,7 @@ jobs:
       SCANPAY_DB_APP_PASSWORD: ci-app
       SCANPAY_DB_WORKER_PASSWORD: ci-worker
       SCANPAY_DB_MIGRATOR_PASSWORD: ci-migrator
+      SCANPAY_WAL_ARCHIVE_MODE: "on"
     steps:
       - uses: actions/checkout@v4
       - name: Build the image
@@ -107,6 +108,66 @@ jobs:
             echo "$service exited with $code"
             test "$code" = 0
           done
+      # docs/runbooks/backup-and-restore.md: a base backup plus the WAL archive
+      # restores to a chosen time. Marker 1 is committed before the target
+      # time and marker 2 after it, so only marker 1 may come back.
+      - name: Base backup and point-in-time restore
+        run: |
+          set -o pipefail
+          psql_live() { docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "$1"; }
+          base="$(bash ops/backup/base-backup.sh | tee /dev/stderr | sed -n 's/^backup: //p')"
+          test -n "$base"
+          psql_live "CREATE TABLE public.ci_restore_marker (n int)"
+          psql_live "INSERT INTO public.ci_restore_marker VALUES (1)"
+          sleep 2
+          target="$(psql_live "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'")"
+          sleep 2
+          psql_live "INSERT INTO public.ci_restore_marker VALUES (2)"
+          wal="$(psql_live "SELECT pg_walfile_name(pg_switch_wal())")"
+          for _ in $(seq 1 30); do
+            [ "$(psql_live "SELECT last_archived_wal >= '$wal' FROM pg_stat_archiver")" = t ] && break
+            sleep 1
+          done
+          bash ops/backup/restore-scratch.sh restore "$base" "$target" | tee restore-report.txt
+          latest="$(basename "$(ls migrations/*.sql | sort | tail -1)" | cut -d_ -f1)"
+          grep -qx "schema version: $latest" restore-report.txt
+          markers="$(docker exec scanpay-restore psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT string_agg(n::text, ',' ORDER BY n) FROM public.ci_restore_marker")"
+          echo "markers restored: $markers"
+          test "$markers" = 1
+      # docs/runbooks/backup-and-restore.md, Off-host copy: every WAL file, base
+      # backup file and pre-deploy dump arrives encrypted and decrypts to the
+      # original; a second run copies nothing; no destination, no copy.
+      - name: Encrypted off-host copy
+        run: |
+          set -o pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends age
+          install -d -m 700 "$RUNNER_TEMP/offhost-key" "$RUNNER_TEMP/backups"
+          age-keygen -o "$RUNNER_TEMP/offhost-key/key.txt" 2> /dev/null
+          export SCANPAY_OFFHOST_AGE_RECIPIENT="$(age-keygen -y "$RUNNER_TEMP/offhost-key/key.txt")"
+          export SCANPAY_OFFHOST_TARGET="$RUNNER_TEMP/offhost"
+          export SCANPAY_BACKUP_DIR="$RUNNER_TEMP/backups"
+          dump=pre-deploy-20261228T000000Z-ci.dump
+          docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' > "$SCANPAY_BACKUP_DIR/$dump"
+          if env -u SCANPAY_OFFHOST_TARGET bash ops/backup/copy-off-host.sh; then
+            echo "::error::copied with no destination configured"; exit 1
+          fi
+          wal="$(docker compose exec -T postgres sh -c 'cd /wal-archive && ls')"
+          bases="$(docker compose exec -T postgres sh -c 'cd /base-backups && ls -d base-*[0-9]Z')"
+          bash ops/backup/copy-off-host.sh | tee offhost-1.txt
+          for f in $wal; do test -f "$SCANPAY_OFFHOST_TARGET/wal/$f.age" || { echo "::error::missing wal/$f"; exit 1; }; done
+          for b in $bases; do test -f "$SCANPAY_OFFHOST_TARGET/base/$b/base.tar.gz.age" || { echo "::error::missing base/$b"; exit 1; }; done
+          test -f "$SCANPAY_OFFHOST_TARGET/dumps/$dump.age"
+          first="$(printf '%s\n' $wal | sort | head -1)"
+          test "$(head -n 1 "$SCANPAY_OFFHOST_TARGET/wal/$first.age")" = "age-encryption.org/v1"
+          test "$(age -d -i "$RUNNER_TEMP/offhost-key/key.txt" "$SCANPAY_OFFHOST_TARGET/wal/$first.age" | sha256sum)" \
+            = "$(docker compose exec -T postgres cat "/wal-archive/$first" | sha256sum)"
+          test "$(age -d -i "$RUNNER_TEMP/offhost-key/key.txt" "$SCANPAY_OFFHOST_TARGET/dumps/$dump.age" | sha256sum)" \
+            = "$(sha256sum < "$SCANPAY_BACKUP_DIR/$dump")"
+          bash ops/backup/copy-off-host.sh | tee offhost-2.txt
+          grep -qx "copied: 0" offhost-2.txt
+      - name: Remove the scratch restore
+        if: always()
+        run: bash ops/backup/restore-scratch.sh remove
       - name: Logs
         if: always()
         run: docker compose --profile staging logs --no-color

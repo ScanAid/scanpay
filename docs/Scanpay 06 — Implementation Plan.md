@@ -46,7 +46,7 @@ This is a greenfield build: a Rust backend in this repo, and clients in separate
 | POS decisions | V4a, V20, V29, V23, V25, U6, DEC-31 and DEC-37 each get an owner and a decision point (§6) | Product |
 | API contract | The Phase 1 API contract drafted (05 §2): schemas, auth, refusal codes, idempotency, pagination, versioning | Engineering lead |
 | Pilot preparation | ZRA receipt position (Smart Invoice) for pilot merchants; data-protection basics; pilot success measures (V26) | Product + compliance |
-| Infratel confirmation | Written confirmation of the arrangement, data locations, security controls and DR site; proposed RPO/RTO. PostgreSQL is self-managed by Scanpay (decided 21 Oct), so backups, WAL archiving and restore drills are Scanpay's | Engineering lead |
+| Infratel confirmation | Written confirmation of the arrangement, data locations, security controls and DR site; proposed RPO/RTO. The host itself is decided (ADR-008, 28 Dec 2026); this is its evidence. PostgreSQL is self-managed by Scanpay (decided 21 Oct), so backups, WAL archiving and restore drills are Scanpay's | Engineering lead |
 | Provider requests (Phase 5 input, non-blocking) | Questions to MTN (V7, V9, V11), Zamtel (V12, V13) and, later, Airtel (V18); legal question (V6). See `docs/providers/` | Partnerships + legal |
 | Estimates | Sized backlog for Phase 1; first forecast for Phases 2–4 | Engineering + product |
 
@@ -458,6 +458,7 @@ Each row's test record states its ID, initial conditions, injected failure, expe
 | 2026-12-15 | Freeze process removed; OPEN-CODE proposed in its place | Product owner | §2A |
 | 2026-12-15 | SM and DEC-18 decided as intended Phase 5 design (MTN `scanpay_held`, not operational before V6 + V7) | Product owner | Design notes |
 | 2026-12-17 | This repo is the backend only; TDD mandatory; SOLID and KISS always applied | Product owner | CLAUDE.md, 05 §1 |
+| 2026-12-28 | ADR-008: Infratel Zambia hosts staging and production (the current staging host); written confirmation still owed as evidence | Product owner | 05 §7, docs/adr/ADR-008 |
 | 2026-12-26 | Mobile client is native Android in Kotlin with Jetpack Compose, in its own repo kept in `mobile/` (supersedes GD-4's React Native with Expo; an iOS client is Open; 00 owner to update GD-4) | Product owner (Mwapsam) | CLAUDE.md, 01, 03, 05 ADR-007 |
 | 2026-12-27 | POS visual system accepted: the ScanPay Android POS design's palette (navy, teal) and type (Manrope, Inter) replace 03 §2's proposal for the POS; 03's rules kept (icon and word on every status, no text under 16 sp). Outdoor and low-end render pass still owed | Product owner (Mwapsam) | 03 §2; `mobile/docs/design-system.md` |
 | 2026-12-17 | Phase 1 entry conditions set: 00 updated (CR-00-01), external owners named, DEC-31 and ADR-017 decided in parallel, 01–06 reviewed as a set, then specs accepted and Phase 1 authorised as separate decisions. V4a stays scoped to the product tables | Mwapsam (product owner) | §2A |
@@ -537,7 +538,7 @@ No decision that affects financial correctness may still be open when the matchi
 | Database enforcement and tenant isolation | Engineering + security | Before G0 passes | Drafted in 00 §5 |
 | Authentication and recovery policy | Product + security | Before G0 passes | Drafted in 05 §4 |
 | KYC requirements and merchant eligibility | Compliance + operations | Before G1 onboarding (written for the old payments G1; whether POS-only pilot merchants need KYC is not decided: see V26) | Open |
-| Infratel hosting arrangement, backup and DR targets | Engineering + operations | Before production architecture approval | Selected; confirmation open |
+| Infratel hosting arrangement, backup and DR targets | Engineering + operations | Before production architecture approval | Host decided (ADR-008, 28 Dec 2026); written confirmation, backup and DR targets open |
 | Refund policy, fees, manual exceptions | Product + finance + operations | Cash refunds: before Phase 2 refunds (DEC-37). Provider refunds, fees and exceptions: Phase 5, before G4 | Open |
 | Legacy obligations settlement and record retention | Finance + counsel | Phase 0 | Open |
 | Legal and provider conditions, limits (Phase 5) | Compliance + product | Before G5 | Open |

@@ -23,7 +23,7 @@ Last updated 19 Dec 2026.
 | --- | --- | --- |
 | Cargo workspace, CI (build, test, clippy, fmt, audit) | Implemented | `.github/workflows/ci.yml`: `check`, `container`, `security: dependencies` (advisories, bans, sources), `security: secrets`. Licence checks wait for an allow-list (Open) |
 | Reproducible container | Implemented | CI `container` job builds and smoke-runs the staging stack |
-| Staging environment: TLS edge, backups and PITR, trace collector, confirmed host (ADR-008) | Partly | TLS through Cloudflare; backups, PITR and the trace collector not evidenced; ADR-008 host unconfirmed |
+| Staging environment: TLS edge, backups and PITR, trace collector, confirmed host (ADR-008) | Partly | TLS through Cloudflare; backups, PITR and the trace collector not evidenced; host decided 28 Dec 2026 (ADR-008: Infratel Zambia); Infratel's written confirmation still owed |
 | Service roles and grants (ADR-017); RLS forced; tenant suite as the real roles | Implemented | `crates/infra/db/tests/roles.rs`; criterion 2. ADR-017's engineering-lead and security review still owed |
 | Per-domain command keys with stored refusals | Implemented | `shr_04`–`shr_07`, `tx_08`, `tx_11` |
 | Transactional outbox and Postgres job queue | Outbox implemented; job queue not applicable for G0 | Outbox and dispatcher built. The job queue is recorded as not applicable for G0 (Mwapsam, 19 Dec 2026): no Phase 1 behaviour needs scheduled or deferred work beyond outbox delivery. It is built with the first feature that needs one (ADR-003, Proposed) |

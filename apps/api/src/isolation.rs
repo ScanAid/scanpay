@@ -1955,6 +1955,34 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             )
             .await;
     }
+    // Staff reads of registrations (slice R3): B's Owner holds no grant, so
+    // A's business answers as an unknown one does, and the list is refused
+    // without naming any business.
+    client
+        .as_unknown(
+            "GET",
+            "/v1/organizations/{id}",
+            (&format!("/v1/organizations/{}", a.as_uuid()), None),
+            (&format!("/v1/organizations/{}", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    let listed = client
+        .send(
+            Some("/v1/organizations"),
+            "GET",
+            "/v1/organizations",
+            &b_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(
+        (listed.status, listed.code()),
+        (StatusCode::FORBIDDEN, "not_permitted"),
+        "{}",
+        listed.text()
+    );
+    assert!(!listed.text().contains(&a.as_uuid().to_string()));
     let invited = client
         .send(
             Some("/v1/invitations"),

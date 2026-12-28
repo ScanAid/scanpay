@@ -435,6 +435,23 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let claim = text(&reissued, "founding_claim_id");
+    // Staff find the business and see where its claims stand (slice R3).
+    walk.expect(
+        200,
+        "GET",
+        "/v1/organizations?q=mutale&limit=10",
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/organizations/{registered_org}"),
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
     walk.expect(200, "GET", "/v1/me/founding-claims", Some(&invitee), None)
         .await;
     walk.expect(
@@ -1635,7 +1652,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
 
     // V2 in a Transit organization of its own (POS-26): a route is created
     // with its stops, listed (by a member and by a till), renamed and retired.
-    let line_owner = testing::seed_user(&options, 7).await;
+    let line_owner = testing::seed_user(&options, 8).await;
     let line = testing::seed_organization(&options, line_owner.user_id, "active").await;
     testing::seed_product(&options, line, scanpay_types::Product::Transit).await;
     let line_bearer = testing::seed_bound_bearer(&options, &line_owner, line).await;

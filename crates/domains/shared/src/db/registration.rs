@@ -621,3 +621,241 @@ pub async fn correct_registration(
     )
     .await
 }
+
+/// Where a founding claim stands, as staff see it: a pending claim past its
+/// expiry is `expired` here, before the worker ends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct ClaimRecord {
+    pub founding_claim_id: Uuid,
+    pub status: String,
+    pub owner_phone: String,
+    pub expires_at: String,
+    pub ended_at: Option<String>,
+    pub end_reason: Option<String>,
+}
+
+/// A business as staff holding `register_business` see it (USR-01, slice R3):
+/// its registration and its latest founding claim, which carries the product
+/// ScanPay registered. A business registered before founding claims existed
+/// has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegisteredBusiness {
+    pub organization_id: Uuid,
+    pub legal_name: String,
+    pub trading_name: Option<String>,
+    pub tpin: Option<String>,
+    pub status: String,
+    pub product: Option<String>,
+    pub created_at: String,
+    pub founding_claim: Option<ClaimRecord>,
+}
+
+/// One page of businesses, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegisteredBusinessPage {
+    pub organizations: Vec<RegisteredBusiness>,
+    pub next_cursor: Option<Uuid>,
+}
+
+/// One business with every founding claim it has had, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegisteredBusinessDetail {
+    #[serde(flatten)]
+    pub business: RegisteredBusiness,
+    pub founding_claims: Vec<ClaimRecord>,
+}
+
+/// What staff search: part of the legal or trading name, any case, or the
+/// start of the TPIN. At most this many characters.
+pub const SEARCH_MAX: usize = 100;
+
+#[derive(sqlx::FromRow)]
+struct BusinessRow {
+    organization_id: Uuid,
+    legal_name: String,
+    trading_name: Option<String>,
+    tpin: Option<String>,
+    status: String,
+    created_at: String,
+    product: Option<String>,
+    founding_claim_id: Option<Uuid>,
+    claim_status: Option<String>,
+    owner_phone: Option<String>,
+    expires_at: Option<String>,
+    ended_at: Option<String>,
+    end_reason: Option<String>,
+}
+
+impl From<BusinessRow> for RegisteredBusiness {
+    fn from(row: BusinessRow) -> Self {
+        let founding_claim = match (
+            row.founding_claim_id,
+            row.claim_status,
+            row.owner_phone,
+            row.expires_at,
+        ) {
+            (Some(founding_claim_id), Some(status), Some(owner_phone), Some(expires_at)) => {
+                Some(ClaimRecord {
+                    founding_claim_id,
+                    status,
+                    owner_phone,
+                    expires_at,
+                    ended_at: row.ended_at,
+                    end_reason: row.end_reason,
+                })
+            }
+            _ => None,
+        };
+        Self {
+            organization_id: row.organization_id,
+            legal_name: row.legal_name,
+            trading_name: row.trading_name,
+            tpin: row.tpin,
+            status: row.status,
+            product: row.product,
+            created_at: row.created_at,
+            founding_claim,
+        }
+    }
+}
+
+macro_rules! utc {
+    ($column:literal) => {
+        concat!(
+            "to_char(",
+            $column,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+        )
+    };
+}
+
+macro_rules! claim_columns {
+    ($t:literal) => {
+        concat!(
+            $t,
+            ".id AS founding_claim_id, ",
+            "CASE WHEN ",
+            $t,
+            ".status = 'pending' AND ",
+            $t,
+            ".expires_at <= clock_timestamp() ",
+            "THEN 'expired' ELSE ",
+            $t,
+            ".status END AS ",
+        )
+    };
+}
+
+/// The organization's columns and its latest claim's, for `WHERE` and
+/// `ORDER BY` to follow. Staff read every organization and claim with no
+/// organization context (policy `staff_read`).
+macro_rules! select_businesses {
+    ($rest:literal) => {
+        concat!(
+            "SELECT o.id AS organization_id, o.legal_name, o.trading_name, o.tpin, o.status, ",
+            utc!("o.created_at"), " AS created_at, c.product, ",
+            claim_columns!("c"), "claim_status, c.phone_e164 AS owner_phone, ",
+            utc!("c.expires_at"), " AS expires_at, ", utc!("c.ended_at"), " AS ended_at, ",
+            "c.end_reason ",
+            "FROM shared.organizations o ",
+            "LEFT JOIN LATERAL (SELECT * FROM shared.founding_claims f ",
+            "WHERE f.organization_id = o.id ORDER BY f.created_at DESC, f.id DESC LIMIT 1) c ON true",
+            $rest
+        )
+    };
+}
+
+/// Opens a read for the staff member alone and checks the grant in it.
+async fn staff_read(pool: &PgPool, signed_in: &SignedIn) -> Result<ReadTx<Shared>, CommandError> {
+    let mut read = ReadTx::<Shared>::begin_user(pool, signed_in).await?;
+    let staff: bool = read
+        .fetch_scalar(sqlx::query_scalar(HOLDS_GRANT).bind(REGISTER_BUSINESS))
+        .await?;
+    if !staff {
+        read.finish().await?;
+        return Err(CommandError::Refused("not_permitted"));
+    }
+    Ok(read)
+}
+
+/// `GET /v1/organizations`: businesses, newest first, after `cursor`,
+/// matching `search` if given. Only staff holding `register_business`, else
+/// `not_permitted`.
+pub async fn registered_businesses(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    cursor: Option<Uuid>,
+    limit: u16,
+    search: Option<&str>,
+) -> Result<RegisteredBusinessPage, CommandError> {
+    let mut read = staff_read(pool, signed_in).await?;
+    // strpos and starts_with, not LIKE, so a % or _ in a search is a character.
+    let rows: Vec<BusinessRow> = read
+        .fetch_all(
+            sqlx::query_as(select_businesses!(
+                " WHERE ($1::uuid IS NULL OR o.id < $1) \
+                   AND ($2::text IS NULL OR strpos(lower(o.legal_name), lower($2)) > 0 \
+                        OR strpos(lower(coalesce(o.trading_name, '')), lower($2)) > 0 \
+                        OR starts_with(coalesce(o.tpin, ''), $2)) \
+                 ORDER BY o.id DESC LIMIT $3"
+            ))
+            .bind(cursor)
+            .bind(search)
+            .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    read.finish().await?;
+    let more = rows.len() > usize::from(limit);
+    let organizations: Vec<RegisteredBusiness> = rows
+        .into_iter()
+        .take(usize::from(limit))
+        .map(RegisteredBusiness::from)
+        .collect();
+    let next_cursor = more
+        .then(|| organizations.last().map(|o| o.organization_id))
+        .flatten();
+    Ok(RegisteredBusinessPage {
+        organizations,
+        next_cursor,
+    })
+}
+
+/// `GET /v1/organizations/{id}`: one business and its claims, newest first
+/// (at most 50). `organization_not_found` if there is none.
+pub async fn registered_business(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    organization_id: Uuid,
+) -> Result<RegisteredBusinessDetail, CommandError> {
+    let mut read = staff_read(pool, signed_in).await?;
+    let row: Option<BusinessRow> = read
+        .fetch_optional(
+            sqlx::query_as(select_businesses!(" WHERE o.id = $1")).bind(organization_id),
+        )
+        .await?;
+    let Some(row) = row else {
+        read.finish().await?;
+        return Err(CommandError::Refused("organization_not_found"));
+    };
+    let founding_claims: Vec<ClaimRecord> = read
+        .fetch_all(
+            sqlx::query_as(concat!(
+                "SELECT ",
+                claim_columns!("f"),
+                "status, f.phone_e164 AS owner_phone, ",
+                utc!("f.expires_at"),
+                " AS expires_at, ",
+                utc!("f.ended_at"),
+                " AS ended_at, ",
+                "f.end_reason FROM shared.founding_claims f WHERE f.organization_id = $1 ",
+                "ORDER BY f.created_at DESC, f.id DESC LIMIT 50"
+            ))
+            .bind(organization_id),
+        )
+        .await?;
+    read.finish().await?;
+    Ok(RegisteredBusinessDetail {
+        business: row.into(),
+        founding_claims,
+    })
+}

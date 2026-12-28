@@ -225,13 +225,10 @@ impl Contract {
             errors.push(format!("{at}: the schema is not an object"));
             return;
         };
-        if value.is_null() && schema["nullable"] == Value::Bool(true) {
-            return;
-        }
         for (keyword, rule) in keywords {
             match keyword.as_str() {
-                "description" | "example" | "examples" | "nullable" | "title" | "default"
-                | "readOnly" | "writeOnly" => {}
+                "description" | "example" | "examples" | "title" | "default" | "readOnly"
+                | "writeOnly" => {}
                 "type" => self.check_type(rule, value, at, errors),
                 "enum" => {
                     if !rule
@@ -619,7 +616,7 @@ components:
     Thing:
       type: object
       additionalProperties: false
-      required: [id, state, count, code, seen_at, tags, note, either]
+      required: [id, state, count, code, seen_at, tags, kind, either, detail]
       properties:
         id: { type: string, format: uuid }
         state: { type: string, enum: [open, closed] }
@@ -627,8 +624,12 @@ components:
         code: { type: string, pattern: "^[A-Za-z0-9]{1,8}$", minLength: 1, maxLength: 8 }
         seen_at: { type: string, format: date-time }
         tags: { type: array, minItems: 1, maxItems: 2, items: { type: string } }
-        note: { type: string, nullable: true }
+        kind: { type: [string, "null"], enum: [big, small, null] }
         either: { type: [string, "null"] }
+        detail:
+          anyOf:
+            - { type: object, required: [n], properties: { n: { type: integer } } }
+            - { type: "null" }
         extra:
           oneOf:
             - { type: object, required: [a], properties: { a: { type: integer } } }
@@ -657,8 +658,9 @@ components:
             "code": "T01",
             "seen_at": "2026-12-19T09:21:42.050916Z",
             "tags": ["a"],
-            "note": null,
+            "kind": null,
             "either": null,
+            "detail": null,
         })
     }
 
@@ -691,7 +693,8 @@ components:
         both["both"] = json!({ "a": 1, "b": 2 });
         both["either"] = json!("text");
         both["any"] = json!({ "a": 1, "b": 2 });
-        both["note"] = json!("text");
+        both["kind"] = json!("big");
+        both["detail"] = json!({ "n": 1 });
         assert!(check(&both).is_ok(), "{:?}", check(&both));
     }
 
@@ -726,7 +729,10 @@ components:
         fails(|b| b["tags"] = json!(["a", "b", "c"]), "maxItems");
         fails(|b| b["tags"] = json!([1]), "string");
         fails(|b| b["either"] = json!(1), "type");
-        fails(|b| b["note"] = json!(1), "string");
+        fails(|b| b["kind"] = json!("medium"), "enum");
+        fails(|b| b["kind"] = json!(1), "type");
+        fails(|b| b["detail"] = json!({}), "anyOf");
+        fails(|b| b["detail"] = json!("text"), "anyOf");
         fails(
             |b| {
                 b.as_object_mut().unwrap().remove("state");
@@ -834,6 +840,55 @@ components:
         assert!(
             errors[1].contains("unsupported keyword multipleOf"),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_openapi_3_0_nullable_keyword_is_refused() {
+        // The document is OpenAPI 3.1: null is a `type` list entry or an
+        // `anyOf` branch, and 3.1 tools ignore `nullable`.
+        let contract = Contract::parse(DOC);
+        let mut errors = Vec::new();
+        contract.validate(
+            &json!({ "type": "string", "nullable": true }),
+            &Value::Null,
+            "$",
+            &mut errors,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("unsupported keyword nullable")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_published_document_uses_no_openapi_3_0_nullable_keyword() {
+        fn find(value: &Value, at: &str, found: &mut Vec<String>) {
+            match value {
+                Value::Object(object) => {
+                    for (key, child) in object {
+                        let here = format!("{at}/{key}");
+                        if key == "nullable" {
+                            found.push(here.clone());
+                        }
+                        find(child, &here, found);
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        find(child, &format!("{at}/{i}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        find(&contract().document, "", &mut found);
+        assert!(
+            found.is_empty(),
+            "write these in the OpenAPI 3.1 form (`type: [x, \"null\"]` or `anyOf`): {found:#?}"
         );
     }
 

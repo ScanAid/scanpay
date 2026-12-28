@@ -11,12 +11,33 @@ services:
       SCANPAY_DB_APP_PASSWORD: ${SCANPAY_DB_APP_PASSWORD:?Set SCANPAY_DB_APP_PASSWORD in .env}
       SCANPAY_DB_WORKER_PASSWORD: ${SCANPAY_DB_WORKER_PASSWORD:?Set SCANPAY_DB_WORKER_PASSWORD in .env}
       SCANPAY_DB_MIGRATOR_PASSWORD: ${SCANPAY_DB_MIGRATOR_PASSWORD:?Set SCANPAY_DB_MIGRATOR_PASSWORD in .env}
+    # WAL archiving for point-in-time recovery (docs/runbooks/backup-and-restore.md).
+    # Off unless SCANPAY_WAL_ARCHIVE_MODE=on, so local development is unchanged;
+    # staging and CI turn it on. The archive and base-backup directories are
+    # named volumes unless .env names host directories (absolute paths) for
+    # them. They are given to the image's postgres user before PostgreSQL
+    # starts, as root, then the image's entrypoint drops to that user.
+    # Changing any of this needs PostgreSQL recreated, deliberately:
+    #   docker compose up -d --no-deps --force-recreate postgres
+    command:
+      - sh
+      - -c
+      - >-
+        chown postgres:postgres /wal-archive /base-backups &&
+        chmod 0700 /wal-archive /base-backups &&
+        exec docker-entrypoint.sh postgres
+        -c wal_level=replica
+        -c archive_mode=${SCANPAY_WAL_ARCHIVE_MODE:-off}
+        -c 'archive_command=test ! -f /wal-archive/%f && cp %p /wal-archive/%f'
+        -c archive_timeout=${SCANPAY_WAL_ARCHIVE_TIMEOUT:-300}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - scanpay_postgres_data:/var/lib/postgresql/data
       - ./ops/postgres:/scanpay-ops:ro
       - ./ops/postgres/initdb:/docker-entrypoint-initdb.d:ro
+      - ${SCANPAY_WAL_ARCHIVE_DIR:-scanpay_wal_archive}:/wal-archive
+      - ${SCANPAY_BASE_BACKUP_DIR:-scanpay_base_backups}:/base-backups
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -117,3 +138,5 @@ services:
 
 volumes:
   scanpay_postgres_data:
+  scanpay_wal_archive:
+  scanpay_base_backups:

@@ -1,7 +1,139 @@
 name: Deploy ScanPay API
 
+# Deploys one reviewed commit of main to staging (docs/runbooks/staging-deploy.md).
+#
+# - Automatically after CI passes on a push to main, or by hand
+#   (Actions → Deploy ScanPay API → Run workflow) for a commit already on main
+#   whose CI passed.
+# - Every run waits for approval: the `staging` environment must have
+#   Mwapsam as a required reviewer (repository settings; not enforceable here).
+# - The host builds the image from that exact commit, tagged with its SHA,
+#   dumps the database, then stops every worker, migrates, starts the new
+#   workers and then the new API (docs/runbooks/deploy-order.md), and the
+#   smoke suite checks the result.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of a commit on main whose CI passed (empty = the head of main)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+# One deploy at a time, and never cancel one halfway through a migration.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy to staging
+    # From CI: only a green run for a push to this repository's main, never a
+    # pull request (a fork's branch can also be called main).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_BASE_URL }}
+    env:
+      SSH_HOST: ${{ vars.STAGING_SSH_HOST }}
+      SSH_USER: ${{ vars.STAGING_SSH_USER }}
+      SSH_PORT: ${{ vars.STAGING_SSH_PORT || '22' }}
+      DEPLOY_DIR: ${{ vars.STAGING_DEPLOY_DIR }}
+      BASE_URL: ${{ vars.STAGING_BASE_URL }}
+    steps:
+      - name: Choose the commit
+        id: commit
+        env:
+          FROM_CI: ${{ github.event.workflow_run.head_sha }}
+          REQUESTED: ${{ inputs.commit }}
+        run: |
+          sha="${FROM_CI:-$REQUESTED}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.commit.outputs.sha || 'main' }}
+          fetch-depth: 0
+
+      - name: The commit is on main and its CI passed
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$sha" origin/main \
+            || { echo "::error::$sha is not on main"; exit 1; }
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&status=success" --jq '.total_count')"
+          test "$passed" -gt 0 \
+            || { echo "::error::CI has not passed on main for $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: The deploy settings are present
+        env:
+          SSH_KEY_SET: ${{ secrets.STAGING_SSH_KEY != '' }}
+          KNOWN_HOSTS_SET: ${{ secrets.STAGING_SSH_KNOWN_HOSTS != '' }}
+        run: |
+          missing=0
+          [ -n "$SSH_HOST" ] || { echo "::error::variable STAGING_SSH_HOST is not set"; missing=1; }
+          [ -n "$SSH_USER" ] || { echo "::error::variable STAGING_SSH_USER is not set"; missing=1; }
+          [ -n "$DEPLOY_DIR" ] || { echo "::error::variable STAGING_DEPLOY_DIR is not set"; missing=1; }
+          [ -n "$BASE_URL" ] || { echo "::error::variable STAGING_BASE_URL is not set"; missing=1; }
+          [ "$SSH_KEY_SET" = true ] || { echo "::error::secret STAGING_SSH_KEY is not set"; missing=1; }
+          [ "$KNOWN_HOSTS_SET" = true ] || { echo "::error::secret STAGING_SSH_KNOWN_HOSTS is not set"; missing=1; }
+          exit $missing
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.STAGING_SSH_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # The host key is pinned: never trust a key first seen here.
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy on the host
+        env:
+          SHA: ${{ steps.verify.outputs.sha }}
+        run: |
+          set -o pipefail
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            -o ServerAliveInterval=30 \
+            "$SSH_USER@$SSH_HOST" bash -s -- "$SHA" "$DEPLOY_DIR" \
+            < ops/deploy/staging.sh 2>&1 | tee deploy-log.txt
+          sed -n '/^## Deploy record/,$p' deploy-log.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke suite
+        run: |
+          set -o pipefail
+          bash ops/smoke/smoke.sh "$BASE_URL" 2>&1 | tee smoke-report.txt
+
+      - name: Remove the SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Keep the deploy log and smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-record-${{ steps.verify.outputs.sha || 'unverified' }}
+          path: |
+            deploy-log.txt
+            smoke-report.txt
+          if-no-files-found: ignore

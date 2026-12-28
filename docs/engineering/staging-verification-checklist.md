@@ -18,6 +18,8 @@ Drafted by Claude on 27 Dec 2026. A procedure, not evidence: each run is recorde
 
 ### Deploy (on the host, in the compose directory)
 
+`.github/workflows/deploy.yml` scripts steps 1–8, the dump and the record's facts (`docs/runbooks/staging-deploy.md`, Proposed 28 Dec 2026). The steps below remain the manual fallback.
+
 1. `git fetch && git checkout --detach <commit>`, then confirm `git rev-parse HEAD` is the approved commit.
 2. `export SCANPAY_IMAGE_TAG=<short commit>`
 3. `docker compose --profile staging build migrate` (builds the image all three services use).
