@@ -7,8 +7,8 @@
 //! its safe default: every variance and every refund is approved.
 
 use scanpay_tx::{
-    Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint, ReadTx,
-    SignedIn, SystemCommand, domain::Workflow,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
+    ReadTx, SignedIn, SystemCommand, Terminal, domain::Workflow,
 };
 use scanpay_types::{IdempotencyKey, OrganizationId, new_id};
 use serde::Serialize;
@@ -458,6 +458,35 @@ pub async fn list_approvals(
     Ok(pending)
 }
 
+/// The pending request for `subject_id` (a till session's variance, a cash
+/// refund), read at a till by its signed-in cashier (`till.operate`), so a
+/// manager's PIN can decide it there. Knowing the subject is what lets the
+/// till find it; nothing else is listed there. At most one per kind.
+pub async fn list_approvals_at_till(
+    pool: &PgPool,
+    cashier: &Cashier,
+    subject_id: Uuid,
+) -> Result<Vec<Approval>, CommandError> {
+    let mut tx = ReadTx::<Workflow>::begin_pos(pool, cashier, Some("till.operate")).await?;
+    let pending = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT id AS approval_id, kind, subject_id, subject_ref, currency::text AS currency, \
+                        amount_minor, requested_by_user_id, \
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS created_at \
+                 FROM workflow.approval_requests \
+                 WHERE status = 'pending' AND subject_id = $1 \
+                   AND kind IN ('till_variance', 'cash_refund') \
+                 ORDER BY created_at DESC, id",
+            )
+            .bind(subject_id),
+        )
+        .await?;
+    tx.finish().await?;
+    Ok(pending)
+}
+
 /// A request as `decide_approval` locks it: status, kind, subject id and
 /// ref, requester, subject user and version.
 type Pending = (String, String, Uuid, Uuid, Uuid, Option<Uuid>, bool, i32);
@@ -515,7 +544,6 @@ pub async fn decide_approval(
     )
     .sensitive()
     .target("approval_request", approval_id);
-    let approver = signed_in.user_id();
     let reason = reason.as_str().to_owned();
     CommandTx::run_member(
         pool,
@@ -523,146 +551,196 @@ pub async fn decide_approval(
         APPROVE,
         command,
         move |tx: &mut CommandTx<Workflow>| {
-            let reason = reason.clone();
-            Box::pin(async move {
-                let request: Option<Pending> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
-                                    subject_user_id, ends_membership, version \
-                             FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(approval_id),
-                    )
-                    .await?;
-                let Some((
-                    status,
-                    kind,
-                    subject_id,
-                    subject_ref,
-                    requester,
-                    subject_user,
-                    ends_membership,
-                    version,
-                )) = request
-                else {
-                    return Ok(Decision::Refuse {
-                        code: "approval_not_found",
-                    });
-                };
-                if status != "pending" {
-                    return Ok(Decision::Refuse {
-                        code: "approval_not_pending",
-                    });
-                }
-                if kind == "member_role_change" {
-                    let owner: bool = tx
-                        .fetch_scalar(
-                            sqlx::query_scalar(
-                                "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
-                                 WHERE user_id = $1 AND permission_code = $2 \
-                                   AND membership_status = 'active')",
-                            )
-                            .bind(approver)
-                            .bind(TEAM_APPROVE),
-                        )
-                        .await?;
-                    if !owner {
-                        return Ok(Decision::Refuse {
-                            code: "not_permitted",
-                        });
-                    }
-                    // R7: never the requester. The member the change is about
-                    // may not approve it either, except that with exactly two
-                    // Owners nobody else could (TEAM-05, Mwapsam 25 Dec 2026):
-                    // then the Owner being changed may approve their own
-                    // demotion, with their own step-up below. Never a
-                    // suspension or a removal: the member never decides those.
-                    let subject_approves = if subject_user == Some(approver) && !ends_membership {
-                        let owners: i64 = tx
-                            .fetch_scalar(
-                                sqlx::query_scalar(
-                                    "SELECT count(DISTINCT user_id) \
-                                     FROM organization.member_permissions_v1 \
-                                     WHERE permission_code = $1 \
-                                       AND membership_status = 'active'",
-                                )
-                                .bind(TEAM_APPROVE),
-                            )
-                            .await?;
-                        owners == 2
-                    } else {
-                        false
-                    };
-                    if requester == approver
-                        || (subject_user == Some(approver) && !subject_approves)
-                    {
-                        return Ok(Decision::Refuse {
-                            code: "self_approval",
-                        });
-                    }
-                    if verdict == Verdict::Approve && !tx.consume_step_up().await? {
-                        return Ok(Decision::Refuse {
-                            code: "step_up_required",
-                        });
-                    }
-                }
-                // R7 with one exception (Mwapsam, 27 Dec 2026): a business with
-                // exactly one active member decides its own requests, marked as
-                // self-approved; a second active member brings the rule back.
-                let self_approved = requester == approver;
-                if self_approved {
-                    let members: i64 = tx
-                        .fetch_scalar(sqlx::query_scalar(
-                            "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1 \
-                             WHERE membership_status = 'active'",
-                        ))
-                        .await?;
-                    if members > 1 {
-                        return Ok(Decision::Refuse {
-                            code: "self_approval",
-                        });
-                    }
-                }
-                let decided = verdict.status();
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE workflow.approval_requests SET status = $2, \
-                         decided_by_user_id = $3, decided_at = clock_timestamp(), reason = $4, \
-                         version = version + 1 WHERE id = $1",
-                    )
-                    .bind(approval_id)
-                    .bind(decided)
-                    .bind(approver)
-                    .bind(&reason),
-                )
-                .await?;
-                Ok(Decision::Commit {
-                    result: json!({ "approval_id": approval_id, "status": decided }),
-                    audit: if self_approved {
-                        Audit::new(verdict.command(), "approval_request", approval_id)
-                            .reason("self-approved: sole active member".into())
-                    } else {
-                        Audit::new(verdict.command(), "approval_request", approval_id)
-                    },
-                    events: vec![Event::new(
-                        "approval.decided",
-                        1,
-                        "approval_request",
-                        approval_id,
-                        i64::from(version) + 1,
-                        json!({
-                            "approval_id": approval_id,
-                            "kind": kind,
-                            "subject_id": subject_id,
-                            "subject_ref": subject_ref,
-                            "status": decided,
-                            "decided_by_user_id": approver,
-                        }),
-                    )],
-                })
-            })
+            Box::pin(decide(tx, approval_id, verdict, reason.clone()))
         },
     )
     .await
+}
+
+/// `decide_approval` at a till (slice 2; ADR-018): the member whose PIN
+/// shared checked at the till where a cashier is signed in decides the
+/// request exactly as with their own token, while that cashier session is
+/// live; audited with the till's cashier session and device. A role change
+/// still needs the member's own device step-up, so at a till its approval
+/// is `step_up_required`.
+pub async fn decide_approval_at_till(
+    pool: &PgPool,
+    at_till: &Terminal,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    approval_id: Uuid,
+    verdict: Verdict,
+    reason: &Reason,
+) -> Result<Completed, CommandError> {
+    let mut canonical = approval_id.as_bytes().to_vec();
+    canonical.extend_from_slice(reason.as_str().as_bytes());
+    canonical.extend_from_slice(at_till.user_id().as_bytes());
+    let command = Command::new(
+        "decide_approval",
+        key,
+        Fingerprint::new(
+            1,
+            &[verdict.command().as_bytes(), b"\n", &canonical].concat(),
+        ),
+        correlation_id,
+    )
+    .sensitive()
+    .target("approval_request", approval_id);
+    let reason = reason.as_str().to_owned();
+    CommandTx::run_terminal(
+        pool,
+        at_till,
+        APPROVE,
+        command,
+        move |tx: &mut CommandTx<Workflow>| {
+            Box::pin(decide(tx, approval_id, verdict, reason.clone()))
+        },
+    )
+    .await
+}
+
+/// The decision itself, for the member the command runs for.
+async fn decide(
+    tx: &mut CommandTx<Workflow>,
+    approval_id: Uuid,
+    verdict: Verdict,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    let approver = tx
+        .user_id()
+        .ok_or_else(|| sqlx::Error::Protocol("an approval is decided by a member".into()))?;
+    let request: Option<Pending> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
+                        subject_user_id, ends_membership, version \
+                 FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
+            )
+            .bind(approval_id),
+        )
+        .await?;
+    let Some((
+        status,
+        kind,
+        subject_id,
+        subject_ref,
+        requester,
+        subject_user,
+        ends_membership,
+        version,
+    )) = request
+    else {
+        return Ok(Decision::Refuse {
+            code: "approval_not_found",
+        });
+    };
+    if status != "pending" {
+        return Ok(Decision::Refuse {
+            code: "approval_not_pending",
+        });
+    }
+    if kind == "member_role_change" {
+        let owner: bool = tx
+            .fetch_scalar(
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                     WHERE user_id = $1 AND permission_code = $2 \
+                       AND membership_status = 'active')",
+                )
+                .bind(approver)
+                .bind(TEAM_APPROVE),
+            )
+            .await?;
+        if !owner {
+            return Ok(Decision::Refuse {
+                code: "not_permitted",
+            });
+        }
+        // R7: never the requester. The member the change is about
+        // may not approve it either, except that with exactly two
+        // Owners nobody else could (TEAM-05, Mwapsam 25 Dec 2026):
+        // then the Owner being changed may approve their own
+        // demotion, with their own step-up below. Never a
+        // suspension or a removal: the member never decides those.
+        let subject_approves = if subject_user == Some(approver) && !ends_membership {
+            let owners: i64 = tx
+                .fetch_scalar(
+                    sqlx::query_scalar(
+                        "SELECT count(DISTINCT user_id) \
+                         FROM organization.member_permissions_v1 \
+                         WHERE permission_code = $1 \
+                           AND membership_status = 'active'",
+                    )
+                    .bind(TEAM_APPROVE),
+                )
+                .await?;
+            owners == 2
+        } else {
+            false
+        };
+        if requester == approver || (subject_user == Some(approver) && !subject_approves) {
+            return Ok(Decision::Refuse {
+                code: "self_approval",
+            });
+        }
+        if verdict == Verdict::Approve && !tx.consume_step_up().await? {
+            return Ok(Decision::Refuse {
+                code: "step_up_required",
+            });
+        }
+    }
+    // R7 with one exception (Mwapsam, 27 Dec 2026): a business with
+    // exactly one active member decides its own requests, marked as
+    // self-approved; a second active member brings the rule back.
+    let self_approved = requester == approver;
+    if self_approved {
+        let members: i64 = tx
+            .fetch_scalar(sqlx::query_scalar(
+                "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1 \
+                 WHERE membership_status = 'active'",
+            ))
+            .await?;
+        if members > 1 {
+            return Ok(Decision::Refuse {
+                code: "self_approval",
+            });
+        }
+    }
+    let decided = verdict.status();
+    tx.execute(
+        sqlx::query(
+            "UPDATE workflow.approval_requests SET status = $2, \
+             decided_by_user_id = $3, decided_at = clock_timestamp(), reason = $4, \
+             version = version + 1 WHERE id = $1",
+        )
+        .bind(approval_id)
+        .bind(decided)
+        .bind(approver)
+        .bind(&reason),
+    )
+    .await?;
+    Ok(Decision::Commit {
+        result: json!({ "approval_id": approval_id, "status": decided }),
+        audit: if self_approved {
+            Audit::new(verdict.command(), "approval_request", approval_id)
+                .reason("self-approved: sole active member".into())
+        } else {
+            Audit::new(verdict.command(), "approval_request", approval_id)
+        },
+        events: vec![Event::new(
+            "approval.decided",
+            1,
+            "approval_request",
+            approval_id,
+            i64::from(version) + 1,
+            json!({
+                "approval_id": approval_id,
+                "kind": kind,
+                "subject_id": subject_id,
+                "subject_ref": subject_ref,
+                "status": decided,
+                "decided_by_user_id": approver,
+            }),
+        )],
+    })
 }

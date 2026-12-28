@@ -53,9 +53,9 @@ Settings (`LOADGEN_*`):
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `LOADGEN_BASE_URL` | The API, `http://` or `https://` | Required |
-| `LOADGEN_PHONE`, `LOADGEN_OTP_CODE` | Sign in with a fixed code (a local API with `AUTH_LOCAL_OTP_CODE`) | — |
+| `LOADGEN_PHONE`, `LOADGEN_OTP_CODE` | Sign in with a fixed code (a local API with `AUTH_LOCAL_OTP_CODE`). Since sign-up closed (slice 1a, 27 Dec 2026) the phone must already be a user, or hold an invitation or founding claim | — |
 | `LOADGEN_REFRESH_TOKEN_FILE` | Or sign in by refreshing a session; the rotated token is written back to the file | — |
-| `LOADGEN_ORGANIZATION_ID` | An organization the person owns; unset creates one (needs the worker) | Unset |
+| `LOADGEN_ORGANIZATION_ID` | An organization the person owns; unset accepts the business ScanPay staff registered for their phone (since 27 Dec 2026; needs the worker) | Unset |
 | `LOADGEN_TERMINALS` | Simulated tills, 1–20 | 4 |
 | `LOADGEN_CYCLES` | Sales per terminal, 1–10,000 | 25 |
 | `LOADGEN_INTERVAL_MS` | Time per cycle at a terminal, 500–600,000 | 2,000 |

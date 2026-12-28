@@ -37,6 +37,15 @@ Still to do before UI sign-off: the Android render pass and the accessibility pa
 
 ## 2. Visual direction
 
+> **27 Dec 2026: POS visual system accepted (Mwapsam, product owner).** The Android POS uses the visual system of the [ScanPay Android POS design](https://claude.ai/artifact/B9zq7SVMVqsU3ocNVTFeyC), which replaces the proposed palette and type below for the POS. The full token list lives with the code, in the client repo (`mobile/docs/design-system.md`); this note records the decision and the rules.
+>
+> - **Colour:** navy #0C1B33 (text, navigation), teal #0B7A75 (the one main action, selection), surface #F3F5F8, white panels. Status: success #075E59 on #DDF3F0, pending #6B3A00 on #FFF1DB, error #A3211A on #FCE9E7, neutral #33425A on #E8ECF2. Every text pair was measured at WCAG 2.2 AA or better (lowest: white on teal, 5.18:1). The light border #C9D2DE (1.53:1) is used only on keys and buttons that carry a label, never as an input field's only outline.
+> - **Type:** Manrope 800 for amounts and titles, Inter for everything else; tabular figures for money.
+> - **Kept from this brief:** every status has an icon and a word, never colour alone; no text smaller than 16 sp (the design's 13 and 14 sizes are raised to 16).
+> - Still owed before UI sign-off: the outdoor legibility and low-end Android render pass (§5).
+>
+> The proposal below is kept for the record and no longer applies to the POS.
+
 The starting palette and type are carried over from the Scanpay executive pitch deck; they are a **proposal** for the product until tested for contrast, outdoor legibility and low-end Android rendering.
 
 ### Colour tokens (proposed)

@@ -1,6 +1,9 @@
 //! Sign-in flows (05 §4 authentication protocol; 02 §2) against real
 //! PostgreSQL with the real roles: request a code, verify it and enroll the
-//! device key, refresh with rotation and reuse detection.
+//! device key, refresh with rotation and reuse detection. Sign-up is
+//! closed (slice 1a): only a known number, or one holding an invitation, a
+//! staff invitation or a founding claim, gets a code delivered or becomes a
+//! user.
 //!
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_shared_sign_in_test`.
 
@@ -66,11 +69,32 @@ impl Device {
     }
 }
 
-async fn issued(pool: &PgPool, phone: &PhoneE164, code: &OtpCode) -> Uuid {
+/// A challenge, and whether its code is to be delivered.
+async fn requested(pool: &PgPool, phone: &PhoneE164, code: &OtpCode) -> (Uuid, bool) {
     match auth::request_otp(pool, &key(), phone, code).await.unwrap() {
-        OtpRequest::Issued { challenge_id } => challenge_id,
-        other => panic!("expected a code, got {other:?}"),
+        OtpRequest::Issued {
+            challenge_id,
+            deliver,
+        } => (challenge_id, deliver),
+        other => panic!("expected a challenge, got {other:?}"),
     }
+}
+
+async fn issued(pool: &PgPool, phone: &PhoneE164, code: &OtpCode) -> Uuid {
+    requested(pool, phone, code).await.0
+}
+
+/// Lets a number nobody has registered sign in: a pending invitation to it.
+async fn invite(phone: &PhoneE164) {
+    testing::seed_invitation(&options().await, phone.as_str()).await;
+}
+
+async fn users_with(phone: &PhoneE164) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM shared.user_identifiers WHERE value_e164 = $1")
+        .bind(phone.as_str())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
 }
 
 async fn enroll(
@@ -79,6 +103,17 @@ async fn enroll(
     phone: &PhoneE164,
     code: &OtpCode,
     device: &Device,
+) -> Result<auth::Session, SignInRefusal> {
+    enroll_named(pool, challenge, phone, code, device, Some("Mwila Banda")).await
+}
+
+async fn enroll_named(
+    pool: &PgPool,
+    challenge: Uuid,
+    phone: &PhoneE164,
+    code: &OtpCode,
+    device: &Device,
+    name: Option<&str>,
 ) -> Result<auth::Session, SignInRefusal> {
     let device_key = device.key();
     let proof = device.proof(challenge);
@@ -91,7 +126,7 @@ async fn enroll(
             code,
             device_key: &device_key,
             proof: &proof,
-            display_name: Some("Mwila Banda".to_owned()),
+            display_name: name.map(str::to_owned),
         },
     )
     .await
@@ -107,6 +142,95 @@ async fn signs_in(pool: &PgPool, access_token: &str) -> Option<Uuid> {
 }
 
 #[tokio::test]
+async fn only_a_known_or_invited_number_has_its_code_delivered() {
+    let pool = pool().await;
+    testing::seed_user(&options().await, 20).await;
+    invite(&phone(21)).await;
+    assert!(
+        requested(&pool, &phone(20), &code("202020")).await.1,
+        "a user"
+    );
+    assert!(
+        requested(&pool, &phone(21), &code("212121")).await.1,
+        "invited"
+    );
+    let (_, deliver) = requested(&pool, &phone(22), &code("222222")).await;
+    assert!(
+        !deliver,
+        "a number nobody knows gets a challenge and no code"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_number_cooling_down_is_refused_like_any_other() {
+    let pool = pool().await;
+    requested(&pool, &phone(23), &code("232323")).await;
+    let again = auth::request_otp(&pool, &key(), &phone(23), &code("232324"))
+        .await
+        .unwrap();
+    assert_eq!(again, OtpRequest::Cooldown);
+}
+
+#[tokio::test]
+async fn an_unknown_number_with_the_right_code_is_otp_invalid_and_no_user_is_made() {
+    let pool = pool().await;
+    let phone = phone(24);
+    let challenge = issued(&pool, &phone, &code("242424")).await;
+    assert_eq!(
+        enroll(&pool, challenge, &phone, &code("242424"), &Device::new(24))
+            .await
+            .err(),
+        Some(SignInRefusal::OtpInvalid)
+    );
+    assert_eq!(users_with(&phone).await, 0);
+}
+
+#[tokio::test]
+async fn a_new_user_without_a_name_is_display_name_required_and_keeps_the_code() {
+    let pool = pool().await;
+    let phone = phone(25);
+    invite(&phone).await;
+    let device = Device::new(25);
+    let challenge = issued(&pool, &phone, &code("252525")).await;
+    assert_eq!(
+        enroll_named(&pool, challenge, &phone, &code("252525"), &device, None)
+            .await
+            .err(),
+        Some(SignInRefusal::DisplayNameRequired)
+    );
+    assert_eq!(users_with(&phone).await, 0);
+    let session = enroll_named(
+        &pool,
+        challenge,
+        &phone,
+        &code("252525"),
+        &device,
+        Some("Kunda"),
+    )
+    .await
+    .expect("the same code still works with a name");
+    assert!(session.new_user);
+}
+
+#[tokio::test]
+async fn a_known_user_signs_in_without_a_name() {
+    let seeded = testing::seed_user(&options().await, 26).await;
+    let pool = pool().await;
+    let challenge = issued(&pool, &phone(26), &code("262626")).await;
+    let session = enroll_named(
+        &pool,
+        challenge,
+        &phone(26),
+        &code("262626"),
+        &Device::new(26),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.user_id, seeded.user_id);
+}
+
+#[tokio::test]
 async fn a_second_code_within_a_minute_is_refused_cooldown() {
     let pool = pool().await;
     issued(&pool, &phone(1), &code("111111")).await;
@@ -117,9 +241,10 @@ async fn a_second_code_within_a_minute_is_refused_cooldown() {
 }
 
 #[tokio::test]
-async fn a_new_phone_enrolls_a_new_user_with_a_working_session() {
+async fn an_invited_phone_enrolls_a_new_user_with_a_working_session() {
     let pool = pool().await;
     let phone = phone(2);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("123456")).await;
     let session = enroll(&pool, challenge, &phone, &code("123456"), &Device::new(2))
         .await
@@ -206,6 +331,8 @@ async fn wrong_codes_count_and_lock_the_challenge_after_five() {
 async fn a_code_works_once_and_only_for_its_phone() {
     let pool = pool().await;
     let device = Device::new(5);
+    invite(&phone(5)).await;
+    invite(&phone(6)).await;
     let challenge = issued(&pool, &phone(5), &code("555555")).await;
     assert_eq!(
         enroll(&pool, challenge, &phone(6), &code("555555"), &device)
@@ -230,6 +357,7 @@ async fn a_code_works_once_and_only_for_its_phone() {
 async fn a_bad_device_proof_is_refused_before_the_code_is_used() {
     let pool = pool().await;
     let phone = phone(7);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("777777")).await;
     let device_key = Device::new(7).key();
     let wrong_proof = Device::new(8).proof(challenge);
@@ -281,6 +409,7 @@ async fn a_held_user_cannot_sign_in() {
 async fn refresh_rotates_and_the_old_tokens_stop_working() {
     let pool = pool().await;
     let phone = phone(10);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("101010")).await;
     let first = enroll(&pool, challenge, &phone, &code("101010"), &Device::new(10))
         .await
@@ -306,6 +435,7 @@ async fn refresh_rotates_and_the_old_tokens_stop_working() {
 async fn reusing_a_spent_refresh_token_revokes_the_whole_family() {
     let pool = pool().await;
     let phone = phone(11);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("111111")).await;
     let first = enroll(&pool, challenge, &phone, &code("111111"), &Device::new(11))
         .await
@@ -338,6 +468,7 @@ async fn reusing_a_spent_refresh_token_revokes_the_whole_family() {
 async fn concurrent_refreshes_with_one_token_rotate_once() {
     let pool = pool().await;
     let phone = phone(12);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("121212")).await;
     let first = enroll(&pool, challenge, &phone, &code("121212"), &Device::new(12))
         .await
@@ -360,6 +491,7 @@ async fn an_expired_or_unknown_refresh_token_is_refused() {
             .is_none()
     );
     let phone = phone(13);
+    invite(&phone).await;
     let challenge = issued(&pool, &phone, &code("131313")).await;
     let session = enroll(&pool, challenge, &phone, &code("131313"), &Device::new(13))
         .await

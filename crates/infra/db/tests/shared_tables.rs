@@ -222,9 +222,11 @@ async fn shr_03_cross_tenant_write_denied() {
 async fn organization_identity_cannot_change() {
     let org = seed_organization(7, "active").await;
     let mut conn = producer("shared", Some(&org)).await;
+    // The names and TPIN became correctable by staff in 20261228000002
+    // (slice R2); see `registration_tables.rs`. Identity never changes.
     for statement in [
         "UPDATE shared.organizations SET id = gen_random_uuid()",
-        "UPDATE shared.organizations SET legal_name = 'Other Ltd'",
+        "UPDATE shared.organizations SET created_at = clock_timestamp()",
         "UPDATE shared.organizations SET created_by_user_id = gen_random_uuid()",
         "DELETE FROM shared.organizations",
     ] {

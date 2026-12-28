@@ -163,6 +163,7 @@ impl Export {
                 "origin_name",
                 "destination",
                 "destination_name",
+                "seat_no",
                 "amount_minor",
                 "currency",
                 "status",

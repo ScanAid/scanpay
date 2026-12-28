@@ -1,7 +1,7 @@
 //! Cashier sessions (04 §8.0.2–8.0.4; POS-01): a member signs in at an
-//! enrolled terminal with their own session (ADR-018 at its safe default:
-//! no PIN), the terminal signs a challenge, and the session gets a token of
-//! its own. R-10 (one cashier per till session) is checked through retail's
+//! enrolled terminal with their own session, or with their PIN at a shared
+//! till (`super::pin`; ADR-018, decided 26 Dec 2026), the terminal signs a
+//! challenge, and the session gets a token of its own. R-10 (one cashier per till session) is checked through retail's
 //! `till_session_v1`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,142 +83,16 @@ pub async fn start_cashier_session(
             let (challenge, signature, hash_key) =
                 (challenge.clone(), signature.clone(), hash_key.clone());
             Box::pin(async move {
-                let device: Option<(String, Uuid, Vec<u8>)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT status, till_ref, public_key FROM shared.devices \
-                             WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(device_id),
-                    )
-                    .await?;
-                let Some((status, till_id, public_key)) = device else {
-                    return Ok(Decision::Refuse {
-                        code: "device_not_bound",
-                    });
-                };
-                if status != "active" {
-                    return Ok(Decision::Refuse {
-                        code: "device_revoked",
-                    });
-                }
-                let device_key = DeviceKey::from_spki_der(&public_key).map_err(|_| {
-                    sqlx::Error::Protocol("a stored device key does not parse".into())
-                })?;
-                let challenge_id = match CashierChallenge::verify(
-                    &hash_key,
-                    &challenge,
+                open_session(
+                    tx,
                     device_id,
-                    &device_key,
+                    &challenge,
                     &signature,
-                    now_unix(),
-                ) {
-                    Ok(id) => id,
-                    Err(err) => return Ok(Decision::Refuse { code: err.code() }),
-                };
-
-                // R-10: one cashier per till session; Owner or Manager may
-                // take over to count and close.
-                let opener: Option<(Uuid,)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT opened_by_user_id FROM retail.till_session_v1 \
-                             WHERE till_id = $1",
-                        )
-                        .bind(till_id),
-                    )
-                    .await?;
-                let takeover = match opener {
-                    Some((opener,)) if opener != user_id => {
-                        let manages: bool = tx
-                            .fetch_scalar(
-                                sqlx::query_scalar(
-                                    "SELECT EXISTS (SELECT 1 \
-                                     FROM organization.member_permissions_v1 \
-                                     WHERE user_id = $1 AND permission_code = 'till.manage' \
-                                       AND membership_status = 'active')",
-                                )
-                                .bind(user_id),
-                            )
-                            .await?;
-                        if !manages {
-                            return Ok(Decision::Refuse {
-                                code: "till_session_open",
-                            });
-                        }
-                        true
-                    }
-                    _ => false,
-                };
-
-                let t_eval: String = tx
-                    .fetch_scalar(sqlx::query_scalar("SELECT clock_timestamp()::text"))
-                    .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE shared.cashier_sessions SET \
-                         state = CASE WHEN expires_at <= $2::timestamptz \
-                                        OR last_seen_at + interval '2 hours' <= $2::timestamptz \
-                                      THEN 'expired' ELSE 'ended' END, \
-                         ended_reason = CASE \
-                             WHEN expires_at <= $2::timestamptz THEN 'max_age' \
-                             WHEN last_seen_at + interval '2 hours' <= $2::timestamptz \
-                                 THEN 'idle' \
-                             ELSE 'replaced' END, \
-                         ended_at = $2::timestamptz, version = version + 1 \
-                         WHERE device_id = $1 AND state = 'active'",
-                    )
-                    .bind(device_id)
-                    .bind(&t_eval),
+                    &hash_key,
+                    user_id,
+                    Some(user_session),
                 )
-                .await?;
-                let id = new_id();
-                let token = CashierToken::derive(&hash_key, id);
-                let expires_at: Option<(String,)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "INSERT INTO shared.cashier_sessions \
-                             (id, organization_id, device_id, till_ref, user_id, \
-                              user_session_ref, challenge_id, token_hash, state, started_at, \
-                              last_seen_at, expires_at, version) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9::timestamptz, \
-                                     $9::timestamptz, $9::timestamptz + interval '12 hours', 1) \
-                             ON CONFLICT (challenge_id) DO NOTHING \
-                             RETURNING to_char(expires_at AT TIME ZONE 'UTC', \
-                                               'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
-                        )
-                        .bind(id)
-                        .bind(tx.organization_id().as_uuid())
-                        .bind(device_id)
-                        .bind(till_id)
-                        .bind(user_id)
-                        .bind(user_session)
-                        .bind(challenge_id)
-                        .bind(token.hash().as_slice())
-                        .bind(&t_eval),
-                    )
-                    .await?;
-                let Some((expires_at,)) = expires_at else {
-                    return Ok(Decision::Refuse {
-                        code: "challenge_used",
-                    });
-                };
-                let action = if takeover {
-                    "take_over_till_session"
-                } else {
-                    "start_cashier_session"
-                };
-                Ok(Decision::Commit {
-                    result: json!({
-                        "cashier_session_id": id,
-                        "device_id": device_id,
-                        "till_id": till_id,
-                        "expires_at": expires_at,
-                        "takeover": takeover,
-                    }),
-                    audit: Audit::new(action, "cashier_session", id),
-                    events: vec![],
-                })
+                .await
             })
         },
     )
@@ -231,6 +105,163 @@ pub async fn start_cashier_session(
         Outcome::Refused(_) => None,
     };
     Ok(Started { completed, token })
+}
+
+/// Opens a cashier session on `device_id` for `user_id`, inside a command
+/// in the device's organization: the device stands, the till signed this
+/// challenge, R-10 holds, and the device's active session ends. With
+/// `user_session` the member signed in with their own session (`session`);
+/// without, with their PIN (`pin`, slice 1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_session(
+    tx: &mut CommandTx<Shared>,
+    device_id: Uuid,
+    challenge: &str,
+    signature: &[u8],
+    hash_key: &AuthKey,
+    user_id: Uuid,
+    user_session: Option<Uuid>,
+) -> Result<Decision, sqlx::Error> {
+    let device: Option<(String, Uuid, Vec<u8>)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT status, till_ref, public_key FROM shared.devices \
+                     WHERE id = $1 FOR UPDATE",
+            )
+            .bind(device_id),
+        )
+        .await?;
+    let Some((status, till_id, public_key)) = device else {
+        return Ok(Decision::Refuse {
+            code: "device_not_bound",
+        });
+    };
+    if status != "active" {
+        return Ok(Decision::Refuse {
+            code: "device_revoked",
+        });
+    }
+    let device_key = DeviceKey::from_spki_der(&public_key)
+        .map_err(|_| sqlx::Error::Protocol("a stored device key does not parse".into()))?;
+    let challenge_id = match CashierChallenge::verify(
+        hash_key,
+        challenge,
+        device_id,
+        &device_key,
+        signature,
+        now_unix(),
+    ) {
+        Ok(id) => id,
+        Err(err) => return Ok(Decision::Refuse { code: err.code() }),
+    };
+
+    // R-10: one cashier per till session; Owner or Manager may
+    // take over to count and close.
+    let opener: Option<(Uuid,)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT opened_by_user_id FROM retail.till_session_v1 \
+                     WHERE till_id = $1",
+            )
+            .bind(till_id),
+        )
+        .await?;
+    let takeover = match opener {
+        Some((opener,)) if opener != user_id => {
+            let manages: bool = tx
+                .fetch_scalar(
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 \
+                             FROM organization.member_permissions_v1 \
+                             WHERE user_id = $1 AND permission_code = 'till.manage' \
+                               AND membership_status = 'active')",
+                    )
+                    .bind(user_id),
+                )
+                .await?;
+            if !manages {
+                return Ok(Decision::Refuse {
+                    code: "till_session_open",
+                });
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let t_eval: String = tx
+        .fetch_scalar(sqlx::query_scalar("SELECT clock_timestamp()::text"))
+        .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE shared.cashier_sessions SET \
+                 state = CASE WHEN expires_at <= $2::timestamptz \
+                                OR last_seen_at + interval '2 hours' <= $2::timestamptz \
+                              THEN 'expired' ELSE 'ended' END, \
+                 ended_reason = CASE \
+                     WHEN expires_at <= $2::timestamptz THEN 'max_age' \
+                     WHEN last_seen_at + interval '2 hours' <= $2::timestamptz \
+                         THEN 'idle' \
+                     ELSE 'replaced' END, \
+                 ended_at = $2::timestamptz, version = version + 1 \
+                 WHERE device_id = $1 AND state = 'active'",
+        )
+        .bind(device_id)
+        .bind(&t_eval),
+    )
+    .await?;
+    let id = new_id();
+    let token = CashierToken::derive(hash_key, id);
+    let expires_at: Option<(String,)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "INSERT INTO shared.cashier_sessions \
+                     (id, organization_id, device_id, till_ref, user_id, \
+                      user_session_ref, method, challenge_id, token_hash, state, started_at, \
+                      last_seen_at, expires_at, version) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $10, $7, $8, 'active', $9::timestamptz, \
+                             $9::timestamptz, $9::timestamptz + interval '12 hours', 1) \
+                     ON CONFLICT (challenge_id) DO NOTHING \
+                     RETURNING to_char(expires_at AT TIME ZONE 'UTC', \
+                                       'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            )
+            .bind(id)
+            .bind(tx.organization_id().as_uuid())
+            .bind(device_id)
+            .bind(till_id)
+            .bind(user_id)
+            .bind(user_session)
+            .bind(challenge_id)
+            .bind(token.hash().as_slice())
+            .bind(&t_eval)
+            .bind(if user_session.is_some() {
+                "session"
+            } else {
+                "pin"
+            }),
+        )
+        .await?;
+    let Some((expires_at,)) = expires_at else {
+        return Ok(Decision::Refuse {
+            code: "challenge_used",
+        });
+    };
+    let action = if takeover {
+        "take_over_till_session"
+    } else {
+        "start_cashier_session"
+    };
+    Ok(Decision::Commit {
+        result: json!({
+            "cashier_session_id": id,
+            "device_id": device_id,
+            "till_id": till_id,
+            "expires_at": expires_at,
+            "takeover": takeover,
+        }),
+        audit: Audit::new(action, "cashier_session", id),
+        events: vec![],
+    })
 }
 
 /// `end_cashier_session` (04 §8.0.4): the cashier signs out of their own

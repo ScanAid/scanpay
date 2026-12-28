@@ -199,7 +199,7 @@ const TRANSIT_TICKETS: &str = concat!(
        (SELECT o.name FROM retail.transit_route_stops o \
          WHERE o.organization_id = k.organization_id AND o.route_id = t.route_id \
            AND o.position = k.destination), \
-       k.amount_minor::text, k.currency::text, \
+       k.seat_no::text, k.amount_minor::text, k.currency::text, \
        CASE WHEN k.status = 'valid' AND t.status <> 'scheduled' THEN 'expired' \
             ELSE k.status END, ",
     lusaka!("k.validated_at"),

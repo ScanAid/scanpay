@@ -121,9 +121,9 @@ async fn start_cashier(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO shared.cashier_sessions \
-         (id, organization_id, device_id, till_ref, user_id, user_session_ref, challenge_id, \
-          token_hash, state, started_at, last_seen_at, expires_at, version) \
-         VALUES ($1::uuid, $2::uuid, $3::uuid, $3::uuid, $1::uuid, $1::uuid, $1::uuid, \
+         (id, organization_id, device_id, till_ref, user_id, user_session_ref, method, \
+          challenge_id, token_hash, state, started_at, last_seen_at, expires_at, version) \
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $3::uuid, $1::uuid, $1::uuid, 'session', $1::uuid, \
                  sha256($1::bytea), 'active', clock_timestamp() - $4::interval, \
                  clock_timestamp() - $4::interval, \
                  clock_timestamp() - $4::interval + interval '12 hours', 1)",
@@ -592,4 +592,89 @@ async fn a_session_is_revoked_by_a_manager_or_a_membership_change_and_for_no_oth
     .execute(&mut shared)
     .await;
     assert_eq!(code(revoked_as_ended).as_deref(), Some("23514"));
+}
+
+/// Slice 2 (ADR-018): a manager's PIN at a till decides an approval there,
+/// so workflow checks the till's cashier session through the view, as retail
+/// does. SELECT only, on that one view, to workflow only, and the view still
+/// shows only the context organization's sessions.
+#[tokio::test]
+async fn slice_2_workflow_reads_the_cashier_session_view_and_no_other_domain_does() {
+    let mut admin = superuser().await;
+    for (role, expected) in [
+        ("retail_producer", true),
+        ("shared_producer", true),
+        ("workflow_producer", true),
+        ("organization_producer", false),
+        ("commerce_producer", false),
+        ("payments_producer", false),
+        ("scanpay_app", false),
+    ] {
+        let granted: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege($1, 'shared.cashier_session_v1', 'SELECT')",
+        )
+        .bind(role)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert_eq!(granted, expected, "{role}");
+    }
+    // SELECT only: nothing else on the view, and nothing on the tables
+    // behind it.
+    let privileges: Vec<String> = sqlx::query_scalar(
+        "SELECT p FROM unnest(ARRAY['INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) p \
+         WHERE has_table_privilege('workflow_producer', 'shared.cashier_session_v1', p)",
+    )
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert!(privileges.is_empty(), "{privileges:?}");
+    for table in ["shared.cashier_sessions", "shared.devices"] {
+        let any: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege('workflow_producer', $1, 'SELECT') \
+                 OR has_table_privilege('workflow_producer', $1, 'INSERT') \
+                 OR has_table_privilege('workflow_producer', $1, 'UPDATE')",
+        )
+        .bind(table)
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        assert!(!any, "{table}");
+    }
+
+    // The same business only: a live session in one organization is seen
+    // there and nowhere else.
+    let (a, b) = (org(77), org(78));
+    seed_till(&a, 770).await;
+    seed_device(&a, 771, 770, "active").await;
+    start_cashier(
+        &mut acting_as("shared_producer", &a).await,
+        &a,
+        772,
+        771,
+        "0 seconds",
+    )
+    .await
+    .unwrap();
+    let own: Vec<String> = sqlx::query_scalar("SELECT id::text FROM shared.cashier_session_v1")
+        .fetch_all(&mut acting_as("workflow_producer", &a).await)
+        .await
+        .unwrap();
+    assert_eq!(own, [id(772)]);
+    let other: i64 = sqlx::query_scalar("SELECT count(*) FROM shared.cashier_session_v1")
+        .fetch_one(&mut acting_as("workflow_producer", &b).await)
+        .await
+        .unwrap();
+    assert_eq!(other, 0, "another organization sees none");
+    let mut none = superuser().await;
+    none.execute(sqlx::raw_sql(
+        "SET SESSION AUTHORIZATION scanpay_app; SET ROLE workflow_producer",
+    ))
+    .await
+    .unwrap();
+    let no_context: i64 = sqlx::query_scalar("SELECT count(*) FROM shared.cashier_session_v1")
+        .fetch_one(&mut none)
+        .await
+        .unwrap();
+    assert_eq!(no_context, 0, "no organization context sees none");
 }

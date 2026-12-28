@@ -880,7 +880,6 @@ mod tests {
         http::{Request, Response, StatusCode},
     };
     use http_body_util::BodyExt;
-    use scanpay_shared::domain::auth::AuthKey;
     use scanpay_tx::testing::{self, SeededUser};
     use scanpay_types::{IdempotencyKey, OrganizationId};
     use serde_json::{Value, json};
@@ -912,11 +911,7 @@ mod tests {
 
     async fn router_with(recorded_tenders: bool) -> Router {
         let pool = pool().await;
-        let pos = PosState {
-            pool: pool.clone(),
-            key: AuthKey::new(&[7; 32]).unwrap(),
-            limits: crate::limits::Limits::unlimited(),
-        };
+        let pos = PosState::for_tests(pool.clone());
         crate::app(
             routes(crate::caller::Api::for_tests(pool), recorded_tenders).merge(pos::routes(pos)),
         )

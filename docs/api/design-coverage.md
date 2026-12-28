@@ -1,0 +1,48 @@
+# Design coverage: Android POS screens and the API
+
+The ScanPay Android POS design (claude.ai artifact `B9zq7SVMVqsU3ocNVTFeyC`) marks each screen **NOW** (first build), **LATER** or **HIDDEN**. This register maps each NOW group to the endpoints it uses and the slice that closes any gap. Decisions: `docs/decisions/2026-12-27-android-design-alignment.md`.
+
+**Rule:** every slice that adds or changes an endpoint a screen uses updates this file in the same change. A row is **Ready** only when every endpoint it needs is built and passes the contract check in `apps/api/src/contract.rs`.
+
+Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW group drawn for countertop, handheld and phone.
+
+## NOW
+
+| Screen group | Endpoints | Status | Gap, and the slice that closes it |
+| --- | --- | --- | --- |
+| Sign in on one's own phone (code by SMS, name for a new person) | `POST /v1/auth/otp`, `/v1/auth/otp/verify`, `/v1/sessions/refresh`, `/v1/sessions/organization` | Built (1a, 27 Dec 2026) | Same answer for every number; SMS only to known, invited or claimed numbers, sent after the answer; `display_name_required` keeps the code. Show one message after the request for every number |
+| Owner's first sign-in (accept the registration, choose a PIN) | `GET /v1/me/founding-claims`, `POST /v1/founding-claims/{id}/accept` (built 27 Dec 2026, slice R1), `POST /v1/me/pin` (built 27 Dec 2026, slice 1) | Ready | Accepting needs a code sent to that phone, which slice 1a keeps working for a founding claim; the PIN is set within 15 minutes of that sign-in |
+| Someone with no open business | `GET /v1/me/invitations`, `GET /v1/me/founding-claims` | Ready (slice R1) | None. Both lists empty means "no open business" |
+| Lost your number? | none (help text and the ScanPay contact) | Gap | S (staff move the number) |
+| Connect a till (connect reference and code, check, name and kind, equipment test, ready) | `POST /v1/device-enrollment-codes`, `POST /v1/device-enrollment-codes/check`, `POST /v1/devices` (built 27 Dec 2026, slice 2b) | Ready | The equipment test is the client's. `enrollment_locked` and `rate_limited` carry `Retry-After: 900` |
+| Wrong code, too many tries, paused | as above | Gap | 2b |
+| Who is selling? and PIN sign-in, wrong PIN, PIN locked | `POST /v1/devices/{id}/challenges` (no token), `POST /v1/devices/{id}/sign-in-list`, `POST /v1/cashier-sessions/pin` (built 27 Dec 2026, slice 1) | Ready | A paused till answers `429 pin_rate_limited` with `Retry-After`; a locked PIN is set again on the person's phone (a manager's unlock is slice 2 part 3) |
+| Manager PIN (approve, unlock a PIN) | `approver: {user_id, pin}` with the till's cashier token on `POST /v1/approvals/{id}/approve`, `/reject` and `POST /v1/returns`; `GET /v1/approvals?subject_id=` at a till (built 27 Dec 2026, slice 2); `POST /v1/devices/{id}/pin-unlock` (no token: the till's signed challenge and the approver's PIN; built 27 Dec 2026, slice 2 part 3) | Ready | Unlock works with nobody signed in. A Manager unlocking an Owner, or anyone their own PIN, is refused: the screen points a sole Owner to their own phone (`POST /v1/me/pin`) |
+| Cashier dashboard: my sales this shift, recent transactions | `GET /v1/sales?mine=true` | Gap | 2c (`sale.read_own` on a shared drawer) |
+| Catalogue and cart, sold out ("Sell anyway") | `GET /v1/products` (`?barcode=`), `POST /v1/sales` | Partly ready | 2e (`?q=`, `?changed_since=`, till copy); 4 (count flag, categories; show "All" only until then) |
+| Products at the till (add, change, stop selling, opening stock) | `POST /v1/products`, `PATCH /v1/products/{id}`, `/stock/tracking`, `/stock/movements` | Gap | 2e (a manager's PIN session at a till) |
+| Stock levels with their own update time | `GET /v1/stock` (new) | Gap | 2e, 3 |
+| Cash payment and change | `POST /v1/sales/{id}/tenders` | Ready | None |
+| Receipt, reprint, receipt not printed | `GET /v1/receipts/{number}`, `POST /v1/receipts/{number}/reprints` | Partly ready | 2d (business name, TPIN and branch contact details as at issue). Fiscal number and QR wait for ZRA (V26) |
+| Offline receipt and upload | `POST /v1/sync/sales` | Ready | 2f adds `made_by_user_id` |
+| Sales history and sale detail | `GET /v1/sales`, `GET /v1/sales/{id}` | Ready | No tax-invoice status until ZRA is decided |
+| Refund at the till | `POST /v1/returns` (a manager's PIN with the till's token), `POST /v1/cash-refunds`, `GET /v1/approvals?subject_id=<refund>`, `/approve` with the manager's PIN, `/execute` | Ready | None |
+| Cash-up, and cash-up blocked by sales to check | `POST /v1/till-sessions/{id}/close`, `GET /v1/approvals?subject_id=<till session>`, `/approve` with the manager's PIN | Partly ready | 2c (alone-Owner cash rule), 2f (`held_sales_remain`, one SMS) |
+| Cash approvals, self-approved cash list | `GET /v1/approvals`, `/approve`, `/reject` | Partly ready | 2c |
+| Sales to check (held offline sales, every reason, reject) | `GET /v1/sync/held`, `/accept`, `/reject`, `/resolve` | Partly ready | 2f (step-up, who made it, till access with a cashier token) |
+| Tills: list, new code, change connect reference, drawer open or closed | `GET /v1/tills`, `GET /v1/devices`, `GET /v1/till-sessions/current`, `POST /v1/branches/{id}/connect-ref` (built 27 Dec 2026, slice 2b) | Ready | Devices show their name and kind; branches their connect reference. "Last seen" waits for slice 6 |
+| Disconnect a till; close a disconnected till | `DELETE /v1/devices/{id}`, `POST /v1/till-sessions/{id}/close` | Gap | 2c (PIN step-up at another till or device step-up on a phone) |
+| Team and invites | `POST`/`GET /v1/invitations`, `/revoke`, `/v1/me/invitations`, `/accept`, `/v1/members`, `/home-branch` | Ready | An invite takes `phone` and `role_code` only and returns no link; the branch is set after joining |
+| Switch a person off; an Owner's needs another Owner; cancel a request | `POST /v1/members/{id}/suspend`, `/remove`, `/reinstate`, `GET /v1/role-change-requests`, `/withdraw` | Ready | With exactly two Owners: contact ScanPay (slice S) |
+| Shop details (branch phone and address; name and TPIN read-only) | `GET`/`PATCH /v1/branches/{id}` | Gap | 2d |
+| More, cashier (printer, scanner, offline sales, change my PIN) | `POST /v1/me/pin` (built 27 Dec 2026, slice 1) | Ready | Changing the PIN is done on the person's own phone, within 15 minutes of an SMS sign-in, never at the till. Device status stays in the app |
+
+## LATER (endpoint work planned, not in the first build)
+
+Cash in and out of the drawer (slice 5) · hourly and my-shift reports, last seen (6) · categories, sizes, price set at the till, low stock (4) · business profile and settings recorded by ScanPay staff (7) · manager catalogue, stock, reports and branches screens on the countertop (3–6) · restaurant screens (8, if the pilot is a restaurant).
+
+## HIDDEN (not planned)
+
+Fuel (V3) · bus (V2) · mobile money and card (Phase 5) · supplier purchasing (V27) · several modules per branch (V30) · business setup in the app (ScanPay registers businesses; the hidden "ScanPay staff only" page shows what staff record).
+
+The hidden "ScanPay staff only" page is not part of the shop app. Its API, for a staff tool: `POST /v1/organizations`, `PATCH /v1/organizations/{id}/registration`, `POST /v1/founding-claims/{id}/cancel` and `POST /v1/organizations/{id}/founding-claims` are built (slices R1 and R2, 27 Dec 2026); the staff invitation (`/v1/staff-invitations`, accepted by the person) and `/v1/staff-grants` are built too (slice R2b).

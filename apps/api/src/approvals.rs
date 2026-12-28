@@ -6,15 +6,24 @@
 //!   never on one's own count (R7). An approval moves no money (R4); retail
 //!   closes the till session when it consumes the decision.
 //!
-//! Tokens, reasons and bodies are never logged.
+//! At a till (slice 2; ADR-018): with the till's cashier token, `GET` takes
+//! `subject_id` (a till session, a cash refund) and finds its pending
+//! request; a decision carries `approver: {user_id, pin}`, the manager's PIN
+//! checked and counted on that till, and runs as that manager, once.
+//!
+//! Tokens, PINs, reasons and bodies are never logged.
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection, rejection::PathRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use scanpay_workflow::{
     db::{self, Verdict},
@@ -22,28 +31,33 @@ use scanpay_workflow::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, signed_in},
+    caller::{Api, Reader, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
-    limits::Limits,
+    pin::{ApproverBody, approver_at_till},
 };
 
 /// A reason of at most 500 characters; anything larger is refused before
 /// parsing.
 const BODY_LIMIT: usize = 4096;
 
-pub fn routes(api: Api) -> Router {
+#[derive(Clone)]
+struct Approvals {
+    api: Api,
+    pepper: PinPepper,
+}
+
+pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/approvals", get(list))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/reject", post(reject))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(api)
+        .with_state(Approvals { api, pepper })
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -54,6 +68,23 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "session_not_active" | "device_revoked" => (
+            StatusCode::UNAUTHORIZED,
+            "this till's session has ended; sign in again",
+        ),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
+        ),
         "self_approval" => (
             StatusCode::FORBIDDEN,
             "you can't approve or reject your own refund or your own count; another Owner or Manager must decide it",
@@ -72,12 +103,39 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
     refuse(headers, status, code, message)
 }
 
-async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    subject_id: Option<Uuid>,
+}
+
+async fn list(
+    State(Approvals {
+        api: Api { pool, limits },
+        ..
+    }): State<Approvals>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
-    match db::list_approvals(&pool, &signed_in).await {
+    let Ok(Query(ListQuery { subject_id })) = query else {
+        return invalid_request(&headers);
+    };
+    let listed = match (caller, subject_id) {
+        (Reader::Member(signed_in), _) => db::list_approvals(&pool, &signed_in).await.map(|all| {
+            all.into_iter()
+                .filter(|a| subject_id.is_none_or(|s| a.subject_id == s))
+                .collect()
+        }),
+        (Reader::Terminal(cashier), Some(subject_id)) => {
+            db::list_approvals_at_till(&pool, &cashier, subject_id).await
+        }
+        (Reader::Terminal(_), None) => return invalid_request(&headers),
+    };
+    match listed {
         Ok(approvals) => (StatusCode::OK, Json(json!({ "approvals": approvals }))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_approvals"),
@@ -91,37 +149,41 @@ async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Re
 #[serde(deny_unknown_fields)]
 struct DecisionBody {
     reason: String,
+    /// At a till only: the member deciding, and their PIN.
+    approver: Option<ApproverBody>,
 }
 
 async fn approve(
-    State(Api { pool, limits }): State<Api>,
+    State(state): State<Approvals>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
 ) -> Response {
-    decide(&pool, &limits, &headers, id, body, Verdict::Approve).await
+    decide(&state, &headers, id, body, Verdict::Approve).await
 }
 
 async fn reject(
-    State(Api { pool, limits }): State<Api>,
+    State(state): State<Approvals>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
 ) -> Response {
-    decide(&pool, &limits, &headers, id, body, Verdict::Reject).await
+    decide(&state, &headers, id, body, Verdict::Reject).await
 }
 
 async fn decide(
-    pool: &PgPool,
-    limits: &Limits,
+    Approvals {
+        api: Api { pool, limits },
+        pepper,
+    }: &Approvals,
     headers: &HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<DecisionBody>, JsonRejection>,
     verdict: Verdict,
 ) -> Response {
     const COMMAND: &str = "decide_approval";
-    let signed_in = match signed_in(pool, limits, headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(pool, limits, headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(headers) else {
@@ -149,16 +211,41 @@ async fn decide(
             );
         }
     };
-    let result = db::decide_approval(
-        pool,
-        &signed_in,
-        key,
-        request_id(headers),
-        id,
-        verdict,
-        &reason,
-    )
-    .await;
+    let result = match (caller, body.approver) {
+        (Reader::Member(signed_in), None) => {
+            db::decide_approval(
+                pool,
+                &signed_in,
+                key,
+                request_id(headers),
+                id,
+                verdict,
+                &reason,
+            )
+            .await
+        }
+        (Reader::Terminal(cashier), Some(approver)) => {
+            let at_till = match approver_at_till(
+                pool, pepper, &cashier, &approver, headers, COMMAND, refusal,
+            )
+            .await
+            {
+                Ok(at_till) => at_till,
+                Err(response) => return *response,
+            };
+            db::decide_approval_at_till(
+                pool,
+                &at_till,
+                key,
+                request_id(headers),
+                id,
+                verdict,
+                &reason,
+            )
+            .await
+        }
+        _ => return invalid_request(headers),
+    };
     match result {
         Ok(Completed {
             outcome: Outcome::Succeeded(result),
@@ -235,10 +322,50 @@ mod tests {
         format!("0193b3a0-0000-7000-8000-{n:012}")
     }
 
+    fn pepper() -> PinPepper {
+        PinPepper::new(&[8; 32]).unwrap()
+    }
+
+    /// Sets `user`'s PIN from their fresh seeded session.
+    async fn with_pin(pool: &PgPool, user: &SeededUser, n: u32, value: &str) {
+        let signed_in = scanpay_tx::authenticate(pool, &user.token)
+            .await
+            .unwrap()
+            .unwrap();
+        let completed = scanpay_shared::db::pin::set_pin(
+            pool,
+            &signed_in,
+            key(n).parse().unwrap(),
+            "req-pin",
+            &value.parse().unwrap(),
+            &pepper(),
+            &scanpay_shared::domain::auth::AuthKey::new(&[7; 32]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(completed.outcome, Outcome::Succeeded(_)));
+    }
+
+    /// A till of `org` with `cashier` signed in: the cashier token's header
+    /// value.
+    async fn till_with(org: OrganizationId, cashier: &SeededUser, seed: u8) -> String {
+        let options = options().await;
+        let till = testing::seed_till(&options, org).await;
+        let device = testing::seed_device(&options, org, till, &[seed; 8]).await;
+        testing::seed_cashier_session(&options, cashier, org, device)
+            .await
+            .bearer
+    }
+
     /// A pending till-variance request counted by `counter`, as workflow
     /// opens it when retail holds a variance.
     async fn pending(pool: &PgPool, org: OrganizationId, counter: Uuid) -> Uuid {
-        let (session, count) = (Uuid::now_v7(), Uuid::now_v7());
+        pending_for(pool, org, counter, Uuid::now_v7()).await
+    }
+
+    /// The same, for the till session `session`.
+    async fn pending_for(pool: &PgPool, org: OrganizationId, counter: Uuid, session: Uuid) -> Uuid {
+        let count = Uuid::now_v7();
         let event = OutboxEvent {
             event_id: Uuid::now_v7(),
             event_type: "till_session.variance_held".to_owned(),
@@ -329,7 +456,10 @@ mod tests {
     async fn dec37_r07_an_owner_or_manager_approves_or_rejects_a_variance_once() {
         let options = options().await;
         let pool = testing::app_pool(&options, 2).await;
-        let router = crate::app(routes(crate::caller::Api::for_tests(pool.clone())));
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
         let owner = user(1).await;
         let org = testing::seed_organization(&options, owner.user_id, "active").await;
         let manager = member(org, 2, "manager").await;
@@ -490,7 +620,10 @@ mod tests {
     async fn r08_another_organizations_approval_is_not_found() {
         let options = options().await;
         let pool = testing::app_pool(&options, 2).await;
-        let router = crate::app(routes(crate::caller::Api::for_tests(pool.clone())));
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
         let owner = user(10).await;
         let org = testing::seed_organization(&options, owner.user_id, "active").await;
         let cashier = member(org, 11, "cashier").await;
@@ -527,6 +660,190 @@ mod tests {
                     &as_stranger,
                     Some(&key(11)),
                     Some(json!({ "reason": "x" }))
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "approval_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2_a_managers_pin_at_the_till_finds_and_approves_the_variance() {
+        let options = options().await;
+        let pool = testing::app_pool(&options, 2).await;
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
+        let owner = user(20).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        let manager = member(org, 21, "manager").await;
+        with_pin(&pool, &manager, 21, "2580").await;
+        let cashier = member(org, 22, "cashier").await;
+        let at_till = till_with(org, &cashier, 20).await;
+        let session = Uuid::now_v7();
+        let approval = pending_for(&pool, org, cashier.user_id, session).await;
+
+        let found = send(
+            &router,
+            "GET",
+            &format!("/v1/approvals?subject_id={session}"),
+            &at_till,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(found.status(), StatusCode::OK);
+        let found = json_body(found).await;
+        assert_eq!(found["approvals"][0]["approval_id"], approval.to_string());
+        assert_eq!(
+            code(
+                send(&router, "GET", "/v1/approvals", &at_till, None, None).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_request",
+            "a till names the subject it's looking for"
+        );
+
+        let approve = format!("/v1/approvals/{approval}/approve");
+        let by = |pin: &str| json!({ "reason": "counted again", "approver": { "user_id": manager.user_id, "pin": pin } });
+        for (body, status, expected) in [
+            (
+                json!({ "reason": "counted again" }),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (by("25"), StatusCode::BAD_REQUEST, "invalid_pin"),
+            (by("1357"), StatusCode::UNAUTHORIZED, "pin_invalid"),
+            (
+                json!({ "reason": "counted again", "approver": { "user_id": cashier.user_id, "pin": "2580" } }),
+                StatusCode::FORBIDDEN,
+                "pin_not_set",
+            ),
+        ] {
+            assert_eq!(
+                code(
+                    send(
+                        &router,
+                        "POST",
+                        &approve,
+                        &at_till,
+                        Some(&key(20)),
+                        Some(body)
+                    )
+                    .await,
+                    status
+                )
+                .await,
+                expected
+            );
+        }
+
+        let approved = send(
+            &router,
+            "POST",
+            &approve,
+            &at_till,
+            Some(&key(21)),
+            Some(by("2580")),
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+        assert_eq!(json_body(approved).await["status"], "approved");
+        let again = send(
+            &router,
+            "POST",
+            &approve,
+            &at_till,
+            Some(&key(21)),
+            Some(by("2580")),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::OK, "a retry replays");
+        let other = json!({ "reason": "something else", "approver": { "user_id": manager.user_id, "pin": "2580" } });
+        assert_eq!(
+            code(
+                send(
+                    &router,
+                    "POST",
+                    &approve,
+                    &at_till,
+                    Some(&key(21)),
+                    Some(other)
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+
+        // A member's own token never carries someone's PIN.
+        let as_manager = bound(&manager, org).await;
+        assert_eq!(
+            code(
+                send(
+                    &router,
+                    "POST",
+                    &approve,
+                    &as_manager,
+                    Some(&key(22)),
+                    Some(by("2580"))
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2_another_organizations_approval_is_not_found_at_a_till() {
+        let options = options().await;
+        let pool = testing::app_pool(&options, 2).await;
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
+        let owner = user(30).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        let cashier = member(org, 31, "cashier").await;
+        let session = Uuid::now_v7();
+        let approval = pending_for(&pool, org, cashier.user_id, session).await;
+
+        let stranger = user(32).await;
+        let other = testing::seed_organization(&options, stranger.user_id, "active").await;
+        let manager = member(other, 33, "manager").await;
+        with_pin(&pool, &manager, 33, "2580").await;
+        let their_cashier = member(other, 34, "cashier").await;
+        let their_till = till_with(other, &their_cashier, 30).await;
+
+        let found = json_body(
+            send(
+                &router,
+                "GET",
+                &format!("/v1/approvals?subject_id={session}"),
+                &their_till,
+                None,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(found["approvals"], json!([]));
+        assert_eq!(
+            code(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/approvals/{approval}/approve"),
+                    &their_till,
+                    Some(&key(30)),
+                    Some(json!({ "reason": "not ours", "approver": { "user_id": manager.user_id, "pin": "2580" } }))
                 )
                 .await,
                 StatusCode::NOT_FOUND

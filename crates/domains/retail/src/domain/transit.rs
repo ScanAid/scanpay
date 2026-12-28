@@ -47,6 +47,8 @@ pub enum TransitError {
     FareAmountInvalid,
     #[error("a trip has 1 to 200 seats")]
     SeatsInvalid,
+    #[error("a seat is numbered 1 to 200")]
+    SeatInvalid,
     #[error("give a reason")]
     ReasonRequired,
     #[error("a reason is at most 200 characters")]
@@ -71,6 +73,7 @@ impl TransitError {
             Self::StopsNotForward => "stops_not_forward",
             Self::FareAmountInvalid => "fare_amount_invalid",
             Self::SeatsInvalid => "seats_invalid",
+            Self::SeatInvalid => "seat_invalid",
             Self::ReasonRequired => "reason_required",
             Self::ReasonTooLong => "reason_too_long",
             Self::ReasonInvalid => "reason_invalid",
@@ -222,6 +225,48 @@ impl Seats {
 
     pub fn count(self) -> i16 {
         self.0
+    }
+}
+
+/// A seat's number on a trip whose seats are numbered: 1 to 200. Whether
+/// the trip has that many seats is the command's check
+/// (`seat_out_of_range`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SeatNo(i16);
+
+impl SeatNo {
+    pub fn parse(n: i64) -> Result<Self, TransitError> {
+        i16::try_from(n)
+            .ok()
+            .filter(|n| (1..=SEATS_MAX).contains(n))
+            .map(Self)
+            .ok_or(TransitError::SeatInvalid)
+    }
+
+    pub fn number(self) -> i16 {
+        self.0
+    }
+}
+
+/// One ticket a sale asks for: a journey, and a seat on a trip whose seats
+/// are numbered (none otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TicketRequest {
+    leg: Leg,
+    seat: Option<SeatNo>,
+}
+
+impl TicketRequest {
+    pub fn new(leg: Leg, seat: Option<SeatNo>) -> Self {
+        Self { leg, seat }
+    }
+
+    pub fn leg(self) -> Leg {
+        self.leg
+    }
+
+    pub fn seat(self) -> Option<SeatNo> {
+        self.seat
     }
 }
 

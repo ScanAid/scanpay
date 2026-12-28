@@ -9,7 +9,12 @@
 //! organization validates a valid ticket once. A paid ticket is cancelled
 //! before departure by an approved refund: a cashier at any till asks for
 //! it, workflow's approval decides it, and the opener of an open till
-//! session pays it out. An organization that doesn't
+//! session pays it out. A paid sale's receipt is read by its number and
+//! reprinted at a till (`/v1/transit/receipts`), by a sale receipt's rules.
+//! A device syncs a cash ticket sale it made offline
+//! (`/v1/transit/sync/ticket-sales`): paid on arrival, or held for an Owner
+//! or Manager to accept or reject (`/v1/transit/sync/held`; V17).
+//! An organization that doesn't
 //! run Transit is refused `product_not_enabled` (POS-26). The handler
 //! authenticates, then parses, then calls retail. Nothing here logs an
 //! amount, a reference or a reason.
@@ -17,8 +22,8 @@
 use axum::{
     Extension, Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -26,7 +31,11 @@ use axum::{
 };
 use scanpay_retail::{
     db::{self, SaleReader},
-    domain::transit::Leg,
+    domain::{
+        sale::ClientFigures,
+        till_session::cash_amount,
+        transit::{Leg, SeatNo, TicketRequest, TransitError},
+    },
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
@@ -35,7 +44,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, Reader, cashier, reader},
+    caller::{Api, Reader, cashier, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
     sales::{TenderBody, tender_intent_with},
 };
@@ -43,6 +52,13 @@ use crate::{
 /// Twenty stop pairs, a tender's figures or a reason; anything larger is
 /// refused before parsing.
 const BODY_LIMIT: usize = 8 * 1024;
+
+/// The held-sales page size when none is asked for, and the most a page holds.
+const PAGE_DEFAULT: u16 = 50;
+const PAGE_MAX: u16 = 200;
+
+/// A receipt number longer than this is no number Scanpay issued.
+const NUMBER_MAX: usize = 40;
 
 /// Whether tenders other than one whole cash tender are accepted
 /// (`POS_RECORDED_TENDERS`).
@@ -63,6 +79,12 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/transit/tickets/{id}/refunds", post(request_refund))
         .route("/v1/transit/ticket-refunds/{id}", get(read_refund))
         .route("/v1/transit/ticket-refunds/{id}/execute", post(execute_refund))
+        .route("/v1/transit/receipts/{number}", get(receipt))
+        .route("/v1/transit/receipts/{number}/reprints", post(reprint))
+        .route("/v1/transit/sync/ticket-sales", post(sync_sale))
+        .route("/v1/transit/sync/held", get(held_list))
+        .route("/v1/transit/sync/held/{id}/accept", post(held_accept))
+        .route("/v1/transit/sync/held/{id}/reject", post(held_reject))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(RecordedTenders(recorded_tenders)))
         .with_state(api)
@@ -81,6 +103,9 @@ struct CreateBody {
 struct TicketBody {
     origin: i64,
     destination: i64,
+    /// A seat on a trip whose seats are numbered; none otherwise.
+    #[serde(default)]
+    seat: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +182,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "trip_not_found" => (StatusCode::NOT_FOUND, "no such trip here"),
         "ticket_sale_not_found" => (StatusCode::NOT_FOUND, "no such ticket sale at this till"),
         "ticket_not_found" => (StatusCode::NOT_FOUND, "no such ticket here"),
+        "receipt_not_found" => (StatusCode::NOT_FOUND, "no paid ticket sale has this number"),
         "refund_not_found" => (StatusCode::NOT_FOUND, "no such refund here"),
         "ticket_refund_pending" => (
             StatusCode::CONFLICT,
@@ -182,6 +208,21 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "no fare is in force for these stops on this route",
         ),
         "trip_full" => (StatusCode::CONFLICT, "not enough seats left on this trip"),
+        "seat_invalid" => (StatusCode::BAD_REQUEST, "a seat is numbered 1 to 200"),
+        "seat_required" => (
+            StatusCode::BAD_REQUEST,
+            "this trip's seats are numbered: give each ticket a seat",
+        ),
+        "seat_not_numbered" => (
+            StatusCode::BAD_REQUEST,
+            "this trip's seats aren't numbered: leave the seat out",
+        ),
+        "seat_out_of_range" => (
+            StatusCode::BAD_REQUEST,
+            "the trip has fewer seats than that",
+        ),
+        "seat_repeated" => (StatusCode::BAD_REQUEST, "a seat is taken once in a sale"),
+        "seat_taken" => (StatusCode::CONFLICT, "another ticket holds that seat"),
         "ticket_sale_not_open" => (StatusCode::CONFLICT, "this ticket sale is paid or voided"),
         "ticket_sale_has_tender" => (
             StatusCode::CONFLICT,
@@ -214,6 +255,35 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "idempotency_conflict" => (
             StatusCode::CONFLICT,
             "this key was used for a different request",
+        ),
+        "sale_id_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "the sale id is the UUID v7 the device made with the sale",
+        ),
+        "made_at_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "the time the sale was made is in the future",
+        ),
+        "provisional_reference_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "the provisional reference is P-, this till's code, - and the device's counter",
+        ),
+        "provisional_reference_taken" => (
+            StatusCode::CONFLICT,
+            "another sale of this device already holds this provisional reference",
+        ),
+        "sale_exists" => (
+            StatusCode::CONFLICT,
+            "a ticket sale with this id already exists here; reject this one",
+        ),
+        "held_sale_not_found" => (StatusCode::NOT_FOUND, "no such held ticket sale here"),
+        "held_sale_not_open" => (
+            StatusCode::CONFLICT,
+            "this held ticket sale was already accepted or rejected",
+        ),
+        "self_review" => (
+            StatusCode::FORBIDDEN,
+            "the member who synced a sale can't review it; ask another Owner or Manager",
         ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -282,13 +352,17 @@ async fn create(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let legs: Result<Vec<Leg>, _> = body
+    let tickets: Result<Vec<TicketRequest>, _> = body
         .tickets
         .iter()
-        .map(|t| Leg::parse(t.origin, t.destination))
+        .map(|t| {
+            let leg = Leg::parse(t.origin, t.destination)?;
+            let seat = t.seat.map(SeatNo::parse).transpose()?;
+            Ok::<_, TransitError>(TicketRequest::new(leg, seat))
+        })
         .collect();
-    let legs = match legs {
-        Ok(legs) => legs,
+    let tickets = match tickets {
+        Ok(tickets) => tickets,
         Err(e) => return refusal(&headers, e.code()),
     };
     let created = db::create_ticket_sale(
@@ -297,7 +371,7 @@ async fn create(
         request_id(&headers),
         body.sale_id,
         body.trip_id,
-        legs,
+        tickets,
     )
     .await;
     command_response(
@@ -545,6 +619,296 @@ async fn execute_refund(
         "execute_ticket_refund",
         refund_id,
         executed,
+        StatusCode::OK,
+    )
+}
+
+/// `GET /v1/transit/receipts/{number}`: a paid ticket sale's receipt, for a
+/// member with `sale.read`, or at a till for `sale.read` or the session's
+/// opener (POS-08).
+async fn receipt(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    Path(number): Path<String>,
+) -> Response {
+    let reader = match reader(&pool, &limits, &headers).await {
+        Ok(reader) => reader,
+        Err(response) => return *response,
+    };
+    if number.len() > NUMBER_MAX {
+        return refusal(&headers, "receipt_not_found");
+    }
+    let found = match &reader {
+        Reader::Member(signed_in) => {
+            db::read_ticket_receipt(&pool, SaleReader::Member(signed_in), &number).await
+        }
+        Reader::Terminal(cashier) => {
+            db::read_ticket_receipt(&pool, SaleReader::Terminal(cashier), &number).await
+        }
+    };
+    match found {
+        Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
+        Ok(None) => refusal(&headers, "receipt_not_found"),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "read_ticket_receipt"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+/// `POST /v1/transit/receipts/{number}/reprints`: records a reprint at a
+/// till (POS-09).
+async fn reprint(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    Path(number): Path<String>,
+) -> Response {
+    const COMMAND_KEY: &str = "reprint_ticket_receipt";
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    if number.len() > NUMBER_MAX {
+        return refusal(&headers, "receipt_not_found");
+    }
+    let result =
+        db::reprint_ticket_receipt(&pool, &cashier, key, request_id(&headers), &number).await;
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            info!(command_key = COMMAND_KEY, outcome = "succeeded", replayed);
+            (StatusCode::CREATED, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => {
+            info!(command_key = COMMAND_KEY, refusal = code.as_str());
+            refusal(&headers, &code)
+        }
+        Err(CommandError::Refused(code)) => {
+            info!(command_key = COMMAND_KEY, refusal = code);
+            refusal(&headers, code)
+        }
+        Err(CommandError::IdempotencyConflict) => {
+            info!(command_key = COMMAND_KEY, refusal = "idempotency_conflict");
+            refusal(&headers, "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(&headers),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, COMMAND_KEY),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfflineTicketBody {
+    origin: i64,
+    destination: i64,
+    #[serde(default)]
+    seat: Option<i64>,
+    amount_minor: i64,
+    boarded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncBody {
+    sale_id: Uuid,
+    trip_id: Uuid,
+    made_at_ms: i64,
+    provisional_reference: String,
+    tickets: Vec<OfflineTicketBody>,
+    currency: String,
+    payable_minor: i64,
+    cash_received_minor: i64,
+    change_minor: i64,
+}
+
+/// `POST /v1/transit/sync/ticket-sales`: a cash ticket sale a device made
+/// offline (V17). 201 with the paid sale, or 202 when it is held for review.
+async fn sync_sale(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    body: Result<Json<SyncBody>, JsonRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let amount = |minor: i64| cash_amount(minor, &body.currency);
+    let (payable, received, change) = match (
+        amount(body.payable_minor),
+        amount(body.cash_received_minor),
+        amount(body.change_minor),
+    ) {
+        (Ok(payable), Ok(received), Ok(change)) => (payable, received, change),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return refusal(&headers, e.code()),
+    };
+    let mut tickets = Vec::with_capacity(body.tickets.len());
+    for t in &body.tickets {
+        let leg = match Leg::parse(t.origin, t.destination) {
+            Ok(leg) => leg,
+            Err(e) => return refusal(&headers, e.code()),
+        };
+        let seat = match t.seat.map(SeatNo::parse).transpose() {
+            Ok(seat) => seat,
+            Err(e) => return refusal(&headers, e.code()),
+        };
+        tickets.push(db::OfflineTicket {
+            leg,
+            seat,
+            amount_minor: t.amount_minor,
+            boarded: t.boarded,
+        });
+    }
+    let sale = db::OfflineTicketSale {
+        sale_id: body.sale_id,
+        trip_id: body.trip_id,
+        tickets,
+        made_at_ms: body.made_at_ms,
+        provisional_ref: body.provisional_reference,
+        figures: ClientFigures {
+            payable,
+            cash_received: received,
+            change,
+        },
+    };
+    let synced = db::sync_ticket_sale(&pool, &cashier, request_id(&headers), &sale).await;
+    let status = match &synced {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            ..
+        }) if result["status"] == "held_for_review" => StatusCode::ACCEPTED,
+        _ => StatusCode::CREATED,
+    };
+    command_response(&headers, "sync_ticket_sale", sale.sale_id, synced, status)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldQuery {
+    status: Option<String>,
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+}
+
+/// `GET /v1/transit/sync/held`: the held ticket sales, newest first.
+async fn held_list(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<HeldQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT);
+    let status_ok = query
+        .status
+        .as_deref()
+        .is_none_or(|s| matches!(s, "held" | "accepted" | "rejected"));
+    if !(1..=PAGE_MAX).contains(&limit) || !status_ok {
+        return invalid_request(&headers);
+    }
+    match db::list_held_ticket_sales(
+        &pool,
+        &signed_in,
+        query.status.as_deref(),
+        query.cursor,
+        limit,
+    )
+    .await
+    {
+        Ok(page) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "held": page.held, "next_cursor": page.next_cursor })),
+        )
+            .into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => {
+            error::internal(&headers, &err, "list_held_ticket_sales")
+        }
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+/// `POST /v1/transit/sync/held/{id}/accept`: makes a held ticket sale a
+/// paid sale (V17).
+async fn held_accept(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Path(sale_id)) = id else {
+        return refusal(&headers, "held_sale_not_found");
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let accepted =
+        db::accept_held_ticket_sale(&pool, &signed_in, key, request_id(&headers), sale_id).await;
+    command_response(
+        &headers,
+        "accept_held_ticket_sale",
+        sale_id,
+        accepted,
+        StatusCode::OK,
+    )
+}
+
+/// `POST /v1/transit/sync/held/{id}/reject`: rejects a held ticket sale with
+/// a reason; it never becomes a sale (V17).
+async fn held_reject(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<VoidBody>, JsonRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Path(sale_id)) = id else {
+        return refusal(&headers, "held_sale_not_found");
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let rejected = db::reject_held_ticket_sale(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        sale_id,
+        &body.reason,
+    )
+    .await;
+    command_response(
+        &headers,
+        "reject_held_ticket_sale",
+        sale_id,
+        rejected,
         StatusCode::OK,
     )
 }
@@ -1200,6 +1564,264 @@ mod tests {
             .to_owned()
     }
 
+    /// A numbered ten-seat trip on the depot's route, departing an hour
+    /// after its other trip; its id.
+    async fn numbered_trip(depot: &Depot) -> Uuid {
+        let trip = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO retail.transit_trips (id, organization_id, route_id, departs_at, seats, \
+               numbered_seats, status, version, created_by_user_id, created_at) \
+             SELECT $1, organization_id, route_id, departs_at + interval '1 hour', 10, true, \
+               'scheduled', 1, created_by_user_id, now() \
+             FROM retail.transit_trips WHERE id = $2",
+        )
+        .bind(trip)
+        .bind(depot.trip)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        trip
+    }
+
+    fn seated(sale: Uuid, trip: Uuid, seats: &[Value]) -> Value {
+        let tickets: Vec<Value> = seats
+            .iter()
+            .map(|seat| json!({ "origin": 1, "destination": 2, "seat": seat }))
+            .collect();
+        json!({ "sale_id": sale, "trip_id": trip, "tickets": tickets })
+    }
+
+    #[tokio::test]
+    async fn v2_a_numbered_trips_tickets_take_seats_and_refusals_are_documented() {
+        let router = router().await;
+        let depot = transit(30_120).await;
+        let trip = numbered_trip(&depot).await;
+        let post = |body: Value| {
+            let router = router.clone();
+            let seller = depot.seller.clone();
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    "/v1/transit/ticket-sales",
+                    Some(&seller),
+                    None,
+                    Some(body),
+                )
+                .await
+            }
+        };
+        let sold = post(seated(Uuid::now_v7(), trip, &[json!(4), json!(5)])).await;
+        assert_eq!(sold.status(), StatusCode::CREATED);
+        let sold = json_body(sold).await;
+        assert_eq!(sold["tickets"][0]["seat_no"], 4);
+        assert_eq!(sold["tickets"][1]["seat_no"], 5);
+        for (body, status, code) in [
+            (
+                seated(Uuid::now_v7(), trip, &[json!(0)]),
+                StatusCode::BAD_REQUEST,
+                "seat_invalid",
+            ),
+            (
+                seated(Uuid::now_v7(), trip, &[Value::Null]),
+                StatusCode::BAD_REQUEST,
+                "seat_required",
+            ),
+            (
+                seated(Uuid::now_v7(), trip, &[json!(11)]),
+                StatusCode::BAD_REQUEST,
+                "seat_out_of_range",
+            ),
+            (
+                seated(Uuid::now_v7(), trip, &[json!(6), json!(6)]),
+                StatusCode::BAD_REQUEST,
+                "seat_repeated",
+            ),
+            (
+                seated(Uuid::now_v7(), trip, &[json!(4)]),
+                StatusCode::CONFLICT,
+                "seat_taken",
+            ),
+            (
+                seated(Uuid::now_v7(), depot.trip, &[json!(1)]),
+                StatusCode::BAD_REQUEST,
+                "seat_not_numbered",
+            ),
+        ] {
+            assert_eq!(refusal(post(body).await, status).await, code);
+        }
+    }
+
+    /// Sells one ticket from stop 1 to 2 and pays for it in cash; its
+    /// receipt number.
+    async fn paid_number(router: &Router, depot: &Depot) -> String {
+        let sale = Uuid::now_v7();
+        sell(router, &depot.seller, sale, depot.trip, &[(1, 2)]).await;
+        let paid = send(
+            router,
+            "POST",
+            &format!("/v1/transit/ticket-sales/{sale}/tenders"),
+            Some(&depot.host),
+            Some(&key()),
+            Some(cash(15_000)),
+        )
+        .await;
+        assert_eq!(paid.status(), StatusCode::OK);
+        json_body(paid).await["receipt_number"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn pos08_a_paid_ticket_sales_receipt_is_read_by_its_number() {
+        let router = router().await;
+        let depot = transit(30_090).await;
+        let number = paid_number(&router, &depot).await;
+        let uri = format!("/v1/transit/receipts/{number}");
+        for bearer in [&depot.owner, &depot.host] {
+            let read = send(&router, "GET", &uri, Some(bearer), None, None).await;
+            assert_eq!(read.status(), StatusCode::OK);
+            let receipt = json_body(read).await;
+            assert_eq!(receipt["receipt_number"], number.as_str());
+            assert_eq!(receipt["tickets"][0]["origin"], 1);
+            assert_eq!(receipt["reprint_count"], 0);
+        }
+        // The seller didn't open the session: nothing to see. A Cashier's
+        // member token has no sale.read.
+        let theirs = send(&router, "GET", &uri, Some(&depot.seller), None, None).await;
+        assert_eq!(
+            refusal(theirs, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        let member = send(
+            &router,
+            "GET",
+            &uri,
+            Some(&depot.cashier_member),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(member, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let unknown = send(
+            &router,
+            "GET",
+            "/v1/transit/receipts/B01-T99-000001",
+            Some(&depot.owner),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(unknown, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        let nobody = send(&router, "GET", &uri, None, None, None).await;
+        assert_eq!(
+            refusal(nobody, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn pos09_a_ticket_sales_receipt_is_reprinted_at_the_till() {
+        let router = router().await;
+        let depot = transit(30_100).await;
+        let number = paid_number(&router, &depot).await;
+        let uri = format!("/v1/transit/receipts/{number}/reprints");
+        let same = key();
+        let first = send(&router, "POST", &uri, Some(&depot.host), Some(&same), None).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = json_body(first).await;
+        assert_eq!(first["reprint"]["reprint_no"], 1);
+        let again = send(&router, "POST", &uri, Some(&depot.host), Some(&same), None).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await, first, "a retry replays");
+
+        let no_key = send(&router, "POST", &uri, Some(&depot.host), None, None).await;
+        assert_eq!(
+            refusal(no_key, StatusCode::BAD_REQUEST).await,
+            "invalid_idempotency_key"
+        );
+        let seller = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&depot.seller),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(seller, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let unknown = send(
+            &router,
+            "POST",
+            "/v1/transit/receipts/B01-T99-000001/reprints",
+            Some(&depot.host),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(unknown, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+        // A member's own token is not a till.
+        let member = send(
+            &router,
+            "POST",
+            &uri,
+            Some(&depot.owner),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(member, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_ticket_receipts_are_refused_outside_transit() {
+        let router = router().await;
+        let shop = depot(30_110, Product::Retail).await;
+        let read = send(
+            &router,
+            "GET",
+            "/v1/transit/receipts/B01-T01-000001",
+            Some(&shop.owner),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(read, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+        let reprint = send(
+            &router,
+            "POST",
+            "/v1/transit/receipts/B01-T01-000001/reprints",
+            Some(&shop.host),
+            Some(&key()),
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(reprint, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+    }
+
     async fn ask_refund(router: &Router, bearer: &str, ticket: &str, key: &str) -> Response<Body> {
         send(
             router,
@@ -1486,6 +2108,287 @@ mod tests {
             )
             .await,
             "refund_not_found"
+        );
+    }
+
+    /// The depot's till code and the database's clock, in Unix milliseconds.
+    async fn till_and_clock(org: OrganizationId) -> (String, i64) {
+        sqlx::query_as(
+            "SELECT code, (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
+             FROM retail.tills WHERE organization_id = $1",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(&mut PgConnection::connect_with(&options().await).await.unwrap())
+        .await
+        .unwrap()
+    }
+
+    /// A UUID v7 made at `ms`.
+    fn id_at(ms: i64) -> Uuid {
+        let random = Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff;
+        Uuid::from_u128(
+            (u128::try_from(ms).unwrap() << 80) | (0x7u128 << 76) | (0x2u128 << 62) | random,
+        )
+    }
+
+    /// An offline sale made at `made` of one ticket from stop 1 to 2.
+    fn offline_body(trip: Uuid, made: i64, reference: &str, amount: i64, boarded: bool) -> Value {
+        json!({
+            "sale_id": id_at(made),
+            "trip_id": trip,
+            "made_at_ms": made,
+            "provisional_reference": reference,
+            "tickets": [{ "origin": 1, "destination": 2, "amount_minor": amount, "boarded": boarded }],
+            "currency": "ZMW",
+            "payable_minor": amount,
+            "cash_received_minor": amount,
+            "change_minor": 0,
+        })
+    }
+
+    async fn sync(router: &Router, bearer: &str, body: Value) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            "/v1/transit/sync/ticket-sales",
+            Some(bearer),
+            None,
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn v17_an_offline_ticket_sale_syncs_paid_or_held_and_a_manager_reviews_it() {
+        let router = router().await;
+        let depot = transit(30_300).await;
+        let (code, now) = till_and_clock(depot.org).await;
+
+        let clean = offline_body(depot.trip, now, &format!("P-{code}-1"), 15_000, true);
+        let paid = sync(&router, &depot.host, clean.clone()).await;
+        assert_eq!(paid.status(), StatusCode::CREATED);
+        let paid = json_body(paid).await;
+        assert_eq!(paid["status"], "paid", "{paid}");
+        assert_eq!(paid["tickets"][0]["status"], "validated");
+        let replay = sync(&router, &depot.host, clean).await;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(json_body(replay).await, paid, "a retry replays");
+
+        let cheap = offline_body(depot.trip, now, &format!("P-{code}-2"), 12_000, false);
+        let held = sync(&router, &depot.host, cheap.clone()).await;
+        assert_eq!(held.status(), StatusCode::ACCEPTED);
+        let held = json_body(held).await;
+        assert_eq!(held["status"], "held_for_review", "{held}");
+        assert_eq!(held["reasons"], json!(["fare_changed"]));
+        let second = offline_body(depot.trip, now, &format!("P-{code}-3"), 11_000, false);
+        assert_eq!(
+            sync(&router, &depot.host, second.clone()).await.status(),
+            StatusCode::ACCEPTED
+        );
+
+        let mut bad_ref = offline_body(depot.trip, now, "P-NOPE-1", 15_000, false);
+        bad_ref["sale_id"] = json!(id_at(now));
+        assert_eq!(
+            refusal(
+                sync(&router, &depot.host, bad_ref).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "provisional_reference_invalid"
+        );
+        let ahead = offline_body(
+            depot.trip,
+            now + 600_000,
+            &format!("P-{code}-4"),
+            15_000,
+            false,
+        );
+        assert_eq!(
+            refusal(
+                sync(&router, &depot.host, ahead).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "made_at_invalid"
+        );
+        let mut nowhere = offline_body(depot.trip, now, &format!("P-{code}-5"), 15_000, false);
+        nowhere["trip_id"] = json!(Uuid::now_v7());
+        assert_eq!(
+            refusal(
+                sync(&router, &depot.host, nowhere).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "trip_not_found"
+        );
+        assert_eq!(
+            sync(&router, &depot.host, json!({ "sale_id": Uuid::now_v7() }))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let list = send(
+            &router,
+            "GET",
+            "/v1/transit/sync/held?status=held&limit=1",
+            Some(&depot.owner),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(list.status(), StatusCode::OK);
+        let list = json_body(list).await;
+        assert_eq!(list["held"].as_array().unwrap().len(), 1);
+        assert!(list["next_cursor"].is_string(), "{list}");
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/transit/sync/held",
+                    Some(&depot.cashier_member),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+
+        let accept = format!(
+            "/v1/transit/sync/held/{}/accept",
+            cheap["sale_id"].as_str().unwrap()
+        );
+        assert_eq!(
+            refusal(
+                send(&router, "POST", &accept, Some(&depot.owner), None, None).await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
+        );
+        let accept_key = key();
+        let accepted = send(
+            &router,
+            "POST",
+            &accept,
+            Some(&depot.owner),
+            Some(&accept_key),
+            None,
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let accepted = json_body(accepted).await;
+        assert_eq!(accepted["status"], "paid", "{accepted}");
+        assert_eq!(accepted["total_minor"], 12_000);
+        let replay = send(
+            &router,
+            "POST",
+            &accept,
+            Some(&depot.owner),
+            Some(&accept_key),
+            None,
+        )
+        .await;
+        assert_eq!(json_body(replay).await, accepted, "a retry replays");
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &accept,
+                    Some(&depot.owner),
+                    Some(&key()),
+                    None
+                )
+                .await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "held_sale_not_open"
+        );
+
+        let reject = format!(
+            "/v1/transit/sync/held/{}/reject",
+            second["sale_id"].as_str().unwrap()
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &reject,
+                    Some(&depot.owner),
+                    Some(&key()),
+                    Some(json!({ "reason": " " }))
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "reason_required"
+        );
+        let rejected = send(
+            &router,
+            "POST",
+            &reject,
+            Some(&depot.owner),
+            Some(&key()),
+            Some(json!({ "reason": "duplicate" })),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::OK);
+        assert_eq!(json_body(rejected).await["status"], "rejected");
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/transit/sync/held/{}/accept", Uuid::now_v7()),
+                    Some(&depot.owner),
+                    Some(&key()),
+                    None
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "held_sale_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_offline_ticket_sales_are_refused_outside_transit() {
+        let router = router().await;
+        let depot = depot(30_320, Product::Retail).await;
+        let (code, now) = till_and_clock(depot.org).await;
+        let body = offline_body(depot.trip, now, &format!("P-{code}-1"), 15_000, false);
+        assert_eq!(
+            refusal(
+                sync(&router, &depot.host, body).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "GET",
+                    "/v1/transit/sync/held",
+                    Some(&depot.owner),
+                    None,
+                    None
+                )
+                .await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "product_not_enabled"
         );
     }
 }

@@ -23,7 +23,7 @@ use scanpay_retail::{
         report::ReportPeriod,
         sale::{RecordedMethod, TenderIntent, TenderKind},
         tax::{self, TaxRate},
-        transit::{FareAmount, Leg, RouteName, RouteStops, Seats},
+        transit::{FareAmount, Leg, RouteName, RouteStops, Seats, TicketRequest},
     },
 };
 use scanpay_tx::{Cashier, CommandError, Completed, ConsumeError, OutboxEvent, SignedIn, testing};
@@ -98,6 +98,7 @@ async fn depot(n: u32) -> Depot {
                 route,
                 "2099-01-01T08:00:00Z",
                 Seats::parse(10).unwrap(),
+                false,
             )
             .await,
         ),
@@ -126,7 +127,9 @@ async fn depot(n: u32) -> Depot {
 
 /// An open sale of `tickets` tickets from stop 1 to 2.
 async fn sell(depot: &Depot, tickets: usize) -> Value {
-    let legs = (0..tickets).map(|_| Leg::parse(1, 2).unwrap()).collect();
+    let legs = (0..tickets)
+        .map(|_| TicketRequest::new(Leg::parse(1, 2).unwrap(), None))
+        .collect();
     succeeded(
         db::create_ticket_sale(
             &pool().await,
@@ -509,6 +512,7 @@ async fn pos18_the_tickets_export_has_each_ticket_of_a_paid_sale_and_no_others()
         ("origin_name", "Lusaka".into()),
         ("destination", "2".into()),
         ("destination_name", "Kabwe".into()),
+        ("seat_no", String::new()),
         ("amount_minor", "15000".into()),
         ("currency", "ZMW".into()),
         ("status", "valid".into()),

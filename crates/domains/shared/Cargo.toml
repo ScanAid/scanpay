@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+# PINs are stored as argon2id hashes keyed with a pepper (ADR-018, slice 1).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # Access and refresh tokens are URL-safe base64 of 32 random bytes.
 base64 = "0.22.1"
 # Random OTP codes and tokens, from the operating system.

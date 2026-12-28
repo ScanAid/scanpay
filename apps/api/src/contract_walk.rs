@@ -61,6 +61,20 @@ async fn backdate_session(session: &str) {
     .unwrap();
 }
 
+async fn lock_pin(user_id: Uuid) {
+    let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options().await)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE shared.member_pins SET failed_attempts = 5, locked_at = clock_timestamp() \
+         WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+}
+
 struct Walk {
     router: Router,
     covered: BTreeSet<Covered>,
@@ -232,6 +246,16 @@ async fn enroll(walk: &mut Walk, owner: &str, till: &str, key: &Key) -> String {
         )
         .await;
     let code = text(&issued, "code");
+    let connect_ref = text(&issued, "connect_ref");
+    // The terminal confirms the place first (slice 2b).
+    walk.expect(
+        200,
+        "POST",
+        "/v1/device-enrollment-codes/check",
+        None,
+        Some(json!({ "connect_ref": connect_ref, "code": code })),
+    )
+    .await;
     let device = walk
         .expect(
             201,
@@ -239,9 +263,14 @@ async fn enroll(walk: &mut Walk, owner: &str, till: &str, key: &Key) -> String {
             "/v1/devices",
             None,
             Some(json!({
+                "connect_ref": connect_ref,
                 "code": code,
                 "public_key": key.public_key(),
-                "proof": key.sign(format!("scanpay-device-enroll-v1:{code}").as_bytes()),
+                "proof": key.sign(
+                    format!("scanpay-device-enroll-v2:{connect_ref}:{code}").as_bytes()
+                ),
+                "name": "Counter 1",
+                "kind": "countertop",
             })),
         )
         .await;
@@ -285,7 +314,10 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     let pool = testing::app_pool(&options, 4).await;
     let routes = crate::api_routes(
         &pool,
-        &AuthKey::new(&[7; 32]).unwrap(),
+        crate::Secrets {
+            auth_key: &AuthKey::new(&[7; 32]).unwrap(),
+            pin_pepper: &scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap(),
+        },
         OtpDelivery::LocalFixed("123456".parse().unwrap()),
         TrustedProxies::default(),
         Limits::unlimited(),
@@ -303,8 +335,30 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", "/docs/openapi.yaml", None, None)
         .await;
 
-    // Sign-in, as a phone app would: this person is invited further down.
     let phone = "+260966000001";
+    // ScanPay staff register a business for this phone before it signs in
+    // (sign-up is closed: its founding claim lets it); its owner checks the
+    // details and accepts further down (the worker makes them Owner; not run
+    // here).
+    let registrar = testing::seed_user(&options, 7).await;
+    testing::seed_staff_grant(&options, registrar.user_id, "register_business").await;
+    let registered = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/organizations",
+            Some(&registrar.bearer),
+            Some(json!({
+                "legal_name": "Mutale Stores Ltd",
+                "trading_name": "Mutale Stores",
+                "owner_phone": phone,
+                "tpin": "1002003004",
+            })),
+        )
+        .await;
+    let registered_org = text(&registered, "organization_id");
+
+    // Sign-in, as a phone app would, by the owner registered above.
     let challenge = walk
         .expect(
             202,
@@ -344,12 +398,125 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let invitee = bearer(&text(&tokens, "access_token"));
+
+    // Staff correct the registration (reissuing its claim), cancel that
+    // claim and issue another before the owner accepts (slice R2).
+    let corrected = walk
+        .expect(
+            200,
+            "PATCH",
+            &format!("/v1/organizations/{registered_org}/registration"),
+            Some(&registrar.bearer),
+            Some(json!({
+                "legal_name": "Mutale General Stores Ltd",
+                "trading_name": "Mutale Stores",
+                "tpin": "1002003004",
+            })),
+        )
+        .await;
     walk.expect(
-        201,
+        200,
         "POST",
-        "/v1/organizations",
+        &format!(
+            "/v1/founding-claims/{}/cancel",
+            text(&corrected, "founding_claim_id")
+        ),
+        Some(&registrar.bearer),
+        Some(json!({ "reason": "checking the cancel path" })),
+    )
+    .await;
+    let reissued = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/organizations/{registered_org}/founding-claims"),
+            Some(&registrar.bearer),
+            Some(json!({ "owner_phone": phone })),
+        )
+        .await;
+    let claim = text(&reissued, "founding_claim_id");
+    walk.expect(200, "GET", "/v1/me/founding-claims", Some(&invitee), None)
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/founding-claims/{claim}/accept"),
         Some(&invitee),
-        Some(json!({ "legal_name": "Mutale Stores Ltd", "trading_name": "Mutale Stores" })),
+        None,
+    )
+    .await;
+
+    // ScanPay staff invite staff (slice R2b): the registrar invites this
+    // phone, which accepts, and the grant is revoked; a second invitation
+    // is revoked before anyone accepts it.
+    let staff_invited = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/staff-invitations",
+            Some(&registrar.bearer),
+            Some(json!({ "phone": phone, "scope": "register_business" })),
+        )
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/staff-invitations",
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/me/staff-invitations", Some(&invitee), None)
+        .await;
+    let staff_grant = walk
+        .expect(
+            200,
+            "POST",
+            &format!(
+                "/v1/staff-invitations/{}/accept",
+                text(&staff_invited, "staff_invitation_id")
+            ),
+            Some(&invitee),
+            None,
+        )
+        .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/staff-grants",
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/staff-grants/{}/revoke",
+            text(&staff_grant, "staff_grant_id")
+        ),
+        Some(&registrar.bearer),
+        Some(json!({ "reason": "checking the revoke path" })),
+    )
+    .await;
+    let second = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/staff-invitations",
+            Some(&registrar.bearer),
+            Some(json!({ "phone": "+260977000777", "scope": "register_business" })),
+        )
+        .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/staff-invitations/{}/revoke",
+            text(&second, "staff_invitation_id")
+        ),
+        Some(&registrar.bearer),
+        None,
     )
     .await;
 
@@ -437,6 +604,18 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
             Some(json!({ "code": "LS2", "name": "Lusaka 2" })),
         )
         .await;
+    // Its connect reference changes (slice 2b), then it closes.
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/branches/{}/connect-ref",
+            text(&spare_branch, "branch_id")
+        ),
+        Some(owner_bearer),
+        None,
+    )
+    .await;
     walk.expect(
         200,
         "POST",
@@ -1605,13 +1784,32 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+    let ticket_paid = walk
+        .expect(
+            200,
+            "POST",
+            &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+            Some(&line_pos),
+            Some(json!({ "currency": "ZMW", "payable_minor": 15000,
+                         "cash_received_minor": 20000, "change_minor": 5000 })),
+        )
+        .await;
+    // POS-08, POS-09: its receipt by number, then a reprint at the till.
+    let ticket_number = text(&ticket_paid, "receipt_number");
     walk.expect(
         200,
+        "GET",
+        &format!("/v1/transit/receipts/{ticket_number}"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        201,
         "POST",
-        &format!("/v1/transit/ticket-sales/{ticket_sale}/tenders"),
+        &format!("/v1/transit/receipts/{ticket_number}/reprints"),
         Some(&line_pos),
-        Some(json!({ "currency": "ZMW", "payable_minor": 15000,
-                     "cash_received_minor": 20000, "change_minor": 5000 })),
+        None,
     )
     .await;
     walk.expect(
@@ -1718,6 +1916,86 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         &format!("/v1/transit/ticket-sales/{voided_sale}/void"),
         Some(&line_pos),
         Some(json!({ "reason": "Wrong trip" })),
+    )
+    .await;
+    // V17: sales the till made offline are synced: one paid on arrival, two
+    // held (a price that isn't the fare); the queue is read, one accepted
+    // and one rejected (the Owner is the only member, so reviews their own).
+    let (line_code, clock_ms): (String, i64) = sqlx::query_as(
+        "SELECT code, (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
+         FROM retail.tills WHERE id = $1",
+    )
+    .bind(line_till)
+    .fetch_one(
+        &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let offline = |counter: u32, amount: i64| {
+        let made = u128::try_from(clock_ms).unwrap();
+        let random = Uuid::now_v7().as_u128() & 0x3fff_ffff_ffff_ffff;
+        let id = Uuid::from_u128((made << 80) | (0x7u128 << 76) | (0x2u128 << 62) | random);
+        (
+            id,
+            json!({ "sale_id": id, "trip_id": first_trip, "made_at_ms": clock_ms,
+                    "provisional_reference": format!("P-{line_code}-{counter}"),
+                    "tickets": [{ "origin": 1, "destination": 4, "amount_minor": amount,
+                                  "boarded": false }],
+                    "currency": "ZMW", "payable_minor": amount,
+                    "cash_received_minor": amount, "change_minor": 0 }),
+        )
+    };
+    let (_, synced) = offline(1, 15_000);
+    walk.expect(
+        201,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(synced),
+    )
+    .await;
+    let (to_accept, held) = offline(2, 12_000);
+    walk.expect(
+        202,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(held),
+    )
+    .await;
+    let (to_reject, held) = offline(3, 11_000);
+    walk.expect(
+        202,
+        "POST",
+        "/v1/transit/sync/ticket-sales",
+        Some(&line_pos),
+        Some(held),
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/transit/sync/held?status=held",
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/sync/held/{to_accept}/accept"),
+        Some(line_bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/transit/sync/held/{to_reject}/reject"),
+        Some(line_bearer),
+        Some(json!({ "reason": "Sold twice" })),
     )
     .await;
     walk.expect(
@@ -1854,7 +2132,87 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     // A second terminal: its cashier session revoked, then the device.
     let spare_key = Key::new(43);
     let spare = enroll(&mut walk, owner_bearer, &till, &spare_key).await;
-    let (_, spare_session) = start_cashier(&mut walk, &cashier_member, &spare, &spare_key).await;
+    // ...where the cashier signs in with a PIN (slice 1), set from their own
+    // fresh sign-in, after the till asks for a challenge with no token and
+    // lists who may sign in.
+    walk.expect(
+        200,
+        "POST",
+        "/v1/me/pin",
+        Some(&cashier.bearer),
+        Some(json!({ "pin": "2580" })),
+    )
+    .await;
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/devices/{spare}/challenges"),
+            None,
+            None,
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    let signature = spare_key.sign(&CashierChallenge::signed_message(&challenge));
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/devices/{spare}/sign-in-list"),
+        None,
+        Some(json!({ "challenge": challenge, "signature": signature })),
+    )
+    .await;
+    let started = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/cashier-sessions/pin",
+            None,
+            Some(json!({
+                "device_id": spare,
+                "challenge": challenge,
+                "signature": signature,
+                "user_id": cashier.user_id,
+                "pin": "2580",
+            })),
+        )
+        .await;
+    let spare_session = text(&started, "cashier_session_id");
+    // The cashier's PIN locks; the Owner unlocks it at the till with their
+    // own PIN (slice 2 part 3).
+    walk.expect(
+        200,
+        "POST",
+        "/v1/me/pin",
+        Some(&owner.bearer),
+        Some(json!({ "pin": "3691" })),
+    )
+    .await;
+    lock_pin(cashier.user_id).await;
+    let challenge = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/devices/{spare}/challenges"),
+            None,
+            None,
+        )
+        .await;
+    let challenge = text(&challenge, "challenge");
+    let signature = spare_key.sign(&CashierChallenge::signed_message(&challenge));
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/devices/{spare}/pin-unlock"),
+        None,
+        Some(json!({
+            "challenge": challenge,
+            "signature": signature,
+            "user_id": cashier.user_id,
+            "approver": { "user_id": owner.user_id, "pin": "3691" },
+        })),
+    )
+    .await;
     walk.expect(
         200,
         "POST",

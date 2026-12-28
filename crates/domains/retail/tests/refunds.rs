@@ -14,7 +14,7 @@ use scanpay_retail::{
     domain::{refund::ReturnLine, sale::ClientFigures, till_session::cash_amount},
 };
 use scanpay_tx::{
-    Cashier, CommandError, Completed, OutboxEvent, Outcome, SignedIn, authenticate,
+    Cashier, CommandError, Completed, OutboxEvent, Outcome, SignedIn, Terminal, authenticate,
     authenticate_cashier,
     testing::{self, SeededUser},
 };
@@ -750,4 +750,267 @@ async fn pos15_concurrent_payouts_never_spend_the_same_cash_twice() {
         .unwrap()
         .unwrap();
     assert_eq!(current.expected_cash_minor, 500, "never below zero");
+}
+
+/// Audit records of `action` in `org` with `outcome`.
+async fn audits(org: OrganizationId, action: &str, outcome: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records \
+         WHERE organization_id = $1 AND action = $2 AND outcome = $3",
+    )
+    .bind(org.as_uuid())
+    .bind(action)
+    .bind(outcome)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+/// G1 criterion 1 (06 §5), POS-15: refund requests racing for one return's
+/// remaining refundable amount, through the command path as `scanpay_app`.
+/// Five K10 requests against a K30 return: exactly three are recorded, two
+/// are refused `exceeds_refundable`, and a refused one leaves no row, event
+/// or success audit behind. Each key then replays its own outcome, and a key
+/// reused with another amount is a conflict.
+#[tokio::test]
+async fn pos15_concurrent_refund_requests_never_take_more_than_the_return_is_worth() {
+    // Enough connections for every request to hold its own transaction.
+    let pool = testing::app_pool(&options().await, 8).await;
+    let shop = shop(100).await;
+    let ret = uuid(
+        &succeeded(record(&pool, &shop.manager_in, key(), shop.sale, &[line(1, 2)]).await),
+        "return_id",
+    );
+    let keys: [IdempotencyKey; 5] = std::array::from_fn(|_| key());
+
+    let (a, b, c, d, e) = tokio::join!(
+        request(&pool, &shop.cashier, keys[0], ret, 1_000),
+        request(&pool, &shop.cashier, keys[1], ret, 1_000),
+        request(&pool, &shop.cashier, keys[2], ret, 1_000),
+        request(&pool, &shop.cashier, keys[3], ret, 1_000),
+        request(&pool, &shop.cashier, keys[4], ret, 1_000),
+    );
+    let outcomes: Vec<Outcome> = [a, b, c, d, e]
+        .into_iter()
+        .map(|r| r.expect("no request fails outright").outcome)
+        .collect();
+    let recorded: Vec<Option<Uuid>> = outcomes
+        .iter()
+        .map(|o| match o {
+            Outcome::Succeeded(value) => Some(uuid(value, "refund_id")),
+            Outcome::Refused(code) => {
+                assert_eq!(code, "exceeds_refundable", "{outcomes:?}");
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        recorded.iter().flatten().count(),
+        3,
+        "only what the return is worth: {outcomes:?}"
+    );
+
+    let (rows, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_refunds \
+         WHERE return_id = $1",
+    )
+    .bind(ret)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (rows, total),
+        (3, 3_000),
+        "never more than the K30 returned"
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.outbox_events WHERE organization_id = $1 \
+           AND event_type = 'cash_refund.requested' AND payload->>'return_id' = $2",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(ret.to_string())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(events, 3, "a refused request asks workflow for nothing");
+    assert_eq!(
+        audits(shop.org, "request_cash_refund", "succeeded").await,
+        3
+    );
+    assert_eq!(
+        audits(shop.org, "request_cash_refund", "refused").await,
+        2,
+        "each refusal is audited (05 TX-8)"
+    );
+
+    // Every key replays what it got, and adds nothing.
+    for (key, first) in keys.iter().zip(&recorded) {
+        let again = request(&pool, &shop.cashier, *key, ret, 1_000)
+            .await
+            .unwrap();
+        assert!(again.replayed);
+        match (first, again.outcome) {
+            (Some(refund), Outcome::Succeeded(value)) => {
+                assert_eq!(uuid(&value, "refund_id"), *refund)
+            }
+            (None, Outcome::Refused(code)) => assert_eq!(code, "exceeds_refundable"),
+            (first, other) => panic!("{first:?} replayed as {other:?}"),
+        }
+        assert!(matches!(
+            request(&pool, &shop.cashier, *key, ret, 500).await,
+            Err(CommandError::IdempotencyConflict)
+        ));
+    }
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM retail.cash_refunds WHERE return_id = $1")
+            .bind(ret)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert_eq!(after, 3, "retries recorded nothing more");
+    assert_eq!(audits(shop.org, "request_cash_refund", "refused").await, 2);
+}
+
+/// Slice 2 (ADR-018): at the till, the manager's PIN authorizes the return
+/// the cashier rings up; shared checks the PIN and builds the `Terminal`,
+/// built here directly as shared would. The return is the manager's,
+/// audited with the till's cashier session and device; a cashier's PIN lacks
+/// `return.authorize`.
+#[tokio::test]
+async fn slice_2_a_managers_pin_at_the_till_authorizes_a_return() {
+    let pool = pool().await;
+    let shop = shop(300).await;
+    let by_manager = Terminal::at_till(&shop.cashier, shop.manager.user_id);
+    let return_key = key();
+    let returned = succeeded(
+        db::record_return_at_till(
+            &pool,
+            &by_manager,
+            return_key,
+            "req-return",
+            shop.sale,
+            &[line(1, 1)],
+            "Damaged",
+        )
+        .await,
+    );
+    assert_eq!(
+        returned["authorized_by_user_id"],
+        shop.manager.user_id.to_string()
+    );
+    let replay = db::record_return_at_till(
+        &pool,
+        &by_manager,
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await
+    .unwrap();
+    assert!(replay.replayed);
+    let (session, device): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT session_ref, device_ref FROM shared.audit_records \
+         WHERE action = 'record_return' AND actor_ref = $1",
+    )
+    .bind(shop.manager.user_id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (session, device),
+        (
+            Some(shop.cashier.cashier_session_id()),
+            Some(shop.cashier.device_id())
+        )
+    );
+
+    let by_cashier = Terminal::at_till(&shop.cashier, shop.cashier_user.user_id);
+    assert_eq!(
+        refused(
+            db::record_return_at_till(
+                &pool,
+                &by_cashier,
+                key(),
+                "req-return",
+                shop.sale,
+                &[line(2, 1)],
+                "Damaged",
+            )
+            .await
+        ),
+        "not_permitted"
+    );
+}
+
+/// Slice 2: a lost reply. The return saved, but the till never heard, and
+/// its cashier session ended. After signing in again, the same request with
+/// the same key (and the PIN typed again) replays the saved return: never a
+/// second one. The PIN is never kept to retry with.
+#[tokio::test]
+async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
+    let pool = pool().await;
+    let shop = shop(320).await;
+    let return_key = key();
+    let first = succeeded(
+        db::record_return_at_till(
+            &pool,
+            &Terminal::at_till(&shop.cashier, shop.manager.user_id),
+            return_key,
+            "req-return",
+            shop.sale,
+            &[line(1, 1)],
+            "Damaged",
+        )
+        .await,
+    );
+    let again_in = testing::seed_cashier_session(
+        &options().await,
+        &shop.cashier_user,
+        shop.org,
+        shop.cashier.device_id(),
+    )
+    .await;
+    let old = db::record_return_at_till(
+        &pool,
+        &Terminal::at_till(&shop.cashier, shop.manager.user_id),
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await;
+    assert_eq!(
+        refused(old),
+        "session_not_active",
+        "the ended session can't"
+    );
+    let new_cashier = authenticate_cashier(&pool, &again_in.token)
+        .await
+        .unwrap()
+        .unwrap();
+    let replayed = db::record_return_at_till(
+        &pool,
+        &Terminal::at_till(&new_cashier, shop.manager.user_id),
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await
+    .unwrap();
+    assert!(replayed.replayed);
+    let Outcome::Succeeded(again) = replayed.outcome else {
+        panic!("refused")
+    };
+    assert_eq!(again["return_id"], first["return_id"]);
+    let returns: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.returns WHERE sale_id = $1")
+        .bind(shop.sale)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    assert_eq!(returns, 1);
 }

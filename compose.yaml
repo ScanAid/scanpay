@@ -63,6 +63,7 @@ services:
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-}
       API_BIND_ADDR: 0.0.0.0:3000
       AUTH_HASH_KEY: ${AUTH_HASH_KEY:-}
+      PIN_PEPPER: ${PIN_PEPPER:-}
       # Sign-in codes by SMS through Africa's Talking. Unset or empty: POST /v1/auth/otp
       # answers 503 otp_unavailable. Username `sandbox` is refused in production.
       AFRICAS_TALKING_API_KEY: ${AFRICAS_TALKING_API_KEY:-}
@@ -86,7 +87,7 @@ services:
         condition: service_completed_successfully
     # No container healthcheck: the image has no shell or HTTP client. Probe
     # GET /health from outside (the edge, or CI's smoke test).
-    # The shutdown sequence fits in 30 s (CLAUDE.md); Docker's default is 10 s.
+    # The shutdown sequence fits in 30 s (docs/engineering/startup-and-logging.md); Docker's default is 10 s.
     stop_grace_period: 30s
     restart: unless-stopped
     read_only: true

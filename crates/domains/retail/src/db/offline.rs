@@ -534,12 +534,12 @@ pub async fn sync_sale_at(
 /// every path that creates or accepts one takes it before reading either
 /// `offline_sales` or `held_sales`, and keeps it until commit.
 /// The audit reason of a review by the member who synced the sale.
-const SELF_REVIEWED: &str = "self-reviewed: sole active member";
+pub(super) const SELF_REVIEWED: &str = "self-reviewed: sole active member";
 
 /// Whether the organization has exactly one active member, who then reviews
 /// their own held sales (decided by Mwapsam 27 Dec 2026): with a second
 /// active member, nobody reviews a sale they synced (R7).
-async fn sole_active_member(tx: &mut CommandTx<Retail>) -> Result<bool, sqlx::Error> {
+pub(super) async fn sole_active_member(tx: &mut CommandTx<Retail>) -> Result<bool, sqlx::Error> {
     let members: i64 = tx
         .fetch_scalar(sqlx::query_scalar(
             "SELECT count(DISTINCT user_id) FROM organization.member_permissions_v1 \
@@ -549,7 +549,7 @@ async fn sole_active_member(tx: &mut CommandTx<Retail>) -> Result<bool, sqlx::Er
     Ok(members == 1)
 }
 
-async fn lock_device_references(
+pub(super) async fn lock_device_references(
     tx: &mut CommandTx<Retail>,
     device_id: Uuid,
 ) -> Result<(), sqlx::Error> {

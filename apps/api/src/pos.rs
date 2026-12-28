@@ -1,9 +1,12 @@
 //! Cashier and till session endpoints (04 §8.0.3–8.0.4, §8.4; POS-01; R-10;
-//! 05 §2). ADR-018 stays at its safe default: the cashier signs in with
-//! their own session, no PIN (decided by Mwapsam 18 Dec 2026).
+//! 05 §2). A cashier signs in at a till with their own session, or with
+//! their PIN (ADR-018, decided by Mwapsam 26 Dec 2026; `crate::pin`).
+//!
+//! - `POST /v1/devices/{id}/challenges`: a challenge for the terminal to
+//!   sign, with a member's access token or with none (a shared till before
+//!   anyone signs in, counted against the client address).
 //!
 //! With the member's own access token (bound to an organization):
-//! - `POST /v1/devices/{id}/challenges`: a challenge for the terminal to sign.
 //! - `POST /v1/cashier-sessions`: start a cashier session on the terminal;
 //!   answers a cashier token.
 //! - `GET /v1/cashier-sessions`: the organization's active cashier sessions
@@ -20,11 +23,14 @@
 //!
 //! Tokens, challenges, signatures and bodies are never logged.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    net::SocketAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -36,6 +42,7 @@ use scanpay_shared::{
     domain::{
         auth::AuthKey,
         cashier::{CHALLENGE_VALID_FOR, CashierChallenge},
+        pin::PinPepper,
     },
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
@@ -48,8 +55,9 @@ use uuid::Uuid;
 use crate::{
     bearer::idempotency_key,
     caller::{cashier, signed_in},
+    client::TrustedProxies,
     error::{self, invalid_request, refuse, request_id, unauthenticated},
-    limits::Limits,
+    limits::{Limits, SignInLimits},
 };
 
 /// A challenge and a signature, or an amount; anything larger is refused.
@@ -60,10 +68,16 @@ pub struct PosState {
     pub pool: PgPool,
     pub key: AuthKey,
     pub limits: Limits,
+    /// `PIN_PEPPER`: keys every PIN hash (ADR-018).
+    pub pepper: PinPepper,
+    /// Requests from a till with no token, per client address.
+    pub till_limits: SignInLimits,
+    pub trusted_proxies: TrustedProxies,
 }
 
 pub fn routes(state: PosState) -> Router {
     Router::new()
+        .merge(crate::pin::routes())
         .route("/v1/devices/{id}/challenges", post(challenge))
         .route("/v1/cashier-sessions", get(list).post(start))
         .route("/v1/cashier-sessions/{id}/revoke", post(revoke))
@@ -75,7 +89,7 @@ pub fn routes(state: PosState) -> Router {
         .with_state(state)
 }
 
-fn missing_key(headers: &HeaderMap) -> Response {
+pub(crate) fn missing_key(headers: &HeaderMap) -> Response {
     refuse(
         headers,
         StatusCode::BAD_REQUEST,
@@ -85,13 +99,40 @@ fn missing_key(headers: &HeaderMap) -> Response {
 }
 
 /// Every refusal of these endpoints, with its status and message.
-fn refusal(headers: &HeaderMap, code: &str) -> Response {
+pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
     let (status, message) = match code {
         "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
+        ),
+        "own_pin" => (
+            StatusCode::FORBIDDEN,
+            "nobody unlocks their own PIN: ask a manager",
+        ),
+        "pin_not_locked" => (StatusCode::CONFLICT, "that PIN is not locked"),
+        "member_not_found" => (StatusCode::NOT_FOUND, "no such member here"),
+        "pin_too_easy" => (
+            StatusCode::BAD_REQUEST,
+            "that PIN is too easy to guess; choose another",
+        ),
+        "fresh_sign_in_required" => (
+            StatusCode::FORBIDDEN,
+            "sign in again with a code, then set your PIN",
+        ),
         "session_not_active" => (
             StatusCode::UNAUTHORIZED,
             "this cashier session has ended; sign in at the till again",
@@ -165,7 +206,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
 
 /// A command's result as a response, logged by command and outcome only.
 /// `success` builds the response for a stored success.
-fn command_response(
+pub(crate) fn command_response(
     headers: &HeaderMap,
     command_key: &'static str,
     result: Result<Completed, CommandError>,
@@ -207,13 +248,23 @@ fn now_unix() -> i64 {
 }
 
 /// No database work: the challenge is sealed with the server key, and the
-/// device is checked when the session starts.
+/// device is checked when it is used. A caller with a token must be signed
+/// in; one with none is a shared till, counted against its address.
 async fn challenge(
     State(state): State<PosState>,
+    // Always present: the server is built with connect info (main.rs).
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(device_id): Path<Uuid>,
 ) -> Response {
-    if let Err(response) = signed_in(&state.pool, &state.limits, &headers).await {
+    let checked = if headers.contains_key(header::AUTHORIZATION) {
+        signed_in(&state.pool, &state.limits, &headers)
+            .await
+            .map(|_| ())
+    } else {
+        crate::pin::admit_till(&state, &headers, peer)
+    };
+    if let Err(response) = checked {
         return *response;
     }
     let challenge = CashierChallenge::issue(&state.key, device_id, now_unix());
@@ -459,6 +510,21 @@ async fn current(State(state): State<PosState>, headers: HeaderMap) -> Response 
 }
 
 #[cfg(test)]
+impl PosState {
+    /// For other modules' tests: no limits, test keys.
+    pub fn for_tests(pool: PgPool) -> Self {
+        PosState {
+            pool,
+            key: AuthKey::new(&[7; 32]).unwrap(),
+            limits: Limits::unlimited(),
+            pepper: PinPepper::new(&[8; 32]).unwrap(),
+            till_limits: SignInLimits::unlimited(),
+            trusted_proxies: TrustedProxies::default(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use axum::{
         Router,
@@ -493,8 +559,13 @@ mod tests {
             pool: testing::app_pool(&options().await, 2).await,
             key: AuthKey::new(&[7; 32]).unwrap(),
             limits: crate::limits::Limits::unlimited(),
+            pepper: PinPepper::new(&[8; 32]).unwrap(),
+            till_limits: SignInLimits::unlimited(),
+            trusted_proxies: TrustedProxies::default(),
         };
-        crate::app(routes(state))
+        crate::app(routes(state)).layer(axum::extract::connect_info::MockConnectInfo(
+            SocketAddr::from(([10, 8, 0, 1], 4000)),
+        ))
     }
 
     async fn user(n: u32) -> SeededUser {
@@ -823,8 +894,22 @@ mod tests {
         let till_path = format!("/v1/tills/{}/sessions", shop.till);
         let float = json!({ "currency": "ZMW", "float_minor": 0 });
 
+        // A challenge with no token is a shared till's (slice 1), but a token
+        // that isn't a live access token is still refused.
+        let stale = send(
+            &router,
+            "POST",
+            &format!("/v1/devices/{}/challenges", shop.device),
+            Some("Bearer not-a-live-token-0000000000000000"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refusal(stale, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
         for (method, uri) in [
-            ("POST", format!("/v1/devices/{}/challenges", shop.device)),
             ("POST", "/v1/cashier-sessions".to_owned()),
             ("DELETE", "/v1/cashier-sessions/current".to_owned()),
             ("POST", till_path.clone()),

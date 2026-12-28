@@ -243,6 +243,9 @@ pub enum SignInStep {
     RequestCode,
     VerifyCode,
     Refresh,
+    /// A shared till with no token: a challenge, its sign-in list, or a
+    /// PIN sign-in (slice 1).
+    Till,
 }
 
 /// Sign-in requests allowed per client address in each window.
@@ -251,6 +254,7 @@ pub struct SignInQuotas {
     pub request_code: u32,
     pub verify_code: u32,
     pub refresh: u32,
+    pub till: u32,
     pub window: Duration,
 }
 
@@ -260,6 +264,9 @@ impl SignInQuotas {
         request_code: 30,
         verify_code: 60,
         refresh: 120,
+        // Proposed (slice 1, 27 Dec 2026): a PIN sign-in is three requests,
+        // and a shop's tills may share one address.
+        till: 240,
         window: Duration::from_secs(600),
     };
 }
@@ -295,6 +302,7 @@ impl SignInLimits {
             request_code: u32::MAX,
             verify_code: u32::MAX,
             refresh: u32::MAX,
+            till: u32::MAX,
             window: Duration::from_secs(600),
         })
     }
@@ -324,6 +332,7 @@ impl SignInLimits {
             SignInStep::RequestCode => quotas.request_code,
             SignInStep::VerifyCode => quotas.verify_code,
             SignInStep::Refresh => quotas.refresh,
+            SignInStep::Till => quotas.till,
         };
         let rule = Rule {
             limit,
@@ -497,6 +506,7 @@ mod tests {
         request_code: 2,
         verify_code: 3,
         refresh: 4,
+        till: 5,
         window: Duration::from_secs(600),
     };
 
@@ -513,6 +523,7 @@ mod tests {
             (SignInStep::RequestCode, 2),
             (SignInStep::VerifyCode, 3),
             (SignInStep::Refresh, 4),
+            (SignInStep::Till, 5),
         ] {
             for _ in 0..quota {
                 assert_eq!(limits.check(step, client, now), Ok(()), "{step:?}");
@@ -583,13 +594,14 @@ mod tests {
     }
 
     #[test]
-    fn the_accepted_sign_in_quotas_are_30_60_and_120_in_ten_minutes() {
+    fn the_accepted_sign_in_quotas_are_30_60_and_120_in_ten_minutes_and_240_proposed_for_tills() {
         assert_eq!(
             SignInQuotas::ACCEPTED,
             SignInQuotas {
                 request_code: 30,
                 verify_code: 60,
                 refresh: 120,
+                till: 240,
                 window: Duration::from_secs(600),
             }
         );

@@ -19,7 +19,7 @@
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
-    ReadTx, SignedIn, SystemCommand, domain::Retail,
+    ReadTx, SignedIn, SystemCommand, Terminal, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, Money, OrganizationId, new_id};
 use serde_json::{Value, json};
@@ -133,6 +133,65 @@ pub async fn record_return(
     lines: &[ReturnLine],
     reason: &str,
 ) -> Result<Completed, CommandError> {
+    let (command, reason) = return_command(key, correlation_id, sale_id, lines, reason, None)?;
+    let lines = lines.to_vec();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        AUTHORIZE_RETURN,
+        command,
+        move |tx: &mut CommandTx<Retail>| {
+            Box::pin(record(tx, sale_id, lines.clone(), reason.clone()))
+        },
+    )
+    .await
+}
+
+/// `record_return` at a till (slice 2; ADR-018): the member whose PIN shared
+/// checked at the till where a cashier is signed in authorizes the return,
+/// exactly as with their own token, while that cashier session is live;
+/// audited with the till's cashier session and device.
+pub async fn record_return_at_till(
+    pool: &PgPool,
+    at_till: &Terminal,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    lines: &[ReturnLine],
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let (command, reason) = return_command(
+        key,
+        correlation_id,
+        sale_id,
+        lines,
+        reason,
+        Some(at_till.user_id()),
+    )?;
+    let lines = lines.to_vec();
+    CommandTx::run_terminal(
+        pool,
+        at_till,
+        AUTHORIZE_RETURN,
+        command,
+        move |tx: &mut CommandTx<Retail>| {
+            Box::pin(record(tx, sale_id, lines.clone(), reason.clone()))
+        },
+    )
+    .await
+}
+
+/// The checks before the transaction and the command, with its checked
+/// reason. At a till, the authorizing member is part of the request, so
+/// another member's PIN with the same key is a different request.
+fn return_command(
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    lines: &[ReturnLine],
+    reason: &str,
+    at_till_by: Option<Uuid>,
+) -> Result<(Command, String), CommandError> {
     check_return_lines(lines).map_err(|e| CommandError::Refused(e.code()))?;
     let reason = return_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
     let mut canonical = format!("{sale_id}\n{reason}");
@@ -144,6 +203,9 @@ pub async fn record_return(
             canonical.push_str(":restock");
         }
     }
+    if let Some(member) = at_till_by {
+        canonical.push_str(&format!("\nby:{member}"));
+    }
     let command = Command::new(
         "record_return",
         key,
@@ -151,159 +213,158 @@ pub async fn record_return(
         correlation_id,
     )
     .sensitive();
-    let lines = lines.to_vec();
-    let user_id = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        AUTHORIZE_RETURN,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
-            let (lines, reason) = (lines.clone(), reason.clone());
-            Box::pin(async move {
-                // Retail's lifecycle only (POS-26).
-                if let Some(refusal) = require_product(tx, Product::Retail).await? {
-                    return Ok(refusal);
-                }
-                let sale: Option<(String, String)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT state, currency::text FROM retail.pos_sales \
-                             WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(sale_id),
-                    )
-                    .await?;
-                let Some((state, currency)) = sale else {
-                    return refuse("sale_not_found");
-                };
-                let state = sale_state(&state)?;
-                if state != SaleState::Completed {
-                    return refuse("sale_not_completed");
-                }
-                let mut priced = Vec::with_capacity(lines.len());
-                let mut amount: i64 = 0;
-                for line in &lines {
-                    let sold: Option<(i32, i64, i64)> = tx
-                        .fetch_optional(
-                            sqlx::query_as(
-                                "SELECT l.quantity, l.unit_price_minor, \
-                                        (SELECT coalesce(sum(r.quantity), 0)::bigint \
-                                         FROM retail.return_lines r \
-                                         WHERE r.organization_id = l.organization_id \
-                                           AND r.sale_id = l.sale_id AND r.line_no = l.line_no) \
-                                 FROM retail.sale_lines l WHERE l.sale_id = $1 AND l.line_no = $2",
-                            )
-                            .bind(sale_id)
-                            .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX)),
-                        )
-                        .await?;
-                    let Some((sold, unit_price, returned)) = sold else {
-                        return refuse("line_not_found");
-                    };
-                    let sold = u32::try_from(sold).unwrap_or(0);
-                    let returned = u32::try_from(returned).unwrap_or(u32::MAX);
-                    if let Err(e) = returnable(state, sold, returned, line.quantity) {
-                        return refuse(e.code());
-                    }
-                    let line_amount = unit_price
-                        .checked_mul(i64::from(line.quantity))
-                        .ok_or_else(|| sqlx::Error::Protocol("return line overflow".into()))?;
-                    amount = amount
-                        .checked_add(line_amount)
-                        .ok_or_else(|| sqlx::Error::Protocol("return overflow".into()))?;
-                    priced.push((line, line_amount));
-                }
+    Ok((command, reason))
+}
 
-                let return_id = new_id();
-                let organization = tx.organization_id().as_uuid();
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.returns (id, organization_id, sale_id, currency, \
-                           amount_minor, reason, authorized_by_user_id, authorized_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
-                    )
-                    .bind(return_id)
-                    .bind(organization)
-                    .bind(sale_id)
-                    .bind(&currency)
-                    .bind(amount)
-                    .bind(&reason)
-                    .bind(user_id),
+/// The return itself, authorized by the member the command runs for.
+async fn record(
+    tx: &mut CommandTx<Retail>,
+    sale_id: Uuid,
+    lines: Vec<ReturnLine>,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    let user_id = tx
+        .user_id()
+        .ok_or_else(|| sqlx::Error::Protocol("a return is authorized by a member".into()))?;
+    // Retail's lifecycle only (POS-26).
+    if let Some(refusal) = require_product(tx, Product::Retail).await? {
+        return Ok(refusal);
+    }
+    let sale: Option<(String, String)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT state, currency::text FROM retail.pos_sales \
+                 WHERE id = $1 FOR UPDATE",
+            )
+            .bind(sale_id),
+        )
+        .await?;
+    let Some((state, currency)) = sale else {
+        return refuse("sale_not_found");
+    };
+    let state = sale_state(&state)?;
+    if state != SaleState::Completed {
+        return refuse("sale_not_completed");
+    }
+    let mut priced = Vec::with_capacity(lines.len());
+    let mut amount: i64 = 0;
+    for line in &lines {
+        let sold: Option<(i32, i64, i64)> = tx
+            .fetch_optional(
+                sqlx::query_as(
+                    "SELECT l.quantity, l.unit_price_minor, \
+                            (SELECT coalesce(sum(r.quantity), 0)::bigint \
+                             FROM retail.return_lines r \
+                             WHERE r.organization_id = l.organization_id \
+                               AND r.sale_id = l.sale_id AND r.line_no = l.line_no) \
+                     FROM retail.sale_lines l WHERE l.sale_id = $1 AND l.line_no = $2",
                 )
-                .await?;
-                if lines.iter().any(|l| l.restock) {
-                    // What goes back is decided and done under the same locks,
-                    // so tracking can't stop in between. After the sale's own
-                    // lock and by product id, as everywhere (db/stock.rs).
-                    let wanted: Vec<i16> = lines
-                        .iter()
-                        .map(|l| i16::try_from(l.line_no).unwrap_or(i16::MAX))
-                        .collect();
-                    let _: Vec<(Uuid,)> = tx
-                        .fetch_all(
-                            sqlx::query_as(
-                                "SELECT s.product_id FROM retail.stock_levels s \
-                                 WHERE s.tracked AND s.product_id IN \
-                                   (SELECT product_ref FROM retail.sale_lines \
-                                    WHERE sale_id = $1 AND line_no = ANY($2)) \
-                                 ORDER BY s.product_id FOR UPDATE",
-                            )
-                            .bind(sale_id)
-                            .bind(&wanted),
-                        )
-                        .await?;
-                }
-                for (line, line_amount) in priced {
-                    // `restock` is stored as what happens, not as asked: the
-                    // goods go back only if the product is tracked now. When
-                    // the sale ran doesn't matter: a count taken since it was
-                    // taken while the customer had them, so goods back on the
-                    // shelf add to it (POS-13).
-                    tx.execute(
-                        sqlx::query(
-                            "INSERT INTO retail.return_lines (organization_id, return_id, \
-                               sale_id, line_no, quantity, amount_minor, restock) \
-                             SELECT $1, $2, $3, $4, $5, $6, \
-                                    $7 AND EXISTS ( \
-                                      SELECT 1 FROM retail.sale_lines sl \
-                                      JOIN retail.stock_levels lv \
-                                        ON lv.organization_id = sl.organization_id \
-                                       AND lv.product_id = sl.product_ref AND lv.tracked \
-                                      WHERE sl.sale_id = $3 AND sl.line_no = $4)",
-                        )
-                        .bind(organization)
-                        .bind(return_id)
-                        .bind(sale_id)
-                        .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX))
-                        .bind(i32::try_from(line.quantity).unwrap_or(i32::MAX))
-                        .bind(line_amount)
-                        .bind(line.restock),
-                    )
-                    .await?;
-                }
-                put_back_returned(tx, return_id, user_id).await?;
-                Ok(Decision::Commit {
-                    result: json_of(tx, return_json!(), return_id).await?,
-                    audit: Audit::new("record_return", "return", return_id),
-                    events: vec![Event::new(
-                        "return.authorized",
-                        1,
-                        "return",
-                        return_id,
-                        1,
-                        json!({
-                            "return_id": return_id,
-                            "sale_id": sale_id,
-                            "currency": currency,
-                            "amount_minor": amount,
-                        }),
-                    )],
-                })
-            })
-        },
+                .bind(sale_id)
+                .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX)),
+            )
+            .await?;
+        let Some((sold, unit_price, returned)) = sold else {
+            return refuse("line_not_found");
+        };
+        let sold = u32::try_from(sold).unwrap_or(0);
+        let returned = u32::try_from(returned).unwrap_or(u32::MAX);
+        if let Err(e) = returnable(state, sold, returned, line.quantity) {
+            return refuse(e.code());
+        }
+        let line_amount = unit_price
+            .checked_mul(i64::from(line.quantity))
+            .ok_or_else(|| sqlx::Error::Protocol("return line overflow".into()))?;
+        amount = amount
+            .checked_add(line_amount)
+            .ok_or_else(|| sqlx::Error::Protocol("return overflow".into()))?;
+        priced.push((line, line_amount));
+    }
+
+    let return_id = new_id();
+    let organization = tx.organization_id().as_uuid();
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.returns (id, organization_id, sale_id, currency, \
+               amount_minor, reason, authorized_by_user_id, authorized_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
+        )
+        .bind(return_id)
+        .bind(organization)
+        .bind(sale_id)
+        .bind(&currency)
+        .bind(amount)
+        .bind(&reason)
+        .bind(user_id),
     )
-    .await
+    .await?;
+    if lines.iter().any(|l| l.restock) {
+        // What goes back is decided and done under the same locks,
+        // so tracking can't stop in between. After the sale's own
+        // lock and by product id, as everywhere (db/stock.rs).
+        let wanted: Vec<i16> = lines
+            .iter()
+            .map(|l| i16::try_from(l.line_no).unwrap_or(i16::MAX))
+            .collect();
+        let _: Vec<(Uuid,)> = tx
+            .fetch_all(
+                sqlx::query_as(
+                    "SELECT s.product_id FROM retail.stock_levels s \
+                     WHERE s.tracked AND s.product_id IN \
+                       (SELECT product_ref FROM retail.sale_lines \
+                        WHERE sale_id = $1 AND line_no = ANY($2)) \
+                     ORDER BY s.product_id FOR UPDATE",
+                )
+                .bind(sale_id)
+                .bind(&wanted),
+            )
+            .await?;
+    }
+    for (line, line_amount) in priced {
+        // `restock` is stored as what happens, not as asked: the
+        // goods go back only if the product is tracked now. When
+        // the sale ran doesn't matter: a count taken since it was
+        // taken while the customer had them, so goods back on the
+        // shelf add to it (POS-13).
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.return_lines (organization_id, return_id, \
+                   sale_id, line_no, quantity, amount_minor, restock) \
+                 SELECT $1, $2, $3, $4, $5, $6, \
+                        $7 AND EXISTS ( \
+                          SELECT 1 FROM retail.sale_lines sl \
+                          JOIN retail.stock_levels lv \
+                            ON lv.organization_id = sl.organization_id \
+                           AND lv.product_id = sl.product_ref AND lv.tracked \
+                          WHERE sl.sale_id = $3 AND sl.line_no = $4)",
+            )
+            .bind(organization)
+            .bind(return_id)
+            .bind(sale_id)
+            .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX))
+            .bind(i32::try_from(line.quantity).unwrap_or(i32::MAX))
+            .bind(line_amount)
+            .bind(line.restock),
+        )
+        .await?;
+    }
+    put_back_returned(tx, return_id, user_id).await?;
+    Ok(Decision::Commit {
+        result: json_of(tx, return_json!(), return_id).await?,
+        audit: Audit::new("record_return", "return", return_id),
+        events: vec![Event::new(
+            "return.authorized",
+            1,
+            "return",
+            return_id,
+            1,
+            json!({
+                "return_id": return_id,
+                "sale_id": sale_id,
+                "currency": currency,
+                "amount_minor": amount,
+            }),
+        )],
+    })
 }
 
 /// `request_cash_refund` (POS-15): at a till terminal, permission

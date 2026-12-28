@@ -32,10 +32,10 @@ use super::organization_product::{require_product, require_product_for_read};
 use super::sale::{canonical_tender, currency};
 use crate::domain::sale::{TenderIntent, TenderKind, receipt_number};
 use crate::domain::tax::{self, TaxRate};
-use crate::domain::transit::Leg;
+use crate::domain::transit::{Leg, SeatNo, TicketRequest};
 use crate::domain::transit_ticket::{
     TicketSaleBalance, TicketSaleStatus, TicketStatus, check_may_validate, check_may_void,
-    check_ticket_count, check_ticket_sale_id, settle_ticket_tender, void_reason,
+    check_seats, check_ticket_count, check_ticket_sale_id, settle_ticket_tender, void_reason,
 };
 
 const CREATE: &str = "sale.create";
@@ -78,6 +78,7 @@ macro_rules! ticket_object {
                'fare_id', k.fare_id, \
                'currency', k.currency::text, \
                'amount_minor', k.amount_minor, \
+               'seat_no', k.seat_no, \
                'status', CASE WHEN k.status = 'valid' AND t.status <> 'scheduled' \
                               THEN 'expired' ELSE k.status END, \
                'validated_at', ",
@@ -156,6 +157,11 @@ macro_rules! sale_json {
     };
 }
 
+/// The ticket sale query, for its receipt (`$1` the sale id).
+pub(super) const fn sale_json_text() -> &'static str {
+    sale_json!()
+}
+
 fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
@@ -164,7 +170,7 @@ fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
     Ok(Decision::Refuse { code })
 }
 
-async fn shown(tx: &mut CommandTx<Retail>, sale: Uuid) -> Result<Value, sqlx::Error> {
+pub(super) async fn shown(tx: &mut CommandTx<Retail>, sale: Uuid) -> Result<Value, sqlx::Error> {
     let text: String = tx
         .fetch_scalar(sqlx::query_scalar(sale_json!()).bind(sale))
         .await?;
@@ -184,7 +190,7 @@ async fn holds_till_manage(tx: &mut CommandTx<Retail>, user: Uuid) -> Result<boo
 }
 
 /// A trip that is not scheduled, as its refusal.
-fn not_scheduled(status: &str) -> Option<&'static str> {
+pub(super) fn not_scheduled(status: &str) -> Option<&'static str> {
     match status {
         "departed" => Some("trip_departed"),
         "cancelled" => Some("trip_cancelled"),
@@ -207,16 +213,27 @@ pub async fn create_ticket_sale(
     correlation_id: &str,
     sale_id: Uuid,
     trip_id: Uuid,
-    legs: Vec<Leg>,
+    tickets: Vec<TicketRequest>,
 ) -> Result<Completed, CommandError> {
     let key: IdempotencyKey = sale_id
         .to_string()
         .parse()
         .map_err(|_| CommandError::Refused("ticket_sale_id_invalid"))?;
-    let canonical = legs
+    // A ticket without a seat keeps the fingerprint it had before seats
+    // could be numbered.
+    let canonical = tickets
         .iter()
-        .fold(format!("{sale_id}|{trip_id}"), |text, leg| {
-            format!("{text}|{}-{}", leg.origin(), leg.destination())
+        .fold(format!("{sale_id}|{trip_id}"), |text, ticket| {
+            let leg = ticket.leg();
+            match ticket.seat() {
+                None => format!("{text}|{}-{}", leg.origin(), leg.destination()),
+                Some(seat) => format!(
+                    "{text}|{}-{}@{}",
+                    leg.origin(),
+                    leg.destination(),
+                    seat.number()
+                ),
+            }
         });
     let command = Command::new(
         "create_ticket_sale",
@@ -236,7 +253,8 @@ pub async fn create_ticket_sale(
         CREATE,
         command,
         |tx: &mut CommandTx<Retail>| {
-            let legs = legs.clone();
+            let tickets = tickets.clone();
+            let legs: Vec<Leg> = tickets.iter().map(|t| t.leg()).collect();
             Box::pin(async move {
                 if let Some(refusal) = require_product(tx, Product::Transit).await? {
                     return Ok(refusal);
@@ -267,10 +285,11 @@ pub async fn create_ticket_sale(
                 if state != "open" {
                     return refuse("session_closed");
                 }
-                let trip: Option<(String, Uuid, i16, i16)> = tx
+                let trip: Option<(String, Uuid, i16, i16, bool)> = tx
                     .fetch_optional(
                         sqlx::query_as(
-                            "SELECT t.status, t.route_id, t.seats, r.stop_count \
+                            "SELECT t.status, t.route_id, t.seats, r.stop_count, \
+                                    t.numbered_seats \
                              FROM retail.transit_trips t \
                              JOIN retail.transit_routes r \
                                ON r.organization_id = t.organization_id AND r.id = t.route_id \
@@ -279,7 +298,7 @@ pub async fn create_ticket_sale(
                         .bind(trip_id),
                     )
                     .await?;
-                let Some((trip_status, route_id, seats, stop_count)) = trip else {
+                let Some((trip_status, route_id, seats, stop_count, numbered)) = trip else {
                     return refuse("trip_not_found");
                 };
                 if let Some(code) = not_scheduled(&trip_status) {
@@ -287,6 +306,9 @@ pub async fn create_ticket_sale(
                 }
                 if legs.iter().any(|leg| leg.destination() > stop_count) {
                     return refuse("stop_not_on_route");
+                }
+                if let Err(refusal) = check_seats(numbered, seats, &tickets) {
+                    return refuse(refusal.code());
                 }
                 let currency = currency(&session_currency)?;
                 let mut fares: Vec<(Uuid, i64)> = Vec::with_capacity(legs.len());
@@ -327,6 +349,24 @@ pub async fn create_ticket_sale(
                 let wanted = i64::try_from(legs.len()).unwrap_or(i64::MAX);
                 if live.saturating_add(wanted) > i64::from(seats) {
                     return refuse("trip_full");
+                }
+                let wanted_seats: Vec<i16> = tickets
+                    .iter()
+                    .filter_map(|t| t.seat().map(SeatNo::number))
+                    .collect();
+                let taken: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.transit_tickets \
+                             WHERE trip_id = $1 AND seat_no = ANY($2) \
+                               AND status IN ('pending', 'valid', 'validated'))",
+                        )
+                        .bind(trip_id)
+                        .bind(&wanted_seats),
+                    )
+                    .await?;
+                if taken {
+                    return refuse("seat_taken");
                 }
                 let total: i64 = fares.iter().map(|(_, amount)| amount).sum();
                 let rate: Option<(i16,)> = tx
@@ -370,15 +410,18 @@ pub async fn create_ticket_sale(
                     .bind(session_ref),
                 )
                 .await?;
-                for (no, (leg, (fare_id, amount))) in legs.iter().zip(&fares).enumerate() {
+                for (no, (ticket, (fare_id, amount))) in tickets.iter().zip(&fares).enumerate() {
+                    let leg = ticket.leg();
                     let ticket_no = i16::try_from(no + 1)
                         .map_err(|_| sqlx::Error::Protocol("too many tickets".into()))?;
                     tx.execute(
                         sqlx::query(
                             "INSERT INTO retail.transit_tickets \
                                (id, organization_id, sale_id, ticket_no, trip_id, origin, \
-                                destination, fare_id, currency, amount_minor, status, version) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 1)",
+                                destination, fare_id, currency, amount_minor, status, version, \
+                                seat_no) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 1, \
+                                     $11)",
                         )
                         .bind(new_id())
                         .bind(organization)
@@ -389,7 +432,8 @@ pub async fn create_ticket_sale(
                         .bind(leg.destination())
                         .bind(fare_id)
                         .bind(currency.as_str())
-                        .bind(amount),
+                        .bind(amount)
+                        .bind(ticket.seat().map(SeatNo::number)),
                     )
                     .await?;
                 }
@@ -624,82 +668,92 @@ pub async fn tender_ticket_sale(
                     });
                 }
 
-                let (till_code, seq): (String, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT code, next_receipt_seq FROM retail.tills \
-                             WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(till),
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        sqlx::Error::Protocol("a ticket sale's till is missing".into())
-                    })?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(till),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.transit_ticket_sales \
-                         SET status = 'paid', receipt_number = $2, \
-                             completed_at = clock_timestamp(), version = version + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(sale_id)
-                    .bind(receipt_number(&till_code, seq)),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.transit_tickets SET status = 'valid', version = version + 1 \
-                         WHERE sale_id = $1",
-                    )
-                    .bind(sale_id),
-                )
-                .await?;
-                let (cash_minor, recorded_minor): (i64, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT COALESCE(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
-                                             0)::bigint, \
-                                    COALESCE(sum(amount_minor) FILTER \
-                                             (WHERE origin = 'recorded_external'), 0)::bigint \
-                             FROM retail.transit_ticket_tenders WHERE sale_id = $1",
-                        )
-                        .bind(sale_id),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
+                let event = complete_ticket_sale(tx, till, sale_id, sale.total).await?;
                 Ok(Decision::Commit {
                     result: shown(tx, sale_id).await?,
                     audit,
-                    // An open sale is version 1; paying it is its only other
-                    // version, however many tenders it took.
-                    events: vec![Event::new(
-                        "transit_ticket_sale.completed",
-                        1,
-                        "transit_ticket_sale",
-                        sale_id,
-                        2,
-                        json!({
-                            "sale_id": sale_id,
-                            "currency": sale.total.currency().as_str(),
-                            "amount_minor": sale.total.amount_minor(),
-                            "cash_minor": cash_minor,
-                            "recorded_external_minor": recorded_minor,
-                        }),
-                    )],
+                    events: vec![event],
                 })
             })
         },
     )
     .await
+}
+
+/// Pays an open ticket sale its tenders cover: the next receipt number from
+/// the till's series, `paid` now, its tickets valid; the event that counts it
+/// (an open sale is version 1, paying it is its only other version, however
+/// many tenders it took). Shared by a tender and a synced offline sale.
+pub(super) async fn complete_ticket_sale(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+    sale_id: Uuid,
+    total: Money,
+) -> Result<Event, sqlx::Error> {
+    let (till_code, seq): (String, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT code, next_receipt_seq FROM retail.tills \
+                 WHERE id = $1 FOR UPDATE",
+            )
+            .bind(till),
+        )
+        .await?
+        .ok_or_else(|| sqlx::Error::Protocol("a ticket sale's till is missing".into()))?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
+             WHERE id = $1",
+        )
+        .bind(till),
+    )
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.transit_ticket_sales \
+             SET status = 'paid', receipt_number = $2, \
+                 completed_at = clock_timestamp(), version = version + 1 \
+             WHERE id = $1",
+        )
+        .bind(sale_id)
+        .bind(receipt_number(&till_code, seq)),
+    )
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.transit_tickets SET status = 'valid', version = version + 1 \
+             WHERE sale_id = $1",
+        )
+        .bind(sale_id),
+    )
+    .await?;
+    let (cash_minor, recorded_minor): (i64, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT COALESCE(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
+                                 0)::bigint, \
+                        COALESCE(sum(amount_minor) FILTER \
+                                 (WHERE origin = 'recorded_external'), 0)::bigint \
+                 FROM retail.transit_ticket_tenders WHERE sale_id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    Ok(Event::new(
+        "transit_ticket_sale.completed",
+        1,
+        "transit_ticket_sale",
+        sale_id,
+        2,
+        json!({
+            "sale_id": sale_id,
+            "currency": total.currency().as_str(),
+            "amount_minor": total.amount_minor(),
+            "cash_minor": cash_minor,
+            "recorded_external_minor": recorded_minor,
+        }),
+    ))
 }
 
 /// `void_ticket_sale` (V2): permission `sale.create`, at the sale's till, by

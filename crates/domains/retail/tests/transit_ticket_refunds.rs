@@ -16,7 +16,7 @@ use scanpay_retail::{
     db::{self, SaleReader},
     domain::{
         sale::{RecordedMethod, TenderIntent, TenderKind},
-        transit::{FareAmount, Leg, RouteName, RouteStops, Seats},
+        transit::{FareAmount, Leg, RouteName, RouteStops, Seats, TicketRequest},
     },
 };
 use scanpay_tx::{Cashier, CommandError, Completed, OutboxEvent, SignedIn, testing};
@@ -85,6 +85,7 @@ async fn depot(n: u32) -> Depot {
                 route,
                 "2099-01-01T08:00:00Z",
                 Seats::parse(2).unwrap(),
+                false,
             )
             .await,
         ),
@@ -108,7 +109,9 @@ async fn depot(n: u32) -> Depot {
 }
 
 async fn sell(depot: &Depot, tickets: usize) -> Value {
-    let legs = (0..tickets).map(|_| Leg::parse(1, 2).unwrap()).collect();
+    let legs = (0..tickets)
+        .map(|_| TicketRequest::new(Leg::parse(1, 2).unwrap(), None))
+        .collect();
     succeeded(
         db::create_ticket_sale(
             &pool().await,
@@ -293,7 +296,7 @@ async fn v2_a_ticket_refund_is_requested_approved_then_paid_out_and_cancels_the_
                 "req",
                 Uuid::now_v7(),
                 depot.trip,
-                vec![Leg::parse(1, 2).unwrap()],
+                vec![TicketRequest::new(Leg::parse(1, 2).unwrap(), None)],
             )
             .await
         ),

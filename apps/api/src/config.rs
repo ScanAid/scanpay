@@ -2,7 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scanpay_config::{ConfigError, DbConfig, Deployment, Env, optional};
-use scanpay_shared::domain::auth::{AuthKey, OtpCode};
+use scanpay_shared::domain::{
+    auth::{AuthKey, OtpCode},
+    pin::PinPepper,
+};
 use scanpay_sms::{Account, ApiKey};
 
 use crate::client::TrustedProxies;
@@ -15,6 +18,9 @@ pub struct ApiConfig {
     pub bind_addr: SocketAddr,
     /// `AUTH_HASH_KEY`: keys the hashes of phone numbers and OTP codes.
     pub auth_key: AuthKey,
+    /// `PIN_PEPPER`: keys every PIN hash (ADR-018; base64 of 32 to 64 random
+    /// bytes, its own secret, never `AUTH_HASH_KEY`). Never printed.
+    pub pin_pepper: PinPepper,
     /// `AUTH_LOCAL_OTP_CODE`: a fixed sign-in code for a developer's machine
     /// while no SMS vendor exists (decided 17 Dec 2026). Never sent.
     pub local_otp_code: Option<OtpCode>,
@@ -41,7 +47,7 @@ pub struct ApiConfig {
 
 impl ApiConfig {
     /// Reads the database settings, `API_BIND_ADDR` (optional, a socket
-    /// address such as `127.0.0.1:3000`), `AUTH_HASH_KEY` (required) and
+    /// address such as `127.0.0.1:3000`), `AUTH_HASH_KEY` and `PIN_PEPPER` (required) and
     /// `AUTH_LOCAL_OTP_CODE` (only with `SCANPAY_ENV=local`) and the
     /// `AFRICAS_TALKING_*` settings (not together with `AUTH_LOCAL_OTP_CODE`;
     /// no sandbox in production). Reports every
@@ -56,6 +62,7 @@ impl ApiConfig {
             "a socket address such as 127.0.0.1:3000",
         ));
         let auth_key = errors.absorb(auth_key(env));
+        let pin_pepper = errors.absorb(pin_pepper(env));
         let local_otp_code = errors.absorb(local_otp_code(env));
         let sms = errors.absorb(sms_account(env));
         let trusted_proxies = errors.absorb(trusted_proxies(env));
@@ -68,6 +75,7 @@ impl ApiConfig {
             db,
             bind_addr,
             auth_key,
+            pin_pepper,
             local_otp_code,
             sms,
             trusted_proxies,
@@ -77,6 +85,7 @@ impl ApiConfig {
                 Some(db),
                 Some(bind_addr),
                 Some(auth_key),
+                Some(pin_pepper),
                 Some(local_otp_code),
                 Some(sms),
                 Some(trusted_proxies),
@@ -85,6 +94,7 @@ impl ApiConfig {
                 db,
                 bind_addr,
                 auth_key,
+                pin_pepper,
                 local_otp_code,
                 sms,
                 serve_docs: serve_docs(env),
@@ -105,6 +115,25 @@ fn auth_key(env: &impl Env) -> Result<AuthKey, ConfigError> {
         .ok()
         .and_then(|bytes| AuthKey::new(&bytes).ok())
         .ok_or_else(|| ConfigError::new("AUTH_HASH_KEY must be base64 of at least 32 random bytes"))
+}
+
+fn pin_pepper(env: &impl Env) -> Result<PinPepper, ConfigError> {
+    let raw = env
+        .var("PIN_PEPPER")?
+        .ok_or_else(|| ConfigError::new("PIN_PEPPER is required"))?;
+    let bytes = STANDARD
+        .decode(raw.trim())
+        .ok()
+        .filter(|bytes| PinPepper::new(bytes).is_ok())
+        .ok_or_else(|| ConfigError::new("PIN_PEPPER must be base64 of 32 to 64 random bytes"))?;
+    let auth_key = env.var("AUTH_HASH_KEY")?;
+    if auth_key.and_then(|key| STANDARD.decode(key.trim()).ok()) == Some(bytes.clone()) {
+        return Err(ConfigError::new(
+            "PIN_PEPPER must differ from AUTH_HASH_KEY",
+        ));
+    }
+    PinPepper::new(&bytes)
+        .map_err(|_| ConfigError::new("PIN_PEPPER must be base64 of 32 to 64 random bytes"))
 }
 
 fn local_otp_code(env: &impl Env) -> Result<Option<OtpCode>, ConfigError> {
@@ -198,11 +227,14 @@ mod tests {
 
     /// base64 of 32 bytes of 0x01.
     const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    /// base64 of 32 bytes of 0x02.
+    const PEPPER: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
 
     fn env<'a>(extra: &[(&'a str, &'a str)]) -> HashMap<&'a str, &'a str> {
         let mut env = HashMap::from([
             ("DATABASE_URL", "postgres://u:p@127.0.0.1/scanpay"),
             ("AUTH_HASH_KEY", KEY),
+            ("PIN_PEPPER", PEPPER),
         ]);
         env.extend(extra.iter().copied());
         env
@@ -225,8 +257,30 @@ mod tests {
                 "DATABASE_URL is required",
                 "API_BIND_ADDR must be a socket address such as 127.0.0.1:3000",
                 "AUTH_HASH_KEY is required",
+                "PIN_PEPPER is required",
             ]
         );
+    }
+
+    #[test]
+    fn the_pin_pepper_is_base64_of_32_to_64_bytes_its_own_and_never_echoed() {
+        let short = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="; // 31 bytes
+        let long = STANDARD.encode([2u8; 65]);
+        for bad in [short, long.as_str(), "not base64!"] {
+            let err = ApiConfig::from_env(&env(&[("PIN_PEPPER", bad)])).unwrap_err();
+            assert_eq!(
+                err.problems(),
+                ["PIN_PEPPER must be base64 of 32 to 64 random bytes"]
+            );
+            assert!(!err.to_string().contains(bad));
+        }
+        let err = ApiConfig::from_env(&env(&[("PIN_PEPPER", KEY)])).unwrap_err();
+        assert_eq!(
+            err.problems(),
+            ["PIN_PEPPER must differ from AUTH_HASH_KEY"]
+        );
+        assert!(!err.to_string().contains(KEY));
+        assert!(!format!("{:?}", ApiConfig::from_env(&env(&[])).unwrap()).contains(PEPPER));
     }
 
     #[test]

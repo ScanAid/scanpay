@@ -20,8 +20,10 @@ mod tax;
 mod till;
 mod till_session;
 mod transit_fare;
+mod transit_offline;
 mod transit_route;
 mod transit_ticket;
+mod transit_ticket_receipt;
 mod transit_ticket_refund;
 mod transit_trip;
 
@@ -37,7 +39,7 @@ pub use product::{
 pub use receipt::{read_receipt, reprint_receipt};
 pub use refund::{
     DecidedRefund, execute_cash_refund, read_cash_refund, read_return, record_refund_decision,
-    record_return, request_cash_refund,
+    record_return, record_return_at_till, request_cash_refund,
 };
 pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
@@ -71,6 +73,10 @@ pub use till_session::{
     current_till_session, open_till_session,
 };
 pub use transit_fare::{cancel_transit_fare, list_transit_fares, set_transit_fare};
+pub use transit_offline::{
+    OfflineTicket, OfflineTicketSale, accept_held_ticket_sale, list_held_ticket_sales,
+    reject_held_ticket_sale, sync_ticket_sale,
+};
 pub use transit_route::{
     create_transit_route, list_transit_routes, rename_transit_route, retire_transit_route,
 };
@@ -78,6 +84,7 @@ pub use transit_ticket::{
     create_ticket_sale, get_ticket_sale, read_ticket, tender_ticket_sale, validate_ticket,
     void_ticket_sale,
 };
+pub use transit_ticket_receipt::{read_ticket_receipt, reprint_ticket_receipt};
 pub use transit_ticket_refund::{
     execute_ticket_refund, read_ticket_refund, record_ticket_refund_decision, request_ticket_refund,
 };

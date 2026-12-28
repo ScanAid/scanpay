@@ -1,0 +1,4 @@
+# Limit parallel compiles and links: an unlimited build runs out of memory on
+# the 8 GB development machine (27 Dec 2026). Override with -j or CARGO_BUILD_JOBS.
+[build]
+jobs = 2

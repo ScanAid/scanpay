@@ -166,7 +166,7 @@ pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
                 sha256($4), $3, clock_timestamp() + interval '30 days', clock_timestamp() FROM c",
     )
     .bind(user_id)
-    .bind(format!("+2609700{n:05}"))
+    .bind(seeded_phone(n))
     .bind(session_id)
     .bind(token.hash().as_slice())
     .execute(&mut conn)
@@ -179,6 +179,53 @@ pub async fn seed_user(options: &PgConnectOptions, n: u32) -> SeededUser {
         token,
         bearer: format!("Bearer {text}"),
     }
+}
+
+/// Gives `user_id` an active ScanPay staff grant for `scope`
+/// (`register_business` or `manage_owners`), as the staff-grants runbook
+/// does, as superuser.
+pub async fn seed_staff_grant(options: &PgConnectOptions, user_id: Uuid, scope: &str) {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO shared.staff_grants (id, user_id, scope, granted_at) \
+         VALUES ($1, $2, $3, clock_timestamp())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user_id)
+    .bind(scope)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+/// The phone number `seed_user(options, n)` gives its user.
+pub fn seeded_phone(n: u32) -> String {
+    format!("+2609700{n:05}")
+}
+
+/// Seeds a pending Cashier invitation to `phone` from an organization of its
+/// own, as superuser, so a number nobody has registered may sign in and
+/// become a user (closed sign-up, slice 1a). Returns the organization.
+pub async fn seed_invitation(options: &PgConnectOptions, phone: &str) -> Uuid {
+    let organization_id = Uuid::now_v7();
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    sqlx::query(
+        "INSERT INTO organization.invitations \
+         (id, organization_id, organization_name, phone_e164, role_code, status, \
+          invited_by_user_id, created_at, expires_at, version) \
+         VALUES ($1, $2, 'Test Shop', $3, 'cashier', 'pending', $4, clock_timestamp(), \
+                 clock_timestamp() + interval '7 days', 1)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(organization_id)
+    .bind(phone)
+    .bind(Uuid::now_v7())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    organization_id
 }
 
 /// Seeds an organization founded by `founder`, with the founder as its active
@@ -586,9 +633,9 @@ pub async fn seed_cashier_session(
     .unwrap();
     sqlx::query(
         "INSERT INTO shared.cashier_sessions \
-         (id, organization_id, device_id, till_ref, user_id, user_session_ref, challenge_id, \
-          token_hash, state, started_at, last_seen_at, expires_at, version) \
-         SELECT $1, $2, d.id, d.till_ref, $3, $4, $1, $5, 'active', clock_timestamp(), \
+         (id, organization_id, device_id, till_ref, user_id, user_session_ref, method, \
+          challenge_id, token_hash, state, started_at, last_seen_at, expires_at, version) \
+         SELECT $1, $2, d.id, d.till_ref, $3, $4, 'session', $1, $5, 'active', clock_timestamp(), \
                 clock_timestamp(), clock_timestamp() + interval '12 hours', 1 \
          FROM shared.devices d WHERE d.id = $6",
     )

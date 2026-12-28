@@ -86,6 +86,7 @@ async fn schedule(
         route,
         at,
         Seats::parse(seats).unwrap(),
+        false,
     )
     .await
 }
@@ -323,11 +324,30 @@ async fn v2_a_retry_returns_the_same_trip_and_a_different_body_conflicts() {
     let retry = key();
     let seats = Seats::parse(65).unwrap();
     let first = succeeded(
-        db::schedule_transit_trip(&pool, &line.owner, retry, "req", line.route, AT, seats).await,
+        db::schedule_transit_trip(
+            &pool,
+            &line.owner,
+            retry,
+            "req",
+            line.route,
+            AT,
+            seats,
+            false,
+        )
+        .await,
     );
-    let again = db::schedule_transit_trip(&pool, &line.owner, retry, "req", line.route, AT, seats)
-        .await
-        .unwrap();
+    let again = db::schedule_transit_trip(
+        &pool,
+        &line.owner,
+        retry,
+        "req",
+        line.route,
+        AT,
+        seats,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(again.replayed);
     assert_eq!(succeeded(Ok(again)), first);
     let other = db::schedule_transit_trip(
@@ -338,6 +358,7 @@ async fn v2_a_retry_returns_the_same_trip_and_a_different_body_conflicts() {
         line.route,
         AT,
         Seats::parse(66).unwrap(),
+        false,
     )
     .await;
     assert!(
