@@ -17,6 +17,8 @@ Facts below were read from `compose.yaml`, `ops/postgres/initdb/10-scanpay-roles
 | `AUTH_HASH_KEY` | Staging `.env` | `api` container only. Not the worker or migrate | API start |
 | `AFRICAS_TALKING_API_KEY` (sandbox app) | Staging `.env`; developers' local `.env`; Africa's Talking | `api` container only (sending sign-in codes) | API start |
 | Staging host login (SSH keys or passwords) | Outside the repo | A person deploying or administering | — |
+| Off-host backup: the `age` private key, and `SCANPAY_OFFHOST_SSH_KEY` | The private key: off the host, with its named holders (not yet created). The SSH key: on the staging host. The public key (`SCANPAY_OFFHOST_AGE_RECIPIENT`) is not a secret | `ops/backup/copy-off-host.sh` uses the public key and SSH key; the private key only decrypts, in a restore (docs/runbooks/backup-and-restore.md) | Each copy; each restore from off-host |
+| `STAGING_SSH_KEY` (deploy key) and `STAGING_SSH_KNOWN_HOSTS` | GitHub `staging` environment secrets; the public half in the deploy user's `authorized_keys` on the host | `deploy.yml`, only after a reviewer approves the run (docs/runbooks/staging-deploy.md) | Each deploy |
 | Cloudflare account; any API or tunnel token | Outside the repo | The TLS edge for `scanpayzambia.com`; a tunnel daemon on the host, if one is used (**assumption**: not visible from the repo) | — |
 | GitHub account, personal access tokens, deploy keys | Outside the repo | A person; a `git pull` on the host if it uses a deploy key or token (**assumption**) | — |
 | Live sign-in sessions from staging test runs (refresh tokens saved by `apps/loadgen` through `LOADGEN_REFRESH_TOKEN_FILE`, and any kept from the 19–20 Dec runs) | Developers' machines | Anyone holding the file | Valid up to 30 days from sign-in (05 §4) |
@@ -24,7 +26,7 @@ Facts below were read from `compose.yaml`, `ops/postgres/initdb/10-scanpay-roles
 **Not secrets for this record:**
 - CI's database passwords (`ci_admin`, `ci-app`, `ci-worker`, `ci-migrator` in `ci.yml`). They are throwaway values for a database that exists only during the CI job.
 - `SCANPAY_TEST_ADMIN_URL` and the role passwords in each developer's local `.env`. They protect a local compose database only. Local `.env` is ignored by git (`.gitignore` line 3), and `git log --all -- .env` shows no commit.
-- **No GitHub workflow reads a repository secret.** `ci.yml` and `staging-smoke.yml` use none, and `deploy.yml` has no jobs.
+- **One GitHub workflow reads secrets: `deploy.yml`**, which reads `STAGING_SSH_KEY` and `STAGING_SSH_KNOWN_HOSTS` from the `staging` environment (added 28 Dec 2026). `ci.yml` and `staging-smoke.yml` use none. Rotating the deploy key: add a new key to the host's `authorized_keys`, replace the secret, run a deploy, then remove the old key.
 
 ### Two compose behaviours that shape the procedure
 

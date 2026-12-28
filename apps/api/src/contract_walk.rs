@@ -1652,7 +1652,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
 
     // V2 in a Transit organization of its own (POS-26): a route is created
     // with its stops, listed (by a member and by a till), renamed and retired.
-    let line_owner = testing::seed_user(&options, 7).await;
+    let line_owner = testing::seed_user(&options, 8).await;
     let line = testing::seed_organization(&options, line_owner.user_id, "active").await;
     testing::seed_product(&options, line, scanpay_types::Product::Transit).await;
     let line_bearer = testing::seed_bound_bearer(&options, &line_owner, line).await;

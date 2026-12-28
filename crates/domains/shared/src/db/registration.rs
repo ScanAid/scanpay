@@ -688,7 +688,12 @@ struct BusinessRow {
 
 impl From<BusinessRow> for RegisteredBusiness {
     fn from(row: BusinessRow) -> Self {
-        let founding_claim = match (row.founding_claim_id, row.claim_status, row.owner_phone, row.expires_at) {
+        let founding_claim = match (
+            row.founding_claim_id,
+            row.claim_status,
+            row.owner_phone,
+            row.expires_at,
+        ) {
             (Some(founding_claim_id), Some(status), Some(owner_phone), Some(expires_at)) => {
                 Some(ClaimRecord {
                     founding_claim_id,
@@ -716,16 +721,27 @@ impl From<BusinessRow> for RegisteredBusiness {
 
 macro_rules! utc {
     ($column:literal) => {
-        concat!("to_char(", $column, " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')")
+        concat!(
+            "to_char(",
+            $column,
+            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+        )
     };
 }
 
 macro_rules! claim_columns {
     ($t:literal) => {
         concat!(
-            $t, ".id AS founding_claim_id, ",
-            "CASE WHEN ", $t, ".status = 'pending' AND ", $t, ".expires_at <= clock_timestamp() ",
-            "THEN 'expired' ELSE ", $t, ".status END AS ",
+            $t,
+            ".id AS founding_claim_id, ",
+            "CASE WHEN ",
+            $t,
+            ".status = 'pending' AND ",
+            $t,
+            ".expires_at <= clock_timestamp() ",
+            "THEN 'expired' ELSE ",
+            $t,
+            ".status END AS ",
         )
     };
 }
@@ -813,7 +829,9 @@ pub async fn registered_business(
 ) -> Result<RegisteredBusinessDetail, CommandError> {
     let mut read = staff_read(pool, signed_in).await?;
     let row: Option<BusinessRow> = read
-        .fetch_optional(sqlx::query_as(select_businesses!(" WHERE o.id = $1")).bind(organization_id))
+        .fetch_optional(
+            sqlx::query_as(select_businesses!(" WHERE o.id = $1")).bind(organization_id),
+        )
         .await?;
     let Some(row) = row else {
         read.finish().await?;
@@ -822,8 +840,13 @@ pub async fn registered_business(
     let founding_claims: Vec<ClaimRecord> = read
         .fetch_all(
             sqlx::query_as(concat!(
-                "SELECT ", claim_columns!("f"), "status, f.phone_e164 AS owner_phone, ",
-                utc!("f.expires_at"), " AS expires_at, ", utc!("f.ended_at"), " AS ended_at, ",
+                "SELECT ",
+                claim_columns!("f"),
+                "status, f.phone_e164 AS owner_phone, ",
+                utc!("f.expires_at"),
+                " AS expires_at, ",
+                utc!("f.ended_at"),
+                " AS ended_at, ",
                 "f.end_reason FROM shared.founding_claims f WHERE f.organization_id = $1 ",
                 "ORDER BY f.created_at DESC, f.id DESC LIMIT 50"
             ))

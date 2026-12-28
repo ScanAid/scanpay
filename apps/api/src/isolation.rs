@@ -1968,7 +1968,13 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
     let listed = client
-        .send(Some("/v1/organizations"), "GET", "/v1/organizations", &b_bearer, None)
+        .send(
+            Some("/v1/organizations"),
+            "GET",
+            "/v1/organizations",
+            &b_bearer,
+            None,
+        )
         .await;
     assert_eq!(
         (listed.status, listed.code()),

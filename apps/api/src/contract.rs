@@ -227,8 +227,8 @@ impl Contract {
         };
         for (keyword, rule) in keywords {
             match keyword.as_str() {
-                "description" | "example" | "examples" | "title" | "default"
-                | "readOnly" | "writeOnly" => {}
+                "description" | "example" | "examples" | "title" | "default" | "readOnly"
+                | "writeOnly" => {}
                 "type" => self.check_type(rule, value, at, errors),
                 "enum" => {
                     if !rule
@@ -856,7 +856,9 @@ components:
             &mut errors,
         );
         assert!(
-            errors.iter().any(|e| e.contains("unsupported keyword nullable")),
+            errors
+                .iter()
+                .any(|e| e.contains("unsupported keyword nullable")),
             "{errors:?}"
         );
     }

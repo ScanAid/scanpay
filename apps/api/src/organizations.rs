@@ -1499,8 +1499,10 @@ mod tests {
     async fn usr_01_staff_list_registered_businesses_with_where_each_claim_stands() {
         let router = router().await;
         let registrar = staff(400).await;
-        let (first, first_claim) = register_named(&router, &registrar, "Lukasa Wholesale", 401, 400).await;
-        let (second, second_claim) = register_named(&router, &registrar, "Lukasa Wholesale Two", 402, 401).await;
+        let (first, first_claim) =
+            register_named(&router, &registrar, "Lukasa Wholesale", 401, 400).await;
+        let (second, second_claim) =
+            register_named(&router, &registrar, "Lukasa Wholesale Two", 402, 401).await;
 
         let response = read(&router, &registrar, "/v1/organizations?q=lukasa").await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -1522,24 +1524,40 @@ mod tests {
         assert_eq!(claim["founding_claim_id"], json!(first_claim));
         assert_eq!(claim["status"], "pending");
         assert_eq!(claim["owner_phone"], json!(testing::seeded_phone(401)));
-        assert!(claim["expires_at"].as_str().unwrap().ends_with('Z'), "{claim}");
+        assert!(
+            claim["expires_at"].as_str().unwrap().ends_with('Z'),
+            "{claim}"
+        );
         assert_eq!(claim["ended_at"], Value::Null);
         assert_eq!(claim["end_reason"], Value::Null);
 
         // Cancelled by staff, and accepted by its owner.
-        assert_eq!(cancel(&router, &registrar, &first_claim, 402).await.status(), StatusCode::OK);
+        assert_eq!(
+            cancel(&router, &registrar, &first_claim, 402)
+                .await
+                .status(),
+            StatusCode::OK
+        );
         let owner = user(402).await;
         let uri = format!("/v1/founding-claims/{second_claim}/accept");
         assert_eq!(
-            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(403))).await.status(),
+            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(403)))
+                .await
+                .status(),
             StatusCode::OK
         );
         let body = json_body(read(&router, &registrar, "/v1/organizations?q=LUKASA").await).await;
         let listed = body["organizations"].as_array().unwrap();
         assert_eq!(listed[0]["founding_claim"]["status"], "accepted");
-        assert!(listed[0]["founding_claim"]["ended_at"].is_string(), "{body}");
+        assert!(
+            listed[0]["founding_claim"]["ended_at"].is_string(),
+            "{body}"
+        );
         assert_eq!(listed[1]["founding_claim"]["status"], "cancelled");
-        assert_eq!(listed[1]["founding_claim"]["end_reason"], "sent to the wrong number");
+        assert_eq!(
+            listed[1]["founding_claim"]["end_reason"],
+            "sent to the wrong number"
+        );
     }
 
     #[tokio::test]
@@ -1550,7 +1568,10 @@ mod tests {
         // The claim's dates never change in the application, so the test
         // moves them back with triggers off for this session only.
         let mut db = superuser().await;
-        sqlx::query("SET session_replication_role = replica").execute(&mut db).await.unwrap();
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut db)
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE shared.founding_claims SET created_at = now() - interval '31 days', \
              expires_at = now() - interval '1 day' WHERE id = $1::uuid",
@@ -1560,9 +1581,20 @@ mod tests {
         .await
         .unwrap();
 
-        let body = json_body(read(&router, &registrar, "/v1/organizations?q=chipata hardware").await).await;
+        let body = json_body(
+            read(
+                &router,
+                &registrar,
+                "/v1/organizations?q=chipata%20hardware",
+            )
+            .await,
+        )
+        .await;
         assert_eq!(body["organizations"][0]["organization_id"], json!(org));
-        assert_eq!(body["organizations"][0]["founding_claim"]["status"], "expired");
+        assert_eq!(
+            body["organizations"][0]["founding_claim"]["status"],
+            "expired"
+        );
     }
 
     #[tokio::test]
@@ -1570,31 +1602,82 @@ mod tests {
         let router = router().await;
         let registrar = staff(420).await;
         let mut made = Vec::new();
-        for (n, name) in ["Mongu Fresh A", "Mongu Fresh B", "Mongu Fresh C"].iter().enumerate() {
+        for (n, name) in ["Mongu Fresh A", "Mongu Fresh B", "Mongu Fresh C"]
+            .iter()
+            .enumerate()
+        {
             let n = u32::try_from(n).unwrap();
-            made.push(register_named(&router, &registrar, name, 421 + n, 420 + n).await.0);
+            made.push(
+                register_named(&router, &registrar, name, 421 + n, 420 + n)
+                    .await
+                    .0,
+            );
         }
         // Found by the trading name too.
-        let first = json_body(read(&router, &registrar, "/v1/organizations?q=mongu%20fresh&limit=2").await).await;
-        let page: Vec<&Value> = first["organizations"].as_array().unwrap().iter().map(|o| &o["organization_id"]).collect();
+        let first = json_body(
+            read(
+                &router,
+                &registrar,
+                "/v1/organizations?q=mongu%20fresh&limit=2",
+            )
+            .await,
+        )
+        .await;
+        let page: Vec<&Value> = first["organizations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| &o["organization_id"])
+            .collect();
         assert_eq!(page, [&json!(made[2]), &json!(made[1])], "{first}");
         let cursor = first["next_cursor"].as_str().unwrap();
         let second = json_body(
-            read(&router, &registrar, &format!("/v1/organizations?q=mongu%20fresh&limit=2&cursor={cursor}")).await,
+            read(
+                &router,
+                &registrar,
+                &format!("/v1/organizations?q=mongu%20fresh&limit=2&cursor={cursor}"),
+            )
+            .await,
         )
         .await;
-        assert_eq!(second["organizations"][0]["organization_id"], json!(made[0]));
+        assert_eq!(
+            second["organizations"][0]["organization_id"],
+            json!(made[0])
+        );
         assert_eq!(second["organizations"].as_array().unwrap().len(), 1);
         assert_eq!(second["next_cursor"], Value::Null);
 
-        let by_tpin = json_body(read(&router, &registrar, "/v1/organizations?q=3004005006&limit=100").await).await;
-        let ids: Vec<&Value> = by_tpin["organizations"].as_array().unwrap().iter().map(|o| &o["organization_id"]).collect();
+        let by_tpin = json_body(
+            read(
+                &router,
+                &registrar,
+                "/v1/organizations?q=3004005006&limit=100",
+            )
+            .await,
+        )
+        .await;
+        let ids: Vec<&Value> = by_tpin["organizations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| &o["organization_id"])
+            .collect();
         assert!(made.iter().all(|m| ids.contains(&&json!(m))), "{by_tpin}");
 
         let long = "x".repeat(101);
-        for query in ["limit=0", "limit=101", "cursor=x", "other=1", &format!("q={long}")] {
+        for query in [
+            "limit=0",
+            "limit=101",
+            "cursor=x",
+            "other=1",
+            &format!("q={long}"),
+        ] {
             let response = read(&router, &registrar, &format!("/v1/organizations?{query}")).await;
-            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, "invalid_request", "{query}");
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{query}"
+            );
         }
     }
 
@@ -1603,7 +1686,10 @@ mod tests {
         let router = router().await;
         let registrar = staff(430).await;
         let (org, old) = register_named(&router, &registrar, "Kasama Pharmacy", 431, 430).await;
-        assert_eq!(cancel(&router, &registrar, &old, 431).await.status(), StatusCode::OK);
+        assert_eq!(
+            cancel(&router, &registrar, &old, 431).await.status(),
+            StatusCode::OK
+        );
         let reissued = json_body(issue(&router, &registrar, &org, 432, 432).await).await;
 
         let response = read(&router, &registrar, &format!("/v1/organizations/{org}")).await;
@@ -1611,18 +1697,31 @@ mod tests {
         let body = json_body(response).await;
         assert_eq!(body["organization_id"], json!(org));
         assert_eq!(body["legal_name"], "Kasama Pharmacy");
-        assert_eq!(body["founding_claim"]["founding_claim_id"], reissued["founding_claim_id"]);
-        assert_eq!(body["founding_claim"]["owner_phone"], json!(testing::seeded_phone(432)));
+        assert_eq!(
+            body["founding_claim"]["founding_claim_id"],
+            reissued["founding_claim_id"]
+        );
+        assert_eq!(
+            body["founding_claim"]["owner_phone"],
+            json!(testing::seeded_phone(432))
+        );
         let claims = body["founding_claims"].as_array().unwrap();
         assert_eq!(claims.len(), 2, "{body}");
-        assert_eq!(claims[0]["founding_claim_id"], reissued["founding_claim_id"]);
+        assert_eq!(
+            claims[0]["founding_claim_id"],
+            reissued["founding_claim_id"]
+        );
         assert_eq!(claims[1]["founding_claim_id"], json!(old));
         assert_eq!(claims[1]["status"], "cancelled");
         assert_eq!(claims[1]["end_reason"], "sent to the wrong number");
 
         for id in [Uuid::now_v7().to_string(), "not-a-uuid".to_owned()] {
             let response = read(&router, &registrar, &format!("/v1/organizations/{id}")).await;
-            assert_eq!(refusal(response, StatusCode::NOT_FOUND).await, "organization_not_found", "{id}");
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "organization_not_found",
+                "{id}"
+            );
         }
     }
 
@@ -1634,19 +1733,35 @@ mod tests {
         let owner = user(441).await;
         let uri = format!("/v1/founding-claims/{claim}/accept");
         assert_eq!(
-            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(441))).await.status(),
+            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(441)))
+                .await
+                .status(),
             StatusCode::OK
         );
         let stranger = user(442).await;
         for who in [&owner, &stranger] {
-            for uri in ["/v1/organizations".to_owned(), format!("/v1/organizations/{org}")] {
+            for uri in [
+                "/v1/organizations".to_owned(),
+                format!("/v1/organizations/{org}"),
+            ] {
                 let response = read(&router, who, &uri).await;
-                assert_eq!(refusal(response, StatusCode::FORBIDDEN).await, "not_permitted", "{uri}");
+                assert_eq!(
+                    refusal(response, StatusCode::FORBIDDEN).await,
+                    "not_permitted",
+                    "{uri}"
+                );
             }
         }
-        for uri in ["/v1/organizations".to_owned(), format!("/v1/organizations/{org}")] {
+        for uri in [
+            "/v1/organizations".to_owned(),
+            format!("/v1/organizations/{org}"),
+        ] {
             let response = send(&router, "GET", &uri, None, None).await;
-            assert_eq!(refusal(response, StatusCode::UNAUTHORIZED).await, "unauthenticated", "{uri}");
+            assert_eq!(
+                refusal(response, StatusCode::UNAUTHORIZED).await,
+                "unauthenticated",
+                "{uri}"
+            );
         }
     }
 }

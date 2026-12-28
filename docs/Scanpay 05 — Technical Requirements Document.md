@@ -619,7 +619,7 @@ Targets are set from measurement during G0–G1, not guessed; the first job is t
 ### Operations
 
 - Environments: local, CI, staging (the simulated provider; the MTN sandbox from Phase 5), production. Infrastructure as code.
-- Hosting: Infratel Zambia (selected; confirmation of data locations, network and physical security and the disaster-recovery site still pending). PostgreSQL is self-managed by Scanpay (decided 21 Oct 2026): Scanpay installs and runs it, including the btree\_gist extension, WAL archiving, point-in-time recovery and backups. Set RPO and RTO targets and prove them with a restore drill.
+- Hosting: Infratel Zambia, for staging and production, in Zambia (ADR-008, decided 28 Dec 2026). Infratel's written confirmation of data locations, network and physical security and the disaster-recovery site is still owed as evidence (06 §2). PostgreSQL is self-managed by Scanpay (decided 21 Oct 2026): Scanpay installs and runs it, including the btree\_gist extension, WAL archiving, point-in-time recovery and backups. Set RPO and RTO targets and prove them with a restore drill.
 - Backups: PITR enabled; restore drill before pilot; RPO/RTO targets set in 06.
 - Deploys: CI builds a reproducible container; migrations run before rollout; feature flags for gated features; blue-green or rolling deploy.
 - Runbooks: restore of a merchant's data (before the pilot), credential rotation, incident communication, offline sync review queue (Phase 3), allocation stuck in "verification pending" (Phase 2+); Phase 5: uncertain payment backlog, MTN outage, reconciliation break, settlement delays, provider termination (MTN 30 days, Zamtel 2 months).
@@ -661,7 +661,7 @@ Domain specifications: organization and workflow are drafted; the remaining doma
 | ADR-005 | Double-entry append-only ledger (04 §3) | Proposed |
 | ADR-006 | Callback-as-hint, verify-by-query | Proposed |
 | ADR-007 | Mobile client approach | Decided — native Android in Kotlin with Jetpack Compose (decided by Mwapsam 26 Dec 2026, replacing React Native with Expo); iOS client Open |
-| ADR-008 | Hosting provider and region | Selected — Infratel Zambia, confirmation pending |
+| ADR-008 | Hosting provider and region | Decided — Infratel Zambia, staging and production (Mwapsam, 28 Dec 2026; docs/adr/ADR-008); Infratel's written confirmation still owed as evidence |
 | ADR-009 | Real-time media build vs buy | Open (before G4) |
 | ADR-010 | Provider integration model: direct vs aggregator | Open (Phase 0) |
 | ADR-011 | Card acquirer or processor and card-data scope | Open (before card sub-gate) |
