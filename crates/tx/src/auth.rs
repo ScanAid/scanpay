@@ -158,6 +158,66 @@ impl Cashier {
     }
 }
 
+/// A member at an enrolled, active till of an organization who has just
+/// given their right PIN (slice 1, ADR-018), with no session yet: what
+/// [`CommandTx::run_terminal`](crate::CommandTx::run_terminal) runs a
+/// command for. Only shared's PIN sign-in builds one, after the device's
+/// signed challenge and the PIN both check out; the runner still checks the
+/// membership and permission inside the transaction. Built with
+/// [`Terminal::at_till`], it is a member's PIN given at a till where a
+/// cashier is signed in (slice 2): the command also runs only while that
+/// cashier session is live, and its audit record names it.
+#[derive(Debug, Clone)]
+pub struct Terminal {
+    organization_id: OrganizationId,
+    device_id: Uuid,
+    user_id: Uuid,
+    cashier: Option<Cashier>,
+}
+
+impl Terminal {
+    pub fn after_pin_check(
+        organization_id: OrganizationId,
+        device_id: Uuid,
+        user_id: Uuid,
+    ) -> Self {
+        Self {
+            organization_id,
+            device_id,
+            user_id,
+            cashier: None,
+        }
+    }
+
+    /// `user_id`'s PIN, checked by shared on `cashier`'s device, in its
+    /// organization.
+    pub fn at_till(cashier: &Cashier, user_id: Uuid) -> Self {
+        Self {
+            organization_id: cashier.organization_id(),
+            device_id: cashier.device_id(),
+            user_id,
+            cashier: Some(cashier.clone()),
+        }
+    }
+
+    /// The till's cashier session, for a PIN given at a live till.
+    pub fn cashier(&self) -> Option<&Cashier> {
+        self.cashier.as_ref()
+    }
+
+    pub fn organization_id(&self) -> OrganizationId {
+        self.organization_id
+    }
+
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+}
+
 /// Resolves a cashier token (a bearer token on a POS request) to its live
 /// session through `shared.cashier_by_token`: active, within 12 hours of its
 /// start and 2 of its last request, on an active device, for an active

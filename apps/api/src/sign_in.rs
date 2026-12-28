@@ -1,8 +1,13 @@
 //! Sign-in endpoints (05 §2; 05 §4 authentication protocol; 02 §2):
 //!
-//! - `POST /v1/auth/otp`: send a code to a phone.
+//! - `POST /v1/auth/otp`: send a code to a phone. Every number gets the
+//!   same answer, but only a known number, or one holding an invitation, a
+//!   staff invitation or a founding claim, is sent a code (closed sign-up,
+//!   slice 1a). The code is sent after the answer, so its timing doesn't
+//!   depend on the number either.
 //! - `POST /v1/auth/otp/verify`: verify it, register the device key and
-//!   issue a session (a new user is created for a new number).
+//!   issue a session (a new user is created only for a number that may sign
+//!   up, and must give a name).
 //! - `POST /v1/sessions/refresh`: rotate a refresh token.
 //!
 //! The handlers only parse, call the shared domain and map its answer to
@@ -131,16 +136,14 @@ async fn request_otp(
         OtpDelivery::Sender(_) => OtpCode::generate(),
     };
     match auth::request_otp(&state.pool, &state.key, &phone, &code).await {
-        Ok(OtpRequest::Issued { challenge_id }) => {
+        Ok(OtpRequest::Issued {
+            challenge_id,
+            deliver,
+        }) => {
             if let OtpDelivery::Sender(sender) = &state.delivery
-                && sender.send(&phone, &code).await.is_err()
+                && deliver
             {
-                return refuse(
-                    &headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "otp_not_sent",
-                    "the code could not be sent; try again in a minute",
-                );
+                send_later(sender.clone(), phone, code);
             }
             (
                 StatusCode::ACCEPTED,
@@ -302,6 +305,10 @@ fn refusal(headers: &HeaderMap, refused: SignInRefusal) -> Response {
             "the device key or its proof is not valid",
         ),
         SignInRefusal::AccountUnavailable => (StatusCode::FORBIDDEN, "this account can't sign in"),
+        SignInRefusal::DisplayNameRequired => (
+            StatusCode::BAD_REQUEST,
+            "a new account needs a display name; send the same code with one",
+        ),
     };
     refuse(headers, status, refused.code(), message)
 }
@@ -318,6 +325,16 @@ fn invalid_phone(headers: &HeaderMap) -> Response {
 /// 500, logged by SQLSTATE only.
 fn internal(headers: &HeaderMap, err: &sqlx::Error) -> Response {
     error::internal(headers, err, "sign-in request")
+}
+
+/// Sends the code in its own task, so the answer never waits on, or reveals,
+/// whether a code is sent. The sender logs a failure (`crate::sms`, with no
+/// phone or code); the person asks again once the cooldown has passed. A
+/// shutdown may drop it, with the same remedy.
+fn send_later(sender: Arc<dyn CodeSender>, phone: PhoneE164, code: OtpCode) {
+    tokio::spawn(async move {
+        let _ = sender.send(&phone, &code).await;
+    });
 }
 
 fn with_retry_after(mut response: Response, seconds: u32) -> Response {
@@ -377,14 +394,33 @@ mod tests {
     }
 
     impl Captured {
-        fn code_for(&self, phone: &str) -> String {
+        /// The latest code sent to `phone`. Codes are sent after the answer,
+        /// so this waits for one, up to five seconds.
+        async fn code_for(&self, phone: &str) -> String {
+            for _ in 0..100 {
+                if let Some(code) = self.latest(phone) {
+                    return code;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("no code was sent");
+        }
+
+        fn latest(&self, phone: &str) -> Option<String> {
             let sent = self.0.lock().unwrap();
             sent.iter()
                 .rev()
                 .find(|(p, _)| p == phone)
-                .unwrap()
-                .1
-                .clone()
+                .map(|(_, code)| code.clone())
+        }
+    }
+
+    /// Fails every send, as Africa's Talking refusing would.
+    struct Failing;
+
+    impl CodeSender for Failing {
+        fn send<'a>(&'a self, _: &'a PhoneE164, _: &'a OtpCode) -> SendFuture<'a> {
+            Box::pin(async { Err(CodeNotSent) })
         }
     }
 
@@ -419,6 +455,11 @@ mod tests {
 
     fn phone(n: u32) -> String {
         format!("+2609710{n:05}")
+    }
+
+    /// Lets phone `n` sign up: a pending invitation to it (closed sign-up).
+    async fn invite(n: u32) {
+        testing::seed_invitation(&options().await, &phone(n)).await;
     }
 
     async fn post(router: &Router, uri: &str, body: Value) -> Response<Body> {
@@ -496,9 +537,10 @@ mod tests {
     }
 
     async fn signed_in(api: &Api, n: u32) -> Value {
+        invite(n).await;
         let phone = phone(n);
         let challenge = challenge(api, &phone).await;
-        let code = api.sent.code_for(&phone);
+        let code = api.sent.code_for(&phone).await;
         let response = verify(api, &phone, &challenge, &code, &Device::new(n as u8)).await;
         assert_eq!(response.status(), StatusCode::OK);
         json_body(response).await
@@ -509,9 +551,72 @@ mod tests {
     #[tokio::test]
     async fn requesting_a_code_sends_it_and_returns_the_challenge() {
         let api = api().await;
+        invite(1).await;
         let challenge = challenge(&api, &phone(1)).await;
         assert!(challenge.parse::<Uuid>().is_ok());
-        assert_eq!(api.sent.code_for(&phone(1)).len(), 6);
+        assert_eq!(api.sent.code_for(&phone(1)).await.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn usr_01_an_unknown_number_gets_the_same_answer_and_no_code() {
+        let api = api().await;
+        let challenge = challenge(&api, &phone(20)).await;
+        assert!(challenge.parse::<Uuid>().is_ok());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(api.sent.latest(&phone(20)).is_none(), "nothing is sent");
+
+        let response = post(&api.router, "/v1/auth/otp", json!({ "phone": phone(20) })).await;
+        assert_eq!(
+            refusal(response, StatusCode::TOO_MANY_REQUESTS).await,
+            "otp_cooldown",
+            "limits apply to every number alike"
+        );
+    }
+
+    #[tokio::test]
+    async fn usr_01_an_unknown_number_cannot_become_a_user() {
+        let api = api_with(|_| OtpDelivery::LocalFixed("246810".parse().unwrap())).await;
+        let challenge = challenge(&api, &phone(21)).await;
+        let response = verify(&api, &phone(21), &challenge, "246810", &Device::new(21)).await;
+        assert_eq!(
+            refusal(response, StatusCode::UNAUTHORIZED).await,
+            "otp_invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_answers_the_same_202() {
+        let api = api_with(|_| OtpDelivery::Sender(Arc::new(Failing))).await;
+        invite(22).await;
+        challenge(&api, &phone(22)).await;
+    }
+
+    #[tokio::test]
+    async fn usr_01_a_new_user_without_a_name_is_400_display_name_required_and_keeps_the_code() {
+        let api = api().await;
+        invite(23).await;
+        let phone = phone(23);
+        let challenge = challenge(&api, &phone).await;
+        let code = api.sent.code_for(&phone).await;
+        let device = Device::new(23);
+        let response = post(
+            &api.router,
+            "/v1/auth/otp/verify",
+            json!({
+                "challenge_id": challenge,
+                "phone": phone,
+                "code": code,
+                "device": device.json(&challenge),
+            }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "display_name_required"
+        );
+        let response = verify(&api, &phone, &challenge, &code, &device).await;
+        assert_eq!(response.status(), StatusCode::OK, "the same code works");
+        assert_eq!(json_body(response).await["new_user"], true);
     }
 
     #[tokio::test]
@@ -557,6 +662,7 @@ mod tests {
     #[tokio::test]
     async fn the_local_fixed_code_is_never_sent_and_signs_in() {
         let api = api_with(|_| OtpDelivery::LocalFixed("246810".parse().unwrap())).await;
+        invite(5).await;
         let challenge = challenge(&api, &phone(5)).await;
         assert!(api.sent.0.lock().unwrap().is_empty());
         let response = verify(&api, &phone(5), &challenge, "246810", &Device::new(5)).await;
@@ -568,9 +674,10 @@ mod tests {
     #[tokio::test]
     async fn verifying_issues_a_session_that_authenticates_and_is_never_cached() {
         let api = api().await;
+        invite(6).await;
         let phone = phone(6);
         let challenge = challenge(&api, &phone).await;
-        let code = api.sent.code_for(&phone);
+        let code = api.sent.code_for(&phone).await;
         let response = verify(&api, &phone, &challenge, &code, &Device::new(6)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
@@ -609,9 +716,10 @@ mod tests {
     #[tokio::test]
     async fn a_proof_from_another_key_is_400_device_key_invalid() {
         let api = api().await;
+        invite(8).await;
         let phone = phone(8);
         let challenge = challenge(&api, &phone).await;
-        let code = api.sent.code_for(&phone);
+        let code = api.sent.code_for(&phone).await;
         let mut device = Device::new(8).json(&challenge);
         device["proof"] = Device::new(9).json(&challenge)["proof"].clone();
         let response = post(
@@ -675,8 +783,9 @@ mod tests {
         .execute(&mut admin)
         .await
         .unwrap();
+        api.sent.0.lock().unwrap().clear(); // so the first code isn't read
         let challenge = challenge(&api, &phone).await;
-        let code = api.sent.code_for(&phone);
+        let code = api.sent.code_for(&phone).await;
         let response = verify(&api, &phone, &challenge, &code, &Device::new(11)).await;
         assert_eq!(
             refusal(response, StatusCode::FORBIDDEN).await,

@@ -21,7 +21,8 @@ pub struct LoadConfig {
     /// Without a trailing slash.
     pub base_url: String,
     pub sign_in: SignIn,
-    /// An organization the signed-in person owns; unset creates one.
+    /// An organization the signed-in person owns; unset accepts the
+    /// business ScanPay staff registered for their phone.
     pub organization: Option<Uuid>,
     pub terminals: u32,
     pub cycles: u32,

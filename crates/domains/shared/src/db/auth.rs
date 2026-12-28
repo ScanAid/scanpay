@@ -20,16 +20,20 @@ use crate::domain::auth::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtpRequest {
-    /// Send the code; the client verifies against this challenge.
-    Issued { challenge_id: Uuid },
+    /// A challenge is stored for every number alike; the code is delivered
+    /// only when `deliver` (a known number, or one holding an invitation, a
+    /// staff invitation or a founding claim: closed sign-up, slice 1a). The
+    /// caller answers both the same way.
+    Issued { challenge_id: Uuid, deliver: bool },
     /// A code for this phone in the last 60 seconds.
     Cooldown,
     /// Five codes for this phone in the last hour.
     RateLimited,
 }
 
-/// Stores a challenge for `code`. The caller sends the code only after this
-/// commits (R-09: no external effect inside a transaction).
+/// Stores a challenge for `code`, for any number, so limits and answers are
+/// the same for all. The caller sends the code only after this commits
+/// (R-09: no external effect inside a transaction), and only when told to.
 pub async fn request_otp(
     pool: &PgPool,
     key: &AuthKey,
@@ -49,9 +53,13 @@ pub async fn request_otp(
             .bind(seconds(OTP_VALID_FOR)),
         )
         .await?;
+    let deliver = status == "issued" && may_sign_in(&mut tx, phone).await?;
     tx.commit().await?;
     Ok(match status.as_str() {
-        "issued" => OtpRequest::Issued { challenge_id },
+        "issued" => OtpRequest::Issued {
+            challenge_id,
+            deliver,
+        },
         "cooldown" => OtpRequest::Cooldown,
         _ => OtpRequest::RateLimited,
     })
@@ -65,7 +73,8 @@ pub struct Enrollment<'a> {
     pub code: &'a OtpCode,
     pub device_key: &'a DeviceKey,
     pub proof: &'a [u8],
-    /// Validated by `domain::auth::display_name`; used only for a new user.
+    /// Validated by `domain::auth::display_name`; used only for a new user,
+    /// who must give one.
     pub display_name: Option<String>,
 }
 
@@ -79,6 +88,9 @@ pub enum SignInRefusal {
     DeviceKeyInvalid,
     /// The number belongs to a held or closed user.
     AccountUnavailable,
+    /// The code is right and the number may become a user, but no name was
+    /// given. Nothing is kept: the same code works again with a name.
+    DisplayNameRequired,
 }
 
 impl SignInRefusal {
@@ -89,6 +101,7 @@ impl SignInRefusal {
             Self::OtpLocked => "otp_locked",
             Self::DeviceKeyInvalid => "device_key_invalid",
             Self::AccountUnavailable => "account_unavailable",
+            Self::DisplayNameRequired => "display_name_required",
         }
     }
 }
@@ -108,9 +121,11 @@ pub struct Session {
     pub refresh_expires_in: i64,
 }
 
-/// Verifies the code, creates the user if the number is new, registers the
-/// device key and issues a session, in one transaction. A wrong code's
-/// attempt is committed even though sign-in is refused.
+/// Verifies the code, creates the user if the number is new and may sign up
+/// (an invitation, staff invitation or founding claim; otherwise
+/// `OtpInvalid`, as for a wrong code), registers the device key and issues a
+/// session, in one transaction. A wrong code's attempt is committed even
+/// though sign-in is refused; a missing name rolls everything back.
 pub async fn verify_otp_and_enroll(
     pool: &PgPool,
     key: &AuthKey,
@@ -161,6 +176,16 @@ pub async fn verify_otp_and_enroll(
             tx.commit().await?;
             return Ok(Err(SignInRefusal::AccountUnavailable));
         }
+        None if !may_sign_in(&mut tx, enrollment.phone).await? => {
+            // The code stays used, as for a held user.
+            tx.commit().await?;
+            return Ok(Err(SignInRefusal::OtpInvalid));
+        }
+        None if enrollment.display_name.is_none() => {
+            // Rolled back: the code is not used.
+            drop(tx);
+            return Ok(Err(SignInRefusal::DisplayNameRequired));
+        }
         None => {
             let user_id = new_id();
             tx.act_as_user(user_id).await?;
@@ -201,6 +226,13 @@ pub async fn verify_otp_and_enroll(
     let session = issue_session(&mut tx, user_id, credential_id, None, None, new_user).await?;
     tx.commit().await?;
     Ok(Ok(session))
+}
+
+/// Whether `phone` may get a sign-in code and become a user (closed sign-up;
+/// `shared.phone_may_sign_in`).
+async fn may_sign_in(tx: &mut AuthTx, phone: &PhoneE164) -> Result<bool, sqlx::Error> {
+    tx.fetch_scalar(sqlx::query_scalar("SELECT shared.phone_may_sign_in($1)").bind(phone.as_str()))
+        .await
 }
 
 /// Rotates a live refresh token: the old session is marked rotated and a new

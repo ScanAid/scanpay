@@ -39,7 +39,7 @@ pub use product::{
 pub use receipt::{read_receipt, reprint_receipt};
 pub use refund::{
     DecidedRefund, execute_cash_refund, read_cash_refund, read_return, record_refund_decision,
-    record_return, request_cash_refund,
+    record_return, record_return_at_till, request_cash_refund,
 };
 pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,

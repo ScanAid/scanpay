@@ -1,0 +1,299 @@
+//! Approvals decided at a till with a manager's PIN (slice 2; ADR-018,
+//! decided by Mwapsam 26 Dec 2026: a manager's PIN at an enrolled terminal is
+//! a step-up for one command; R7 kept) against real PostgreSQL with the real
+//! roles. Shared checks the PIN and builds the `Terminal`; here the test
+//! builds it directly, as shared would after the PIN checked out.
+//!
+//! - `list_approvals_at_till`: the till finds the pending request for a
+//!   subject it knows (its till session, a refund it asked for);
+//! - `decide_approval_at_till`: the PIN's owner decides it, exactly as with
+//!   their own token, audited with the till's cashier session and device;
+//!   never their own request (R7).
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_workflow_till_test`.
+
+use scanpay_tx::{
+    Cashier, CommandError, Completed, OutboxEvent, Outcome, Terminal, authenticate_cashier,
+    testing::{self, SeededUser},
+};
+use scanpay_types::{IdempotencyKey, OrganizationId};
+use scanpay_workflow::{
+    consumers,
+    db::{self, Verdict},
+    domain::Reason,
+};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
+
+async fn options() -> PgConnectOptions {
+    PREPARED
+        .get_or_init(|| testing::database("scanpay_workflow_till_test"))
+        .await
+        .clone()
+}
+
+async fn superuser() -> PgConnection {
+    PgConnection::connect_with(&options().await).await.unwrap()
+}
+
+async fn pool() -> PgPool {
+    testing::app_pool(&options().await, 2).await
+}
+
+async fn member(org: OrganizationId, n: u32, role: &str) -> SeededUser {
+    let seeded = testing::seed_user(&options().await, n).await;
+    testing::seed_member(&options().await, org, seeded.user_id, role, "active").await;
+    seeded
+}
+
+/// An organization with a till where `cashier` (a new Cashier) is signed in.
+async fn shop(pool: &PgPool, n: u32) -> (OrganizationId, SeededUser, Cashier) {
+    let options = options().await;
+    let owner = testing::seed_user(&options, n).await;
+    let org = testing::seed_organization(&options, owner.user_id, "active").await;
+    let cashier_user = member(org, n + 1, "cashier").await;
+    let till = testing::seed_till(&options, org).await;
+    let device = testing::seed_device(&options, org, till, &[n as u8; 8]).await;
+    let seeded = testing::seed_cashier_session(&options, &cashier_user, org, device).await;
+    let cashier = authenticate_cashier(pool, &seeded.token)
+        .await
+        .unwrap()
+        .unwrap();
+    (org, cashier_user, cashier)
+}
+
+fn key() -> IdempotencyKey {
+    Uuid::now_v7().to_string().parse().unwrap()
+}
+
+fn reason() -> Reason {
+    Reason::parse("receipt and goods checked").unwrap()
+}
+
+fn outcome(result: Result<Completed, CommandError>) -> Result<Value, String> {
+    match result.map(|c| c.outcome) {
+        Ok(Outcome::Succeeded(value)) => Ok(value),
+        Ok(Outcome::Refused(code)) => Err(code),
+        Err(CommandError::Refused(code)) => Err(code.to_owned()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A pending cash refund approval `requester` asked for.
+async fn refund_request(pool: &PgPool, org: OrganizationId, requester: Uuid) -> Uuid {
+    let refund = Uuid::now_v7();
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "cash_refund.requested".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "cash_refund".to_owned(),
+        aggregate_id: refund,
+        aggregate_version: 1,
+        correlation_id: "req-refund".to_owned(),
+        payload: json!({
+            "refund_id": refund,
+            "return_id": Uuid::now_v7(),
+            "currency": "ZMW",
+            "amount_minor": 1_500,
+            "requested_by_user_id": requester,
+        }),
+        attempts: 0,
+    };
+    consumers::cash_refund_requested(pool, &event)
+        .await
+        .unwrap();
+    refund
+}
+
+#[tokio::test]
+async fn slice_2_a_managers_pin_at_the_till_decides_the_cashiers_refund() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 1).await;
+    let manager = member(org, 3, "manager").await;
+    let refund = refund_request(&pool, org, cashier_user.user_id).await;
+
+    let found = db::list_approvals_at_till(&pool, &cashier, refund)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].kind.as_str(), found[0].subject_id),
+        ("cash_refund", refund)
+    );
+    let approval = found[0].approval_id;
+    assert!(
+        db::list_approvals_at_till(&pool, &cashier, Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let at_till = Terminal::at_till(&cashier, manager.user_id);
+    let k = key();
+    let decided = outcome(
+        db::decide_approval_at_till(
+            &pool,
+            &at_till,
+            k,
+            "req",
+            approval,
+            Verdict::Approve,
+            &reason(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(decided["status"], "approved");
+    let again = db::decide_approval_at_till(
+        &pool,
+        &at_till,
+        k,
+        "req",
+        approval,
+        Verdict::Approve,
+        &reason(),
+    )
+    .await
+    .unwrap();
+    assert!(again.replayed);
+
+    let (decider, session, device): (Uuid, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT r.decided_by_user_id, a.session_ref, a.device_ref \
+         FROM workflow.approval_requests r \
+         JOIN shared.audit_records a ON a.target_id = r.id AND a.action = 'approve_request' \
+         WHERE r.id = $1",
+    )
+    .bind(approval)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (decider, session, device),
+        (
+            manager.user_id,
+            Some(cashier.cashier_session_id()),
+            Some(cashier.device_id())
+        )
+    );
+    assert!(
+        db::list_approvals_at_till(&pool, &cashier, refund)
+            .await
+            .unwrap()
+            .is_empty(),
+        "only pending requests are listed"
+    );
+}
+
+#[tokio::test]
+async fn slice_2_r7_the_cashiers_own_pin_never_decides_their_own_refund() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 10).await;
+    let owner_like = member(org, 12, "manager").await;
+    let refund = refund_request(&pool, org, owner_like.user_id).await;
+    let approval = db::list_approvals_at_till(&pool, &cashier, refund)
+        .await
+        .unwrap()[0]
+        .approval_id;
+
+    // The manager who asked can't decide it with their PIN either.
+    assert_eq!(
+        outcome(
+            db::decide_approval_at_till(
+                &pool,
+                &Terminal::at_till(&cashier, owner_like.user_id),
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        Err("self_approval".to_owned())
+    );
+    // A cashier's PIN lacks cash.approve.
+    assert_eq!(
+        outcome(
+            db::decide_approval_at_till(
+                &pool,
+                &Terminal::at_till(&cashier, cashier_user.user_id),
+                key(),
+                "req",
+                approval,
+                Verdict::Reject,
+                &reason()
+            )
+            .await
+        ),
+        Err("not_permitted".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn slice_2_another_organizations_subject_is_not_found_at_the_till() {
+    let pool = pool().await;
+    let (_, _, cashier) = shop(&pool, 20).await;
+    let (other, other_cashier, _) = shop(&pool, 30).await;
+    let refund = refund_request(&pool, other, other_cashier.user_id).await;
+    assert!(
+        db::list_approvals_at_till(&pool, &cashier, refund)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Slice 2: a lost reply. The decision saved, the till's session ended;
+/// after signing in again, the same request with the same key (the PIN typed
+/// again) replays it.
+#[tokio::test]
+async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 40).await;
+    let manager = member(org, 43, "manager").await;
+    let refund = refund_request(&pool, org, cashier_user.user_id).await;
+    let approval = db::list_approvals_at_till(&pool, &cashier, refund)
+        .await
+        .unwrap()[0]
+        .approval_id;
+    let k = key();
+    outcome(
+        db::decide_approval_at_till(
+            &pool,
+            &Terminal::at_till(&cashier, manager.user_id),
+            k,
+            "req",
+            approval,
+            Verdict::Approve,
+            &reason(),
+        )
+        .await,
+    )
+    .unwrap();
+    let again_in =
+        testing::seed_cashier_session(&options().await, &cashier_user, org, cashier.device_id())
+            .await;
+    let new_cashier = authenticate_cashier(&pool, &again_in.token)
+        .await
+        .unwrap()
+        .unwrap();
+    let replayed = db::decide_approval_at_till(
+        &pool,
+        &Terminal::at_till(&new_cashier, manager.user_id),
+        k,
+        "req",
+        approval,
+        Verdict::Approve,
+        &reason(),
+    )
+    .await
+    .unwrap();
+    assert!(replayed.replayed);
+    assert!(matches!(replayed.outcome, Outcome::Succeeded(_)));
+}

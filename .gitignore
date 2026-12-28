@@ -5,8 +5,6 @@
 !.env.example
 coverage/
 
-# Android client: its own git repository, not part of this one
-mobile/
 
 # Claude Code: local settings and session worktrees (each its own checkout)
 .claude/worktrees/

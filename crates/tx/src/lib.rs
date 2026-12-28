@@ -34,7 +34,7 @@ mod outbox;
 pub mod testing;
 
 pub use auth::{
-    AccessToken, AuthTx, Cashier, MalformedAccessToken, SignedIn, authenticate,
+    AccessToken, AuthTx, Cashier, MalformedAccessToken, SignedIn, Terminal, authenticate,
     authenticate_cashier,
 };
 pub use command::{
@@ -207,6 +207,30 @@ impl<D: Domain> ReadTx<D> {
         sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
         sqlx::query("SELECT set_config('app.user_id', $1, true)")
             .bind(signed_in.user_id().to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(Self {
+            tx,
+            _domain: PhantomData,
+        })
+    }
+
+    /// Opens a read in an organization with no user (slice 1): what a shared
+    /// till reads before anyone has given a PIN, in the organization its
+    /// device is enrolled in, such as who may sign in there. Only shared's
+    /// PIN sign-in opens it, after the device's signed challenge checks out.
+    pub async fn begin_device(
+        pool: &PgPool,
+        organization_id: OrganizationId,
+    ) -> Result<Self, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(D::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query("SELECT set_config('app.organization_id', $1, true)")
+            .bind(organization_id.to_string())
             .execute(&mut *tx)
             .await?;
         Ok(Self {

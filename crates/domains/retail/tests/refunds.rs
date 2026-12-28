@@ -14,7 +14,7 @@ use scanpay_retail::{
     domain::{refund::ReturnLine, sale::ClientFigures, till_session::cash_amount},
 };
 use scanpay_tx::{
-    Cashier, CommandError, Completed, OutboxEvent, Outcome, SignedIn, authenticate,
+    Cashier, CommandError, Completed, OutboxEvent, Outcome, SignedIn, Terminal, authenticate,
     authenticate_cashier,
     testing::{self, SeededUser},
 };
@@ -869,4 +869,148 @@ async fn pos15_concurrent_refund_requests_never_take_more_than_the_return_is_wor
             .unwrap();
     assert_eq!(after, 3, "retries recorded nothing more");
     assert_eq!(audits(shop.org, "request_cash_refund", "refused").await, 2);
+}
+
+/// Slice 2 (ADR-018): at the till, the manager's PIN authorizes the return
+/// the cashier rings up; shared checks the PIN and builds the `Terminal`,
+/// built here directly as shared would. The return is the manager's,
+/// audited with the till's cashier session and device; a cashier's PIN lacks
+/// `return.authorize`.
+#[tokio::test]
+async fn slice_2_a_managers_pin_at_the_till_authorizes_a_return() {
+    let pool = pool().await;
+    let shop = shop(300).await;
+    let by_manager = Terminal::at_till(&shop.cashier, shop.manager.user_id);
+    let return_key = key();
+    let returned = succeeded(
+        db::record_return_at_till(
+            &pool,
+            &by_manager,
+            return_key,
+            "req-return",
+            shop.sale,
+            &[line(1, 1)],
+            "Damaged",
+        )
+        .await,
+    );
+    assert_eq!(
+        returned["authorized_by_user_id"],
+        shop.manager.user_id.to_string()
+    );
+    let replay = db::record_return_at_till(
+        &pool,
+        &by_manager,
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await
+    .unwrap();
+    assert!(replay.replayed);
+    let (session, device): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT session_ref, device_ref FROM shared.audit_records \
+         WHERE action = 'record_return' AND actor_ref = $1",
+    )
+    .bind(shop.manager.user_id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (session, device),
+        (
+            Some(shop.cashier.cashier_session_id()),
+            Some(shop.cashier.device_id())
+        )
+    );
+
+    let by_cashier = Terminal::at_till(&shop.cashier, shop.cashier_user.user_id);
+    assert_eq!(
+        refused(
+            db::record_return_at_till(
+                &pool,
+                &by_cashier,
+                key(),
+                "req-return",
+                shop.sale,
+                &[line(2, 1)],
+                "Damaged",
+            )
+            .await
+        ),
+        "not_permitted"
+    );
+}
+
+/// Slice 2: a lost reply. The return saved, but the till never heard, and
+/// its cashier session ended. After signing in again, the same request with
+/// the same key (and the PIN typed again) replays the saved return: never a
+/// second one. The PIN is never kept to retry with.
+#[tokio::test]
+async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
+    let pool = pool().await;
+    let shop = shop(320).await;
+    let return_key = key();
+    let first = succeeded(
+        db::record_return_at_till(
+            &pool,
+            &Terminal::at_till(&shop.cashier, shop.manager.user_id),
+            return_key,
+            "req-return",
+            shop.sale,
+            &[line(1, 1)],
+            "Damaged",
+        )
+        .await,
+    );
+    let again_in = testing::seed_cashier_session(
+        &options().await,
+        &shop.cashier_user,
+        shop.org,
+        shop.cashier.device_id(),
+    )
+    .await;
+    let old = db::record_return_at_till(
+        &pool,
+        &Terminal::at_till(&shop.cashier, shop.manager.user_id),
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await;
+    assert_eq!(
+        refused(old),
+        "session_not_active",
+        "the ended session can't"
+    );
+    let new_cashier = authenticate_cashier(&pool, &again_in.token)
+        .await
+        .unwrap()
+        .unwrap();
+    let replayed = db::record_return_at_till(
+        &pool,
+        &Terminal::at_till(&new_cashier, shop.manager.user_id),
+        return_key,
+        "req-return",
+        shop.sale,
+        &[line(1, 1)],
+        "Damaged",
+    )
+    .await
+    .unwrap();
+    assert!(replayed.replayed);
+    let Outcome::Succeeded(again) = replayed.outcome else {
+        panic!("refused")
+    };
+    assert_eq!(again["return_id"], first["return_id"]);
+    let returns: i64 = sqlx::query_scalar("SELECT count(*) FROM retail.returns WHERE sale_id = $1")
+        .bind(shop.sale)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    assert_eq!(returns, 1);
 }

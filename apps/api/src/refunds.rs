@@ -3,7 +3,9 @@
 //!
 //! - `POST /v1/returns` (a member's own token, `return.authorize`): record
 //!   the lines and quantities of a completed sale coming back. The return is
-//!   authorized as it is recorded and never creates a refund.
+//!   authorized as it is recorded and never creates a refund. At a till
+//!   (slice 2; ADR-018), the till's cashier token with `approver`, the
+//!   authorizing Owner's or Manager's `{user_id, pin}`: the return is theirs.
 //! - `POST /v1/cash-refunds` (the cashier token, `refund.request`): ask for
 //!   a cash refund against one return. workflow opens its approval; an Owner
 //!   or Manager who isn't the requester decides it through `/v1/approvals`.
@@ -26,6 +28,7 @@ use scanpay_retail::{
     db::{self, SaleReader},
     domain::{refund::ReturnLine, till_session::cash_amount},
 };
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,14 +37,21 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, Reader, cashier, reader, signed_in},
+    caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    pin::{ApproverBody, approver_at_till},
 };
 
 /// 200 lines; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 32 * 1024;
 
-pub fn routes(api: Api) -> Router {
+#[derive(Clone)]
+struct Refunds {
+    api: Api,
+    pepper: PinPepper,
+}
+
+pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/returns", post(record))
         .route("/v1/returns/{id}", get(read_return))
@@ -49,7 +59,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/cash-refunds/{id}", get(read_refund))
         .route("/v1/cash-refunds/{id}/execute", post(execute))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(api)
+        .with_state(Refunds { api, pepper })
 }
 
 #[derive(Deserialize)]
@@ -68,6 +78,8 @@ struct ReturnBody {
     sale_id: Uuid,
     lines: Vec<LineBody>,
     reason: String,
+    /// At a till only: the member authorizing the return, and their PIN.
+    approver: Option<ApproverBody>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +102,19 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "this organization doesn't run Retail",
         ),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
+        ),
         "session_not_active" => (
             StatusCode::UNAUTHORIZED,
             "this cashier session has ended; sign in at the till again",
@@ -205,12 +230,16 @@ fn command_response(
 }
 
 async fn record(
-    State(Api { pool, limits }): State<Api>,
+    State(Refunds {
+        api: Api { pool, limits },
+        pepper,
+    }): State<Refunds>,
     headers: HeaderMap,
     body: Result<Json<ReturnBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    const COMMAND: &str = "record_return";
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -228,21 +257,49 @@ async fn record(
             restock: l.restock,
         })
         .collect();
-    let recorded = db::record_return(
-        &pool,
-        &signed_in,
-        key,
-        request_id(&headers),
-        body.sale_id,
-        &lines,
-        &body.reason,
-    )
-    .await;
-    command_response(&headers, "record_return", recorded, StatusCode::CREATED)
+    let recorded = match (caller, &body.approver) {
+        (Reader::Member(signed_in), None) => {
+            db::record_return(
+                &pool,
+                &signed_in,
+                key,
+                request_id(&headers),
+                body.sale_id,
+                &lines,
+                &body.reason,
+            )
+            .await
+        }
+        (Reader::Terminal(cashier), Some(approver)) => {
+            let at_till = match approver_at_till(
+                &pool, &pepper, &cashier, approver, &headers, COMMAND, refusal,
+            )
+            .await
+            {
+                Ok(at_till) => at_till,
+                Err(response) => return *response,
+            };
+            db::record_return_at_till(
+                &pool,
+                &at_till,
+                key,
+                request_id(&headers),
+                body.sale_id,
+                &lines,
+                &body.reason,
+            )
+            .await
+        }
+        _ => return invalid_request(&headers),
+    };
+    command_response(&headers, COMMAND, recorded, StatusCode::CREATED)
 }
 
 async fn request(
-    State(Api { pool, limits }): State<Api>,
+    State(Refunds {
+        api: Api { pool, limits },
+        ..
+    }): State<Refunds>,
     headers: HeaderMap,
     body: Result<Json<RefundBody>, JsonRejection>,
 ) -> Response {
@@ -278,7 +335,10 @@ async fn request(
 }
 
 async fn execute(
-    State(Api { pool, limits }): State<Api>,
+    State(Refunds {
+        api: Api { pool, limits },
+        ..
+    }): State<Refunds>,
     headers: HeaderMap,
     Path(refund_id): Path<Uuid>,
 ) -> Response {
@@ -314,7 +374,10 @@ fn read_response(
 }
 
 async fn read_return(
-    State(Api { pool, limits }): State<Api>,
+    State(Refunds {
+        api: Api { pool, limits },
+        ..
+    }): State<Refunds>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
 ) -> Response {
@@ -337,7 +400,10 @@ async fn read_return(
 }
 
 async fn read_refund(
-    State(Api { pool, limits }): State<Api>,
+    State(Refunds {
+        api: Api { pool, limits },
+        ..
+    }): State<Refunds>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
 ) -> Response {
@@ -398,7 +464,7 @@ mod tests {
     async fn router() -> Router {
         let api = crate::caller::Api::for_tests(pool().await);
         crate::app(
-            routes(api.clone())
+            routes(api.clone(), pepper())
                 .merge(crate::products::routes(api.clone()))
                 .merge(crate::stock::routes(api)),
         )
@@ -426,6 +492,10 @@ mod tests {
             .bearer
     }
 
+    fn pepper() -> scanpay_shared::domain::pin::PinPepper {
+        scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap()
+    }
+
     fn idem() -> IdempotencyKey {
         Uuid::now_v7().to_string().parse().unwrap()
     }
@@ -444,6 +514,7 @@ mod tests {
         owner: String,
         manager: String,
         manager_id: Uuid,
+        manager_user: SeededUser,
         cashier_member: String,
         cashier: String,
         sale: Uuid,
@@ -516,6 +587,7 @@ mod tests {
             owner: bearer(&owner, org).await,
             manager: bearer(&manager, org).await,
             manager_id: manager.user_id,
+            manager_user: manager,
             cashier_member: bearer(&cashier_user, org).await,
             cashier,
             sale,
@@ -1017,8 +1089,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            code(till_token, StatusCode::UNAUTHORIZED).await,
-            "unauthenticated"
+            code(till_token, StatusCode::BAD_REQUEST).await,
+            "invalid_request",
+            "a till's token records a return only with a manager's PIN (slice 2)"
         );
 
         let returned = json_body(
@@ -1213,5 +1286,98 @@ mod tests {
             code(refund, StatusCode::NOT_FOUND).await,
             "return_not_found"
         );
+    }
+
+    /// Slice 2 (ADR-018): at the till, the manager's PIN authorizes the
+    /// return the cashier rings up, with the till's cashier token; a
+    /// member's own token never carries someone's PIN.
+    #[tokio::test]
+    async fn slice_2_a_managers_pin_at_the_till_authorizes_a_return() {
+        let router = router().await;
+        let shop = shop(400).await;
+        let pool = pool().await;
+        let signed_in = scanpay_tx::authenticate(&pool, &shop.manager_user.token)
+            .await
+            .unwrap()
+            .unwrap();
+        ok(scanpay_shared::db::pin::set_pin(
+            &pool,
+            &signed_in,
+            idem(),
+            "req-pin",
+            &"2580".parse().unwrap(),
+            &pepper(),
+            &scanpay_shared::domain::auth::AuthKey::new(&[7; 32]).unwrap(),
+        )
+        .await);
+        let with_pin = |pin: &str| {
+            let mut body = a_return(shop.sale, 1);
+            body["approver"] = json!({ "user_id": shop.manager_id, "pin": pin });
+            body
+        };
+
+        for (bearer, body, status, expected) in [
+            (
+                &shop.cashier,
+                a_return(shop.sale, 1),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                &shop.cashier,
+                with_pin("12"),
+                StatusCode::BAD_REQUEST,
+                "invalid_pin",
+            ),
+            (
+                &shop.cashier,
+                with_pin("1357"),
+                StatusCode::UNAUTHORIZED,
+                "pin_invalid",
+            ),
+            (
+                &shop.manager,
+                with_pin("2580"),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            let response = send(
+                &router,
+                "POST",
+                "/v1/returns",
+                bearer,
+                Some(&key()),
+                Some(body),
+            )
+            .await;
+            assert_eq!(code(response, status).await, expected);
+        }
+
+        let k = key();
+        let recorded = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.cashier,
+            Some(&k),
+            Some(with_pin("2580")),
+        )
+        .await;
+        assert_eq!(recorded.status(), StatusCode::CREATED);
+        assert_eq!(
+            json_body(recorded).await["authorized_by_user_id"],
+            shop.manager_id.to_string()
+        );
+        let again = send(
+            &router,
+            "POST",
+            "/v1/returns",
+            &shop.cashier,
+            Some(&k),
+            Some(with_pin("2580")),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::CREATED, "a retry replays");
     }
 }

@@ -5,6 +5,9 @@ pub mod branch;
 pub mod cashier;
 pub mod device;
 pub mod outbox;
+pub mod pin;
+pub mod registration;
+pub mod staff;
 pub mod step_up;
 
 use scanpay_types::Product;

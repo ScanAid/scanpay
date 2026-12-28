@@ -18,6 +18,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 scanpay-tx = { workspace = true, features = ["test-support"] }
+scanpay-types.workspace = true
 uuid.workspace = true
 
 [lints]

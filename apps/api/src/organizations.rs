@@ -1,23 +1,50 @@
-//! `POST /v1/organizations`: create an organization (04 §8.0.4; 05 §2).
+//! ScanPay registers businesses (04 §8.0.4; decided by Mwapsam 27 Dec 2026;
+//! nobody signs up alone):
 //!
-//! Any signed-in user may create one; they become its founder, and
-//! `organization.created` names them (CR-3). The handler only authenticates,
-//! parses and calls the shared domain, in that order, so an unauthenticated
-//! caller learns nothing about their key or body. The key is scoped to the
-//! caller (05 TX-7). Names and bodies are never logged.
+//! - `POST /v1/organizations`: a staff member holding `register_business`
+//!   creates an organization for its owner's phone, with its TPIN; it starts
+//!   with a founding claim for that phone and no member. Anyone else is
+//!   refused `not_permitted`.
+//! - `GET /v1/me/founding-claims`: the caller's pending claims, addressed
+//!   to their own verified phone, with the registered details to check.
+//! - `POST /v1/founding-claims/{id}/accept`: the owner accepts; the worker
+//!   then makes them the founding Owner (`founding_claim.accepted`).
+//!
+//! Until the owner accepts, staff holding `register_business` put a wrong
+//! registration right (slice R2): cancel a claim with a reason
+//! (`POST /v1/founding-claims/{id}/cancel`), issue a new one, after a
+//! cancellation or an expiry (`POST /v1/organizations/{id}/founding-claims`),
+//! or correct the names, product and TPIN, which reissues the open claim
+//! (`PATCH /v1/organizations/{id}/registration`).
+//!
+//! Each handler only authenticates, parses and calls the shared domain, in
+//! that order, so an unauthenticated caller learns nothing about their key
+//! or body. Creating is keyed to the caller (05 TX-7). Names, phones and
+//! bodies are never logged.
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, State,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, patch, post},
 };
-use scanpay_shared::{db, domain::NewOrganization};
+use scanpay_shared::{
+    db,
+    domain::{
+        NewOrganization,
+        registration::{Correction, EndReason, Registration, Tpin},
+    },
+};
 use scanpay_tx::{CommandError, Completed, Outcome};
-use scanpay_types::Product;
+use scanpay_types::{PhoneE164, Product};
 use serde::Deserialize;
+use serde_json::json;
 use tracing::{error, info};
+use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
@@ -25,12 +52,17 @@ use crate::{
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
-/// Two names; anything larger is refused before parsing.
+/// Two names, a phone and a TPIN; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 16 * 1024;
 
 pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/organizations", post(create))
+        .route("/v1/me/founding-claims", get(my_claims))
+        .route("/v1/founding-claims/{id}/accept", post(accept))
+        .route("/v1/founding-claims/{id}/cancel", post(cancel))
+        .route("/v1/organizations/{id}/founding-claims", post(issue))
+        .route("/v1/organizations/{id}/registration", patch(correct))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -42,6 +74,42 @@ struct CreateBody {
     trading_name: Option<String>,
     /// `retail` when left out (POS-26).
     product: Option<String>,
+    owner_phone: String,
+    tpin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelBody {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueBody {
+    owner_phone: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectBody {
+    legal_name: String,
+    trading_name: Option<String>,
+    /// `retail` when left out, as on registration.
+    product: Option<String>,
+    tpin: String,
+}
+
+fn bad_request(headers: &HeaderMap, code: &str, message: &str) -> Response {
+    refuse(headers, StatusCode::BAD_REQUEST, code, message)
+}
+
+fn missing_key(headers: &HeaderMap) -> Response {
+    bad_request(
+        headers,
+        "invalid_idempotency_key",
+        "send an Idempotency-Key header: a lower-case UUID",
+    )
 }
 
 async fn create(
@@ -54,38 +122,32 @@ async fn create(
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
-        return refuse(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "invalid_idempotency_key",
-            "send an Idempotency-Key header: a lower-case UUID",
-        );
+        return missing_key(&headers);
     };
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
     let product = match body.product.as_deref().map(Product::parse).transpose() {
         Ok(product) => product.unwrap_or(Product::Retail),
-        Err(err) => {
-            return refuse(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                err.code(),
-                &err.to_string(),
-            );
-        }
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
     };
-    let request = match NewOrganization::parse(&body.legal_name, body.trading_name.as_deref()) {
-        Ok(request) => request.with_product(product),
-        Err(err) => {
-            return refuse(
-                &headers,
-                StatusCode::BAD_REQUEST,
-                err.code(),
-                &err.to_string(),
-            );
-        }
+    let organization = match NewOrganization::parse(&body.legal_name, body.trading_name.as_deref())
+    {
+        Ok(organization) => organization.with_product(product),
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
     };
+    let Ok(owner_phone) = PhoneE164::parse(&body.owner_phone) else {
+        return bad_request(
+            &headers,
+            "invalid_phone",
+            "the owner's phone is an E.164 number, such as +260971234567",
+        );
+    };
+    let tpin = match Tpin::parse(&body.tpin) {
+        Ok(tpin) => tpin,
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    let request = Registration::new(organization, owner_phone, tpin);
 
     let result =
         db::create_organization(&pool, &signed_in, key, request_id(&headers), &request).await;
@@ -104,48 +166,269 @@ async fn create(
             );
             (StatusCode::CREATED, Json(result)).into_response()
         }
-        // create_organization stores no business refusal; one here means the
-        // stored record and this code disagree.
+        // `not_permitted`, stored when the grant was revoked mid-request.
         Ok(Completed {
-            outcome: Outcome::Refused(_),
+            outcome: Outcome::Refused(code),
             ..
-        }) => {
-            error!(
-                command_key = "create_organization",
-                "unexpected stored refusal"
-            );
-            refuse(
-                &headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "something went wrong; try again",
-            )
-        }
+        }) => refusal(&headers, "create_organization", &code),
         Err(CommandError::Unauthenticated) => unauthenticated(&headers),
-        // `user_held`: the hold landed after authentication.
-        Err(CommandError::Refused(code)) => {
-            info!(command_key = "create_organization", refusal = code);
-            refuse(
-                &headers,
-                StatusCode::FORBIDDEN,
-                code,
-                "this account can't do that now",
-            )
-        }
+        // `not_permitted`, or `user_held` when the hold landed after
+        // authentication.
+        Err(CommandError::Refused(code)) => refusal(&headers, "create_organization", code),
         Err(CommandError::IdempotencyConflict) => {
-            info!(
-                command_key = "create_organization",
-                refusal = "idempotency_conflict"
-            );
-            refuse(
-                &headers,
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-                "this Idempotency-Key was used for a different request",
-            )
+            refusal(&headers, "create_organization", "idempotency_conflict")
         }
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "create_organization"),
     }
+}
+
+/// A refusal's response, logged by command and code only.
+fn refusal(headers: &HeaderMap, command_key: &'static str, code: &str) -> Response {
+    info!(command_key, refusal = code);
+    let (status, message) = match code {
+        "not_permitted" => (
+            StatusCode::FORBIDDEN,
+            "only ScanPay staff register businesses",
+        ),
+        "user_held" => (StatusCode::FORBIDDEN, "this account can't do that now"),
+        "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
+        "claim_not_found" => (StatusCode::NOT_FOUND, "no such registration for you"),
+        "organization_not_found" => (StatusCode::NOT_FOUND, "no such organization"),
+        "claim_pending" => (
+            StatusCode::CONFLICT,
+            "this business already has an open registration; cancel it first",
+        ),
+        "claim_not_pending" => (
+            StatusCode::CONFLICT,
+            "this registration is not open any more",
+        ),
+        "already_founded" => (
+            StatusCode::CONFLICT,
+            "the owner has already accepted this business",
+        ),
+        "idempotency_conflict" => (
+            StatusCode::CONFLICT,
+            "this Idempotency-Key was used for a different request",
+        ),
+        _ => {
+            error!(command_key, "unexpected refusal");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "something went wrong; try again",
+            )
+        }
+    };
+    let code = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        "internal_error"
+    } else {
+        code
+    };
+    refuse(headers, status, code, message)
+}
+
+async fn my_claims(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    match db::my_founding_claims(&pool, &signed_in).await {
+        Ok(claims) => (StatusCode::OK, Json(json!({ "founding_claims": claims }))).into_response(),
+        Err(err) => error::internal(&headers, &err, "my_founding_claims"),
+    }
+}
+
+async fn accept(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, "accept_founding_claim", "claim_not_found");
+    };
+    let result = db::accept_founding_claim(&pool, &signed_in, key, request_id(&headers), id).await;
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            let id = result["organization_id"].as_str().unwrap_or_default();
+            info!(
+                command_key = "accept_founding_claim",
+                organization_id = id,
+                outcome = "succeeded",
+                replayed,
+            );
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => refusal(&headers, "accept_founding_claim", &code),
+        Err(CommandError::Refused(code)) => refusal(&headers, "accept_founding_claim", code),
+        Err(CommandError::IdempotencyConflict) => {
+            refusal(&headers, "accept_founding_claim", "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(&headers),
+        Err(CommandError::Database(err)) => {
+            error::internal(&headers, &err, "accept_founding_claim")
+        }
+    }
+}
+
+/// Answers a staff command on a registration: `status` on success, its
+/// refusal otherwise. Logged by command and id only.
+fn answer(
+    headers: &HeaderMap,
+    command_key: &'static str,
+    status: StatusCode,
+    result: Result<Completed, CommandError>,
+) -> Response {
+    match result {
+        Ok(Completed {
+            outcome: Outcome::Succeeded(result),
+            replayed,
+        }) => {
+            let id = result["organization_id"].as_str().unwrap_or_default();
+            info!(
+                command_key,
+                organization_id = id,
+                outcome = "succeeded",
+                replayed
+            );
+            (status, Json(result)).into_response()
+        }
+        Ok(Completed {
+            outcome: Outcome::Refused(code),
+            ..
+        }) => refusal(headers, command_key, &code),
+        Err(CommandError::Refused(code)) => refusal(headers, command_key, code),
+        Err(CommandError::IdempotencyConflict) => {
+            refusal(headers, command_key, "idempotency_conflict")
+        }
+        Err(CommandError::Unauthenticated) => unauthenticated(headers),
+        Err(CommandError::Database(err)) => error::internal(headers, &err, command_key),
+    }
+}
+
+async fn cancel(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<CancelBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "cancel_founding_claim";
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, COMMAND, "claim_not_found");
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let reason = match EndReason::parse(&body.reason) {
+        Ok(reason) => reason,
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    let result =
+        db::cancel_founding_claim(&pool, &signed_in, key, request_id(&headers), id, &reason).await;
+    answer(&headers, COMMAND, StatusCode::OK, result)
+}
+
+async fn issue(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<IssueBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "issue_founding_claim";
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, COMMAND, "organization_not_found");
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let Ok(owner_phone) = PhoneE164::parse(&body.owner_phone) else {
+        return bad_request(
+            &headers,
+            "invalid_phone",
+            "the owner's phone is an E.164 number, such as +260971234567",
+        );
+    };
+    let result = db::issue_founding_claim(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        id,
+        &owner_phone,
+    )
+    .await;
+    answer(&headers, COMMAND, StatusCode::CREATED, result)
+}
+
+async fn correct(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<CorrectBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "correct_registration";
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, COMMAND, "organization_not_found");
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let product = match body.product.as_deref().map(Product::parse).transpose() {
+        Ok(product) => product.unwrap_or(Product::Retail),
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    let organization = match NewOrganization::parse(&body.legal_name, body.trading_name.as_deref())
+    {
+        Ok(organization) => organization.with_product(product),
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    let tpin = match Tpin::parse(&body.tpin) {
+        Ok(tpin) => tpin,
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    let correction = Correction::new(organization, tpin);
+    let result = db::correct_registration(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        id,
+        &correction,
+    )
+    .await;
+    answer(&headers, COMMAND, StatusCode::OK, result)
 }
 
 #[cfg(test)]
@@ -188,6 +471,24 @@ mod tests {
         testing::seed_user(&options().await, n).await
     }
 
+    /// A user holding `register_business`, as the staff-grants runbook gives.
+    async fn staff(n: u32) -> SeededUser {
+        let seeded = user(n).await;
+        testing::seed_staff_grant(&options().await, seeded.user_id, "register_business").await;
+        seeded
+    }
+
+    /// The owner phone and TPIN every registration carries, unless the
+    /// body names its own.
+    fn registered(mut body: Value) -> Value {
+        let fields = body.as_object_mut().unwrap();
+        fields
+            .entry("owner_phone")
+            .or_insert(json!(testing::seeded_phone(900)));
+        fields.entry("tpin").or_insert(json!("1002003004"));
+        body
+    }
+
     fn key(n: u32) -> String {
         format!("0193b3a0-0000-7000-8000-{n:012}")
     }
@@ -216,6 +517,7 @@ mod tests {
     }
 
     async fn create(router: &Router, user: &SeededUser, key: &str, body: Value) -> Response<Body> {
+        let body = registered(body);
         post(router, Some(&user.bearer), Some(key), &body.to_string()).await
     }
 
@@ -244,20 +546,19 @@ mod tests {
     }
 
     fn kabwe() -> Value {
-        json!({ "legal_name": "Kabwe Traders Ltd", "trading_name": "Kabwe Mart" })
+        registered(json!({ "legal_name": "Kabwe Traders Ltd", "trading_name": "Kabwe Mart" }))
     }
 
     #[tokio::test]
-    async fn shr_21_creates_an_active_organization_founded_by_the_caller() {
+    async fn shr_21_staff_create_an_active_organization_with_a_founding_claim() {
         let router = router().await;
-        let founder = user(101).await;
+        let founder = staff(101).await;
         let response = create(&router, &founder, &key(1), kabwe()).await;
         assert_eq!(response.status(), StatusCode::CREATED);
-        let id: Uuid = json_body(response).await["organization_id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
+        let body = json_body(response).await;
+        assert!(body["founding_claim_id"].is_string(), "{body}");
+        assert!(body["claim_expires_at"].is_string(), "{body}");
+        let id: Uuid = body["organization_id"].as_str().unwrap().parse().unwrap();
 
         let mut admin = superuser().await;
         let (legal, trading, status, created_by): (String, Option<String>, String, Uuid) =
@@ -273,15 +574,14 @@ mod tests {
         assert_eq!(trading.as_deref(), Some("Kabwe Mart"));
         assert_eq!(status, "active");
         assert_eq!(created_by, founder.user_id);
-        let founding: Uuid = sqlx::query_scalar(
-            "SELECT (payload->>'founding_user_id')::uuid FROM shared.outbox_events \
-             WHERE event_type = 'organization.created' AND aggregate_id = $1",
+        let claim: (String, String) = sqlx::query_as(
+            "SELECT phone_e164, status FROM shared.founding_claims WHERE organization_id = $1",
         )
         .bind(id)
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        assert_eq!(founding, founder.user_id);
+        assert_eq!(claim, (testing::seeded_phone(900), "pending".into()));
     }
 
     async fn created_event_product(id: Uuid) -> Value {
@@ -298,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn pos_26_the_organization_created_event_names_the_product() {
         let router = router().await;
-        let founder = user(111).await;
+        let founder = staff(111).await;
         for (n, product) in [
             (11, "restaurant"),
             (12, "fuel"),
@@ -320,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn pos_26_an_organization_created_without_a_product_runs_retail() {
         let router = router().await;
-        let founder = user(112).await;
+        let founder = staff(112).await;
         let response = create(&router, &founder, &key(15), kabwe()).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let id: Uuid = json_body(response).await["organization_id"]
@@ -334,7 +634,7 @@ mod tests {
     #[tokio::test]
     async fn pos_26_an_unknown_product_is_400_invalid_product_and_nothing_is_created() {
         let router = router().await;
-        let founder = user(113).await;
+        let founder = staff(113).await;
         for (n, product) in [(16, "bar"), (17, "Retail"), (18, "")] {
             let body = json!({ "legal_name": "Kabwe Traders Ltd", "product": product });
             let response = create(&router, &founder, &key(n), body).await;
@@ -357,7 +657,7 @@ mod tests {
     #[tokio::test]
     async fn pos_26_the_same_key_with_another_product_is_409_idempotency_conflict() {
         let router = router().await;
-        let founder = user(114).await;
+        let founder = staff(114).await;
         let cafe = json!({ "legal_name": "Kabwe Traders Ltd", "product": "restaurant" });
         let first = create(&router, &founder, &key(20), cafe.clone()).await;
         assert_eq!(first.status(), StatusCode::CREATED);
@@ -375,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn a_retry_with_the_same_key_and_body_returns_the_same_organization() {
         let router = router().await;
-        let founder = user(102).await;
+        let founder = staff(102).await;
         let first = create(&router, &founder, &key(2), kabwe()).await;
         assert_eq!(first.status(), StatusCode::CREATED);
         let first = json_body(first).await;
@@ -388,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn the_same_key_with_a_different_body_is_409_idempotency_conflict() {
         let router = router().await;
-        let founder = user(103).await;
+        let founder = staff(103).await;
         let first = create(&router, &founder, &key(3), kabwe()).await;
         assert_eq!(first.status(), StatusCode::CREATED);
         let other = json!({ "legal_name": "Ndola Hardware Ltd" });
@@ -405,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn another_user_with_the_same_key_gets_their_own_organization() {
         let router = router().await;
-        let (first, second) = (user(104).await, user(105).await);
+        let (first, second) = (staff(104).await, staff(105).await);
         let a = json_body(create(&router, &first, &key(4), kabwe()).await).await;
         let response = create(&router, &second, &key(4), kabwe()).await;
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -459,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn a_held_users_token_is_401_and_nothing_is_created() {
         let router = router().await;
-        let held = user(106).await;
+        let held = staff(106).await;
         sqlx::query("UPDATE shared.users SET status = 'held' WHERE id = $1")
             .bind(held.user_id)
             .execute(&mut superuser().await)
@@ -476,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_or_malformed_idempotency_key_is_400() {
         let router = router().await;
-        let founder = user(107).await;
+        let founder = staff(107).await;
         let bearer = &founder.bearer;
         let body = kabwe().to_string();
         for key in [
@@ -498,7 +798,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_body_is_400_invalid_request() {
         let router = router().await;
-        let founder = user(108).await;
+        let founder = staff(108).await;
         let bearer = &founder.bearer;
         for body in [
             "not json",
@@ -519,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_names_are_400_with_their_code() {
         let router = router().await;
-        let founder = user(109).await;
+        let founder = staff(109).await;
         let long = "x".repeat(201);
         let cases = [
             (json!({ "legal_name": "   " }), "legal_name_required"),
@@ -538,5 +838,556 @@ mod tests {
             assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
         }
         assert_eq!(organizations_founded_by(&founder).await, 0);
+    }
+
+    #[tokio::test]
+    async fn usr_01_a_user_without_register_business_is_403_not_permitted() {
+        let router = router().await;
+        let shopkeeper = user(120).await;
+        let response = create(&router, &shopkeeper, &key(30), kabwe()).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        assert_eq!(organizations_founded_by(&shopkeeper).await, 0);
+    }
+
+    #[tokio::test]
+    async fn usr_01_the_owner_phone_and_tpin_are_required_and_checked() {
+        let router = router().await;
+        let founder = staff(121).await;
+        let cases = [
+            (
+                json!({ "legal_name": "Kabwe", "owner_phone": "0971", "tpin": "1002003004" }),
+                "invalid_phone",
+            ),
+            (
+                json!({ "legal_name": "Kabwe", "owner_phone": "+260977000001", "tpin": "12345" }),
+                "invalid_tpin",
+            ),
+        ];
+        for (n, (body, code)) in (31..).zip(cases) {
+            let response = post(
+                &router,
+                Some(&founder.bearer),
+                Some(&key(n)),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
+        }
+        for (n, body) in (33..).zip([
+            json!({ "legal_name": "Kabwe", "tpin": "1002003004" }),
+            json!({ "legal_name": "Kabwe", "owner_phone": "+260977000001" }),
+        ]) {
+            let response = post(
+                &router,
+                Some(&founder.bearer),
+                Some(&key(n)),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request"
+            );
+        }
+        assert_eq!(organizations_founded_by(&founder).await, 0);
+    }
+
+    async fn send(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        authorization: Option<&str>,
+        key: Option<&str>,
+    ) -> Response<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-request-id", "req-orgs");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Staff user `staff_n` registers a business for user `owner_n`'s phone;
+    /// returns the organization and the claim.
+    async fn register(router: &Router, staff_n: u32, owner_n: u32, key_n: u32) -> (String, String) {
+        register_by(router, &staff(staff_n).await, owner_n, key_n).await
+    }
+
+    async fn register_by(
+        router: &Router,
+        registrar: &SeededUser,
+        owner_n: u32,
+        key_n: u32,
+    ) -> (String, String) {
+        let body = json!({
+            "legal_name": "Mansa Traders Ltd",
+            "owner_phone": testing::seeded_phone(owner_n),
+            "tpin": "1002003004",
+        });
+        let response = create(router, registrar, &key(key_n), body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        (
+            body["organization_id"].as_str().unwrap().to_owned(),
+            body["founding_claim_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn usr_01_the_owner_lists_and_accepts_their_founding_claim() {
+        let router = router().await;
+        let (org, claim) = register(&router, 130, 131, 40).await;
+        let owner = user(131).await;
+
+        let mine = send(
+            &router,
+            "GET",
+            "/v1/me/founding-claims",
+            Some(&owner.bearer),
+            None,
+        )
+        .await;
+        assert_eq!(mine.status(), StatusCode::OK);
+        let mine = json_body(mine).await;
+        assert_eq!(
+            mine["founding_claims"][0]["founding_claim_id"],
+            json!(claim)
+        );
+        assert_eq!(
+            mine["founding_claims"][0]["legal_name"],
+            "Mansa Traders Ltd"
+        );
+        assert_eq!(mine["founding_claims"][0]["tpin"], "1002003004");
+
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        let accepted = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(41))).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let accepted = json_body(accepted).await;
+        assert_eq!(
+            accepted,
+            json!({ "organization_id": org, "founding_claim_id": claim })
+        );
+        let again = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(41))).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(json_body(again).await, accepted);
+        let other_key = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(42))).await;
+        assert_eq!(
+            refusal(other_key, StatusCode::NOT_FOUND).await,
+            "claim_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn someone_elses_claim_or_a_bad_id_is_404_claim_not_found() {
+        let router = router().await;
+        let (_, claim) = register(&router, 140, 141, 50).await;
+        let stranger = user(142).await;
+        let mine = send(
+            &router,
+            "GET",
+            "/v1/me/founding-claims",
+            Some(&stranger.bearer),
+            None,
+        )
+        .await;
+        assert_eq!(json_body(mine).await, json!({ "founding_claims": [] }));
+        for uri in [
+            format!("/v1/founding-claims/{claim}/accept"),
+            "/v1/founding-claims/not-a-uuid/accept".to_owned(),
+        ] {
+            let response = send(
+                &router,
+                "POST",
+                &uri,
+                Some(&stranger.bearer),
+                Some(&key(51)),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "claim_not_found",
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_on_a_suspended_organization_is_403_organization_inactive() {
+        let router = router().await;
+        let (org, claim) = register(&router, 150, 151, 60).await;
+        sqlx::query(
+            "UPDATE shared.organizations SET status = 'suspended', version = 2 WHERE id = $1::uuid",
+        )
+        .bind(&org)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        let owner = user(151).await;
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        let response = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(61))).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "organization_inactive"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_claim_routes_need_a_bearer_and_accepting_needs_a_key() {
+        let router = router().await;
+        let (_, claim) = register(&router, 160, 161, 70).await;
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        for (method, uri) in [("GET", "/v1/me/founding-claims"), ("POST", uri.as_str())] {
+            let response = send(&router, method, uri, None, Some(&key(71))).await;
+            assert_eq!(
+                refusal(response, StatusCode::UNAUTHORIZED).await,
+                "unauthenticated",
+                "{method} {uri}"
+            );
+        }
+        let owner = user(161).await;
+        let response = send(&router, "POST", &uri, Some(&owner.bearer), None).await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "invalid_idempotency_key"
+        );
+    }
+
+    async fn send_json(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        user: &SeededUser,
+        key: Option<&str>,
+        body: Value,
+    ) -> Response<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-request-id", "req-orgs")
+            .header("authorization", &user.bearer);
+        if let Some(key) = key {
+            request = request.header("idempotency-key", key);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn cancel(
+        router: &Router,
+        staff: &SeededUser,
+        claim: &str,
+        key_n: u32,
+    ) -> Response<Body> {
+        let uri = format!("/v1/founding-claims/{claim}/cancel");
+        let body = json!({ "reason": "sent to the wrong number" });
+        send_json(router, "POST", &uri, staff, Some(&key(key_n)), body).await
+    }
+
+    async fn issue(
+        router: &Router,
+        staff: &SeededUser,
+        org: &str,
+        owner_n: u32,
+        key_n: u32,
+    ) -> Response<Body> {
+        let uri = format!("/v1/organizations/{org}/founding-claims");
+        let body = json!({ "owner_phone": testing::seeded_phone(owner_n) });
+        send_json(router, "POST", &uri, staff, Some(&key(key_n)), body).await
+    }
+
+    fn correction() -> Value {
+        json!({
+            "legal_name": "Mansa General Dealers Ltd",
+            "trading_name": "Mansa Mart",
+            "product": "restaurant",
+            "tpin": "2003004005",
+        })
+    }
+
+    async fn correct(
+        router: &Router,
+        staff: &SeededUser,
+        org: &str,
+        key_n: u32,
+        body: Value,
+    ) -> Response<Body> {
+        let uri = format!("/v1/organizations/{org}/registration");
+        send_json(router, "PATCH", &uri, staff, Some(&key(key_n)), body).await
+    }
+
+    #[tokio::test]
+    async fn usr_01_staff_cancel_a_claim_and_the_owner_can_no_longer_accept_it() {
+        let router = router().await;
+        let registrar = staff(200).await;
+        let (org, claim) = register_by(&router, &registrar, 201, 200).await;
+
+        let response = cancel(&router, &registrar, &claim, 201).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(
+            body,
+            json!({ "founding_claim_id": claim, "organization_id": org, "status": "cancelled" })
+        );
+        let again = cancel(&router, &registrar, &claim, 201).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(json_body(again).await, body);
+        let other_key = cancel(&router, &registrar, &claim, 202).await;
+        assert_eq!(
+            refusal(other_key, StatusCode::CONFLICT).await,
+            "claim_not_pending"
+        );
+
+        let owner = user(201).await;
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        let response = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(203))).await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "claim_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_needs_a_reason() {
+        let router = router().await;
+        let registrar = staff(210).await;
+        let (_, claim) = register_by(&router, &registrar, 211, 210).await;
+        let uri = format!("/v1/founding-claims/{claim}/cancel");
+        let long = "x".repeat(501);
+        for (n, body, code) in [
+            (211, json!({ "reason": "  " }), "reason_required"),
+            (212, json!({ "reason": long }), "reason_too_long"),
+            (
+                213,
+                json!({ "reason": "a\nb" }),
+                "reason_has_control_character",
+            ),
+            (214, json!({}), "invalid_request"),
+        ] {
+            let response = send_json(&router, "POST", &uri, &registrar, Some(&key(n)), body).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn usr_01_staff_issue_a_new_claim_once_the_old_one_is_cancelled() {
+        let router = router().await;
+        let registrar = staff(220).await;
+        let (org, claim) = register_by(&router, &registrar, 221, 220).await;
+
+        let open = issue(&router, &registrar, &org, 222, 221).await;
+        assert_eq!(refusal(open, StatusCode::CONFLICT).await, "claim_pending");
+
+        assert_eq!(
+            cancel(&router, &registrar, &claim, 222).await.status(),
+            StatusCode::OK
+        );
+        let response = issue(&router, &registrar, &org, 222, 223).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        assert_eq!(body["organization_id"], json!(org));
+        assert!(body["claim_expires_at"].is_string(), "{body}");
+        let again = issue(&router, &registrar, &org, 222, 223).await;
+        assert_eq!(json_body(again).await, body);
+
+        let owner = user(222).await;
+        let mine = send(
+            &router,
+            "GET",
+            "/v1/me/founding-claims",
+            Some(&owner.bearer),
+            None,
+        )
+        .await;
+        assert_eq!(
+            json_body(mine).await["founding_claims"][0]["founding_claim_id"],
+            body["founding_claim_id"]
+        );
+
+        let uri = format!("/v1/organizations/{org}/founding-claims");
+        let bad = json!({ "owner_phone": "0971" });
+        let response = send_json(&router, "POST", &uri, &registrar, Some(&key(224)), bad).await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "invalid_phone"
+        );
+    }
+
+    #[tokio::test]
+    async fn usr_01_staff_correct_a_registration_while_its_claim_is_open() {
+        let router = router().await;
+        let registrar = staff(230).await;
+        let (org, claim) = register_by(&router, &registrar, 231, 230).await;
+
+        let response = correct(&router, &registrar, &org, 231, correction()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["organization_id"], json!(org));
+        assert_ne!(body["founding_claim_id"], json!(claim));
+        let again = correct(&router, &registrar, &org, 231, correction()).await;
+        assert_eq!(json_body(again).await, body);
+        let mut other = correction();
+        other["tpin"] = json!("3004005006");
+        let conflict = correct(&router, &registrar, &org, 231, other).await;
+        assert_eq!(
+            refusal(conflict, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+
+        let owner = user(231).await;
+        let mine = json_body(
+            send(
+                &router,
+                "GET",
+                "/v1/me/founding-claims",
+                Some(&owner.bearer),
+                None,
+            )
+            .await,
+        )
+        .await;
+        let listed = &mine["founding_claims"][0];
+        assert_eq!(listed["legal_name"], "Mansa General Dealers Ltd");
+        assert_eq!(listed["product"], "restaurant");
+        assert_eq!(listed["tpin"], "2003004005");
+
+        for (n, body, code) in [
+            (
+                232,
+                json!({ "legal_name": " ", "tpin": "2003004005" }),
+                "legal_name_required",
+            ),
+            (
+                233,
+                json!({ "legal_name": "Mansa", "tpin": "12" }),
+                "invalid_tpin",
+            ),
+            (
+                234,
+                json!({ "legal_name": "Mansa", "tpin": "2003004005", "product": "bar" }),
+                "invalid_product",
+            ),
+            (235, json!({ "legal_name": "Mansa" }), "invalid_request"),
+        ] {
+            let response = correct(&router, &registrar, &org, n, body).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn usr_01_an_accepted_registration_is_409_already_founded() {
+        let router = router().await;
+        let registrar = staff(240).await;
+        let (org, claim) = register_by(&router, &registrar, 241, 240).await;
+        let owner = user(241).await;
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        let accepted = send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(241))).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+
+        let response = correct(&router, &registrar, &org, 242, correction()).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "already_founded"
+        );
+        let response = issue(&router, &registrar, &org, 243, 243).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "already_founded"
+        );
+    }
+
+    #[tokio::test]
+    async fn usr_01_without_register_business_the_staff_routes_are_403_not_permitted() {
+        let router = router().await;
+        let (org, claim) = register(&router, 250, 251, 250).await;
+        // The owner themselves holds no grant either.
+        let owner = user(251).await;
+        for response in [
+            cancel(&router, &owner, &claim, 251).await,
+            issue(&router, &owner, &org, 252, 252).await,
+            correct(&router, &owner, &org, 253, correction()).await,
+        ] {
+            assert_eq!(
+                refusal(response, StatusCode::FORBIDDEN).await,
+                "not_permitted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_malformed_id_is_404_for_staff() {
+        let router = router().await;
+        let registrar = staff(260).await;
+        let unknown = Uuid::now_v7().to_string();
+        let response = cancel(&router, &registrar, &unknown, 261).await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "claim_not_found"
+        );
+        let response = cancel(&router, &registrar, "not-a-uuid", 262).await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "claim_not_found"
+        );
+        for org in [unknown.as_str(), "not-a-uuid"] {
+            let response = issue(&router, &registrar, org, 263, 263).await;
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "organization_not_found",
+                "{org}"
+            );
+            let response = correct(&router, &registrar, org, 264, correction()).await;
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "organization_not_found",
+                "{org}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_staff_routes_need_a_key() {
+        let router = router().await;
+        let registrar = staff(270).await;
+        let (org, claim) = register_by(&router, &registrar, 271, 270).await;
+        for (method, uri, body) in [
+            (
+                "POST",
+                format!("/v1/founding-claims/{claim}/cancel"),
+                json!({ "reason": "wrong number" }),
+            ),
+            (
+                "POST",
+                format!("/v1/organizations/{org}/founding-claims"),
+                json!({ "owner_phone": testing::seeded_phone(272) }),
+            ),
+            (
+                "PATCH",
+                format!("/v1/organizations/{org}/registration"),
+                correction(),
+            ),
+        ] {
+            let response = send_json(&router, method, &uri, &registrar, None, body).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_idempotency_key",
+                "{method} {uri}"
+            );
+        }
     }
 }

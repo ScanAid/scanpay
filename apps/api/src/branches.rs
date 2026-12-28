@@ -1,5 +1,5 @@
 //! `POST /v1/branches`, `GET /v1/branches`, `PATCH /v1/branches/{id}` and
-//! `POST /v1/branches/{id}/close`: an organization's branches (04 §8.0.2; U6, decided 23 Dec 2026).
+//! `POST /v1/branches/{id}/close`, `POST /v1/branches/{id}/connect-ref` (slice 2b): an organization's branches (04 §8.0.2; U6, decided 23 Dec 2026).
 //!
 //! Creating, renaming and closing need `branch.manage` (Owner only); any active member
 //! may list. Roles stay organization-wide: a branch attributes and filters, it
@@ -40,6 +40,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/branches", get(list).post(create))
         .route("/v1/branches/{id}", patch(rename))
         .route("/v1/branches/{id}/close", post(close))
+        .route("/v1/branches/{id}/connect-ref", post(change_connect_ref))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
 }
@@ -278,6 +279,34 @@ async fn close(
     respond(
         &headers,
         "close_branch",
+        &organization_of(&signed_in),
+        StatusCode::OK,
+        result,
+    )
+}
+
+/// Slice 2b: the Owner gives a branch a new connect reference, cancelling
+/// its open enrollment codes and ending a pause after wrong codes.
+async fn change_connect_ref(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(branch_id)) = id else {
+        return invalid_request(&headers);
+    };
+    let result =
+        branch::change_connect_ref(&pool, &signed_in, key, request_id(&headers), branch_id).await;
+    respond(
+        &headers,
+        "change_connect_ref",
         &organization_of(&signed_in),
         StatusCode::OK,
         result,
@@ -947,6 +976,109 @@ mod tests {
             )
             .await,
             "unauthenticated"
+        );
+    }
+
+    // POST /v1/branches/{id}/connect-ref (slice 2b) --------------------------
+
+    async fn change_ref(router: &Router, bearer: &str, n: u32, branch: &str) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            &format!("/v1/branches/{branch}/connect-ref"),
+            Some(bearer),
+            Some(&key(n)),
+            "",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn slice_2b_the_owner_changes_a_branchs_connect_reference() {
+        let router = router().await;
+        let owner = user(80).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        let default = &listed["branches"][0];
+        let id = default["branch_id"].as_str().unwrap().to_owned();
+        let before = default["connect_ref"].as_str().unwrap().to_owned();
+        assert_eq!(before.len(), 5);
+
+        let response = change_ref(&router, &bearer, 80, &id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let changed = json_body(response).await;
+        assert_ne!(changed["connect_ref"], before.as_str());
+        assert_eq!(changed["branch_id"], id.as_str());
+        let again = json_body(change_ref(&router, &bearer, 80, &id).await).await;
+        assert_eq!(again, changed, "a retry repeats the answer");
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        assert_eq!(listed["branches"][0]["connect_ref"], changed["connect_ref"]);
+
+        let made = json_body(create(&router, &bearer, 81, kitwe()).await).await;
+        assert_eq!(made["connect_ref"].as_str().unwrap().len(), 5);
+        let other_id = made["branch_id"].as_str().unwrap();
+        assert_eq!(
+            refusal(
+                change_ref(&router, &bearer, 80, other_id).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        close(&router, &bearer, 82, other_id).await;
+        assert_eq!(
+            refusal(
+                change_ref(&router, &bearer, 83, other_id).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "branch_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2b_only_an_owner_changes_it_and_never_another_organizations() {
+        let router = router().await;
+        let (owner, manager, other) = (user(84).await, user(85).await, user(86).await);
+        let (org, other_org) = (organization(&owner).await, organization(&other).await);
+        testing::seed_member(&options().await, org, manager.user_id, "manager", "active").await;
+        let bearer = bound(&owner, org).await;
+        let id = json_body(list(&router, Some(&bearer)).await).await["branches"][0]["branch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            refusal(
+                change_ref(&router, &bound(&manager, org).await, 84, &id).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "not_permitted"
+        );
+        assert_eq!(
+            refusal(
+                change_ref(&router, &bound(&other, other_org).await, 85, &id).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
+        assert_eq!(
+            refusal(
+                send(
+                    &router,
+                    "POST",
+                    &format!("/v1/branches/{id}/connect-ref"),
+                    Some(&bearer),
+                    None,
+                    ""
+                )
+                .await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_idempotency_key"
         );
     }
 }
