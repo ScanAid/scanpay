@@ -49,7 +49,10 @@ async fn router() -> Router {
     let pool = testing::app_pool(&options().await, 2).await;
     let routes = crate::api_routes(
         &pool,
-        &AuthKey::new(&[7; 32]).unwrap(),
+        crate::Secrets {
+            auth_key: &AuthKey::new(&[7; 32]).unwrap(),
+            pin_pepper: &scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap(),
+        },
         OtpDelivery::Unavailable,
         TrustedProxies::default(),
         Limits::new(SMALL),
@@ -277,6 +280,7 @@ const FEW: SignInQuotas = SignInQuotas {
     request_code: 2,
     verify_code: 3,
     refresh: 4,
+    till: 5,
     window: Duration::from_secs(600),
 };
 
@@ -286,7 +290,10 @@ async fn sign_in_router(trusted: TrustedProxies) -> Router {
     let pool = testing::app_pool(&options().await, 2).await;
     let routes = crate::api_routes(
         &pool,
-        &AuthKey::new(&[7; 32]).unwrap(),
+        crate::Secrets {
+            auth_key: &AuthKey::new(&[7; 32]).unwrap(),
+            pin_pepper: &scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap(),
+        },
         OtpDelivery::LocalFixed("123456".parse().unwrap()),
         trusted,
         Limits::unlimited(),
@@ -380,6 +387,57 @@ async fn verifying_and_refreshing_are_counted_separately_and_before_the_body_is_
         StatusCode::ACCEPTED,
         "requesting a code has its own count"
     );
+}
+
+/// Slice 1: a till with no token (a challenge, its sign-in list, a PIN
+/// sign-in) shares one count per address, before the body is read.
+#[tokio::test]
+async fn adr_018_a_till_with_no_token_is_limited_per_address() {
+    let router = sign_in_router(TrustedProxies::default()).await;
+    let (a, b) = (from(&router, [10, 4, 2, 1]), from(&router, [10, 4, 2, 2]));
+    let device = uuid::Uuid::now_v7();
+    for _ in 0..3 {
+        let answer = post(
+            &a,
+            &format!("/v1/devices/{device}/challenges"),
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::CREATED);
+    }
+    let answer = post(
+        &a,
+        &format!("/v1/devices/{device}/sign-in-list"),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    let answer = post(&a, "/v1/cashier-sessions/pin", json!({}), None).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_limited_for(
+        &post(
+            &a,
+            &format!("/v1/devices/{device}/challenges"),
+            json!({}),
+            None,
+        )
+        .await,
+        600,
+    );
+    assert_limited_for(
+        &post(&a, "/v1/cashier-sessions/pin", json!({}), None).await,
+        600,
+    );
+    let answer = post(
+        &b,
+        &format!("/v1/devices/{device}/challenges"),
+        json!({}),
+        None,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "another address");
 }
 
 #[tokio::test]

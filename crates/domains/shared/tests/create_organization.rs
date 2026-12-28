@@ -1,11 +1,20 @@
-//! `create_organization` (04 §8.0.4) against real PostgreSQL with the real
-//! roles: `shr_21`, replay, and the `user_held` refusal.
+//! `create_organization` (04 §8.0.4; decided by Mwapsam 27 Dec 2026: ScanPay
+//! registers businesses, nobody signs up alone) against real PostgreSQL with
+//! the real roles: only staff with `register_business` create one, for its
+//! owner's phone and TPIN; the organization starts with a pending founding
+//! claim and no member. `shr_21`, replay, `not_permitted` and `user_held`.
 //!
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_shared_create_org_test`.
 
-use scanpay_shared::{db, domain::NewOrganization};
-use scanpay_tx::{CommandError, Outcome, authenticate, testing};
-use scanpay_types::IdempotencyKey;
+use scanpay_shared::{
+    db,
+    domain::{
+        NewOrganization,
+        registration::{Registration, Tpin},
+    },
+};
+use scanpay_tx::{CommandError, Outcome, SignedIn, authenticate, testing};
+use scanpay_types::{IdempotencyKey, PhoneE164, Product};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -31,8 +40,23 @@ fn key(n: u32) -> IdempotencyKey {
     format!("0193b3a0-0000-7000-8000-{n:012x}").parse().unwrap()
 }
 
-fn request(legal_name: &str) -> NewOrganization {
-    NewOrganization::parse(legal_name, Some("Kabwe Corner Shop")).unwrap()
+fn registration(legal_name: &str, owner_phone: &str) -> Registration {
+    Registration::new(
+        NewOrganization::parse(legal_name, Some("Kabwe Corner Shop")).unwrap(),
+        PhoneE164::parse(owner_phone).unwrap(),
+        Tpin::parse("1002003004").unwrap(),
+    )
+}
+
+/// A signed-in user holding `register_business`.
+async fn staff(n: u32) -> (Uuid, SignedIn) {
+    let seeded = testing::seed_user(&options().await, n).await;
+    testing::seed_staff_grant(&options().await, seeded.user_id, "register_business").await;
+    let signed_in = authenticate(&pool().await, &seeded.token)
+        .await
+        .unwrap()
+        .unwrap();
+    (seeded.user_id, signed_in)
 }
 
 fn organization_id(outcome: &Outcome) -> Uuid {
@@ -43,125 +67,235 @@ fn organization_id(outcome: &Outcome) -> Uuid {
 }
 
 #[tokio::test]
-async fn create_organization_creates_an_active_organization_founded_by_the_user() {
-    let seeded = testing::seed_user(&options().await, 1).await;
+async fn staff_create_an_active_organization_with_its_tpin_and_no_member() {
+    let (staff_id, signed_in) = staff(1).await;
     let pool = pool().await;
-    let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
     let completed = db::create_organization(
         &pool,
         &signed_in,
         key(1),
         "req-1",
-        &request("Kabwe Traders Ltd"),
+        &registration("Kabwe Traders Ltd", "+260977100001"),
     )
     .await
     .unwrap();
     let org = organization_id(&completed.outcome);
 
-    let (legal, trading, status, founder, version): (String, Option<String>, String, Uuid, i64) =
-        sqlx::query_as(
-            "SELECT legal_name, trading_name, status, created_by_user_id, version \
-             FROM shared.organizations WHERE id = $1",
-        )
-        .bind(org)
-        .fetch_one(&mut superuser().await)
-        .await
-        .unwrap();
+    let mut admin = superuser().await;
+    let row: (String, Option<String>, String, Uuid, Option<String>, i64) = sqlx::query_as(
+        "SELECT legal_name, trading_name, status, created_by_user_id, tpin, version \
+         FROM shared.organizations WHERE id = $1",
+    )
+    .bind(org)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
     assert_eq!(
+        row,
         (
-            legal.as_str(),
-            trading.as_deref(),
-            status.as_str(),
-            founder,
-            version
-        ),
-        (
-            "Kabwe Traders Ltd",
-            Some("Kabwe Corner Shop"),
-            "active",
-            seeded.user_id,
+            "Kabwe Traders Ltd".into(),
+            Some("Kabwe Corner Shop".into()),
+            "active".into(),
+            staff_id,
+            Some("1002003004".into()),
             1
+        )
+    );
+    let members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM organization.memberships WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(members, 0, "the staff member never becomes a member");
+    let audited: (Uuid, String) = sqlx::query_as(
+        "SELECT actor_ref, action FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(audited, (staff_id, "create_organization".into()));
+}
+
+#[tokio::test]
+async fn the_organization_starts_with_a_pending_claim_for_its_owners_phone_valid_30_days() {
+    let (staff_id, signed_in) = staff(2).await;
+    let completed = db::create_organization(
+        &pool().await,
+        &signed_in,
+        key(2),
+        "req-2",
+        &registration("Lusaka Hardware", "0977100002"),
+    )
+    .await
+    .unwrap();
+    let Outcome::Succeeded(result) = &completed.outcome else {
+        panic!("{completed:?}")
+    };
+    let org = organization_id(&completed.outcome);
+    let claim: Uuid = result["founding_claim_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let row: (Uuid, String, String, String, String, Uuid, bool) = sqlx::query_as(
+        "SELECT organization_id, phone_e164, legal_name, tpin, status, created_by_user_id, \
+                expires_at = created_at + interval '30 days' \
+         FROM shared.founding_claims WHERE id = $1",
+    )
+    .bind(claim)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            org,
+            "+260977100002".into(),
+            "Lusaka Hardware".into(),
+            "1002003004".into(),
+            "pending".into(),
+            staff_id,
+            true
         )
     );
 }
 
 #[tokio::test]
-async fn shr_21_organization_created_event_names_the_founder() {
-    let seeded = testing::seed_user(&options().await, 2).await;
-    let pool = pool().await;
-    let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    let completed = db::create_organization(
-        &pool,
-        &signed_in,
-        key(2),
-        "req-2",
-        &request("Lusaka Hardware"),
-    )
-    .await
-    .unwrap();
+async fn shr_21_organization_created_v2_names_the_claim_and_no_founder() {
+    let (_, signed_in) = staff(3).await;
+    let request = Registration::new(
+        registration("Ndola Cafe", "+260977100003")
+            .organization()
+            .clone()
+            .with_product(Product::Restaurant),
+        PhoneE164::parse("+260977100003").unwrap(),
+        Tpin::parse("1002003004").unwrap(),
+    );
+    let completed = db::create_organization(&pool().await, &signed_in, key(3), "req-3", &request)
+        .await
+        .unwrap();
+    let Outcome::Succeeded(result) = &completed.outcome else {
+        panic!("{completed:?}")
+    };
     let org = organization_id(&completed.outcome);
 
-    let payload: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload FROM shared.outbox_events \
+    let (version, payload): (i32, serde_json::Value) = sqlx::query_as(
+        "SELECT event_version, payload FROM shared.outbox_events \
          WHERE event_type = 'organization.created' AND aggregate_id = $1 AND organization_id = $1",
     )
     .bind(org)
     .fetch_one(&mut superuser().await)
     .await
     .unwrap();
+    assert_eq!(version, 2);
     assert_eq!(
         payload,
         serde_json::json!({
             "organization_id": org,
-            "founding_user_id": seeded.user_id,
-            "product": "retail",
+            "founding_claim_id": result["founding_claim_id"],
+            "product": "restaurant",
         })
     );
 }
 
 #[tokio::test]
 async fn a_retry_returns_the_same_organization_and_a_changed_request_conflicts() {
-    let seeded = testing::seed_user(&options().await, 3).await;
+    let (_, signed_in) = staff(4).await;
     let pool = pool().await;
-    let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    let first =
-        db::create_organization(&pool, &signed_in, key(3), "req-3", &request("Ndola Fresh"))
-            .await
-            .unwrap();
-    let again =
-        db::create_organization(&pool, &signed_in, key(3), "req-3b", &request("Ndola Fresh"))
-            .await
-            .unwrap();
+    let request = registration("Kitwe Fresh", "+260977100004");
+    let first = db::create_organization(&pool, &signed_in, key(4), "req-4", &request)
+        .await
+        .unwrap();
+    let again = db::create_organization(&pool, &signed_in, key(4), "req-4b", &request)
+        .await
+        .unwrap();
     assert!(again.replayed);
     assert_eq!(
         organization_id(&first.outcome),
         organization_id(&again.outcome)
     );
 
-    let err = db::create_organization(
-        &pool,
-        &signed_in,
-        key(3),
-        "req-3c",
-        &request("Ndola Fresh Ltd"),
-    )
-    .await
-    .unwrap_err();
+    let other_owner = registration("Kitwe Fresh", "+260977100005");
+    let err = db::create_organization(&pool, &signed_in, key(4), "req-4c", &other_owner)
+        .await
+        .unwrap_err();
     assert!(matches!(err, CommandError::IdempotencyConflict), "{err:?}");
 }
 
 #[tokio::test]
-async fn a_held_user_is_refused_user_held() {
-    let seeded = testing::seed_user(&options().await, 4).await;
+async fn usr_01_a_user_without_register_business_is_refused_not_permitted() {
+    let seeded = testing::seed_user(&options().await, 5).await;
+    testing::seed_staff_grant(&options().await, seeded.user_id, "manage_owners").await;
     let pool = pool().await;
     let signed_in = authenticate(&pool, &seeded.token).await.unwrap().unwrap();
-    sqlx::query("UPDATE shared.users SET status = 'held' WHERE id = $1")
-        .bind(seeded.user_id)
+    let err = db::create_organization(
+        &pool,
+        &signed_in,
+        key(5),
+        "req-5",
+        &registration("Solwezi Motors", "+260977100006"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, CommandError::Refused("not_permitted")),
+        "{err:?}"
+    );
+
+    let created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.organizations WHERE created_by_user_id = $1",
+    )
+    .bind(seeded.user_id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(created, 0);
+}
+
+#[tokio::test]
+async fn a_revoked_grant_is_refused_not_permitted() {
+    let (staff_id, signed_in) = staff(6).await;
+    sqlx::query("UPDATE shared.staff_grants SET revoked_at = clock_timestamp() WHERE user_id = $1")
+        .bind(staff_id)
         .execute(&mut superuser().await)
         .await
         .unwrap();
-    let err = db::create_organization(&pool, &signed_in, key(4), "req-4", &request("Kitwe Motors"))
+    let err = db::create_organization(
+        &pool().await,
+        &signed_in,
+        key(6),
+        "req-6",
+        &registration("Chipata Stores", "+260977100007"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, CommandError::Refused("not_permitted")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_user_is_refused_user_held() {
+    let (staff_id, signed_in) = staff(7).await;
+    sqlx::query("UPDATE shared.users SET status = 'held' WHERE id = $1")
+        .bind(staff_id)
+        .execute(&mut superuser().await)
         .await
-        .unwrap_err();
+        .unwrap();
+    let err = db::create_organization(
+        &pool().await,
+        &signed_in,
+        key(7),
+        "req-7",
+        &registration("Kitwe Motors", "+260977100008"),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, CommandError::Refused("user_held")), "{err:?}");
 }

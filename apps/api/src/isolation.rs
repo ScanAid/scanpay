@@ -62,13 +62,73 @@ const EXEMPT: &[(&str, &str, &str)] = &[
     ),
     (
         "post",
+        "/v1/me/pin",
+        "a person's own PIN, one per person in no organization (slice 1)",
+    ),
+    (
+        "post",
+        "/v1/devices/{id}/sign-in-list",
+        "no token: the organization is the signing device's; pin::tests shows another organization's till lists only its own people",
+    ),
+    (
+        "post",
+        "/v1/devices/{id}/pin-unlock",
+        "no token: the organization is the signing device's; pin::tests refuses another organization's member member_not_found and leaves their PIN locked",
+    ),
+    (
+        "post",
+        "/v1/cashier-sessions/pin",
+        "no token: the organization is the signing device's; pin::tests refuses another organization's member pin_invalid",
+    ),
+    (
+        "post",
         "/v1/organizations",
-        "creates the caller's own organization",
+        "ScanPay staff create a new organization; it names no existing one",
+    ),
+    (
+        "post",
+        "/v1/staff-invitations",
+        "ScanPay staff work outside any organization (slice R2b)",
+    ),
+    (
+        "get",
+        "/v1/staff-invitations",
+        "ScanPay staff work outside any organization (slice R2b)",
+    ),
+    (
+        "post",
+        "/v1/staff-invitations/{id}/revoke",
+        "ScanPay staff work outside any organization (slice R2b)",
+    ),
+    (
+        "post",
+        "/v1/staff-invitations/{id}/accept",
+        "a staff invitation names a phone, never an organization",
+    ),
+    (
+        "get",
+        "/v1/me/staff-invitations",
+        "the caller's own staff invitations; no organization",
+    ),
+    (
+        "get",
+        "/v1/staff-grants",
+        "ScanPay staff work outside any organization (slice R2b)",
+    ),
+    (
+        "post",
+        "/v1/staff-grants/{id}/revoke",
+        "ScanPay staff work outside any organization (slice R2b)",
     ),
     (
         "post",
         "/v1/devices",
         "the enrollment code is the credential; the caller names no organization",
+    ),
+    (
+        "post",
+        "/v1/device-enrollment-codes/check",
+        "no token: the connect reference and code are the credential; the caller names no organization (slice 2b)",
     ),
     (
         "delete",
@@ -325,7 +385,10 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     let pool = testing::app_pool(&options, 4).await;
     let routes = crate::api_routes(
         &pool,
-        &AuthKey::new(&[7; 32]).unwrap(),
+        crate::Secrets {
+            auth_key: &AuthKey::new(&[7; 32]).unwrap(),
+            pin_pepper: &scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap(),
+        },
         OtpDelivery::Unavailable,
         crate::client::TrustedProxies::default(),
         crate::limits::Limits::unlimited(),
@@ -514,6 +577,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    // A founding claim on A, as ScanPay staff leave one for an owner's phone.
+    let founding_claim = superuser_scalar(
+        "INSERT INTO shared.founding_claims \
+         (id, organization_id, phone_e164, legal_name, tpin, product, status, \
+          created_by_user_id, created_at, expires_at, version) \
+         VALUES (gen_random_uuid(), $1, '+260970000124', 'Test Organization Ltd', '1002003004', \
+                 'retail', 'pending', $2, clock_timestamp(), \
+                 clock_timestamp() + interval '30 days', 1) \
+         RETURNING id",
+        a.as_uuid(),
+        Some(a_owner.user_id),
+    )
+    .await
+    .to_string();
     // TEAM-05: with a second Owner, A's Owner asks to make the cashier
     // Finance, which waits for approval.
     member(&options, a, 4, "owner").await;
@@ -598,6 +675,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         &refund,
         &approval,
         &invitation,
+        &founding_claim,
         &a_member,
         &role_request,
         &branch,
@@ -655,6 +733,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 &format!("/v1/branches/{}", nobody()),
                 Some(json!({"name": "Mine now"})),
             ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/branches/{id}/connect-ref",
+            (&format!("/v1/branches/{branch}/connect-ref"), None),
+            (&format!("/v1/branches/{}/connect-ref", nobody()), None),
             &b_bearer,
         )
         .await;
@@ -1729,6 +1816,63 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     client
         .lists_none("/v1/members", "/v1/members", &b_bearer, &theirs)
         .await;
+    // Registrations: B's Owner sees none of A's founding claims.
+    client
+        .lists_none(
+            "/v1/me/founding-claims",
+            "/v1/me/founding-claims",
+            &b_bearer,
+            &theirs,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/founding-claims/{id}/accept",
+            (
+                &format!("/v1/founding-claims/{founding_claim}/accept"),
+                None,
+            ),
+            (&format!("/v1/founding-claims/{}/accept", nobody()), None),
+            &b_bearer,
+        )
+        .await;
+    // The staff routes on A's registration: B's Owner holds no staff grant,
+    // so A's records answer as unknown ones do. (Staff holding
+    // `register_business` work across organizations by design.)
+    for (method, operation, theirs, unknown, body) in [
+        (
+            "POST",
+            "/v1/founding-claims/{id}/cancel",
+            format!("/v1/founding-claims/{founding_claim}/cancel"),
+            format!("/v1/founding-claims/{}/cancel", nobody()),
+            json!({ "reason": "not theirs" }),
+        ),
+        (
+            "POST",
+            "/v1/organizations/{id}/founding-claims",
+            format!("/v1/organizations/{}/founding-claims", a.as_uuid()),
+            format!("/v1/organizations/{}/founding-claims", nobody()),
+            json!({ "owner_phone": "+260977000123" }),
+        ),
+        (
+            "PATCH",
+            "/v1/organizations/{id}/registration",
+            format!("/v1/organizations/{}/registration", a.as_uuid()),
+            format!("/v1/organizations/{}/registration", nobody()),
+            json!({ "legal_name": "Not Theirs Ltd", "tpin": "1002003004" }),
+        ),
+    ] {
+        client
+            .as_unknown(
+                method,
+                operation,
+                (&theirs, Some(body.clone())),
+                (&unknown, Some(body)),
+                &b_bearer,
+            )
+            .await;
+    }
     let invited = client
         .send(
             Some("/v1/invitations"),

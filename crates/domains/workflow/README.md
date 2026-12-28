@@ -6,6 +6,8 @@
 
 **TEAM-05 role-change approvals built (20 Dec 2026):** migration `20261219000010` (kind `member_role_change`, no amount, `subject_user_id`; self-review approved by Mwapsam 20 Dec 2026); `request_role_change_approval` (`consumers::role_change_requested`) and `supersede_role_change_approval` (`consumers::role_change_withdrawn`); `decide_approval` requires `team.approve` for this kind, refuses `self_approval` to the requester and the member it changes, and consumes the approver's step-up to approve (`step_up_required`); `list_approvals` shows the kind only to `team.approve` holders. Tests: `tests/role_change_approval.rs` (3; written first but not seen to fail before the code, because a build stalled).
 
+**Approvals at a till (slice 2, built test first 27 Dec 2026; ADR-018):** `decide_approval_at_till` decides a request as the member whose PIN shared checked at a till, with every rule of `decide_approval` (one shared `decide`), while the till's cashier session is live; a role change still needs the member's own device step-up (`step_up_required`). `list_approvals_at_till` gives the till the pending `till_variance` or `cash_refund` request for a subject it names (`till.operate`). Migration `20261227000008` (SELECT on `shared.cashier_session_v1`), whose self-review was approved by Mwapsam 27 Dec 2026. Tests: `tests/till_approval.rs`.
+
 **Specification:** Workflow Draft 0.3 (Claude Docs)
 
 **Owns:** Approval requests, decisions and their execution contract.

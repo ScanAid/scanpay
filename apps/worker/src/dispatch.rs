@@ -24,6 +24,12 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_organization::consumers::organization_created,
         },
         Consumer {
+            event_type: "founding_claim.accepted",
+            event_version: 1,
+            name: "organization.founding_membership",
+            consume: scanpay_organization::consumers::founding_claim_accepted,
+        },
+        Consumer {
             event_type: "membership.status_changed",
             event_version: 1,
             name: "shared.end_member_cashier_sessions",
@@ -144,22 +150,36 @@ async fn resolved<F: Future<Output = ()>>(mut future: Pin<&mut F>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scanpay_shared::{db, db::outbox::dispatch_one, domain::NewOrganization};
+    use scanpay_shared::{
+        db,
+        db::outbox::dispatch_one,
+        domain::{
+            NewOrganization,
+            registration::{Registration, Tpin},
+        },
+    };
     use scanpay_tx::{Outcome, authenticate, testing};
+    use scanpay_types::PhoneE164;
     use uuid::Uuid;
 
     #[tokio::test]
-    async fn a_new_organization_gets_its_founder_as_its_owner() {
+    async fn usr_01_a_registered_business_gets_the_owner_who_accepts_its_claim() {
         let options = testing::database("scanpay_worker_dispatch_test").await;
-        let seeded = testing::seed_user(&options, 1).await;
+        let staff = testing::seed_user(&options, 1).await;
+        testing::seed_staff_grant(&options, staff.user_id, "register_business").await;
+        let owner = testing::seed_user(&options, 2).await;
         let app = testing::app_pool(&options, 2).await;
-        let signed_in = authenticate(&app, &seeded.token).await.unwrap().unwrap();
+        let staff_in = authenticate(&app, &staff.token).await.unwrap().unwrap();
         let created = db::create_organization(
             &app,
-            &signed_in,
+            &staff_in,
             "0193b3a0-0000-7000-8000-000000000001".parse().unwrap(),
             "req-e2e",
-            &NewOrganization::parse("Kabwe Traders Ltd", None).unwrap(),
+            &Registration::new(
+                NewOrganization::parse("Kabwe Traders Ltd", None).unwrap(),
+                PhoneE164::parse(&testing::seeded_phone(2)).unwrap(),
+                Tpin::parse("1002003004").unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -167,22 +187,46 @@ mod tests {
             panic!("{created:?}")
         };
         let org: Uuid = result["organization_id"].as_str().unwrap().parse().unwrap();
+        let claim: Uuid = result["founding_claim_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
 
         let worker = testing::worker_pool(&options, 3).await;
         let consumers = consumers();
+        while dispatch_one(&worker, &consumers).await.unwrap().is_some() {}
+        let mut su = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap();
+        let members: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM organization.memberships WHERE organization_id = $1",
+        )
+        .bind(org)
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+        assert_eq!(members, 0, "registration alone makes no one a member");
+
+        let owner_in = authenticate(&app, &owner.token).await.unwrap().unwrap();
+        db::accept_founding_claim(
+            &app,
+            &owner_in,
+            "0193b3a0-0000-7000-8000-000000000002".parse().unwrap(),
+            "req-e2e-accept",
+            claim,
+        )
+        .await
+        .unwrap();
         let mut delivered = 0;
         while dispatch_one(&worker, &consumers).await.unwrap().is_some() {
             delivered += 1;
         }
         assert_eq!(
             delivered, 2,
-            "organization.created, then membership.activated"
+            "founding_claim.accepted, then membership.activated"
         );
-
-        let mut su = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
-            .await
-            .unwrap();
-        let owner: (Uuid, String, String) = sqlx::query_as(
+        let found: (Uuid, String, String) = sqlx::query_as(
             "SELECT user_id, role_code, status FROM organization.memberships \
              WHERE organization_id = $1",
         )
@@ -190,7 +234,7 @@ mod tests {
         .fetch_one(&mut su)
         .await
         .unwrap();
-        assert_eq!(owner, (seeded.user_id, "owner".into(), "active".into()));
+        assert_eq!(found, (owner.user_id, "owner".into(), "active".into()));
         let pending: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM shared.outbox_events \
              WHERE organization_id = $1 AND published_at IS NULL",
@@ -212,6 +256,23 @@ mod tests {
         )
         .await
         .expect("the loop returned");
+    }
+
+    #[test]
+    fn an_accepted_founding_claim_has_exactly_one_consumer_and_created_v2_none() {
+        let consumers = consumers();
+        let matching = |kind: &str, version: i32| -> Vec<&str> {
+            consumers
+                .iter()
+                .filter(|c| c.event_type == kind && c.event_version == version)
+                .map(|c| c.name)
+                .collect()
+        };
+        assert_eq!(
+            matching("founding_claim.accepted", 1),
+            ["organization.founding_membership"]
+        );
+        assert!(matching("organization.created", 2).is_empty());
     }
 
     #[test]

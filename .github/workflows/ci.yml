@@ -93,6 +93,7 @@ jobs:
       - name: Start the staging stack
         run: |
           AUTH_HASH_KEY="$(openssl rand -base64 32)" \
+          PIN_PEPPER="$(openssl rand -base64 32)" \
             docker compose --profile staging up -d --wait --wait-timeout 120
       - name: The API answers /health
         run: curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:3000/health

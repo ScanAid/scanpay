@@ -300,3 +300,65 @@ async fn the_consumer_reports_a_malformed_event_and_writes_nothing() {
     .unwrap();
     assert_eq!(keys, 0);
 }
+
+#[tokio::test]
+async fn usr_01_an_accepted_founding_claim_makes_its_owner_the_founder_with_the_product() {
+    let pool = pool().await;
+    let mut event = outbox_event(
+        20,
+        json!({
+            "organization_id": org(20).as_uuid(),
+            "founding_claim_id": Uuid::now_v7(),
+            "founding_user_id": founder(20),
+            "product": "restaurant",
+        }),
+    );
+    event.event_type = "founding_claim.accepted".into();
+    event.aggregate_type = "founding_claim".into();
+    event.aggregate_version = 2;
+    scanpay_organization::consumers::founding_claim_accepted(&pool, &event)
+        .await
+        .unwrap();
+    scanpay_organization::consumers::founding_claim_accepted(&pool, &event)
+        .await
+        .unwrap();
+    let mut admin = superuser().await;
+    let owners: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT user_id, role_code, founding FROM organization.memberships \
+         WHERE organization_id = $1",
+    )
+    .bind(org(20).as_uuid())
+    .fetch_all(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(owners, [(founder(20), "owner".to_owned(), true)]);
+    let product: String = sqlx::query_scalar(
+        "SELECT product FROM organization.business_settings WHERE organization_id = $1",
+    )
+    .bind(org(20).as_uuid())
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(product, "restaurant");
+}
+
+#[tokio::test]
+async fn an_accepted_claim_for_another_organization_than_its_envelope_is_malformed() {
+    let pool = pool().await;
+    let mut event = outbox_event(
+        21,
+        json!({
+            "organization_id": org(21).as_uuid(),
+            "founding_claim_id": Uuid::now_v7(),
+            "founding_user_id": founder(21),
+            "product": "retail",
+        }),
+    );
+    event.event_type = "founding_claim.accepted".into();
+    event.organization_id = Some(org(22));
+    let result = scanpay_organization::consumers::founding_claim_accepted(&pool, &event).await;
+    assert!(
+        matches!(result, Err(scanpay_tx::ConsumeError::Malformed)),
+        "{result:?}"
+    );
+}

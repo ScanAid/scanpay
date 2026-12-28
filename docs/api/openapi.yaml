@@ -36,6 +36,11 @@ tags:
   - name: sign-in
   - name: sessions
   - name: organizations
+    description: ScanPay staff register a business for its owner, who accepts the founding claim.
+  - name: staff
+    description: >-
+      ScanPay staff invite people to a staff scope (`register_business`,
+      `manage_owners`); the person accepts. Belongs to no organization.
   - name: team
     description: Invitations by phone, which the invitee accepts, and the organization's members.
   - name: approvals
@@ -149,6 +154,14 @@ paths:
         every code is that value and nothing is sent. With neither, this
         answers `503 otp_unavailable`.
         One code per phone per 60 seconds, at most 5 per phone per hour.
+
+        Sign-up is closed (ScanPay registers businesses): every number gets
+        the same answer, with the same timing, but a code is sent only to a
+        registered user's number or one holding a pending invitation, staff
+        invitation or founding claim. The code is sent after the answer, so a
+        failed send isn't reported: ask again once the cooldown has passed.
+        Show one message for every number, such as "If this number is
+        registered or invited, a code is on its way."
       operationId: requestOtp
       requestBody:
         required: true
@@ -164,7 +177,7 @@ paths:
                   examples: ["+260971234567"]
       responses:
         "202":
-          description: A code was issued. Verify it against `challenge_id`.
+          description: A challenge was stored. If the number may sign in, its code is on its way; verify it against `challenge_id`.
           content:
             application/json:
               schema:
@@ -186,14 +199,16 @@ paths:
             Retry-After: { schema: { type: integer, minimum: 1 } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "503":
-          description: "`otp_unavailable` (no code sender) or `otp_not_sent` (sending failed)."
+          description: "`otp_unavailable`: no code sender is set up."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/auth/otp/verify:
     post:
       tags: [sign-in]
       summary: Verify the code, register this device's key and start a session
       description: |
-        Creates the user if the phone number is new. The device proves it holds
+        Creates the user only for a new number holding a pending invitation,
+        staff invitation or founding claim, and only with a `display_name`;
+        any other new number is refused `otp_invalid`. The device proves it holds
         its key by signing `scanpay-enroll-v1:<challenge_id>` with ECDSA P-256
         and SHA-256. A code works once: a retry is refused `otp_invalid`, so
         no idempotency key is used. The new session has no organization; call
@@ -223,7 +238,9 @@ paths:
                 display_name:
                   type: string
                   maxLength: 100
-                  description: Used only when a new user is created. No control characters.
+                  description: |
+                    Required when a new user is created (`display_name_required`
+                    otherwise), ignored for an existing user. No control characters.
       responses:
         "200":
           description: "Signed in. Never cached (`Cache-Control: no-store`)."
@@ -237,10 +254,15 @@ paths:
                     properties:
                       new_user: { type: boolean }
         "400":
-          description: "`invalid_request`, `invalid_phone` or `device_key_invalid` (the key isn't P-256 or the proof doesn't verify; the code stays unused)."
+          description: |
+            `invalid_request`, `invalid_phone`, `device_key_invalid` (the key
+            isn't P-256 or the proof doesn't verify; the code stays unused), or
+            `display_name_required`: the code is right and this number may sign
+            up, but a new account needs a name. Nothing is kept and the code
+            stays unused: send it again with `display_name`.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`otp_invalid`: wrong, expired, used or unknown; one answer for all."
+          description: "`otp_invalid`: wrong, expired, used or unknown, or a new number with no invitation or founding claim; one answer for all."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`account_unavailable`: the number belongs to a held or closed user."
@@ -434,12 +456,18 @@ paths:
   /v1/organizations:
     post:
       tags: [organizations]
-      summary: Create an organization; the caller becomes its founder and Owner
+      summary: Register a business for its owner (ScanPay staff only)
       description: |
-        Any signed-in user may create one. The founder's Owner membership is
-        made by the worker moments later, from the `organization.created`
-        event, so the worker must be running before `POST
-        /v1/sessions/organization` can succeed for the new organization.
+        ScanPay registers businesses; nobody signs up alone (decided by
+        Mwapsam 27 Dec 2026). Only a staff member holding the
+        `register_business` grant may call this; anyone else is refused
+        `not_permitted`. The organization starts active with its TPIN, its
+        default branch `B01` and a founding claim for `owner_phone`, valid 30
+        days, and no member: the staff member never becomes one. The owner
+        signs in with that phone, checks the details (`GET
+        /v1/me/founding-claims`) and accepts (`POST
+        /v1/founding-claims/{id}/accept`); the worker then makes them the
+        founding Owner. Audited as the staff member.
       operationId: createOrganization
       security: [{ bearer: [] }]
       parameters:
@@ -455,7 +483,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [legal_name]
+              required: [legal_name, owner_phone, tpin]
               properties:
                 legal_name: { type: string, minLength: 1, maxLength: 200 }
                 trading_name: { type: string, minLength: 1, maxLength: 200 }
@@ -464,27 +492,643 @@ paths:
                   enum: [retail, restaurant, fuel, transit]
                   default: retail
                   description: The one product the organization runs (POS-26). Set here and never changed (V30 is Open); every product module refuses another product's commands with `product_not_enabled`.
+                owner_phone: { type: string, description: "The owner's phone, E.164 such as +260971234567, or the Zambian local form." }
+                tpin: { type: string, description: "The business's ZRA TPIN: 10 digits. Only the format is checked." }
       responses:
         "201":
-          description: Created. A retry with the same key and body returns the same id.
+          description: Created. A retry with the same key and body returns the same result.
           content:
             application/json:
               schema:
                 type: object
-                required: [organization_id]
+                required: [organization_id, founding_claim_id, claim_expires_at]
                 properties:
                   organization_id: { type: string, format: uuid }
+                  founding_claim_id: { type: string, format: uuid }
+                  claim_expires_at: { type: string, format: date-time }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character` or `invalid_product`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`, `invalid_product`, `invalid_phone` or `invalid_tpin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`user_held`: a hold landed after the token was checked."
+          description: "`not_permitted`: the caller holds no `register_business` grant. `user_held`: a hold landed after the token was checked."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/me/founding-claims:
+    get:
+      tags: [organizations]
+      summary: Your pending business registrations, to check and accept
+      description: Any signed-in user; no organization needs to be selected. Founding claims addressed to your own verified phone, pending and unexpired, oldest first, at most 100, with the details ScanPay registered.
+      operationId: myFoundingClaims
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The claims.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [founding_claims]
+                properties:
+                  founding_claims:
+                    type: array
+                    items:
+                      type: object
+                      required: [founding_claim_id, organization_id, legal_name, trading_name, tpin, product, expires_at]
+                      properties:
+                        founding_claim_id: { type: string, format: uuid }
+                        organization_id: { type: string, format: uuid }
+                        legal_name: { type: string }
+                        trading_name: { type: [string, "null"] }
+                        tpin: { type: string }
+                        product: { type: string, enum: [retail, restaurant, fuel, transit] }
+                        expires_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/founding-claims/{id}/accept:
+    post:
+      tags: [organizations]
+      summary: Accept a business registration and become its founding Owner
+      description: |
+        The owner whose phone ScanPay registered accepts the claim. The
+        founding Owner membership is made by the worker moments later, from
+        `founding_claim.accepted`, so `POST /v1/sessions/organization`
+        succeeds once the worker has run. An unknown claim, someone else's,
+        a cancelled or expired one, and one already accepted (with another
+        key) are all `claim_not_found`. Audited as the owner.
+      operationId: acceptFoundingClaim
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID. A retry with the same key returns the stored result.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organization_id, founding_claim_id]
+                properties:
+                  organization_id: { type: string, format: uuid }
+                  founding_claim_id: { type: string, format: uuid }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_inactive`: the organization was suspended or closed."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`claim_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/founding-claims/{id}/cancel:
+    post:
+      tags: [organizations]
+      summary: Cancel a business registration's open claim (ScanPay staff)
+      description: |
+        A staff member holding `register_business` ends a pending founding
+        claim, for example one sent to the wrong number, with a reason kept
+        on the claim. Its owner can no longer accept it (`claim_not_found`
+        for them). Issue a new one with
+        `POST /v1/organizations/{id}/founding-claims`. Audited as the staff
+        member.
+      operationId: cancelFoundingClaim
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Cancelled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [founding_claim_id, organization_id, status]
+                properties:
+                  founding_claim_id: { type: string, format: uuid }
+                  organization_id: { type: string, format: uuid }
+                  status: { type: string, enum: [cancelled] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long`, `reason_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `register_business`; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`claim_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`claim_not_pending`: it was already accepted, cancelled or expired; `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/organizations/{id}/founding-claims:
+    post:
+      tags: [organizations]
+      summary: Issue a new claim for a registered business (ScanPay staff)
+      description: |
+        A staff member holding `register_business` issues a new founding
+        claim to the owner's phone, after the last one was cancelled or
+        expired, with the business's registered details and product, valid
+        30 days. An expired pending claim is ended `expired` first; one still
+        open is `claim_pending` (cancel it first). Refused `already_founded`
+        once the owner has accepted. Audited as the staff member.
+      operationId: issueFoundingClaim
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [owner_phone]
+              properties:
+                owner_phone: { type: string, description: "E.164, such as +260971234567." }
+      responses:
+        "201":
+          description: Issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FoundingClaimIssued"
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_phone`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`; `user_held`; `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`organization_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`claim_pending`, `already_founded`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/organizations/{id}/registration:
+    patch:
+      tags: [organizations]
+      summary: Correct a business registration before its owner accepts (ScanPay staff)
+      description: |
+        A staff member holding `register_business` replaces the registered
+        names, product and TPIN while a claim is open. The open claim is
+        cancelled ("details corrected") and reissued to the same phone with
+        the corrected details, valid 30 days from now, so the owner checks
+        what they accept. `claim_not_pending` when no unexpired claim is open
+        (issue one first); `already_founded` once the owner has accepted.
+        Audited as the staff member.
+      operationId: correctRegistration
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [legal_name, tpin]
+              properties:
+                legal_name: { type: string, minLength: 1, maxLength: 200 }
+                trading_name: { type: string, maxLength: 200 }
+                product:
+                  type: string
+                  enum: [retail, restaurant, fuel, transit]
+                  description: "`retail` when left out."
+                tpin: { type: string, pattern: "^[0-9]{10}$" }
+      responses:
+        "200":
+          description: Corrected; the new claim replaces the old one.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FoundingClaimIssued"
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_product`, `invalid_tpin`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`; `user_held`; `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`organization_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`claim_not_pending`, `already_founded`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/staff-invitations:
+    post:
+      tags: [staff]
+      summary: Invite a phone to a staff scope you hold
+      description: |
+        A ScanPay staff member invites a phone to a scope they hold, valid 7
+        days. The person signs in with that phone and accepts. One open
+        invitation per phone and scope; an expired one is replaced. Audited
+        with no organization.
+      operationId: inviteStaff
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [phone, scope]
+              properties:
+                phone: { type: string, description: "E.164, such as +260971234567." }
+                scope: { $ref: "#/components/schemas/StaffScope" }
+      responses:
+        "201":
+          description: Invited.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_invitation_id, scope, expires_at]
+                properties:
+                  staff_invitation_id: { type: string, format: uuid }
+                  scope: { $ref: "#/components/schemas/StaffScope" }
+                  expires_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_phone`, `invalid_scope`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold that scope; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`invitation_pending`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      tags: [staff]
+      summary: Open staff invitations in the scopes you hold
+      description: Pending, unexpired invitations in the caller's scopes, oldest first, at most 200.
+      operationId: listStaffInvitations
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The invitations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_invitations]
+                properties:
+                  staff_invitations:
+                    type: array
+                    items:
+                      type: object
+                      required: [staff_invitation_id, phone_e164, scope, invited_by_user_id, created_at, expires_at]
+                      properties:
+                        staff_invitation_id: { type: string, format: uuid }
+                        phone_e164: { type: string }
+                        scope: { $ref: "#/components/schemas/StaffScope" }
+                        invited_by_user_id: { type: string, format: uuid }
+                        created_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no staff scope."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/staff-invitations/{id}/revoke:
+    post:
+      tags: [staff]
+      summary: Revoke an open staff invitation
+      description: Staff holding the invitation's scope end it. Audited with no organization.
+      operationId: revokeStaffInvitation
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_invitation_id, status]
+                properties:
+                  staff_invitation_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no staff scope; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`invitation_not_found`: unknown, or in a scope the caller doesn't hold."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`invitation_not_pending`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/staff-invitations/{id}/accept:
+    post:
+      tags: [staff]
+      summary: Accept a staff invitation to your phone
+      description: |
+        The person whose verified phone the invitation names accepts it and
+        holds its scope from now on. An unknown, someone else's, revoked,
+        expired or already accepted invitation is `invitation_not_found`.
+        Audited with no organization.
+      operationId: acceptStaffInvitation
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_grant_id, scope]
+                properties:
+                  staff_grant_id: { type: string, format: uuid }
+                  scope: { $ref: "#/components/schemas/StaffScope" }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`invitation_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`already_granted`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/me/pin:
+    post:
+      tags: [sign-in]
+      summary: Set or change my PIN
+      description: >-
+        ADR-018 (decided by Mwapsam 26 Dec 2026): one 4-digit PIN per person,
+        for signing in at a shared till of any organization where they can
+        operate tills. With the person's own access token, within 15 minutes
+        of signing in with an SMS code (a refreshed session counts from that
+        sign-in). An easy PIN (repeats such as 0000, or runs such as 1234 and
+        9876) is refused. Setting a PIN clears its count and its lock.
+        Stored as an argon2id hash keyed with `PIN_PEPPER`; the PIN is never
+        logged or audited. Belongs to no organization.
+      operationId: setMyPin
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin]
+              additionalProperties: false
+              properties:
+                pin: { type: string, pattern: "^[0-9]{4}$" }
+      responses:
+        "200":
+          description: Set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pin_set_at]
+                properties:
+                  pin_set_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `invalid_pin` or `pin_too_easy`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`fresh_sign_in_required` (stored): sign in again with a code."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/me/staff-invitations:
+    get:
+      tags: [staff]
+      summary: Your open staff invitations
+      description: Pending, unexpired staff invitations to the caller's verified phone.
+      operationId: myStaffInvitations
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The invitations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_invitations]
+                properties:
+                  staff_invitations:
+                    type: array
+                    items:
+                      type: object
+                      required: [staff_invitation_id, scope, expires_at]
+                      properties:
+                        staff_invitation_id: { type: string, format: uuid }
+                        scope: { $ref: "#/components/schemas/StaffScope" }
+                        expires_at: { type: string, format: date-time }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/staff-grants:
+    get:
+      tags: [staff]
+      summary: Active staff grants in the scopes you hold
+      description: |
+        Active grants in the caller's scopes, oldest first, at most 200. The
+        phone is the one the grant's invitation went to; null for a grant the
+        staff-grants runbook wrote.
+      operationId: listStaffGrants
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The grants.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_grants]
+                properties:
+                  staff_grants:
+                    type: array
+                    items:
+                      type: object
+                      required: [staff_grant_id, user_id, scope, granted_at, granted_by_user_id, phone_e164]
+                      properties:
+                        staff_grant_id: { type: string, format: uuid }
+                        user_id: { type: string, format: uuid }
+                        scope: { $ref: "#/components/schemas/StaffScope" }
+                        granted_at: { type: string, format: date-time }
+                        granted_by_user_id: { type: [string, "null"], format: uuid }
+                        phone_e164: { type: [string, "null"] }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no staff scope."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/staff-grants/{id}/revoke:
+    post:
+      tags: [staff]
+      summary: Revoke a staff grant, with a reason
+      description: |
+        Staff holding the grant's scope end it, their own included; the
+        reason is kept in the audit record. The holder's open invitations in
+        that scope end with it. Audited with no organization.
+      operationId: revokeStaffGrant
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [staff_grant_id, status]
+                properties:
+                  staff_grant_id: { type: string, format: uuid }
+                  status: { type: string, enum: [revoked] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long`, `reason_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no staff scope; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`grant_not_found`: unknown, or in a scope the caller doesn't hold."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`grant_not_active`, `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/invitations:
@@ -1146,9 +1790,31 @@ paths:
     get:
       tags: [approvals]
       summary: The organization's pending approval requests
-      description: Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A `till_variance` request names the till session (`subject_id`) and the count it approves (`subject_ref`); `amount_minor` is the variance, counted less expected. A `cash_refund` request names the refund in both (`subject_id`, `subject_ref`); `amount_minor` is the refund. A `member_role_change` request (TEAM-05) names the role-change request in both and has no `currency` or `amount_minor`; it is listed only to a caller who also holds `team.approve` (Owner).
+      description: >-
+        Permission `cash.approve` (Owner, Manager). Newest first, at most 500. A
+        `till_variance` request names the till session (`subject_id`) and the
+        count it approves (`subject_ref`); `amount_minor` is the variance,
+        counted less expected. A `cash_refund` request names the refund in both
+        (`subject_id`, `subject_ref`); `amount_minor` is the refund. A
+        `member_role_change` request (TEAM-05) names the role-change request in
+        both and has no `currency` or `amount_minor`; it is listed only to a
+        caller who also holds `team.approve` (Owner). `subject_id` narrows the
+        list to one subject. At a till (slice 2; ADR-018), with the till's
+        cashier token, `subject_id` is required (`invalid_request` otherwise)
+        and the list holds that subject's pending `till_variance` or
+        `cash_refund` request, so a manager's PIN can decide it there: the till
+        names a subject it knows (its till session, a refund it asked for) and
+        sees nothing else. The cashier session must be live
+        (`session_not_active`, `device_revoked`) and the cashier hold
+        `till.operate`.
       operationId: listApprovals
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: subject_id
+          in: query
+          required: false
+          description: The till session or cash refund whose pending request to find; required with a cashier token.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The pending requests.
@@ -1172,8 +1838,11 @@ paths:
                         amount_minor: { type: [integer, "null"], format: int64 }
                         requested_by_user_id: { type: string, format: uuid }
                         created_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request`: a malformed or unknown query parameter, or a cashier token without `subject_id`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated`."
+          description: "`unauthenticated`, or at a till `session_not_active` or `device_revoked`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
@@ -1187,9 +1856,9 @@ paths:
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
         a reason. Never the requester's own request (`self_approval`); for a
         `till_variance` only, the organization's only member may approve
-        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money.
+        their own count, never their own `cash_refund` (R7). For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
       operationId: approveRequest
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, { cashier: [] }]
       parameters:
         - name: id
           in: path
@@ -1209,6 +1878,14 @@ paths:
               additionalProperties: false
               properties:
                 reason: { type: string, minLength: 1, maxLength: 500 }
+                approver:
+                  description: At a till only, with its cashier token; never with a member's own token.
+                  type: object
+                  required: [user_id, pin]
+                  additionalProperties: false
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: "^[0-9]{4}$" }
       responses:
         "200":
           description: Decided.
@@ -1221,13 +1898,13 @@ paths:
                   approval_id: { type: string, format: uuid }
                   status: { type: string, enum: [approved] }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_pin`, `reason_required`, `reason_too_long` or `reason_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated`."
+          description: "`unauthenticated`, or at a till `pin_invalid`, `session_not_active` or `device_revoked`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), or `self_approval` or `step_up_required` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), at a till `pin_locked` or `pin_not_set`, or `self_approval` or `step_up_required` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`approval_not_found` (stored; also another organization's)."
@@ -1235,7 +1912,15 @@ paths:
         "409":
           description: "`approval_not_pending` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `pin_rate_limited`: ten wrong PINs at this till in 15 minutes (send it
+            again after `Retry-After` seconds); or `rate_limited`.
+          headers:
+            Retry-After:
+              description: Whole seconds until a PIN is admitted at this till again; at least 1.
+              schema: { type: integer, minimum: 1 }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/approvals/{id}/reject:
     post:
       tags: [approvals]
@@ -1244,9 +1929,9 @@ paths:
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
         a reason. Never the requester's own request (`self_approval`); for a
         `till_variance` only, the organization's only member may reject
-        their own count. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money.
+        their own count. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
       operationId: rejectRequest
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, { cashier: [] }]
       parameters:
         - name: id
           in: path
@@ -1266,6 +1951,14 @@ paths:
               additionalProperties: false
               properties:
                 reason: { type: string, minLength: 1, maxLength: 500 }
+                approver:
+                  description: At a till only, with its cashier token; never with a member's own token.
+                  type: object
+                  required: [user_id, pin]
+                  additionalProperties: false
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: "^[0-9]{4}$" }
       responses:
         "200":
           description: Decided.
@@ -1278,13 +1971,13 @@ paths:
                   approval_id: { type: string, format: uuid }
                   status: { type: string, enum: [rejected] }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_pin`, `reason_required`, `reason_too_long` or `reason_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated`."
+          description: "`unauthenticated`, or at a till `pin_invalid`, `session_not_active` or `device_revoked`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited) or `self_approval` (stored)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (audited), at a till `pin_locked` or `pin_not_set`, or `self_approval` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`approval_not_found` (stored; also another organization's)."
@@ -1292,7 +1985,15 @@ paths:
         "409":
           description: "`approval_not_pending` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `pin_rate_limited`: ten wrong PINs at this till in 15 minutes (send it
+            again after `Retry-After` seconds); or `rate_limited`.
+          headers:
+            Retry-After:
+              description: Whole seconds until a PIN is admitted at this till again; at least 1.
+              schema: { type: integer, minimum: 1 }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/tills:
     get:
       tags: [tills]
@@ -1584,6 +2285,47 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`branch_closed` (already closed), `branch_is_default` or `branch_has_tills` (stored: a retry gets the same answer; use a new key once the till has moved), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/branches/{id}/connect-ref:
+    post:
+      tags: [branches]
+      summary: Give a branch a new connect reference
+      description: |
+        Slice 2b (decided by Mwapsam 27 Dec 2026). Permission `branch.manage`
+        (Owner); audited. The branch gets a new connect reference; its open
+        enrollment codes are cancelled, and a pause after five wrong codes ends
+        (the count starts again). Terminals already connected are not affected.
+      operationId: changeBranchConnectRef
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and branch returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Changed. A retry with the same key returns the same branch and reference.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_closed` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/customers:
@@ -4063,10 +4805,15 @@ paths:
       tags: [devices]
       summary: Issue a single-use code that enrolls one terminal for a till
       description: |
-        Permission `device.manage` (Owner, Manager). The code lasts 10 minutes
-        and works once. It is never stored: a retry with the same key and body
-        shows the same code. Show it to the person setting up the terminal;
-        never log it.
+        Permission `device.manage` (Owner, Manager). The code is 6 digits,
+        lasts 10 minutes, works once and only for the till's branch: the
+        terminal types the branch's `connect_ref` with it (slice 2b, decided
+        by Mwapsam 27 Dec 2026). It is never stored: a retry with the same key
+        and body shows the same code and reference. Show both to the person
+        setting up the terminal; never log the code. While the branch is
+        paused after five wrong codes in 15 minutes, `enrollment_locked`
+        (stored); the Owner can end the pause by changing the branch's
+        connect reference (`POST /v1/branches/{id}/connect-ref`).
       operationId: issueDeviceEnrollmentCode
       security: [{ bearer: [] }]
       parameters:
@@ -4092,11 +4839,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [enrollment_code_id, till_id, code, expires_at]
+                required: [enrollment_code_id, till_id, branch_id, connect_ref, code, expires_at]
                 properties:
                   enrollment_code_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
-                  code: { type: string, example: 7K3QXM9D2A, description: "10 characters, Crockford base32." }
+                  branch_id: { type: string, format: uuid }
+                  connect_ref: { type: string, example: K7M2Q, description: "The till's branch's connect reference: 5 characters, no 0, O, 1 or I." }
+                  code: { type: string, example: "048213", description: "6 digits." }
                   expires_at: { type: string, format: date-time }
         "400":
           description: "`invalid_idempotency_key` or `invalid_request`."
@@ -4111,22 +4860,79 @@ paths:
           description: "`till_not_found`: no active till with this id in the session's organization (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`idempotency_conflict`."
+          description: "`enrollment_locked` (the branch is paused; `Retry-After: 900`; stored) or `idempotency_conflict`."
+          headers:
+            Retry-After: { schema: { type: integer } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/device-enrollment-codes/check:
+    post:
+      tags: [devices]
+      summary: Check a connect reference and code before connecting
+      description: |
+        Slice 2b (decided by Mwapsam 27 Dec 2026). No token. Answers the
+        business and branch a live code connects to, so the person can confirm
+        the place before the terminal enrolls; the code is not used. An
+        unknown connect reference and a wrong code get the same answer,
+        `code_invalid`, so the check never tells which references exist. A
+        wrong, used or expired code counts as a wrong try, as at enrollment:
+        30 from one client address in 15 minutes, then `rate_limited`; the
+        fifth at one branch within 15 minutes cancels that branch's open codes.
+        Typed references and codes may use any case, spaces and hyphens.
+      operationId: checkDeviceEnrollmentCode
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [connect_ref, code]
+              properties:
+                connect_ref: { type: string, example: K7M2Q }
+                code: { type: string, example: "048213" }
+      responses:
+        "200":
+          description: "A live code. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organization_name, branch_name]
+                properties:
+                  organization_name: { type: string, description: "The trading name, else the legal name." }
+                  branch_name: { type: string }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`code_invalid` (also an unknown or malformed connect reference), `code_used` or `code_expired`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`rate_limited`, with `Retry-After: 900`."
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/devices:
     post:
       tags: [devices]
       summary: Enroll a terminal with an enrollment code
       description: |
-        No token: the code is the credential. The terminal makes an ECDSA P-256
-        key pair in its keystore and sends the public key (base64 SPKI DER) and
-        a signature (base64 DER, SHA-256) of `scanpay-device-enroll-v1:<CODE>`,
-        the code as issued (upper case, no spaces or hyphens). Typed codes may
-        use any case, spaces and hyphens. Sending the same code and key again
-        returns the same device. 10 wrong, used or expired codes from one
-        client address within 10 minutes lock that address out for the rest of
-        the 10 minutes.
+        No token: the connect reference and code are the credential (slice 2b,
+        decided by Mwapsam 27 Dec 2026). The terminal makes an ECDSA P-256 key
+        pair in its keystore and sends the public key (base64 SPKI DER) and a
+        signature (base64 DER, SHA-256) of
+        `scanpay-device-enroll-v2:<CONNECT_REF>:<CODE>`, both as issued (upper
+        case, no spaces or hyphens), with a `name` (1 to 40 characters) and a
+        `kind`: `countertop`, `handheld` or `phone`. Typed references and codes
+        may use any case, spaces and hyphens. Sending the same code and key
+        again returns the same device. Wrong, used or expired codes count: 30
+        from one client address within 15 minutes, then `rate_limited` for the
+        rest of the 15 minutes; the fifth at one branch within 15 minutes (since
+        its reference last changed) cancels the branch's open codes, so even
+        the right code is then `code_invalid`, and new codes wait 15 minutes. An
+        unknown connect reference is `code_invalid`, like a wrong code.
       operationId: enrollDevice
       requestBody:
         required: true
@@ -4135,11 +4941,14 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [code, public_key, proof]
+              required: [connect_ref, code, public_key, proof, name, kind]
               properties:
-                code: { type: string }
+                connect_ref: { type: string, example: K7M2Q }
+                code: { type: string, example: "048213" }
                 public_key: { type: string, format: byte }
                 proof: { type: string, format: byte }
+                name: { type: string, minLength: 1, maxLength: 40, example: Counter 1 }
+                kind: { type: string, enum: [countertop, handheld, phone] }
       responses:
         "201":
           description: Enrolled (or already enrolled with this code and key).
@@ -4153,16 +4962,18 @@ paths:
                   organization_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
         "400":
-          description: "`invalid_request`, or `device_key_invalid` (not a P-256 key, or the proof doesn't verify for this code)."
+          description: "`invalid_request` (also an unknown `kind`), `device_name_required`, `device_name_too_long`, `name_has_control_character`, or `device_key_invalid` (not a P-256 key, or the proof doesn't verify for this reference and code)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`code_invalid`, `code_used` (by another key) or `code_expired`."
+          description: "`code_invalid` (also an unknown or malformed connect reference, or a cancelled code), `code_used` (by another key) or `code_expired`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`device_already_bound`: this key is already another device's."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
-          description: "`rate_limited`, with `Retry-After: 600`."
+          description: "`rate_limited`, with `Retry-After: 900`."
+          headers:
+            Retry-After: { schema: { type: integer } }
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     get:
       tags: [devices]
@@ -4237,13 +5048,17 @@ paths:
       tags: [pos]
       summary: A challenge for a terminal to sign before a cashier signs in
       description: >-
-        Any signed-in user. Stateless: sealed with the server key for this
-        device, valid 2 minutes (Proposed), used once. The terminal signs
+        Any signed-in user, or no token at all: a shared till before anyone
+        has signed in there (slice 1), counted against its client address
+        (240 in 10 minutes, Proposed, shared with the sign-in list and PIN
+        sign-in). Stateless: sealed with the server key for this device,
+        valid 2 minutes (Proposed), used once. The terminal signs
         `scanpay-cashier-session-v1:<challenge>` with its enrolled key
-        (ECDSA P-256, DER signature). The device is checked when the session
-        starts.
+        (ECDSA P-256, DER signature). The device is checked when the
+        challenge is used. One challenge serves both the sign-in list and
+        the PIN sign-in that follows it.
       operationId: issueCashierChallenge
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, {}]
       parameters:
         - name: id
           in: path
@@ -4261,9 +5076,153 @@ paths:
                   challenge: { type: string, description: URL-safe base64. }
                   expires_in: { type: integer, description: Seconds (120). }
         "401":
-          description: "`unauthenticated` (a cashier token is not accepted here)."
+          description: "`unauthenticated`: a token was sent and it isn't a live access token (a cashier token is not accepted here)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/devices/{id}/sign-in-list:
+    post:
+      tags: [pos]
+      summary: Who may sign in at this till
+      description: >-
+        Slice 1 (ADR-018; decided by Mwapsam 27 Dec 2026). No token: the
+        till proves itself with a challenge from
+        `POST /v1/devices/{id}/challenges` signed by its enrolled key; the
+        challenge is not used up, so the same one then starts the PIN
+        session. Lists every active member of the device's organization who
+        can operate tills (Owner, Manager, Cashier), those whose home branch
+        is the till's branch first (`home_branch`; never a limit), then by
+        name; at most 200. `pin_set` and `pin_locked` say whether each can
+        sign in with a PIN now. Counted against the client address.
+      operationId: tillSignInList
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge, signature]
+              additionalProperties: false
+              properties:
+                challenge: { type: string }
+                signature: { type: string, description: Standard base64 of the DER signature. }
+      responses:
+        "200":
+          description: "The list. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user_id, display_name, role_code, pin_set, pin_locked, home_branch]
+                      properties:
+                        user_id: { type: string, format: uuid }
+                        display_name: { type: [string, "null"] }
+                        role_code: { type: string, enum: [owner, manager, cashier] }
+                        pin_set: { type: boolean }
+                        pin_locked: { type: boolean }
+                        home_branch: { type: boolean }
+        "400":
+          description: "`invalid_request`, `challenge_invalid` or `challenge_expired`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound` (no such device) or `device_revoked`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/devices/{id}/pin-unlock:
+    post:
+      tags: [pos]
+      summary: Unlock another member's PIN at this till
+      description: >-
+        Slice 2 part 3 (ADR-018; rules decided by Mwapsam 27 Dec 2026). No
+        token, and nobody needs to be signed in at the till: the till proves
+        itself with a challenge from `POST /v1/devices/{id}/challenges` signed
+        by its enrolled key, and a Manager or Owner gives their own PIN in
+        `approver`, checked and counted on this till as at a PIN sign-in.
+        Permission `till.manage` (Owner, Manager). `user_id` is the locked
+        member, who must be an active member of the device's organization who
+        can operate tills. Only an Owner unlocks an Owner, and nobody unlocks
+        their own PIN, so a sole Owner whose PIN is locked signs in on their
+        own phone and sets a new PIN with `POST /v1/me/pin`. Audited with the
+        approver, the device and the member. The PIN and the challenge are
+        not part of the idempotency check, so after a lost reply the till asks
+        for a new challenge and repeats the request with the same key and the
+        PIN typed again, which replays it; the client never keeps or logs the
+        PIN. Counted against the client address.
+      operationId: unlockPinAtTill
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge, signature, user_id, approver]
+              additionalProperties: false
+              properties:
+                challenge: { type: string }
+                signature: { type: string, description: Standard base64 of the DER signature. }
+                user_id: { type: string, format: uuid, description: The member whose PIN is locked. }
+                approver:
+                  type: object
+                  required: [user_id, pin]
+                  additionalProperties: false
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: "^[0-9]{4}$" }
+      responses:
+        "200":
+          description: "Unlocked. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, pin_locked]
+                properties:
+                  user_id: { type: string, format: uuid }
+                  pin_locked: { type: boolean, const: false }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `invalid_pin`, `challenge_invalid` or `challenge_expired`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`pin_invalid`: the approver's PIN is wrong, or they can't operate tills here."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: >-
+            `device_not_bound`, `device_revoked`, `pin_locked` or `pin_not_set`
+            (the approver's), `not_permitted` (a Cashier, or a Manager for an
+            Owner), `own_pin`, or `membership_inactive`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`member_not_found`: no such member here who can operate tills."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`pin_not_locked` or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: "`pin_rate_limited` (this till is paused; `Retry-After`) or `rate_limited`."
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/cashier-sessions:
     get:
       tags: [pos]
@@ -4310,8 +5269,8 @@ paths:
       summary: Start a cashier session on an enrolled terminal
       description: >-
         Permission `till.operate` (Owner, Manager, Cashier), with the member's
-        own access token bound to the organization (ADR-018 safe default: no
-        PIN). The terminal's signed challenge proves the device. The device's
+        own access token bound to the organization (a till shared by
+        several people uses `POST /v1/cashier-sessions/pin` instead). The terminal's signed challenge proves the device. The device's
         active session, if any, ends. While the till has a live till session
         opened by someone else, only a member with `till.manage` (Owner,
         Manager) may sign in, to count and close it (`takeover`, audited).
@@ -4364,6 +5323,86 @@ paths:
           description: "`challenge_used` or `till_session_open` (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/cashier-sessions/pin:
+    post:
+      tags: [pos]
+      summary: Start a cashier session at a till with a PIN
+      description: >-
+        Slice 1 (ADR-018; decided by Mwapsam 26 and 27 Dec 2026). No token:
+        the till's signed challenge proves the device, and the member's PIN
+        proves the member, who must be an active member of the device's
+        organization holding `till.operate` (Owner, Manager, Cashier). Only
+        online, only on an active enrolled terminal. The PIN is checked and
+        counted before the command, so a wrong one is never stored:
+        `pin_invalid` for a wrong PIN or for someone who can't operate tills
+        there (counted on the till only, never against their PIN); the fifth
+        wrong PIN in a row locks only that PIN (`pin_locked`; full sign-in
+        still works, and setting the PIN again unlocks it); ten wrong PINs
+        on one till within 15 minutes pause its PIN sign-ins for 15 minutes
+        (`pin_rate_limited`, values Proposed). Then the session starts as
+        `POST /v1/cashier-sessions` does (the device's active session ends;
+        `till_session_open` and the takeover rule apply), audited as the
+        member with the device and no user session. A retry with the same
+        key and body returns the same token. Counted against the client
+        address.
+      operationId: startPinCashierSession
+      security: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id, challenge, signature, user_id, pin]
+              additionalProperties: false
+              properties:
+                device_id: { type: string, format: uuid }
+                challenge: { type: string }
+                signature: { type: string, description: Standard base64 of the DER signature. }
+                user_id: { type: string, format: uuid }
+                pin: { type: string, pattern: "^[0-9]{4}$" }
+      responses:
+        "201":
+          description: "Started. `Cache-Control: no-store`. Send `cashier_token` as the bearer token on POS requests."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cashier_session_id, device_id, till_id, expires_at, takeover, cashier_token]
+                properties:
+                  cashier_session_id: { type: string, format: uuid }
+                  device_id: { type: string, format: uuid }
+                  till_id: { type: string, format: uuid }
+                  expires_at: { type: string, format: date-time }
+                  takeover: { type: boolean }
+                  cashier_token: { type: string }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `invalid_pin`, or `challenge_invalid` or `challenge_expired` (before the PIN is checked)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`pin_invalid`: a wrong PIN, or someone who can't sign in at this till."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`pin_locked`, `pin_not_set`, `device_not_bound` or `device_revoked`; in a race with a membership change, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`challenge_used` or `till_session_open` (stored), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: |
+            `pin_rate_limited`: ten wrong PINs at this till in 15 minutes; or
+            `rate_limited`: too many requests from this address. Send it
+            again after `Retry-After` seconds.
+          headers:
+            Retry-After:
+              description: Whole seconds until a PIN sign-in is admitted again; at least 1.
+              schema: { type: integer, minimum: 1 }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/cashier-sessions/current:
     delete:
       tags: [pos]
@@ -5162,8 +6201,28 @@ paths:
         authorized as it is recorded, and it never creates a refund: that is
         `POST /v1/cash-refunds`. No return window (the refund policy is
         Open). Sensitive and audited.
+
+        At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send
+        the till's cashier token and `approver` with the authorizing Owner's
+        or Manager's `user_id` and 4-digit `pin` (with a member's own token,
+        `approver` is `invalid_request`; with a cashier token it is
+        required). The PIN is checked and counted on that till first, as a
+        PIN sign-in is (`pin_invalid`, also for someone who can't operate
+        tills there, `pin_locked`, `pin_not_set`, `pin_rate_limited`), and is
+        never stored or logged. The return is then recorded exactly as with
+        that member's own token, as theirs, once, while the till's cashier
+        session is live (`session_not_active`, `device_revoked`), audited
+        with the member, the till's cashier session and its device. A
+        Cashier's PIN is `not_permitted`.
+
+        The client never keeps the PIN, logs it, or puts it in an error or
+        crash report. After a lost reply, it doesn't show an error first: it
+        signs the cashier in again if the session ended, then sends the same
+        request with the same Idempotency-Key and the PIN typed again, which
+        replays the saved return and never records a second (the PIN is never
+        part of what the key stands for).
       operationId: recordReturn
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, { cashier: [] }]
       parameters:
         - name: Idempotency-Key
           in: header
@@ -5192,18 +6251,26 @@ paths:
                       quantity: { type: integer, minimum: 1, maximum: 9999 }
                       restock: { type: boolean, default: false, description: "Put these goods back on the shelf (POS-13). Left out, they are not: only the person recording the return knows whether they can be sold again. Honoured only if the product's stock is tracked when the return is recorded, whenever the sale ran (a sale made before tracking began or before a new count was counted without these goods, so they add to it); otherwise nothing moves, and the returned line's `restock` says false. It is part of what the Idempotency-Key stands for." }
                 reason: { type: string, minLength: 1, maxLength: 200, example: damaged, description: Trimmed; no control characters. }
+                approver:
+                  description: At a till only, with its cashier token; never with a member's own token.
+                  type: object
+                  required: [user_id, pin]
+                  additionalProperties: false
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: "^[0-9]{4}$" }
       responses:
         "201":
           description: Recorded and authorized. A retry with the same key and body returns the same.
           content: { application/json: { schema: { $ref: "#/components/schemas/Return" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `empty_return`, `too_many_lines`, `quantity_invalid`, `duplicate_line`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `invalid_pin`, `empty_return`, `too_many_lines`, `quantity_invalid`, `duplicate_line`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated`."
+          description: "`unauthenticated`, or at a till `pin_invalid` or `session_not_active`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (audited); at a till `pin_locked`, `pin_not_set` or `device_revoked`; `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`sale_not_found`, also for another organization's, or `line_not_found` (stored)."
@@ -5211,7 +6278,15 @@ paths:
         "409":
           description: "`sale_not_completed`: only a completed sale can be returned (stored). `exceeds_returnable`: more would come back than was sold, counting earlier returns (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: |
+            `pin_rate_limited`: ten wrong PINs at this till in 15 minutes (send it
+            again after `Retry-After` seconds); or `rate_limited`.
+          headers:
+            Retry-After:
+              description: Whole seconds until a PIN is admitted at this till again; at least 1.
+              schema: { type: integer, minimum: 1 }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/returns/{id}:
     get:
       tags: [returns]
@@ -5382,6 +6457,16 @@ components:
           schema: { type: integer, minimum: 1 }
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
+    StaffScope:
+      type: string
+      enum: [register_business, manage_owners]
+    FoundingClaimIssued:
+      type: object
+      required: [organization_id, founding_claim_id, claim_expires_at]
+      properties:
+        organization_id: { type: string, format: uuid }
+        founding_claim_id: { type: string, format: uuid }
+        claim_expires_at: { type: string, format: date-time }
     RoleChangePending:
       type: object
       required: [status, request_id, membership_id, role_code]
@@ -5403,6 +6488,8 @@ components:
       properties:
         device_id: { type: string, format: uuid }
         till_id: { type: string, format: uuid }
+        name: { type: [string, "null"], description: "Set at enrollment; null for a device enrolled before slice 2b." }
+        kind: { type: [string, "null"], enum: [countertop, handheld, phone, null] }
         status: { type: string, enum: [active, revoked] }
         enrolled_at: { type: string, format: date-time }
         revoked_at: { type: string, format: date-time, nullable: true }
@@ -5915,13 +7002,14 @@ components:
         branch_id: { type: string, format: uuid, description: The branch the till is in (U6). }
     Branch:
       type: object
-      required: [branch_id, code, name, status, is_default]
+      required: [branch_id, code, name, status, is_default, connect_ref]
       properties:
         branch_id: { type: string, format: uuid }
         code: { type: string, example: B01 }
         name: { type: string }
         status: { type: string, enum: [active, closed], description: "A closed branch is final: never reopened, never renamed." }
         is_default: { type: boolean, description: "Every organization has exactly one default branch, B01 until renamed." }
+        connect_ref: { type: string, example: K7M2Q, description: "What a terminal types with its 6-digit code to connect here (slice 2b): 5 characters, no 0, O, 1 or I, unique across Scanpay." }
     Customer:
       type: object
       required: [customer_id, name, phone, note, status, version]

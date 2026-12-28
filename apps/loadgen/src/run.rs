@@ -292,27 +292,47 @@ async fn sign_in(api: &Api, config: &LoadConfig) -> Step<Owner> {
     let organization = match config.organization {
         Some(organization) => organization,
         None => {
-            let created = api
+            // ScanPay registers businesses (decided 27 Dec 2026): staff
+            // register one for this phone first, and the tool accepts it.
+            let claims = api
                 .call(
-                    Some("setup.create_organization"),
-                    201,
-                    Method::POST,
-                    "/v1/organizations",
+                    Some("setup.my_founding_claims"),
+                    200,
+                    Method::GET,
+                    "/v1/me/founding-claims",
                     Some(&access),
-                    Some(json!({
-                        "legal_name": "Load Test Shop Ltd",
-                        "trading_name": "Load Test Shop",
-                    })),
+                    None,
                 )
                 .await?;
-            let organization: Uuid = text(&created, "organization_id")?
+            let claim = claims["founding_claims"]
+                .get(0)
+                .and_then(|claim| claim["founding_claim_id"].as_str())
+                .ok_or_else(|| {
+                    Failure(
+                        "no organization: set LOADGEN_ORGANIZATION_ID, or have ScanPay staff \
+                         register a business for this phone"
+                            .to_owned(),
+                    )
+                })?
+                .to_owned();
+            let accepted = api
+                .call(
+                    Some("setup.accept_founding_claim"),
+                    200,
+                    Method::POST,
+                    &format!("/v1/founding-claims/{claim}/accept"),
+                    Some(&access),
+                    None,
+                )
+                .await?;
+            let organization: Uuid = text(&accepted, "organization_id")?
                 .parse()
                 .map_err(|_| Failure("organization_id is not a UUID".to_owned()))?;
-            info!(%organization, "organization created; waiting for the founder's membership");
+            info!(%organization, "registration accepted; waiting for the founder's membership");
             organization
         }
     };
-    // A new organization's founder becomes its Owner through the worker.
+    // An accepted claim's owner becomes its Owner through the worker.
     for _ in 0..30 {
         match api
             .call(
@@ -469,6 +489,7 @@ async fn set_up_terminal(api: &Api, owner: &str, code: String, till: String) -> 
         )
         .await?;
     let enrollment = text(&issued, "code")?;
+    let connect_ref = text(&issued, "connect_ref")?;
     let device = api
         .call(
             Some("setup.device_enroll"),
@@ -477,9 +498,12 @@ async fn set_up_terminal(api: &Api, owner: &str, code: String, till: String) -> 
             "/v1/devices",
             None,
             Some(json!({
+                "connect_ref": connect_ref,
                 "code": enrollment,
                 "public_key": key.public_key(),
-                "proof": key.sign(&format!("scanpay-device-enroll-v1:{enrollment}")),
+                "proof": key.sign(&format!("scanpay-device-enroll-v2:{connect_ref}:{enrollment}")),
+                "name": format!("Load {code}"),
+                "kind": "countertop",
             })),
         )
         .await?;

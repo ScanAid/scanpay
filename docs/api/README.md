@@ -12,14 +12,18 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/auth/otp` | Sends a one-time code to a phone | No |
 | `POST /v1/auth/otp/verify` | Checks the code, registers the device's key, starts a session | No |
 | `POST /v1/sessions/refresh` | Swaps a refresh token for new tokens | No (takes the refresh token) |
-| `POST /v1/organizations` | Creates an organization; the caller becomes its Owner | Yes, plus `Idempotency-Key` |
+| `POST /v1/organizations` | ScanPay staff register a business with its owner's phone and TPIN; the owner accepts it | Yes (staff holding `register_business`), plus `Idempotency-Key` |
+| `GET /v1/me/founding-claims` · `POST /v1/founding-claims/{id}/accept` | The owner's registrations; accepting makes them the Owner (through the worker) | Yes; accept needs `Idempotency-Key` |
 | `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
 | `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
 | `POST /v1/device-enrollment-codes` | Issues a 10-minute, single-use code for one till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `POST /v1/devices` | A terminal enrolls with the code and its key | No (the code is the credential) |
 | `GET /v1/devices` · `DELETE /v1/devices/{id}` | Lists or revokes devices (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
-| `POST /v1/devices/{id}/challenges` | A challenge for the terminal to sign (2 minutes) | Yes |
+| `POST /v1/devices/{id}/challenges` | A challenge for the terminal to sign (2 minutes) | Yes, or none for a shared till (slice 1) |
+| `POST /v1/me/pin` | Sets or changes your 4-digit PIN, within 15 minutes of signing in with a code | Yes, plus `Idempotency-Key` |
+| `POST /v1/devices/{id}/sign-in-list` | Who may sign in at this till | No (the till's signed challenge) |
+| `POST /v1/cashier-sessions/pin` | Starts a cashier session with a PIN; answers a `cashier_token` | No (the till's signed challenge and the PIN), plus `Idempotency-Key` |
 | `POST /v1/cashier-sessions` | Starts a cashier session on the terminal; answers a `cashier_token` (Owner, Manager, Cashier) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `DELETE /v1/cashier-sessions/current` | Signs the cashier out | The cashier token, plus `Idempotency-Key` |
 | `POST /v1/tills/{id}/sessions` · `POST /v1/till-sessions/{id}/close` | Opens a till session with a float; counts and closes it | The cashier token, plus `Idempotency-Key` |
@@ -64,7 +68,7 @@ AUTH_LOCAL_OTP_CODE=123456
 WORKER_DATABASE_URL=postgres://scanpay_worker:<SCANPAY_DB_WORKER_PASSWORD>@127.0.0.1:5432/scanpay
 ```
 
-`AUTH_HASH_KEY` must already be set (`openssl rand -base64 32`).
+`AUTH_HASH_KEY` and `PIN_PEPPER` must already be set, each its own `openssl rand -base64 32`; the API refuses to start without either.
 
 **Going live** needs no code change: set `AFRICAS_TALKING_USERNAME` to your live app's username, `AFRICAS_TALKING_API_KEY` to that app's key, and optionally `AFRICAS_TALKING_SENDER_ID` to a registered sender ID. The API logs which one it uses at startup. Live messages are real and billed. Config refuses `sandbox` when `SCANPAY_ENV=production`.
 
@@ -121,7 +125,7 @@ R=$(curl -s -X POST $API/v1/auth/otp -H 'content-type: application/json' \
 CHALLENGE=$(field challenge_id "$R")
 ```
 
-Expect `202` with `{"challenge_id":"…","expires_in":300}`. A second request within 60 seconds gets `429 otp_cooldown`.
+Expect `202` with `{"challenge_id":"…","expires_in":300}` for **any** number. A second request within 60 seconds gets `429 otp_cooldown`. Sign-up is closed (slice 1a): a code is sent, and a user created at step 3, only for a number that is already a user or holds a pending invitation, staff invitation or founding claim. For a fresh local database, make the phone a staff user first (`docs/runbooks/staff-grants.md`, "Create the first staff user"); with `AUTH_LOCAL_OTP_CODE` nothing is sent either way, but step 3 refuses a number nobody knows with `401 otp_invalid`.
 
 **3. Sign the challenge and verify the code.** The proof is the device's signature of `scanpay-enroll-v1:<challenge_id>`:
 
@@ -134,21 +138,25 @@ R=$(curl -s -X POST $API/v1/auth/otp/verify -H 'content-type: application/json' 
 TOKEN=$(field access_token "$R"); REFRESH=$(field refresh_token "$R")
 ```
 
-Expect `200` with tokens and `"new_user":true` the first time. A code works once: verifying it again gets `401 otp_invalid`, so start again from step 2.
+Expect `200` with tokens, and `"new_user":true` if this signed up an invited number (a new user must send `display_name`: without it, `400 display_name_required`, and the same code works again with one). A code works once: verifying it again gets `401 otp_invalid`, so start again from step 2.
 
-**4. Create an organization.** Each new organization needs a new lower-case UUID as its key:
+**4. Register a business and accept it.** ScanPay registers businesses (slice R1): give your user the `register_business` grant first (`docs/runbooks/staff-grants.md`, "Give a grant"). On a developer's machine you can register your own phone as the owner, then accept the registration yourself. Each new command needs a new lower-case UUID as its key:
 
 ```sh
 KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
 R=$(curl -s -X POST $API/v1/organizations -H 'content-type: application/json' \
   -H "authorization: Bearer $TOKEN" -H "idempotency-key: $KEY" \
-  -d '{"legal_name":"Kabwe Traders Ltd","trading_name":"Kabwe Mart"}'); echo "$R"
+  -d "{\"legal_name\":\"Kabwe Traders Ltd\",\"trading_name\":\"Kabwe Mart\",\"owner_phone\":\"$PHONE\",\"tpin\":\"1000000001\"}"); echo "$R"
 ORG=$(field organization_id "$R")
+CLAIM=$(field founding_claim_id "$R")
+curl -s $API/v1/me/founding-claims -H "authorization: Bearer $TOKEN"; echo
+curl -s -X POST $API/v1/founding-claims/$CLAIM/accept -H "authorization: Bearer $TOKEN" \
+  -H "idempotency-key: $(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')"; echo
 ```
 
-Expect `201` with `{"organization_id":"…"}`. Sending the same key and body again returns the same id; the same key with a different body gets `409 idempotency_conflict`.
+Expect `201` with `organization_id` and `founding_claim_id`, the claim listed, then the acceptance. Without the grant, `403 not_permitted`. Sending the same key and body again returns the same result; the same key with a different body gets `409 idempotency_conflict`.
 
-**5. Choose the organization.** The worker makes you its Owner a moment after step 4, so it must be running:
+**5. Choose the organization.** The worker makes you its Owner a moment after you accept, so it must be running:
 
 ```sh
 R=$(curl -s -X POST $API/v1/sessions/organization -H 'content-type: application/json' \
@@ -156,7 +164,7 @@ R=$(curl -s -X POST $API/v1/sessions/organization -H 'content-type: application/
 ORG_TOKEN=$(field access_token "$R"); ORG_REFRESH=$(field refresh_token "$R")
 ```
 
-Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization. `403 not_permitted` straight after step 4 means the worker hasn't run yet: check it's running and try again.
+Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in that organization. `403 not_permitted` straight after accepting means the worker hasn't run yet: check it's running and try again.
 
 **6. Create and list tills.** Needs the migration `20261218000003` applied.
 
@@ -178,17 +186,19 @@ CODE_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d
 R=$(curl -s -X POST $API/v1/device-enrollment-codes -H 'content-type: application/json' \
   -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $CODE_KEY" \
   -d "{\"till_id\":\"$TILL\"}"); echo "$R"
-CODE=$(field code "$R")
+CODE=$(field code "$R"); REF=$(field connect_ref "$R")
+curl -s -X POST $API/v1/device-enrollment-codes/check -H 'content-type: application/json' \
+  -d "{\"connect_ref\":\"$REF\",\"code\":\"$CODE\"}"; echo
 
 openssl ecparam -name prime256v1 -genkey -noout -out terminal.pem
 TPUB=$(openssl ec -in terminal.pem -pubout -outform DER 2>/dev/null | base64 -w0)
-TPROOF=$(printf 'scanpay-device-enroll-v1:%s' "$CODE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+TPROOF=$(printf 'scanpay-device-enroll-v2:%s:%s' "$REF" "$CODE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
 curl -s -X POST $API/v1/devices -H 'content-type: application/json' \
-  -d "{\"code\":\"$CODE\",\"public_key\":\"$TPUB\",\"proof\":\"$TPROOF\"}"; echo
+  -d "{\"connect_ref\":\"$REF\",\"code\":\"$CODE\",\"public_key\":\"$TPUB\",\"proof\":\"$TPROOF\",\"name\":\"Counter 1\",\"kind\":\"countertop\"}"; echo
 curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN"; echo
 ```
 
-Expect `201` with `code` and `expires_at`, then `201` with `device_id`, then the device listed `active`. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Ten wrong codes from your machine within 10 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
+Expect `201` with `code` (6 digits), `connect_ref` and `expires_at`, then `200` naming your business and branch, then `201` with `device_id`, then the device listed `active` with its name and kind. Needs migration `20261227000010` too. The code works once, for 10 minutes; a different key with the same code gets `401 code_used`. Five wrong codes at the branch within 15 minutes cancel its codes and a new code gets `409 enrollment_locked` (change the reference with `POST /v1/branches/<id>/connect-ref` to end it); 30 wrong from your machine within 15 minutes get `429 rate_limited` until they age out. Revoke with `curl -s -X DELETE $API/v1/devices/<device_id> -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: <new uuid>"`.
 
 **8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 12 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
 
@@ -219,6 +229,24 @@ curl -s -X DELETE $API/v1/cashier-sessions/current -H "authorization: Bearer $CA
 ```
 
 Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` with `expected_cash_minor` 50000. The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
+
+**8b. Sign in at the till with a PIN** (slice 1). Needs migrations `20261227000006` and `20261227000007`, `PIN_PEPPER` set, the terminal from step 7, and a sign-in with a code less than 15 minutes old (`TOKEN` from step 3, or sign in again). Set your PIN on "your phone", then let the till ask for a challenge with no token, list who may sign in, and start a session with your PIN:
+
+```sh
+curl -s -X POST $API/v1/me/pin -H 'content-type: application/json' \
+  -H "authorization: Bearer $TOKEN" -H "idempotency-key: $(newkey)" -d '{"pin":"2580"}'; echo
+C=$(curl -s -X POST $API/v1/devices/$DEVICE/challenges); CHALLENGE=$(field challenge "$C")
+SIG=$(printf 'scanpay-cashier-session-v1:%s' "$CHALLENGE" | openssl dgst -sha256 -sign terminal.pem | base64 -w0)
+curl -s -X POST $API/v1/devices/$DEVICE/sign-in-list -H 'content-type: application/json' \
+  -d "{\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIG\"}"; echo
+ME=$(field user_id "$(curl -s -X POST $API/v1/devices/$DEVICE/sign-in-list -H 'content-type: application/json' -d "{\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIG\"}")")
+S=$(curl -s -X POST $API/v1/cashier-sessions/pin -H 'content-type: application/json' \
+  -H "idempotency-key: $(newkey)" \
+  -d "{\"device_id\":\"$DEVICE\",\"challenge\":\"$CHALLENGE\",\"signature\":\"$SIG\",\"user_id\":\"$ME\",\"pin\":\"2580\"}"); echo "$S"
+CASHIER=$(field cashier_token "$S")
+```
+
+Expect `200` with `pin_set_at`, a challenge, `200` with `members` (you among them, `"pin_set":true`), then `201` with a `cashier_token`. `1234` or `0000` gets `400 pin_too_easy`; a sign-in older than 15 minutes, `403 fresh_sign_in_required`. A wrong PIN gets `401 pin_invalid`; the fifth wrong in a row, `403 pin_locked` (set the PIN again to unlock it); ten wrong at one till within 15 minutes, `429 pin_rate_limited` with `Retry-After`.
 
 **9. Add products and read the catalogue.** Needs the migration `20261218000008` and a fresh `ORG_TOKEN`. Prices are in ngwee (1500 is K15.00):
 
@@ -354,13 +382,13 @@ It makes 20 checks: `/health`, the request-id rules, no docs outside local and d
 | You see | Why | Fix |
 | --- | --- | --- |
 | `503 otp_unavailable` | Neither `AUTH_LOCAL_OTP_CODE` nor `AFRICAS_TALKING_API_KEY` is set | Set one of them in `.env`, then restart the API. On staging (Docker Compose) only the variables listed under the service in `compose.yaml` reach the container: `docker compose --profile staging up -d api` after changing `.env` |
-| `503 otp_not_sent` | Africa's Talking refused or didn't answer | Check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
+| No SMS arrives | The number isn't a user and holds no pending invitation or founding claim (every number gets the same `202`), or Africa's Talking refused or didn't answer (no longer reported to the caller since slice 1a) | Check the number is registered or invited. Then check the API log: `rejected with HTTP 401` means the key doesn't belong to the app named by `AFRICAS_TALKING_USERNAME`; `not delivered, recipient statusCode 403` an invalid number, `405` no balance (live); `unreachable` no network. Wait 60 s (the cooldown) before asking again |
 | `429 rate_limited` on any request with a token | This user, terminal or organization passed its quota for the minute (120 per user, 120 per terminal, 1,200 per organization) | Wait the `Retry-After` seconds, then send it again with the same `Idempotency-Key`. Nothing was done. A restarted API starts the counts again |
 | `429 rate_limited` on sign-in or refresh | Too many requests from this client address in ten minutes (30 code requests, 60 verifications, 120 refreshes) | Wait the `Retry-After` seconds. If it happens to everyone at once behind a proxy, the API is counting every client as the proxy's address: set `API_TRUSTED_PROXIES` (below) |
 | API exits: "API_TRUSTED_PROXY is replaced by API_TRUSTED_PROXIES…" | The old single-address setting is still in `.env` | Rename it to `API_TRUSTED_PROXIES`; it now takes several addresses or CIDR ranges |
 | API exits: "AFRICAS_TALKING_USERNAME is required…" | The key is set without a username | Add `AFRICAS_TALKING_USERNAME=sandbox` (or your live username) |
 | API exits: "set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY" | Both are set | Comment one out |
-| `401 otp_invalid` | Wrong, used or expired code (5 minutes) | Ask for a new code (step 2) |
+| `401 otp_invalid` | Wrong, used or expired code (5 minutes), or a new number nobody has registered or invited | Ask for a new code (step 2); for a new number, invite or register it first |
 | `400 device_key_invalid` | The proof wasn't made for this `challenge_id` | Redo step 3 with the current `CHALLENGE` |
 | `401 unauthenticated` | The access token expired (15 minutes), or the session was revoked | Refresh (step 12), or sign in again |
 | `403 not_permitted` on step 5 | The worker hasn't made you Owner yet, or you aren't a member | Start the worker; check the organization id |

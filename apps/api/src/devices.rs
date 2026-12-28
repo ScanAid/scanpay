@@ -1,10 +1,16 @@
 //! Device enrollment endpoints (04 §8.0.3–8.0.4; R-06; POS-24; 05 §2):
 //!
-//! - `POST /v1/device-enrollment-codes`: an administrator issues a code for
-//!   one till (`device.manage`).
-//! - `POST /v1/devices`: a terminal enrolls with the code, its public key and
-//!   a signature of the code. No token: the code is the credential. Failures
-//!   are counted per client address (10 per 10 minutes).
+//! - `POST /v1/device-enrollment-codes`: an administrator issues a 6-digit
+//!   code for one till, shown with its branch's connect reference
+//!   (`device.manage`; `enrollment_locked` while the branch is paused).
+//! - `POST /v1/device-enrollment-codes/check` (slice 2b): a terminal checks a
+//!   connect reference and code, with no token, and learns the business and
+//!   branch it would connect to; the code is not used.
+//! - `POST /v1/devices`: a terminal enrolls with the connect reference and
+//!   code, its public key, a signature of both, and its name and kind. No
+//!   token: the code is the credential. Wrong tries count per client address
+//!   (30 in 15 minutes) and per branch (the fifth in 15 minutes cancels the
+//!   branch's codes and pauses new ones for 15 minutes).
 //! - `GET /v1/devices` and `DELETE /v1/devices/{id}`: list and revoke
 //!   (`device.manage`).
 //!
@@ -21,10 +27,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scanpay_shared::{
-    db::device::{self, Enrollment},
+    db::device::{self, Attempt, CodeCheck, Enrollment, NewDevice},
     domain::{
         auth::{AuthKey, DeviceKey},
-        device::EnrollmentCode,
+        device::{ConnectRef, DeviceName, EnrollmentCode, TerminalKind},
     },
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
@@ -56,6 +62,7 @@ pub struct DevicesState {
 pub fn routes(state: DevicesState) -> Router {
     Router::new()
         .route("/v1/device-enrollment-codes", post(issue))
+        .route("/v1/device-enrollment-codes/check", post(check))
         .route("/v1/devices", post(enroll).get(list))
         .route("/v1/devices/{id}", delete(revoke))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -101,12 +108,46 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts; try again later",
         ),
+        "enrollment_locked" => (
+            StatusCode::CONFLICT,
+            "too many wrong codes at this branch; change its connect reference or try again in 15 minutes",
+        ),
+        "device_name_required" => (StatusCode::BAD_REQUEST, "give the device a name"),
+        "device_name_too_long" => (
+            StatusCode::BAD_REQUEST,
+            "a device name is at most 40 characters",
+        ),
+        "name_has_control_character" => (
+            StatusCode::BAD_REQUEST,
+            "the name contains a control character",
+        ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "something went wrong; try again",
         ),
     };
-    refuse(headers, status, code, message)
+    let mut response = refuse(headers, status, code, message);
+    if matches!(code, "rate_limited" | "enrollment_locked") {
+        // At most 15 minutes, the window both limits use.
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("900"));
+    }
+    response
+}
+
+/// Unusually many wrong codes across Scanpay: a security signal, no block.
+fn signal_alarm<T>(attempt: &Attempt<T>, command_key: &'static str) {
+    if attempt.alarm {
+        warn!(target: "security", command_key, alarm = "enrollment_failures_high");
+    }
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// A command's result as a response, logged by command and outcome only.
@@ -200,10 +241,72 @@ async fn issue(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckBody {
+    connect_ref: String,
+    code: String,
+}
+
+/// A connect reference and code as typed. Malformed ones match nothing and
+/// reach nothing, so they are refused `code_invalid` here, uncounted.
+fn parse_code(connect_ref: &str, code: &str) -> Option<(ConnectRef, EnrollmentCode)> {
+    Some((connect_ref.parse().ok()?, code.parse().ok()?))
+}
+
+async fn check(
+    State(state): State<DevicesState>,
+    // Always present: the server is built with connect info (main.rs).
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<CheckBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "check_enrollment_code";
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let Some((connect_ref, code)) = parse_code(&body.connect_ref, &body.code) else {
+        return refusal(&headers, "code_invalid");
+    };
+    let Some(address) = client_address(Some(peer), &headers, &state.trusted_proxies) else {
+        error!("check_enrollment_code: no client address");
+        return refusal(&headers, "internal_error");
+    };
+    match device::check_enrollment_code(&state.pool, &state.key, address, &connect_ref, &code).await
+    {
+        Ok(attempt) => {
+            signal_alarm(&attempt, COMMAND);
+            match attempt.outcome {
+                CodeCheck::Valid {
+                    organization_name,
+                    branch_name,
+                } => no_store(
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "organization_name": organization_name,
+                            "branch_name": branch_name,
+                        })),
+                    )
+                        .into_response(),
+                ),
+                CodeCheck::Refused(code) => {
+                    warn!(target: "security", command_key = COMMAND, refusal = code);
+                    refusal(&headers, code)
+                }
+            }
+        }
+        Err(err) => error::internal(&headers, &err, COMMAND),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnrollBody {
+    connect_ref: String,
     code: String,
     public_key: String,
     proof: String,
+    name: String,
+    kind: String,
 }
 
 async fn enroll(
@@ -216,20 +319,23 @@ async fn enroll(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let (Ok(public_key), Ok(proof)) = (
+    let (Ok(public_key), Ok(proof), Ok(kind)) = (
         STANDARD.decode(&body.public_key),
         STANDARD.decode(&body.proof),
+        body.kind.parse::<TerminalKind>(),
     ) else {
         return invalid_request(&headers);
     };
-    // A malformed code matches nothing and reaches nothing, so it is refused
-    // here without counting against the address.
-    let Ok(code) = body.code.parse::<EnrollmentCode>() else {
+    let name = match DeviceName::parse(&body.name) {
+        Ok(name) => name,
+        Err(err) => return refusal(&headers, err.code()),
+    };
+    let Some((connect_ref, code)) = parse_code(&body.connect_ref, &body.code) else {
         return refusal(&headers, "code_invalid");
     };
     let Some(device_key) = DeviceKey::from_spki_der(&public_key)
         .ok()
-        .filter(|key| code.verify_proof(key, &proof).is_ok())
+        .filter(|key| code.verify_proof(&connect_ref, key, &proof).is_ok())
     else {
         return refusal(&headers, "device_key_invalid");
     };
@@ -238,49 +344,47 @@ async fn enroll(
         return refusal(&headers, "internal_error");
     };
 
-    match device::enroll_device(
-        &state.pool,
-        &state.key,
-        address,
-        &code,
-        &device_key,
-        request_id(&headers),
-    )
-    .await
+    let new = NewDevice {
+        connect_ref: &connect_ref,
+        code: &code,
+        device: &device_key,
+        name: &name,
+        kind,
+    };
+    match device::enroll_device(&state.pool, &state.key, address, &new, request_id(&headers)).await
     {
-        Ok(Enrollment::Enrolled {
-            device_id,
-            organization_id,
-            till_id,
-            replayed,
-        }) => {
-            info!(
-                command_key = "enroll_device",
-                aggregate_id = %device_id,
-                organization_id = %organization_id,
-                outcome = "succeeded",
-                replayed,
-            );
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "device_id": device_id,
-                    "organization_id": organization_id.to_string(),
-                    "till_id": till_id,
-                })),
-            )
-                .into_response()
-        }
-        Ok(Enrollment::Refused(code)) => {
-            // Guessing and replay are security signals (R-06).
-            warn!(target: "security", command_key = "enroll_device", refusal = code);
-            let mut response = refusal(&headers, code);
-            if code == "rate_limited" {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("600"));
+        Ok(attempt) => {
+            signal_alarm(&attempt, "enroll_device");
+            match attempt.outcome {
+                Enrollment::Enrolled {
+                    device_id,
+                    organization_id,
+                    till_id,
+                    replayed,
+                } => {
+                    info!(
+                        command_key = "enroll_device",
+                        aggregate_id = %device_id,
+                        organization_id = %organization_id,
+                        outcome = "succeeded",
+                        replayed,
+                    );
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "device_id": device_id,
+                            "organization_id": organization_id.to_string(),
+                            "till_id": till_id,
+                        })),
+                    )
+                        .into_response()
+                }
+                Enrollment::Refused(code) => {
+                    // Guessing and replay are security signals (R-06).
+                    warn!(target: "security", command_key = "enroll_device", refusal = code);
+                    refusal(&headers, code)
+                }
             }
-            response
         }
         Err(err) => error::internal(&headers, &err, "enroll_device"),
     }
@@ -456,13 +560,15 @@ mod tests {
         .await
     }
 
-    async fn new_code(router: &Router, bearer: &str, n: u32, till_id: Uuid) -> String {
+    /// A new code: its connect reference and its 6 digits.
+    async fn new_code(router: &Router, bearer: &str, n: u32, till_id: Uuid) -> (String, String) {
         let response = issue(router, bearer, n, till_id).await;
         assert_eq!(response.status(), StatusCode::CREATED);
-        json_body(response).await["code"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        let body = json_body(response).await;
+        (
+            body["connect_ref"].as_str().unwrap().to_owned(),
+            body["code"].as_str().unwrap().to_owned(),
+        )
     }
 
     struct Terminal(SigningKey);
@@ -472,20 +578,27 @@ mod tests {
             Self(SigningKey::from_slice(&[seed; 32]).unwrap())
         }
 
-        fn body(&self, code: &str) -> Value {
+        fn body(&self, (connect_ref, code): &(String, String)) -> Value {
             let spki = self.0.verifying_key().to_public_key_der().unwrap();
             let signature: DerSignature = self
                 .0
-                .sign(format!("scanpay-device-enroll-v1:{code}").as_bytes());
+                .sign(format!("scanpay-device-enroll-v2:{connect_ref}:{code}").as_bytes());
             json!({
+                "connect_ref": connect_ref,
                 "code": code,
                 "public_key": STANDARD.encode(spki.as_bytes()),
                 "proof": STANDARD.encode(signature.as_bytes()),
+                "name": "Counter 1",
+                "kind": "countertop",
             })
         }
     }
 
-    async fn enroll(router: &Router, terminal: &Terminal, code: &str) -> Response<Body> {
+    async fn enroll(
+        router: &Router,
+        terminal: &Terminal,
+        code: &(String, String),
+    ) -> Response<Body> {
         send(
             router,
             "POST",
@@ -495,6 +608,26 @@ mod tests {
             Some(terminal.body(code)),
         )
         .await
+    }
+
+    async fn check(router: &Router, (connect_ref, code): &(String, String)) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            "/v1/device-enrollment-codes/check",
+            None,
+            None,
+            Some(json!({ "connect_ref": connect_ref, "code": code })),
+        )
+        .await
+    }
+
+    fn guess(connect_ref: &str, good: &str, n: u32) -> (String, String) {
+        let mut code = format!("{n:06}");
+        if code == good {
+            code = format!("{:06}", n + 1);
+        }
+        (connect_ref.to_owned(), code)
     }
 
     #[tokio::test]
@@ -511,10 +644,15 @@ mod tests {
         let issued = json_body(response).await;
         assert_eq!(issued["till_id"], till_id.to_string());
         assert!(issued["expires_at"].as_str().unwrap().ends_with('Z'));
-        let code = issued["code"].as_str().unwrap();
-        assert_eq!(code.len(), 10);
+        let code = (
+            issued["connect_ref"].as_str().unwrap().to_owned(),
+            issued["code"].as_str().unwrap().to_owned(),
+        );
+        assert_eq!(code.0.len(), 5);
+        assert_eq!(code.1.len(), 6);
+        assert!(issued["branch_id"].is_string());
 
-        let response = enroll(&router, &Terminal::new(1), code).await;
+        let response = enroll(&router, &Terminal::new(1), &code).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let enrolled = json_body(response).await;
         assert_eq!(enrolled["organization_id"], org.to_string());
@@ -526,6 +664,8 @@ mod tests {
         let listed = json_body(response).await;
         assert_eq!(listed["devices"][0]["device_id"], device_id);
         assert_eq!(listed["devices"][0]["status"], "active");
+        assert_eq!(listed["devices"][0]["name"], "Counter 1");
+        assert_eq!(listed["devices"][0]["kind"], "countertop");
 
         let uri = format!("/v1/devices/{device_id}");
         let response = send(&router, "DELETE", &uri, Some(&bearer), Some(&key(2)), None).await;
@@ -549,40 +689,135 @@ mod tests {
         let first = json_body(issue(&router, &bearer, 4, till_id).await).await;
         let again = json_body(issue(&router, &bearer, 4, till_id).await).await;
         assert_eq!(first, again);
-        let code = first["code"].as_str().unwrap();
+        let code = (
+            first["connect_ref"].as_str().unwrap().to_owned(),
+            first["code"].as_str().unwrap().to_owned(),
+        );
 
         let terminal = Terminal::new(2);
-        let a = json_body(enroll(&router, &terminal, code).await).await;
-        let response = enroll(&router, &terminal, code).await;
+        let a = json_body(enroll(&router, &terminal, &code).await).await;
+        let response = enroll(&router, &terminal, &code).await;
         assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(json_body(response).await, a);
-        let other = enroll(&router, &Terminal::new(3), code).await;
+        let other = enroll(&router, &Terminal::new(3), &code).await;
         assert_eq!(refusal(other, StatusCode::UNAUTHORIZED).await, "code_used");
     }
 
     #[tokio::test]
-    async fn shr_17_ten_wrong_codes_from_an_address_are_then_429() {
+    async fn shr_17_thirty_wrong_codes_from_an_address_are_then_429() {
         let router = router(3).await;
         let terminal = Terminal::new(4);
-        for n in 0..10 {
-            let response = enroll(&router, &terminal, &format!("{n:0>10}")).await;
+        for n in 0..30u32 {
+            let attempt = ("ZZZZZ".to_owned(), format!("{n:06}"));
+            let response = enroll(&router, &terminal, &attempt).await;
             assert_eq!(
                 refusal(response, StatusCode::UNAUTHORIZED).await,
                 "code_invalid"
             );
         }
-        let response = enroll(&router, &terminal, "0000000099").await;
-        assert_eq!(response.headers()["retry-after"], "600");
+        let attempt = ("ZZZZZ".to_owned(), "000099".to_owned());
+        let response = check(&router, &attempt).await;
+        assert_eq!(response.headers()["retry-after"], "900");
         assert_eq!(
             refusal(response, StatusCode::TOO_MANY_REQUESTS).await,
             "rate_limited"
         );
         // Another address is not limited.
         let elsewhere = super::tests::router(4).await;
-        let response = enroll(&elsewhere, &terminal, "0000000099").await;
+        let response = enroll(&elsewhere, &terminal, &attempt).await;
         assert_eq!(
             refusal(response, StatusCode::UNAUTHORIZED).await,
             "code_invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2b_a_terminal_checks_its_code_before_connecting() {
+        let router = router(8).await;
+        let owner = user(8).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let code = new_code(&router, &bearer, 10, till(org).await).await;
+
+        let response = check(&router, &code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let place = json_body(response).await;
+        assert_eq!(place["branch_name"], "Main branch");
+        assert!(place["organization_name"].is_string());
+        // An unknown reference and a wrong code: one answer.
+        for attempt in [
+            guess(&code.0, &code.1, 123456),
+            ("ZZZZZ".to_owned(), code.1.clone()),
+        ] {
+            assert_eq!(
+                refusal(check(&router, &attempt).await, StatusCode::UNAUTHORIZED).await,
+                "code_invalid"
+            );
+        }
+        for bad in [
+            ("K0M2Q".to_owned(), code.1.clone()),
+            (code.0.clone(), "12".to_owned()),
+        ] {
+            assert_eq!(
+                refusal(check(&router, &bad).await, StatusCode::UNAUTHORIZED).await,
+                "code_invalid"
+            );
+        }
+        let response = send(
+            &router,
+            "POST",
+            "/v1/device-enrollment-codes/check",
+            None,
+            None,
+            Some(json!({ "code": code.1 })),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+        // Checking didn't use it.
+        assert_eq!(
+            enroll(&router, &Terminal::new(8), &code).await.status(),
+            StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2b_five_wrong_codes_at_a_branch_lock_its_codes() {
+        let owner = user(9).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let till_id = till(org).await;
+        let code = new_code(&router(9).await, &bearer, 11, till_id).await;
+        for n in 0..5u8 {
+            let response = enroll(
+                &router(20 + n).await,
+                &Terminal::new(9),
+                &guess(&code.0, &code.1, 400000 + u32::from(n)),
+            )
+            .await;
+            assert_eq!(
+                refusal(response, StatusCode::UNAUTHORIZED).await,
+                "code_invalid"
+            );
+        }
+        let router = router(30).await;
+        assert_eq!(
+            refusal(
+                enroll(&router, &Terminal::new(9), &code).await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "code_invalid",
+            "its code is cancelled"
+        );
+        let response = issue(&router, &bearer, 12, till_id).await;
+        assert_eq!(response.headers()["retry-after"], "900");
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "enrollment_locked"
         );
     }
 
@@ -610,18 +845,32 @@ mod tests {
             "device_key_invalid"
         );
 
-        let signed_other_code = Terminal::new(5).body("ABCDEFGHJK");
+        let signed_other_code = Terminal::new(5).body(&(code.0.clone(), "999999".to_owned()));
         let mut body = signed_other_code;
-        body["code"] = json!(code);
+        body["code"] = json!(code.1);
         let response = send(&router, "POST", "/v1/devices", None, None, Some(body)).await;
         assert_eq!(
             refusal(response, StatusCode::BAD_REQUEST).await,
             "device_key_invalid"
         );
 
+        let mut no_name = Terminal::new(5).body(&code);
+        no_name["name"] = json!("  ");
+        let response = send(&router, "POST", "/v1/devices", None, None, Some(no_name)).await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "device_name_required"
+        );
+        let mut tablet = Terminal::new(5).body(&code);
+        tablet["kind"] = json!("tablet");
+        let mut no_kind = Terminal::new(5).body(&code);
+        no_kind.as_object_mut().unwrap().remove("kind");
         for bad in [
             json!({}),
-            json!({ "code": code, "public_key": "!", "proof": "AA==" }),
+            json!({ "connect_ref": code.0, "code": code.1, "public_key": "!", "proof": "AA==",
+                    "name": "Counter 1", "kind": "countertop" }),
+            tablet,
+            no_kind,
         ] {
             let response = send(&router, "POST", "/v1/devices", None, None, Some(bad)).await;
             assert_eq!(
@@ -629,7 +878,12 @@ mod tests {
                 "invalid_request"
             );
         }
-        let response = enroll(&router, &Terminal::new(5), "short").await;
+        let response = enroll(
+            &router,
+            &Terminal::new(5),
+            &(code.0.clone(), "short".to_owned()),
+        )
+        .await;
         assert_eq!(
             refusal(response, StatusCode::UNAUTHORIZED).await,
             "code_invalid"

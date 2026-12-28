@@ -11,6 +11,7 @@ mod error;
 mod exports;
 mod limits;
 mod organizations;
+mod pin;
 mod pos;
 mod products;
 mod receipts;
@@ -24,6 +25,7 @@ mod sales;
 mod sessions;
 mod sign_in;
 mod sms;
+mod staff;
 mod step_up;
 mod stock;
 mod tax;
@@ -182,11 +184,21 @@ fn main() -> ExitCode {
     scanpay_telemetry::run(telemetry, run(config))
 }
 
+/// The API's server-side secrets: the key that hashes tokens and signs
+/// challenges, and the pepper PIN hashes are keyed with.
+struct Secrets<'a> {
+    auth_key: &'a scanpay_shared::domain::auth::AuthKey,
+    pin_pepper: &'a scanpay_shared::domain::pin::PinPepper,
+}
+
 /// Every route the API serves, except `/health` (added by [`app`]) and the
 /// docs (local and dev only).
 fn api_routes(
     pool: &sqlx::PgPool,
-    key: &scanpay_shared::domain::auth::AuthKey,
+    Secrets {
+        auth_key: key,
+        pin_pepper: pepper,
+    }: Secrets<'_>,
     delivery: OtpDelivery,
     trusted_proxies: TrustedProxies,
     limits: Limits,
@@ -201,16 +213,17 @@ fn api_routes(
         pool: pool.clone(),
         key: key.clone(),
         delivery,
-        limits: sign_in_limits,
+        limits: sign_in_limits.clone(),
         trusted_proxies: trusted_proxies.clone(),
     })
     .merge(organizations::routes(api.clone()))
+    .merge(staff::routes(api.clone()))
     .merge(sessions::routes(api.clone()))
     .merge(branches::routes(api.clone()))
     .merge(customers::routes(api.clone()))
     .merge(tills::routes(api.clone()))
     .merge(team::routes(api.clone()))
-    .merge(approvals::routes(api.clone()))
+    .merge(approvals::routes(api.clone(), pepper.clone()))
     .merge(products::routes(api.clone()))
     .merge(stock::routes(api.clone()))
     .merge(tax::routes(api.clone()))
@@ -220,14 +233,14 @@ fn api_routes(
     .merge(restaurant_orders::routes(api.clone()))
     .merge(sales::routes(api.clone(), recorded_tenders))
     .merge(receipts::routes(api.clone()))
-    .merge(refunds::routes(api.clone()))
+    .merge(refunds::routes(api.clone(), pepper.clone()))
     .merge(reports::routes(api.clone()))
     .merge(exports::routes(api))
     .merge(devices::routes(DevicesState {
         pool: pool.clone(),
         key: key.clone(),
         limits: limits.clone(),
-        trusted_proxies,
+        trusted_proxies: trusted_proxies.clone(),
     }))
     .merge(step_up::routes(step_up::StepUpState {
         pool: pool.clone(),
@@ -238,6 +251,9 @@ fn api_routes(
         pool: pool.clone(),
         key: key.clone(),
         limits,
+        pepper: pepper.clone(),
+        till_limits: sign_in_limits,
+        trusted_proxies,
     }))
 }
 
@@ -246,6 +262,7 @@ fn api_routes(
 async fn run(config: ApiConfig) -> ExitCode {
     let bind_addr = config.bind_addr;
     let (auth_key, local_otp_code, sms) = (config.auth_key, config.local_otp_code, config.sms);
+    let pin_pepper = config.pin_pepper;
     let serve_docs = config.serve_docs;
     let trusted_proxies = config.trusted_proxies;
     let recorded_tenders = config.recorded_tenders;
@@ -293,7 +310,10 @@ async fn run(config: ApiConfig) -> ExitCode {
         };
         let mut routes = api_routes(
             pool,
-            &auth_key,
+            Secrets {
+                auth_key: &auth_key,
+                pin_pepper: &pin_pepper,
+            },
             delivery,
             trusted_proxies,
             Limits::default(),

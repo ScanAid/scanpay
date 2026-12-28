@@ -24,6 +24,16 @@ The product an organization runs (POS-26) is stored by the worker when it delive
 
 If an old worker did deliver a founding event after the migration, that organization has no `organization.business_settings` row. No repair command exists yet: a database administrator inserts the row with the product named in that `organization.created` event (`retail` when it names none), as the schema owner, and the deploy record says which organization and why.
 
+## `20261227000001` (shared `founding_claims`) is a fifth
+
+ScanPay now registers businesses: `POST /v1/organizations` writes `organization.created` **v2**, which names a founding claim and no founder, and the owner's acceptance writes `founding_claim.accepted` v1, which the worker turns into the founding Owner membership. A worker built before this change has no consumer for `founding_claim.accepted`, so it marks the event delivered and nothing makes the owner a member: the organization is left with no Owner, and the claim is already accepted, so the owner can't accept again. A new worker never redelivers a delivered event.
+
+If that happens, no repair command exists yet: a database administrator resets that event for delivery (`published_at` and `attempts` cleared on its `shared.outbox_events` row, as the schema owner) once only new workers run, and the deploy record says which organization and why.
+
+## `20261227000010` (shared connect references) changes what the API calls
+
+This one concerns the API, not the worker. Slice 2b replaces `shared.enroll_device` with a version that takes the branch's connect reference, a name and a kind, and drops the old one. An API built before it answers `500` when a terminal tries to enroll, until the new API is running; every other request works. Codes issued before the migration are cancelled (they were 10 characters and can't match). Run the migration and start the new API close together, and don't ask anyone to connect a till in between.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.
@@ -33,7 +43,7 @@ If an old worker did deliver a founding event after the migration, that organiza
 
 Do not ask to suspend or remove an Owner until step 3 is done and no old worker is running. If one did run, withdraw the stuck request (`POST /v1/role-change-requests/{id}/withdraw`) and ask again.
 
-Do not create an organization until step 3 is done and no old worker is running.
+Do not create an organization, or let an owner accept a founding claim, until step 3 is done and no old worker is running.
 
 Do not run a rebuild (`POST /v1/reports/rebuild`) until step 3 is done and no old worker is running. If one did run, rebuild the days it delivered events for.
 

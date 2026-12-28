@@ -13,10 +13,24 @@ use crate::{
     domain::OrganizationCreated,
 };
 
-/// `organization.created` v1 (CR-3): the founder becomes the active Owner.
-/// A redelivery replays the stored outcome, and `already_founded` is a final
-/// answer, not a failure.
+/// `organization.created` v1 (CR-3), written before ScanPay registered
+/// businesses: the founder becomes the active Owner. A redelivery replays
+/// the stored outcome, and `already_founded` is a final answer, not a
+/// failure.
 pub fn organization_created<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    found(pool, event)
+}
+
+/// shared's `founding_claim.accepted` v1 (decided by Mwapsam 27 Dec 2026:
+/// ScanPay registers businesses): the owner who accepted the claim becomes
+/// the founding Owner, with the product registered. Its payload carries the
+/// same `organization_id`, `founding_user_id` and `product`, and the
+/// command is keyed by this event's id, as for `organization.created` v1.
+pub fn founding_claim_accepted<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    found(pool, event)
+}
+
+fn found<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
     Box::pin(async move {
         let created =
             OrganizationCreated::from_event(event.event_id, &event.payload, &event.correlation_id)
