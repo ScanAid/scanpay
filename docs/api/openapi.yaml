@@ -460,6 +460,61 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/organizations:
+    get:
+      tags: [organizations]
+      summary: The businesses ScanPay registered, newest first (ScanPay staff only)
+      description: |
+        Only a staff member holding the `register_business` grant; anyone
+        else, the owner included, is refused `not_permitted` (slice R3,
+        decided by Mwapsam 28 Dec 2026). Staff read every business, across
+        organizations, by design: no organization is selected. Each shows its
+        latest founding claim, so staff see whether the owner accepted. Pages
+        run newest first; pass `next_cursor` back as `cursor` until it is
+        `null`. Not audited: a read.
+      operationId: listRegisteredBusinesses
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Businesses per page, 1 to 100 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: q
+          in: query
+          required: false
+          description: Part of the legal or trading name, any case, or the start of the TPIN (at most 100 characters). `%` and `_` are ordinary characters. A blank `q` is no search.
+          schema: { type: string, maxLength: 100 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organizations, next_cursor]
+                properties:
+                  organizations:
+                    type: array
+                    items: { $ref: "#/components/schemas/RegisteredBusiness" }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: The last business's id when more follow; otherwise `null`.
+        "400":
+          description: "`invalid_request`: a bad cursor, a limit outside 1 to 100, a `q` over 100 characters or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no `register_business` grant."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     post:
       tags: [organizations]
       summary: Register a business for its owner (ScanPay staff only)
@@ -523,6 +578,46 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/organizations/{id}:
+    get:
+      tags: [organizations]
+      summary: One registered business with every founding claim it has had (ScanPay staff only)
+      description: |
+        Only a staff member holding `register_business`, else `not_permitted`.
+        The business as the list shows it, and its founding claims, newest
+        first (at most 50), with why any was cancelled. An unknown or
+        malformed id is `organization_not_found`.
+      operationId: getRegisteredBusiness
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The business.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/RegisteredBusiness" }
+                  - type: object
+                    required: [founding_claims]
+                    properties:
+                      founding_claims:
+                        type: array
+                        items: { $ref: "#/components/schemas/FoundingClaimRecord" }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller holds no `register_business` grant."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`organization_not_found`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/me/founding-claims:
@@ -8074,6 +8169,39 @@ components:
           schema: { type: integer, minimum: 1 }
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
+    RegisteredBusiness:
+      type: object
+      description: A business as ScanPay staff see it, with its latest founding claim.
+      required: [organization_id, legal_name, trading_name, tpin, status, product, created_at, founding_claim]
+      properties:
+        organization_id: { type: string, format: uuid }
+        legal_name: { type: string }
+        trading_name: { type: [string, "null"] }
+        tpin: { type: [string, "null"], description: "Null only for a business registered before TPINs were recorded." }
+        status: { type: string, enum: [active, suspended, closed] }
+        product:
+          type: [string, "null"]
+          enum: [retail, restaurant, fuel, transit, null]
+          description: The product ScanPay registered, from the latest founding claim; null if the business has none.
+        created_at: { type: string, format: date-time }
+        founding_claim:
+          oneOf:
+            - { $ref: "#/components/schemas/FoundingClaimRecord" }
+            - { type: "null" }
+          description: The latest founding claim; null for a business registered before founding claims existed.
+    FoundingClaimRecord:
+      type: object
+      required: [founding_claim_id, status, owner_phone, expires_at, ended_at, end_reason]
+      properties:
+        founding_claim_id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [pending, accepted, cancelled, expired]
+          description: "`pending` waits for the owner; a pending claim past `expires_at` is `expired`."
+        owner_phone: { type: string, description: "The phone the claim was sent to, E.164." }
+        expires_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time, description: "When it was accepted, cancelled or ended by expiry." }
+        end_reason: { type: [string, "null"], description: "Why staff cancelled it." }
     StaffScope:
       type: string
       enum: [register_business, manage_owners]

@@ -17,6 +17,11 @@
 //! or correct the names, product and TPIN, which reissues the open claim
 //! (`PATCH /v1/organizations/{id}/registration`).
 //!
+//! Staff holding `register_business` also read what they registered (slice
+//! R3, decided by Mwapsam 28 Dec 2026): `GET /v1/organizations` lists every
+//! business, newest first, with where its latest founding claim stands, and
+//! `GET /v1/organizations/{id}` shows one with all its claims.
+//!
 //! Each handler only authenticates, parses and calls the shared domain, in
 //! that order, so an unauthenticated caller learns nothing about their key
 //! or body. Creating is keyed to the caller (05 TX-7). Names, phones and
@@ -25,8 +30,8 @@
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -57,7 +62,8 @@ const BODY_LIMIT: usize = 16 * 1024;
 
 pub fn routes(api: Api) -> Router {
     Router::new()
-        .route("/v1/organizations", post(create))
+        .route("/v1/organizations", post(create).get(list))
+        .route("/v1/organizations/{id}", get(detail))
         .route("/v1/me/founding-claims", get(my_claims))
         .route("/v1/founding-claims/{id}/accept", post(accept))
         .route("/v1/founding-claims/{id}/cancel", post(cancel))
@@ -99,6 +105,18 @@ struct CorrectBody {
     product: Option<String>,
     tpin: String,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+    /// Part of a name, any case, or the start of a TPIN.
+    q: Option<String>,
+}
+
+const PAGE_DEFAULT: u16 = 50;
+const PAGE_MAX: u16 = 100;
 
 fn bad_request(headers: &HeaderMap, code: &str, message: &str) -> Response {
     refuse(headers, StatusCode::BAD_REQUEST, code, message)
@@ -429,6 +447,61 @@ async fn correct(
     )
     .await;
     answer(&headers, COMMAND, StatusCode::OK, result)
+}
+
+async fn list(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    // A blank `q=` is no search.
+    let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    if search.is_some_and(|q| q.chars().count() > db::SEARCH_MAX) {
+        return invalid_request(&headers);
+    }
+    match db::registered_businesses(&pool, &signed_in, query.cursor, limit, search).await {
+        Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, "registered_businesses", code),
+        Err(CommandError::Database(err)) => {
+            error::internal(&headers, &err, "registered_businesses")
+        }
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+async fn detail(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    // A malformed id names no organization, the same answer as an unknown
+    // one, but only once the caller is known to be staff.
+    let id = id.ok().map(|Path(id)| id).unwrap_or(Uuid::nil());
+    match db::registered_business(&pool, &signed_in, id).await {
+        Ok(business) => (StatusCode::OK, Json(json!(business))).into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, "registered_business", code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "registered_business"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1388,6 +1461,192 @@ mod tests {
                 "invalid_idempotency_key",
                 "{method} {uri}"
             );
+        }
+    }
+
+    // Staff read registrations (USR-01, slice R3; decided by Mwapsam 28 Dec
+    // 2026: a staff tool lists the businesses and whether the owner accepted).
+    // Every test here shares one database, so each finds its own rows by a
+    // name no other test uses.
+
+    async fn register_named(
+        router: &Router,
+        registrar: &SeededUser,
+        legal_name: &str,
+        owner_n: u32,
+        key_n: u32,
+    ) -> (String, String) {
+        let body = json!({
+            "legal_name": legal_name,
+            "trading_name": format!("{legal_name} Shop"),
+            "owner_phone": testing::seeded_phone(owner_n),
+            "tpin": "3004005006",
+        });
+        let response = create(router, registrar, &key(key_n), body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        (
+            body["organization_id"].as_str().unwrap().to_owned(),
+            body["founding_claim_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn read(router: &Router, user: &SeededUser, uri: &str) -> Response<Body> {
+        send(router, "GET", uri, Some(&user.bearer), None).await
+    }
+
+    #[tokio::test]
+    async fn usr_01_staff_list_registered_businesses_with_where_each_claim_stands() {
+        let router = router().await;
+        let registrar = staff(400).await;
+        let (first, first_claim) = register_named(&router, &registrar, "Lukasa Wholesale", 401, 400).await;
+        let (second, second_claim) = register_named(&router, &registrar, "Lukasa Wholesale Two", 402, 401).await;
+
+        let response = read(&router, &registrar, "/v1/organizations?q=lukasa").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let listed = body["organizations"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{body}");
+        assert_eq!(body["next_cursor"], Value::Null);
+        // Newest first.
+        assert_eq!(listed[0]["organization_id"], json!(second));
+        assert_eq!(listed[1]["organization_id"], json!(first));
+        let one = &listed[1];
+        assert_eq!(one["legal_name"], "Lukasa Wholesale");
+        assert_eq!(one["trading_name"], "Lukasa Wholesale Shop");
+        assert_eq!(one["tpin"], "3004005006");
+        assert_eq!(one["product"], "retail");
+        assert_eq!(one["status"], "active");
+        assert!(one["created_at"].as_str().unwrap().ends_with('Z'), "{one}");
+        let claim = &one["founding_claim"];
+        assert_eq!(claim["founding_claim_id"], json!(first_claim));
+        assert_eq!(claim["status"], "pending");
+        assert_eq!(claim["owner_phone"], json!(testing::seeded_phone(401)));
+        assert!(claim["expires_at"].as_str().unwrap().ends_with('Z'), "{claim}");
+        assert_eq!(claim["ended_at"], Value::Null);
+        assert_eq!(claim["end_reason"], Value::Null);
+
+        // Cancelled by staff, and accepted by its owner.
+        assert_eq!(cancel(&router, &registrar, &first_claim, 402).await.status(), StatusCode::OK);
+        let owner = user(402).await;
+        let uri = format!("/v1/founding-claims/{second_claim}/accept");
+        assert_eq!(
+            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(403))).await.status(),
+            StatusCode::OK
+        );
+        let body = json_body(read(&router, &registrar, "/v1/organizations?q=LUKASA").await).await;
+        let listed = body["organizations"].as_array().unwrap();
+        assert_eq!(listed[0]["founding_claim"]["status"], "accepted");
+        assert!(listed[0]["founding_claim"]["ended_at"].is_string(), "{body}");
+        assert_eq!(listed[1]["founding_claim"]["status"], "cancelled");
+        assert_eq!(listed[1]["founding_claim"]["end_reason"], "sent to the wrong number");
+    }
+
+    #[tokio::test]
+    async fn usr_01_a_claim_past_its_expiry_is_listed_as_expired() {
+        let router = router().await;
+        let registrar = staff(410).await;
+        let (org, claim) = register_named(&router, &registrar, "Chipata Hardware", 411, 410).await;
+        // The claim's dates never change in the application, so the test
+        // moves them back with triggers off for this session only.
+        let mut db = superuser().await;
+        sqlx::query("SET session_replication_role = replica").execute(&mut db).await.unwrap();
+        sqlx::query(
+            "UPDATE shared.founding_claims SET created_at = now() - interval '31 days', \
+             expires_at = now() - interval '1 day' WHERE id = $1::uuid",
+        )
+        .bind(&claim)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+        let body = json_body(read(&router, &registrar, "/v1/organizations?q=chipata hardware").await).await;
+        assert_eq!(body["organizations"][0]["organization_id"], json!(org));
+        assert_eq!(body["organizations"][0]["founding_claim"]["status"], "expired");
+    }
+
+    #[tokio::test]
+    async fn usr_01_the_list_finds_a_business_by_name_or_tpin_and_pages_by_cursor() {
+        let router = router().await;
+        let registrar = staff(420).await;
+        let mut made = Vec::new();
+        for (n, name) in ["Mongu Fresh A", "Mongu Fresh B", "Mongu Fresh C"].iter().enumerate() {
+            let n = u32::try_from(n).unwrap();
+            made.push(register_named(&router, &registrar, name, 421 + n, 420 + n).await.0);
+        }
+        // Found by the trading name too.
+        let first = json_body(read(&router, &registrar, "/v1/organizations?q=mongu%20fresh&limit=2").await).await;
+        let page: Vec<&Value> = first["organizations"].as_array().unwrap().iter().map(|o| &o["organization_id"]).collect();
+        assert_eq!(page, [&json!(made[2]), &json!(made[1])], "{first}");
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let second = json_body(
+            read(&router, &registrar, &format!("/v1/organizations?q=mongu%20fresh&limit=2&cursor={cursor}")).await,
+        )
+        .await;
+        assert_eq!(second["organizations"][0]["organization_id"], json!(made[0]));
+        assert_eq!(second["organizations"].as_array().unwrap().len(), 1);
+        assert_eq!(second["next_cursor"], Value::Null);
+
+        let by_tpin = json_body(read(&router, &registrar, "/v1/organizations?q=3004005006&limit=100").await).await;
+        let ids: Vec<&Value> = by_tpin["organizations"].as_array().unwrap().iter().map(|o| &o["organization_id"]).collect();
+        assert!(made.iter().all(|m| ids.contains(&&json!(m))), "{by_tpin}");
+
+        let long = "x".repeat(101);
+        for query in ["limit=0", "limit=101", "cursor=x", "other=1", &format!("q={long}")] {
+            let response = read(&router, &registrar, &format!("/v1/organizations?{query}")).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, "invalid_request", "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usr_01_staff_see_one_business_with_every_claim_it_has_had() {
+        let router = router().await;
+        let registrar = staff(430).await;
+        let (org, old) = register_named(&router, &registrar, "Kasama Pharmacy", 431, 430).await;
+        assert_eq!(cancel(&router, &registrar, &old, 431).await.status(), StatusCode::OK);
+        let reissued = json_body(issue(&router, &registrar, &org, 432, 432).await).await;
+
+        let response = read(&router, &registrar, &format!("/v1/organizations/{org}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["organization_id"], json!(org));
+        assert_eq!(body["legal_name"], "Kasama Pharmacy");
+        assert_eq!(body["founding_claim"]["founding_claim_id"], reissued["founding_claim_id"]);
+        assert_eq!(body["founding_claim"]["owner_phone"], json!(testing::seeded_phone(432)));
+        let claims = body["founding_claims"].as_array().unwrap();
+        assert_eq!(claims.len(), 2, "{body}");
+        assert_eq!(claims[0]["founding_claim_id"], reissued["founding_claim_id"]);
+        assert_eq!(claims[1]["founding_claim_id"], json!(old));
+        assert_eq!(claims[1]["status"], "cancelled");
+        assert_eq!(claims[1]["end_reason"], "sent to the wrong number");
+
+        for id in [Uuid::now_v7().to_string(), "not-a-uuid".to_owned()] {
+            let response = read(&router, &registrar, &format!("/v1/organizations/{id}")).await;
+            assert_eq!(refusal(response, StatusCode::NOT_FOUND).await, "organization_not_found", "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usr_01_only_staff_holding_register_business_read_registrations() {
+        let router = router().await;
+        let (org, claim) = register(&router, 440, 441, 440).await;
+        // The owner, even once they have accepted, holds no grant.
+        let owner = user(441).await;
+        let uri = format!("/v1/founding-claims/{claim}/accept");
+        assert_eq!(
+            send(&router, "POST", &uri, Some(&owner.bearer), Some(&key(441))).await.status(),
+            StatusCode::OK
+        );
+        let stranger = user(442).await;
+        for who in [&owner, &stranger] {
+            for uri in ["/v1/organizations".to_owned(), format!("/v1/organizations/{org}")] {
+                let response = read(&router, who, &uri).await;
+                assert_eq!(refusal(response, StatusCode::FORBIDDEN).await, "not_permitted", "{uri}");
+            }
+        }
+        for uri in ["/v1/organizations".to_owned(), format!("/v1/organizations/{org}")] {
+            let response = send(&router, "GET", &uri, None, None).await;
+            assert_eq!(refusal(response, StatusCode::UNAUTHORIZED).await, "unauthenticated", "{uri}");
         }
     }
 }

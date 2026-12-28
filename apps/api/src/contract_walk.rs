@@ -435,6 +435,23 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let claim = text(&reissued, "founding_claim_id");
+    // Staff find the business and see where its claims stand (slice R3).
+    walk.expect(
+        200,
+        "GET",
+        "/v1/organizations?q=mutale&limit=10",
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/organizations/{registered_org}"),
+        Some(&registrar.bearer),
+        None,
+    )
+    .await;
     walk.expect(200, "GET", "/v1/me/founding-claims", Some(&invitee), None)
         .await;
     walk.expect(
