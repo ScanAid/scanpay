@@ -1666,3 +1666,38 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 9 | A new migration; no earlier one is edited. **Deploy:** an API from before it calls the dropped function, so enrolling a terminal fails until the new API runs (`docs/runbooks/deploy-order.md`); nothing else changes for it. No event. 04 §8.0.2–8.0.3, 05 and the shared README updated |
 | 10 | Pending: complete on the pull request |
 
+### `20261229000000`: a person's own memberships
+
+- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Why:** an owner who signs in again can't see their business: `POST /v1/sessions/organization` needs an id nothing lists, and memberships are readable only inside an organization. Mwapsam asked for the list on 29 Dec 2026.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261229000000_organization_own_memberships_view.sql`, in the `organization` schema only. No foreign keys |
+| 2 | Opens with the guard. One contract view (`own_memberships_v1`, `security_barrier`, owned by `organization_contract`), two policies and grants; no table, no role |
+| 3 | **Grants.** `shared_contract` gets USAGE on the schema and SELECT on this view, and nothing else in `organization`. No runtime role reads the view: `shared_producer`, `organization_producer` and `retail_producer` are refused (`42501`). Test: `only_shared_producer_reads_the_list_and_no_runtime_role_the_memberships_view` |
+| 4 | **What it shows.** The context user's own active and suspended memberships in every organization: organization, role, status, when joined, and the product. **This is the first read of memberships across organizations**, so it is limited twice, in the policies and in the view: the row must be the context user's, and no organization may be in context. With no user it shows nothing. Test: `the_view_shows_only_the_context_users_organizations_and_only_outside_one` |
+| 5 | No state change: read-only |
+| 6 | **Existing objects.** New `contract_own_user` policies on `memberships` and `business_settings`, for `organization_contract` only. That role's other views over these tables (`member_permissions_v1`, `member_home_branch_v1`, `organization_product_v1`) filter on the context organization themselves, so with none in context they still show nothing. Test: `a_member_still_reads_no_organization_or_membership_row_directly` (it passed before the migration too: it guards against widening) |
+| 7 | Tests: 3 schema tests in `crates/infra/db/tests/member_organizations_tables.rs` (with `20261229000001`), written before both migrations; the 2 that need the views were seen failing (`42P01`), then passing |
+| 8 | Concurrency: none; a read. `memberships_by_user` already indexes the lookup |
+| 9 | A new migration; no earlier one is edited. No backfill, no event, so no deploy-order step: an older API never reads the view. An organization with no product row would not be listed; the product is written with the founding membership, and `20261226000009` backfilled the rest. 04 §8.0.5 and the organization README updated |
+| 10 | Pending: complete on the pull request |
+
+### `20261229000001`: the organizations a person belongs to
+
+- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Why:** as `20261229000000`: `GET /v1/me/organizations` needs each organization's names and status beside the membership.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261229000001_shared_member_organizations_view.sql`, in the `shared` schema; reads organization's contract view `own_memberships_v1`. No foreign keys |
+| 2 | Opens with the guard. One contract view (`member_organizations_v1`, `security_barrier`, owned by `shared_contract`), one policy and a grant; no table, no role |
+| 3 | **Grants.** SELECT on the view to `shared_producer` only: `organization_producer`, `retail_producer` and `workflow_producer` are refused (`42501`). Test as above |
+| 4 | **What it shows.** Id, legal and trading names, status, product, role, membership status and when joined, for the context user's own organizations, only with no organization in context. Not the TPIN, the creator or any other member |
+| 5 | No state change: read-only |
+| 6 | **Existing objects.** A new `contract_member` policy on `shared.organizations` for `shared_contract` only. A policy for `shared_producer` was rejected: the staff commands read that table with no organization in context, and a member's rows must not reach them. `organization_v1` filters on the context organization itself, so it shows nothing new. Test: `a_member_still_reads_no_organization_or_membership_row_directly` |
+| 7 | Tests: the schema tests above; 4 domain tests in `crates/domains/shared/tests/my_organizations.rs` (every organization with its role and product, suspended ones listed as such, ended memberships not listed, the same list from a session bound to one organization), written before the query but first run after it; 1 API test in `apps/api/src/organizations.rs`, seen failing with the route unmounted; a contract-walk step and a cross-organization case in `isolation.rs` |
+| 8 | Concurrency: none; a read |
+| 9 | A new migration; no earlier one is edited. No backfill, no event, so no deploy-order step: run it before the new API, which refuses to start on an older schema. 04 §8.0.5, 02 §2A and the shared README updated |
+| 10 | Pending: complete on the pull request |

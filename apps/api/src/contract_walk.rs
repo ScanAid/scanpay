@@ -1290,6 +1290,8 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let membership = text(&accepted, "membership_id");
+    walk.expect(200, "GET", "/v1/me/organizations", Some(owner_bearer), None)
+        .await;
     walk.expect(200, "GET", "/v1/members", Some(owner_bearer), None)
         .await;
     let member = format!("/v1/members/{membership}");

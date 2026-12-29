@@ -478,13 +478,15 @@ Every command follows the command-key pattern (Organization 0.4 §3.8) and the t
 | `branch_v1` (built 24 Dec 2026) | organization, retail | The session's organization only |
 | `user_identifiers_v1` | organization (invitations) | The context user's own verified identifiers only (CR-4; filtered on `app.user_id`, not the organization). Built 19 Dec 2026 |
 | `organization.pending_invitation_phones_v1` (organization's view, read by shared) | `shared_auth` only, inside `phone_may_sign_in` | Phone numbers of pending, unexpired invitations, nothing else. Built 27 Dec 2026 (slice 1a) |
+| `organization.own_memberships_v1` (organization's view, read by shared) | `shared_contract` only, inside `member_organizations_v1` | The context user's own live memberships (role, status, when joined) with each organization's product, only when no organization is in context. Built 29 Dec 2026 (`20261229000000`, awaiting approval) |
+| `member_organizations_v1` | shared (`GET /v1/me/organizations`) | The organizations the context user belongs to: names, status, product, role and membership status, only when no organization is in context. No TPIN. Built 29 Dec 2026 (`20261229000001`, awaiting approval) |
 | `device_binding_v1` | retail | Devices of the session's organization: status, `till_ref` |
 | `cashier_session_v1` | retail and every POS command; workflow (since `20261228000008`, slice 2: an approval decided at a till with a manager's PIN checks the till's cashier session) | Active cashier sessions of the session's organization |
 | `staff_grants_v1` | workflow only | All grants, including revoked (CR-11) |
 
 Step-up results are not a view: consuming one is a write, and only `shared` writes its tables. `shared.consume_step_up(session, action, request_key, command_key)` (SECURITY DEFINER, owned by `shared_auth`; EXECUTE for `organization_producer` and `workflow_producer`) consumes the context user's matching result in the context organization, once, while the session and its sign-in key are live, and returns whether it did. Commands call it through `CommandTx::consume_step_up` (CR-5; built 19 Dec 2026)
 
-Each view filters by `app.organization_id` and is granted SELECT only to the consuming domains' producer roles (CR-7; ADR-017 option B, Organization 0.4 §7.2).
+Each view filters by `app.organization_id` (`user_identifiers_v1`, `own_memberships_v1` and `member_organizations_v1` by `app.user_id` instead) and is granted SELECT only to the consuming domains' producer roles (CR-7; ADR-017 option B, Organization 0.4 §7.2).
 
 #### 8.0.6 Outbox, consumers and dead letters
 

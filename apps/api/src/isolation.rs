@@ -1907,6 +1907,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &theirs,
         )
         .await;
+    // Their own organizations: B's Owner is shown B, never A.
+    client
+        .lists_none(
+            "/v1/me/organizations",
+            "/v1/me/organizations",
+            &b_bearer,
+            &[&theirs[..], &[a.as_uuid().to_string().as_str()]].concat(),
+        )
+        .await;
     client
         .as_unknown(
             "POST",

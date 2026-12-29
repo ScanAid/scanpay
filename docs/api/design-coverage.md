@@ -12,7 +12,8 @@ Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW g
 | --- | --- | --- | --- |
 | Sign in on one's own phone (code by SMS, name for a new person) | `POST /v1/auth/otp`, `/v1/auth/otp/verify`, `/v1/sessions/refresh`, `/v1/sessions/organization` | Built (1a, 27 Dec 2026) | Same answer for every number; SMS only to known, invited or claimed numbers, sent after the answer; `display_name_required` keeps the code. Show one message after the request for every number |
 | Owner's first sign-in (accept the registration, choose a PIN) | `GET /v1/me/founding-claims`, `POST /v1/founding-claims/{id}/accept` (built 27 Dec 2026, slice R1), `POST /v1/me/pin` (built 27 Dec 2026, slice 1) | Ready | Accepting needs a code sent to that phone, which slice 1a keeps working for a founding claim; the PIN is set within 15 minutes of that sign-in |
-| Someone with no open business | `GET /v1/me/invitations`, `GET /v1/me/founding-claims` | Ready (slice R1) | None. Both lists empty means "no open business" |
+| Choose a business (after signing in on one's own phone) | `GET /v1/me/organizations`, `POST /v1/sessions/organization` | Ready once migrations `20261229000000`–`0001` are approved | Built test first 29 Dec 2026. A founder appears moments after accepting |
+| Someone with no open business | `GET /v1/me/organizations`, `GET /v1/me/invitations`, `GET /v1/me/founding-claims` | As above | All three lists empty means "no open business" |
 | Lost your number? | none (help text and the ScanPay contact) | Gap | S (staff move the number) |
 | Connect a till (connect reference and code, check, name and kind, equipment test, ready) | `POST /v1/device-enrollment-codes`, `POST /v1/device-enrollment-codes/check`, `POST /v1/devices` (built 27 Dec 2026, slice 2b) | Ready | The equipment test is the client's. `enrollment_locked` and `rate_limited` carry `Retry-After: 900` |
 | Wrong code, too many tries, paused | as above | Gap | 2b |

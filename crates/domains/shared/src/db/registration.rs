@@ -56,6 +56,37 @@ pub async fn my_founding_claims(
     Ok(claims)
 }
 
+/// An organization the signed-in person belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct MyOrganization {
+    pub organization_id: Uuid,
+    pub legal_name: String,
+    pub trading_name: Option<String>,
+    pub status: String,
+    pub product: String,
+    pub role_code: String,
+    pub membership_status: String,
+}
+
+/// The organizations the signed-in user is a live member of (active or
+/// suspended), the one joined first first, whatever organization the session
+/// has chosen. At most 100.
+pub async fn my_organizations(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+) -> Result<Vec<MyOrganization>, sqlx::Error> {
+    let mut read = ReadTx::<Shared>::begin_user(pool, signed_in).await?;
+    let organizations = read
+        .fetch_all(sqlx::query_as(
+            "SELECT organization_id, legal_name, trading_name, status, product, role_code, \
+                    membership_status \
+             FROM shared.member_organizations_v1 ORDER BY joined_at, organization_id LIMIT 100",
+        ))
+        .await?;
+    read.finish().await?;
+    Ok(organizations)
+}
+
 /// `accept_founding_claim`: the claim's owner accepts it. Unknown, someone
 /// else's, cancelled, expired and already accepted claims are all
 /// `claim_not_found`, one answer, so nothing about a claim leaks; a retry

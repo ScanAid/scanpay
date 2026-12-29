@@ -7,6 +7,8 @@
 //!   refused `not_permitted`.
 //! - `GET /v1/me/founding-claims`: the caller's pending claims, addressed
 //!   to their own verified phone, with the registered details to check.
+//! - `GET /v1/me/organizations`: the organizations the caller belongs to, to
+//!   choose one for the session.
 //! - `POST /v1/founding-claims/{id}/accept`: the owner accepts; the worker
 //!   then makes them the founding Owner (`founding_claim.accepted`).
 //!
@@ -64,6 +66,7 @@ pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/organizations", post(create).get(list))
         .route("/v1/organizations/{id}", get(detail))
+        .route("/v1/me/organizations", get(mine))
         .route("/v1/me/founding-claims", get(my_claims))
         .route("/v1/founding-claims/{id}/accept", post(accept))
         .route("/v1/founding-claims/{id}/cancel", post(cancel))
@@ -242,6 +245,17 @@ fn refusal(headers: &HeaderMap, command_key: &'static str, code: &str) -> Respon
         code
     };
     refuse(headers, status, code, message)
+}
+
+async fn mine(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    match db::my_organizations(&pool, &signed_in).await {
+        Ok(mine) => (StatusCode::OK, Json(json!({ "organizations": mine }))).into_response(),
+        Err(err) => error::internal(&headers, &err, "my_organizations"),
+    }
 }
 
 async fn my_claims(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
@@ -1059,6 +1073,37 @@ mod tests {
         assert_eq!(
             refusal(other_key, StatusCode::NOT_FOUND).await,
             "claim_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn usr_01_a_person_lists_the_organizations_they_belong_to() {
+        let router = router().await;
+        let me = user(960).await;
+        let org = testing::seed_organization(&options().await, me.user_id, "active").await;
+        let uri = "/v1/me/organizations";
+        let mine = send(&router, "GET", uri, Some(&me.bearer), None).await;
+        assert_eq!(mine.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(mine).await,
+            json!({ "organizations": [{
+                "organization_id": org.to_string(),
+                "legal_name": "Test Organization Ltd",
+                "trading_name": null,
+                "status": "active",
+                "product": "retail",
+                "role_code": "owner",
+                "membership_status": "active",
+            }] })
+        );
+
+        let stranger = user(961).await;
+        let none = send(&router, "GET", uri, Some(&stranger.bearer), None).await;
+        assert_eq!(json_body(none).await, json!({ "organizations": [] }));
+        let nobody = send(&router, "GET", uri, None, None).await;
+        assert_eq!(
+            refusal(nobody, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
         );
     }
 
