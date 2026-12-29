@@ -653,6 +653,47 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/me/organizations:
+    get:
+      tags: [organizations]
+      summary: The organizations you belong to
+      description: |
+        Any signed-in user; no organization needs to be selected, and the list
+        is the same whichever one is. The organizations you are a live member
+        of, the one you joined first first, at most 100. Choose one with
+        `POST /v1/sessions/organization`, which refuses a suspended membership
+        (`membership_inactive`) and a suspended or closed organization
+        (`organization_inactive`); both are listed so a client can say why.
+        A founder appears once the worker has made them Owner, moments after
+        accepting their claim.
+      operationId: myOrganizations
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The organizations.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organizations]
+                properties:
+                  organizations:
+                    type: array
+                    items:
+                      type: object
+                      required: [organization_id, legal_name, trading_name, status, product, role_code, membership_status]
+                      properties:
+                        organization_id: { type: string, format: uuid }
+                        legal_name: { type: string }
+                        trading_name: { type: [string, "null"] }
+                        status: { type: string, enum: [active, suspended, closed] }
+                        product: { type: string, enum: [retail, restaurant, fuel, transit] }
+                        role_code: { type: string }
+                        membership_status: { type: string, enum: [active, suspended] }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/founding-claims/{id}/accept:
     post:
       tags: [organizations]

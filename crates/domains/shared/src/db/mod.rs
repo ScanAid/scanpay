@@ -12,10 +12,10 @@ pub mod staff;
 pub mod step_up;
 
 pub use registration::{
-    ClaimRecord, FoundingClaim, RegisteredBusiness, RegisteredBusinessDetail,
+    ClaimRecord, FoundingClaim, MyOrganization, RegisteredBusiness, RegisteredBusinessDetail,
     RegisteredBusinessPage, SEARCH_MAX, accept_founding_claim, cancel_founding_claim,
-    correct_registration, issue_founding_claim, my_founding_claims, registered_business,
-    registered_businesses,
+    correct_registration, issue_founding_claim, my_founding_claims, my_organizations,
+    registered_business, registered_businesses,
 };
 pub use staff::{
     MyStaffInvitation, StaffGrant, StaffInvitation, accept_staff_invitation, invite_staff,

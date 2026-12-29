@@ -14,6 +14,7 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sessions/refresh` | Swaps a refresh token for new tokens | No (takes the refresh token) |
 | `POST /v1/organizations` | ScanPay staff register a business with its owner's phone and TPIN; the owner accepts it | Yes (staff holding `register_business`), plus `Idempotency-Key` |
 | `GET /v1/me/founding-claims` · `POST /v1/founding-claims/{id}/accept` | The owner's registrations; accepting makes them the Owner (through the worker) | Yes; accept needs `Idempotency-Key` |
+| `GET /v1/me/organizations` | The organizations you belong to, with your role, to choose one for the session | Yes |
 | `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
 | `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
