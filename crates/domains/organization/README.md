@@ -28,4 +28,4 @@
 
 **`member_home_branch_v1` (27 Dec 2026, slice 1; migration `20261228000006`, self-review approved by Mwapsam 27 Dec 2026):** each active or suspended member's home branch in the context organization (`user_id`, `home_branch_id`, NULL when none), read by shared's producer so a till's PIN sign-in list puts the people of its branch first. Never a limit (24 Dec 2026).
 
-**`own_memberships_v1` (29 Dec 2026; migration `20261229000000`, awaiting Mwapsam's approval):** the context user's own active and suspended memberships in every organization, with each organization's product. Rows show only when no organization is in context. Read only by `shared_contract`, inside shared's `member_organizations_v1`.
+**`own_memberships_v1` (29 Dec 2026; migration `20261229000000`, approved by Mwapsam 29 Dec 2026):** the context user's own active and suspended memberships in every organization, with each organization's product. Rows show only when no organization is in context. Read only by `shared_contract`, inside shared's `member_organizations_v1`.

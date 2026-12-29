@@ -1668,7 +1668,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261229000000`: a person's own memberships
 
-- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Status:** Drafted by Claude on 29 Dec 2026 from the evidence below. **Approved by Mwapsam 29 Dec 2026.**
 - **Why:** an owner who signs in again can't see their business: `POST /v1/sessions/organization` needs an id nothing lists, and memberships are readable only inside an organization. Mwapsam asked for the list on 29 Dec 2026.
 
 | # | Evidence |
@@ -1686,7 +1686,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261229000001`: the organizations a person belongs to
 
-- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Status:** Drafted by Claude on 29 Dec 2026 from the evidence below. **Approved by Mwapsam 29 Dec 2026.**
 - **Why:** as `20261229000000`: `GET /v1/me/organizations` needs each organization's names and status beside the membership.
 
 | # | Evidence |
