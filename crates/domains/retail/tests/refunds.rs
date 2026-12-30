@@ -667,6 +667,106 @@ async fn authorized_refund(pool: &PgPool, shop: &Shop, ret: Uuid, amount: i64) -
     refund
 }
 
+/// What the sales list and the receipt say came back of the shop's sale:
+/// the cash given back in each, then each line's returned quantity.
+async fn shown(pool: &PgPool, shop: &Shop) -> (i64, i64, Vec<i64>) {
+    let page = db::list_sales(
+        pool,
+        SaleReader::Terminal(&shop.cashier),
+        db::SaleQuery {
+            after: None,
+            limit: 50,
+            till_session_id: None,
+            state: None,
+            customer_id: None,
+            provisional_reference: None,
+        },
+    )
+    .await
+    .unwrap();
+    let row = &page.sales[0];
+    assert_eq!(row["sale_id"], shop.sale.to_string());
+    let number = row["receipt_number"].as_str().unwrap();
+    let receipt = db::read_receipt(pool, SaleReader::Terminal(&shop.cashier), number)
+        .await
+        .unwrap()
+        .unwrap();
+    let returned = receipt["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["returned_quantity"].as_i64().expect("returned_quantity"))
+        .collect();
+    (
+        row["refunded_minor"].as_i64().expect("in the list"),
+        receipt["refunded_minor"].as_i64().expect("on the receipt"),
+        returned,
+    )
+}
+
+/// POS-14, POS-15: goods show as returned once the return is recorded; cash
+/// shows as given back only once it is paid out (R4).
+#[tokio::test]
+async fn pos15_the_sales_list_and_receipt_show_what_came_back() {
+    let pool = pool().await;
+    let shop = shop(130).await;
+    let pay = async |refund: Uuid| {
+        succeeded(db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await)
+    };
+    assert_eq!(shown(&pool, &shop).await, (0, 0, vec![0, 0]));
+
+    let soda = uuid(
+        &succeeded(record(&pool, &shop.manager_in, key(), shop.sale, &[line(1, 1)]).await),
+        "return_id",
+    );
+    assert_eq!(shown(&pool, &shop).await, (0, 0, vec![1, 0]));
+
+    let turned_down = uuid(
+        &succeeded(request(&pool, &shop.cashier, key(), soda, 1_500).await),
+        "refund_id",
+    );
+    assert_eq!(shown(&pool, &shop).await, (0, 0, vec![1, 0]), "requested");
+    decided(
+        &pool,
+        shop.org,
+        turned_down,
+        "rejected",
+        shop.manager.user_id,
+    )
+    .await;
+    assert_eq!(shown(&pool, &shop).await, (0, 0, vec![1, 0]), "rejected");
+
+    let part = authorized_refund(&pool, &shop, soda, 1_000).await;
+    assert_eq!(
+        shown(&pool, &shop).await,
+        (0, 0, vec![1, 0]),
+        "approved is not paid"
+    );
+    pay(part).await;
+    assert_eq!(shown(&pool, &shop).await, (1_000, 1_000, vec![1, 0]));
+
+    // A second return, and the rest of the first: they add up.
+    let rest = uuid(
+        &succeeded(
+            record(
+                &pool,
+                &shop.manager_in,
+                key(),
+                shop.sale,
+                &[line(1, 1), line(2, 1)],
+            )
+            .await,
+        ),
+        "return_id",
+    );
+    assert_eq!(shown(&pool, &shop).await, (1_000, 1_000, vec![2, 1]));
+    let last = authorized_refund(&pool, &shop, rest, 4_000).await;
+    pay(last).await;
+    let part = authorized_refund(&pool, &shop, soda, 500).await;
+    pay(part).await;
+    assert_eq!(shown(&pool, &shop).await, (5_500, 5_500, vec![2, 1]));
+}
+
 #[tokio::test]
 async fn pos15_a_payout_is_refused_when_the_till_holds_too_little_cash() {
     let pool = pool().await;

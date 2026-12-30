@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::sale::SaleReader;
+use super::{refund::refunded_minor, sale::SaleReader};
 
 /// DEC-31: Owner, Manager and Cashier record reprints.
 const REPRINT: &str = "receipt.reprint";
@@ -26,12 +26,15 @@ const READ: &str = "sale.read";
 /// A receipt as the API shows it: number, issue time, the organization's
 /// trading name (else its legal name, from shared's `organization_v1`), the
 /// till that issued it, the sale's lines and cash tender, and how often it
-/// has been reprinted. `reprint` is null here; a reprint fills it in. `tax` is
-/// the sale's own rate and tax part (V23), null for a sale made with no rate
-/// set. `$1` is the number; RLS keeps it to the session organization.
+/// has been reprinted. `refunded_minor` is the cash given back so far and each
+/// line's `returned_quantity` what came back of it. `reprint` is null here; a
+/// reprint fills it in. `tax` is the sale's own rate and tax part (V23), null
+/// for a sale made with no rate set. `$1` is the number; RLS keeps it to the
+/// session organization.
 macro_rules! receipt_json {
     () => {
-        "SELECT json_build_object( \
+        concat!(
+            "SELECT json_build_object( \
            'receipt_number', r.number, \
            'issued_at', to_char(r.issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
            'organization_name', (SELECT coalesce(o.trading_name, o.legal_name) \
@@ -40,6 +43,9 @@ macro_rules! receipt_json {
            'sale_id', s.id, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'refunded_minor', ",
+            refunded_minor!(),
+            ", \
            'tax', CASE WHEN s.tax_rate_bp IS NULL THEN NULL ELSE json_build_object( \
                          'rate_percent', to_char(s.tax_rate_bp / 100.0, 'FM990.00'), \
                          'tax_minor', s.tax_minor, \
@@ -48,7 +54,12 @@ macro_rules! receipt_json {
                        'line_no', l.line_no, 'product_id', l.product_ref, \
                        'product_name', l.product_name, 'quantity', l.quantity, \
                        'unit_price_minor', l.unit_price_minor, \
-                       'line_total_minor', l.line_total_minor) ORDER BY l.line_no) \
+                       'line_total_minor', l.line_total_minor, \
+                       'returned_quantity', \
+                         (SELECT coalesce(sum(b.quantity), 0)::bigint FROM retail.return_lines b \
+                          WHERE b.organization_id = l.organization_id \
+                            AND b.sale_id = l.sale_id AND b.line_no = l.line_no)) \
+                       ORDER BY l.line_no) \
                      FROM retail.sale_lines l \
                      WHERE l.organization_id = s.organization_id AND l.sale_id = s.id), \
            'tender', (SELECT json_build_object( \
@@ -77,6 +88,7 @@ macro_rules! receipt_json {
          JOIN retail.pos_sales s ON s.organization_id = r.organization_id AND s.id = r.sale_id \
          JOIN retail.tills t ON t.organization_id = r.organization_id AND t.id = r.till_id \
          WHERE r.number = $1"
+        )
     };
 }
 

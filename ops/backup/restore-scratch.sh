@@ -82,10 +82,14 @@ restore() {
   # The runbook's checks. Version and pending work are reported; the others
   # must hold.
   echo "schema version: $(q "SELECT max(version) FROM public._sqlx_migrations WHERE success")"
+  # Three tables are platform-wide reference data, not tenant rows, and have no
+  # row-level security by design (20261218000000_organization_memberships.sql).
   local unforced bypass
   unforced="$(q "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'public')
-      AND n.nspname NOT LIKE 'pg_toast%' AND NOT c.relforcerowsecurity")"
+      AND n.nspname NOT LIKE 'pg_toast%' AND NOT c.relforcerowsecurity
+      AND (n.nspname, c.relname) NOT IN
+        (('organization', 'roles'), ('organization', 'permissions'), ('organization', 'role_permissions'))")"
   echo "tables without forced row-level security: $unforced"
   bypass="$(q "SELECT count(*) FROM pg_roles WHERE rolbypassrls AND NOT rolsuper")"
   echo "non-superuser roles that bypass row-level security: $bypass"

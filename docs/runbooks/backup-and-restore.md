@@ -194,7 +194,8 @@ Run them as the superuser on the restored copy. Record each result.
 2. Row-level security is still forced on every table:
    ```sql
    SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-   WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'public') AND NOT c.relforcerowsecurity;
+   WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'public') AND NOT c.relforcerowsecurity
+     AND (n.nspname, c.relname) NOT IN (('organization', 'roles'), ('organization', 'permissions'), ('organization', 'role_permissions'));
    ```
    It returns no rows.
 3. The roles are intact. `SELECT rolname FROM pg_roles WHERE rolbypassrls AND NOT rolsuper` returns no rows, and the ADR-017 roles exist (`docs/runbooks/database-roles.md`).

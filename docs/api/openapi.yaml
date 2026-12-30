@@ -8512,6 +8512,7 @@ components:
         state: { type: string, enum: [open, completed, voided] }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500 }
+        refunded_minor: { type: integer, format: int64, minimum: 0, example: 0, description: "Cash given back on this sale so far: its refunds that were paid out (POS-15). One that is only asked for or approved is not counted. `state` stays `completed`." }
         customer_id: { type: [string, "null"], format: uuid, description: "The customer the sale names (V24); `null` for a walk-in sale." }
         receipt_number: { type: [string, "null"], example: B01-T03-000123 }
         provisional_reference: { type: [string, "null"], example: P-T03-000045, description: "The provisional reference a device printed for a sale it made offline (V28), linked to `receipt_number`; `null` for an online sale." }
@@ -8558,6 +8559,7 @@ components:
         sale_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, example: 8500 }
+        refunded_minor: { type: integer, format: int64, minimum: 0, example: 0, description: "Cash given back on the sale so far, as in `SaleSummary`. Left out only when a reprint recorded before this field existed (30 Dec 2026) is replayed." }
         tax: { description: "The tax part of what was paid (V23): the rate the sale was made at, the tax part rounded half up, and the rest. `null` for a sale made with no rate set. Prices include tax, so the payable amount is the sum of the two.", anyOf: [{ type: object, required: [rate_percent, tax_minor, net_minor], properties: { rate_percent: { type: string, example: "16.00" }, tax_minor: { type: integer, format: int64, example: 1379 }, net_minor: { type: integer, format: int64, example: 8621 } } }, { type: "null" }] }
         lines:
           type: array
@@ -8571,6 +8573,7 @@ components:
               quantity: { type: integer }
               unit_price_minor: { type: integer, format: int64 }
               line_total_minor: { type: integer, format: int64 }
+              returned_quantity: { type: integer, minimum: 0, example: 0, description: "How many of this line have come back (POS-14), whether or not their cash was given back. Left out as `refunded_minor` is." }
         tender:
           description: "Deprecated. The sale's only tender, as before V25; null when it had several. Print `tenders`."
           anyOf:

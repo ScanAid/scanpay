@@ -348,7 +348,15 @@ async fn staff_invite_only_in_scopes_they_hold_one_pending_per_phone_and_scope()
         visible(&mut thirty_one, "invitations").await,
         Vec::<String>::new()
     );
-    assert_eq!(visible(&mut thirty, "invitations").await, [id(230)]);
+    // A holder sees every invitation in the scope, and other tests' share the
+    // database: look at this test's only.
+    let mine = [id(230), id(231), id(232), id(233), id(234)];
+    let seen: Vec<String> = visible(&mut thirty, "invitations")
+        .await
+        .into_iter()
+        .filter(|i| mine.contains(i))
+        .collect();
+    assert_eq!(seen, [id(230)]);
 
     // A holder of the scope revokes it; it ends once.
     let revoked = sqlx::query(
