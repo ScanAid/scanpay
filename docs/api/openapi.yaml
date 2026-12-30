@@ -1500,7 +1500,7 @@ paths:
     get:
       tags: [team]
       summary: The organization's live members
-      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `phone_e164` is the phone they were invited on (none for the founder). `home_branch_id` is the member's home branch (U6), informational only, null when none; `branch_id` limits the list to the members whose home branch it is.
+      description: Permission `team.manage_staff` (Owner, Manager). Active and suspended members, oldest first, at most 500; `display_name` is the name they gave on signing up, null when they gave none; `phone_e164` is the phone they were invited on (none for the founder). `home_branch_id` is the member's home branch (U6), informational only, null when none; `branch_id` limits the list to the members whose home branch it is.
       operationId: listMembers
       security: [{ bearer: [] }]
       parameters:
@@ -1521,10 +1521,11 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [membership_id, user_id, role_code, status, founding, joined_at, phone_e164, home_branch_id]
+                      required: [membership_id, user_id, display_name, role_code, status, founding, joined_at, phone_e164, home_branch_id]
                       properties:
                         membership_id: { type: string, format: uuid }
                         user_id: { type: string, format: uuid }
+                        display_name: { type: [string, "null"] }
                         role_code: { type: string }
                         status: { type: string, enum: [active, suspended] }
                         founding: { type: boolean }
