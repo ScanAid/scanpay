@@ -41,7 +41,7 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `GET /v1/approvals` · `POST /v1/approvals/{id}/approve` · `/reject` | Pending cash-up variances; approve or reject one with a reason, never your own count (Owner, Manager) | Yes, bound to an organization; deciding also needs `Idempotency-Key` |
 | `POST /v1/invitations` · `GET /v1/invitations` · `POST /v1/invitations/{id}/revoke` | Invites a phone with a role; lists or withdraws pending invitations (Owner; Manager for Cashier and Viewer) | Yes, bound to an organization; writes need `Idempotency-Key` |
 | `GET /v1/me/invitations` · `POST /v1/invitations/{id}/accept` | The invitee's own invitations; accepting makes them a member | Yes (no organization needed); accept needs `Idempotency-Key` |
-| `GET /v1/members` · `POST /v1/members/{id}/role` · `/suspend` · `/reinstate` · `/remove` | Lists members; changes a role; suspends, reinstates or removes one | Yes, bound to an organization; writes need `Idempotency-Key` |
+| `GET /v1/members` · `POST /v1/members/{id}/role` · `/suspend` · `/reinstate` · `/remove` | Lists members, with their names; changes a role; suspends, reinstates or removes one | Yes, bound to an organization; writes need `Idempotency-Key` |
 
 Every error is `{ "code", "message", "request_id" }`. Branch on `code`; messages may change.
 

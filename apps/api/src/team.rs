@@ -704,6 +704,7 @@ mod tests {
         let members =
             json_body(send(&router, "GET", "/v1/members", Some(&as_owner), None, None).await).await;
         assert_eq!(members["members"].as_array().unwrap().len(), 2);
+        assert_eq!(members["members"][0]["display_name"], "Test User");
 
         let role_uri = format!("/v1/members/{membership}/role");
         let changed = send(

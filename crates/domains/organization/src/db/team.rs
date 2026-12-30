@@ -655,6 +655,8 @@ pub async fn accept_invitation(
 pub struct Member {
     pub membership_id: Uuid,
     pub user_id: Uuid,
+    /// The name they gave on signing up (PII); none if they gave none.
+    pub display_name: Option<String>,
     pub role_code: String,
     pub status: String,
     pub founding: bool,
@@ -677,11 +679,13 @@ pub async fn list_members(
     let rows = tx
         .fetch_all(
             sqlx::query_as(
-                "SELECT m.id AS membership_id, m.user_id, m.role_code, m.status, m.founding, \
+                "SELECT m.id AS membership_id, m.user_id, n.display_name, \
+                        m.role_code, m.status, m.founding, \
                         to_char(m.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                             AS joined_at, \
                         i.phone_e164, h.branch_ref AS home_branch_id \
                  FROM organization.memberships m \
+                 LEFT JOIN shared.member_names_v1 n ON n.user_id = m.user_id \
                  LEFT JOIN organization.invitations i \
                         ON i.membership_id = m.id AND i.organization_id = m.organization_id \
                  LEFT JOIN organization.member_home_branches h \

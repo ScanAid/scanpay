@@ -1668,7 +1668,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261229000000`: a person's own memberships
 
-- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Status:** Drafted by Claude on 29 Dec 2026 from the evidence below. **Approved by Mwapsam 29 Dec 2026.**
 - **Why:** an owner who signs in again can't see their business: `POST /v1/sessions/organization` needs an id nothing lists, and memberships are readable only inside an organization. Mwapsam asked for the list on 29 Dec 2026.
 
 | # | Evidence |
@@ -1686,7 +1686,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261229000001`: the organizations a person belongs to
 
-- **Status:** **Drafted by Claude on 29 Dec 2026 from the evidence below. Awaiting Mwapsam's approval.**
+- **Status:** Drafted by Claude on 29 Dec 2026 from the evidence below. **Approved by Mwapsam 29 Dec 2026.**
 - **Why:** as `20261229000000`: `GET /v1/me/organizations` needs each organization's names and status beside the membership.
 
 | # | Evidence |
@@ -1700,4 +1700,22 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: the schema tests above; 4 domain tests in `crates/domains/shared/tests/my_organizations.rs` (every organization with its role and product, suspended ones listed as such, ended memberships not listed, the same list from a session bound to one organization), written before the query but first run after it; 1 API test in `apps/api/src/organizations.rs`, seen failing with the route unmounted; a contract-walk step and a cross-organization case in `isolation.rs` |
 | 8 | Concurrency: none; a read |
 | 9 | A new migration; no earlier one is edited. No backfill, no event, so no deploy-order step: run it before the new API, which refuses to start on an older schema. 04 §8.0.5, 02 §2A and the shared README updated |
+| 10 | Pending: complete on the pull request |
+
+### `20261230000000`: the names of an organization's members
+
+- **Status:** Drafted by Claude on 30 Dec 2026 from the evidence below. **Approved by Mwapsam 30 Dec 2026.**
+- **Why:** `GET /v1/members` showed people by phone number only, and the founder by nothing at all. Mwapsam asked for names on 30 Dec 2026. Names live in `shared.users`, which organization may not read.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261230000000_shared_member_names_view.sql`: a view, a policy and grants in `shared`, and one grant on organization's contract view `member_permissions_v1`. No table, no foreign key |
+| 2 | Opens with the guard. `member_names_v1` is a `security_barrier` view owned by `shared_contract`. The grant on `member_permissions_v1` is made after `SET ROLE organization_contract` (its owner; `scanpay_owner` holds it with SET only), then back to `scanpay_owner`, as in `20261218000002` |
+| 3 | **Grants.** SELECT on the view to `organization_producer` only: `shared_producer`, `retail_producer`, `workflow_producer` and `commerce_producer` are refused (`42501`). `shared_contract` gets SELECT on `users (id, display_name)` and on `member_permissions_v1`, only to own the view. Test: `only_organization_producer_reads_the_names` |
+| 4 | **What it shows.** The user's id and name (personal data) for the active and suspended members of the organization in context, in every role. Not a phone number, a status, a removed member or another organization's people; no rows with no organization in context. The endpoint still needs `team.manage_staff` (Owner, Manager). Test: `r08_the_view_names_the_live_members_of_the_organization_in_context_only` |
+| 5 | No state change: read-only |
+| 6 | **Existing objects.** A new policy, `contract_member_names`, on `shared.users` for `shared_contract` only, which could read no user row before. `organization_producer` still can't read `users`. Test: `organization_still_reads_no_user_row_directly` |
+| 7 | Tests: 3 schema tests in `crates/infra/db/tests/member_names_tables.rs`; the 2 that need the view were seen failing (`42P01`), then passing. 1 domain test in `crates/domains/organization/tests/team.rs` (named, and listed with no name) and an assertion in the API's team test. The contract walk and `isolation.rs` already cover `GET /v1/members` |
+| 8 | Concurrency: none; a read |
+| 9 | A new migration; no earlier one is edited. No backfill, no event. Run it before the new API, which refuses to start on an older schema. 04 §8.0.5, 05 and both READMEs updated |
 | 10 | Pending: complete on the pull request |

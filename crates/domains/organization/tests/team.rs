@@ -213,6 +213,39 @@ async fn team_01_an_owner_invites_a_phone_and_its_holder_accepts_once() {
 }
 
 #[tokio::test]
+async fn team_members_are_listed_by_the_name_they_gave() {
+    let pool = pool().await;
+    let owner = user(80).await;
+    let org = shop(&owner).await;
+    let cashier = member(org, 81, "cashier").await;
+    for (id, name) in [
+        (owner.user_id, Some("Mwila Banda")),
+        (cashier.user_id, None),
+    ] {
+        sqlx::query("UPDATE shared.users SET display_name = $2 WHERE id = $1")
+            .bind(id)
+            .bind(name)
+            .execute(&mut superuser().await)
+            .await
+            .unwrap();
+    }
+    let as_owner = bound(&pool, &owner, org).await;
+    let members = team::list_members(&pool, &as_owner, None).await.unwrap();
+    let names: Vec<_> = members
+        .iter()
+        .map(|m| (m.user_id, m.display_name.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (owner.user_id, Some("Mwila Banda")),
+            (cashier.user_id, None)
+        ],
+        "a member without a name is still listed"
+    );
+}
+
+#[tokio::test]
 async fn dec31_who_may_invite_which_role() {
     let pool = pool().await;
     let owner = user(10).await;
