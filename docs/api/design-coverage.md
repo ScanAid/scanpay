@@ -26,7 +26,7 @@ Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW g
 | Cash payment and change | `POST /v1/sales/{id}/tenders` | Ready | None |
 | Receipt, reprint, receipt not printed | `GET /v1/receipts/{number}`, `POST /v1/receipts/{number}/reprints` | Partly ready | 2d (business name, TPIN and branch contact details as at issue). Fiscal number and QR wait for ZRA (V26) |
 | Offline receipt and upload | `POST /v1/sync/sales` | Ready | 2f adds `made_by_user_id` |
-| Sales history and sale detail | `GET /v1/sales`, `GET /v1/sales/{id}` | Ready | No tax-invoice status until ZRA is decided |
+| Sales history and sale detail | `GET /v1/sales` (says what was refunded, `refunded_minor`), `GET /v1/sales/{id}` | Ready | No tax-invoice status until ZRA is decided |
 | Refund at the till | `POST /v1/returns` (a manager's PIN with the till's token), `POST /v1/cash-refunds`, `GET /v1/approvals?subject_id=<refund>`, `/approve` with the manager's PIN, `/execute` | Ready | None |
 | Cash-up, and cash-up blocked by sales to check | `POST /v1/till-sessions/{id}/close`, `GET /v1/approvals?subject_id=<till session>`, `/approve` with the manager's PIN | Partly ready | 2c (alone-Owner cash rule), 2f (`held_sales_remain`, one SMS) |
 | Cash approvals, self-approved cash list | `GET /v1/approvals`, `/approve`, `/reject` | Partly ready | 2c |

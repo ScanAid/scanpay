@@ -27,7 +27,7 @@ use super::organization_product::require_product;
 use scanpay_types::Product;
 use uuid::Uuid;
 
-use super::{stock::take_out_sold, till_session::EXPECTED_CASH};
+use super::{refund::refunded_minor, stock::take_out_sold, till_session::EXPECTED_CASH};
 use crate::domain::sale::{
     Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
     check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
@@ -1118,12 +1118,16 @@ pub struct SalePage {
 /// organization.
 macro_rules! sale_summaries {
     () => {
-        "SELECT s.id, json_build_object( \
+        concat!(
+            "SELECT s.id, json_build_object( \
            'sale_id', s.id, \
            'till_session_id', s.till_session_id, \
            'state', s.state, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \
+           'refunded_minor', ",
+            refunded_minor!(),
+            ", \
            'customer_id', s.customer_ref, \
            'receipt_number', (SELECT r.number FROM retail.receipts r \
                               WHERE r.organization_id = s.organization_id AND r.sale_id = s.id), \
@@ -1144,6 +1148,7 @@ macro_rules! sale_summaries {
            AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM retail.offline_sales o \
                                             WHERE o.organization_id = s.organization_id \
                                               AND o.sale_id = s.id AND o.provisional_ref = $6))"
+        )
     };
 }
 

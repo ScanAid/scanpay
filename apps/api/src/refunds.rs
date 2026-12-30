@@ -466,7 +466,9 @@ mod tests {
         crate::app(
             routes(api.clone(), pepper())
                 .merge(crate::products::routes(api.clone()))
-                .merge(crate::stock::routes(api)),
+                .merge(crate::stock::routes(api.clone()))
+                .merge(crate::sales::routes(api.clone(), false))
+                .merge(crate::receipts::routes(api)),
         )
     }
 
@@ -863,6 +865,29 @@ mod tests {
         .await;
         assert_eq!(read.status(), StatusCode::OK);
         assert_eq!(json_body(read).await, paid);
+
+        // The list and the receipt say what came back, at the till and on a phone.
+        for token in [&shop.cashier, &shop.owner] {
+            let list = send(&router, "GET", "/v1/sales", token, None, None).await;
+            assert_eq!(list.status(), StatusCode::OK);
+            let row = json_body(list).await["sales"][0].clone();
+            assert_eq!(row["sale_id"], shop.sale.to_string());
+            assert_eq!(row["refunded_minor"], 3_000);
+            let number = row["receipt_number"].as_str().unwrap();
+            let receipt = send(
+                &router,
+                "GET",
+                &format!("/v1/receipts/{number}"),
+                token,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(receipt.status(), StatusCode::OK);
+            let receipt = json_body(receipt).await;
+            assert_eq!(receipt["refunded_minor"], 3_000);
+            assert_eq!(receipt["lines"][0]["returned_quantity"], 2);
+        }
     }
 
     #[tokio::test]

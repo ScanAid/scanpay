@@ -34,8 +34,8 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sales` | Creates an open sale with its lines; answers the payable amount (the till session's opener) | The cashier token; the sale id is the key, so no `Idempotency-Key` |
 | `POST /v1/sales/{id}/tenders` · `POST /v1/sales/{id}/void` | Tenders a sale in cash (completes it, issues its receipt number); voids an open sale with a reason | The cashier token, plus `Idempotency-Key` |
 | `GET /v1/sales/{id}` | A sale with its lines, tender and receipt number | Yes, bound to an organization (`sale.read`), or the cashier token |
-| `GET /v1/sales` | Sale summaries, newest first, 50 a page (`?cursor=`, `?limit=` up to 200, `?till_session_id=`, `?state=`) | Yes, bound to an organization (`sale.read`), or the cashier token |
-| `GET /v1/receipts/{number}` | A receipt's data, to show or print | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/sales` | Sale summaries with the cash refunded on each, newest first, 50 a page (`?cursor=`, `?limit=` up to 200, `?till_session_id=`, `?state=`) | Yes, bound to an organization (`sale.read`), or the cashier token |
+| `GET /v1/receipts/{number}` | A receipt's data, to show or print, with what was returned and refunded | Yes, bound to an organization (`sale.read`), or the cashier token |
 | `POST /v1/receipts/{number}/reprints` | Records a reprint, numbered per receipt ("REPRINT 2") | The cashier token, plus `Idempotency-Key` |
 | `GET /v1/cashier-sessions` · `POST /v1/cashier-sessions/{id}/revoke` | Lists the active cashier sessions; ends one, for example for a lost terminal (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
 | `GET /v1/approvals` · `POST /v1/approvals/{id}/approve` · `/reject` | Pending cash-up variances; approve or reject one with a reason, never your own count (Owner, Manager) | Yes, bound to an organization; deciding also needs `Idempotency-Key` |

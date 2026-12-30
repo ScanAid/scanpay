@@ -44,6 +44,20 @@ const REQUEST_REFUND: &str = "refund.request";
 const OPERATE: &str = "till.operate";
 const READ: &str = "sale.read";
 
+/// The cash given back on the sale `s`: its refunds that were paid out. One
+/// that is only approved is left out (R4).
+macro_rules! refunded_minor {
+    () => {
+        "(SELECT coalesce(sum(cr.amount_minor), 0)::bigint \
+          FROM retail.returns rt \
+          JOIN retail.cash_refunds cr \
+            ON cr.organization_id = rt.organization_id AND cr.return_id = rt.id \
+          WHERE rt.organization_id = s.organization_id AND rt.sale_id = s.id \
+            AND cr.state = 'executed')"
+    };
+}
+pub(super) use refunded_minor;
+
 macro_rules! return_json {
     () => {
         "SELECT json_build_object( \
