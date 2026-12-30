@@ -1704,7 +1704,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20261230000000`: the names of an organization's members
 
-- **Status:** Drafted by Claude on 30 Dec 2026 from the evidence below. **Awaiting Mwapsam's approval.**
+- **Status:** Drafted by Claude on 30 Dec 2026 from the evidence below. **Approved by Mwapsam 30 Dec 2026.**
 - **Why:** `GET /v1/members` showed people by phone number only, and the founder by nothing at all. Mwapsam asked for names on 30 Dec 2026. Names live in `shared.users`, which organization may not read.
 
 | # | Evidence |

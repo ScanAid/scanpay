@@ -24,7 +24,7 @@
 
 **The organizations a person belongs to (built test first 29 Dec 2026):** `db::my_organizations` answers `GET /v1/me/organizations` from `member_organizations_v1` (migration `20261229000001`, approved by Mwapsam 29 Dec 2026), over organization's `own_memberships_v1` (`20261229000000`). It is a read for the user alone, whatever organization the session has chosen; `shared_producer`'s own reads of `organizations` are unchanged.
 
-**`member_names_v1` (30 Dec 2026; migration `20261230000000`, awaiting Mwapsam's approval):** the id and name of each live member of the context organization, nothing else, owned by `shared_contract` and read only by `organization_producer` for `GET /v1/members`. Who is a member comes from organization's `member_permissions_v1`.
+**`member_names_v1` (30 Dec 2026; migration `20261230000000`, approved by Mwapsam 30 Dec 2026):** the id and name of each live member of the context organization, nothing else, owned by `shared_contract` and read only by `organization_producer` for `GET /v1/members`. Who is a member comes from organization's `member_permissions_v1`.
 
 **Closed sign-up (slice 1a, built test first 27 Dec 2026):** `db::auth::request_otp` stores a challenge for every number and returns `deliver`, true only when `shared.phone_may_sign_in` is (a user's verified number, or a pending, unexpired organization invitation, staff invitation or founding claim; migrations `20261228000004`–`0005`, self-reviews approved by Mwapsam 27 Dec 2026); `verify_otp_and_enroll` creates a user only for such a number (`OtpInvalid` otherwise) and only with a name (`DisplayNameRequired`, rolled back so the code stays unused). Tests: `tests/sign_in.rs`, `crates/infra/db/tests/sign_in_eligibility_tables.rs`.
 
