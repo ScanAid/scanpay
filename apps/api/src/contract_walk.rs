@@ -1413,6 +1413,135 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "version": 1 })),
     )
     .await;
+    // V33: the menu: a group, a question, a dish that is in one and asks the
+    // other, off and back on; and a group, an option and a question retired.
+    let group = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/menu/groups",
+            Some(cafe_bearer),
+            Some(json!({ "name": "Mains" })),
+        )
+        .await;
+    let group = text(&group, "group_id");
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/restaurant/menu/groups/{group}"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 1, "name": "Nshima", "position": 2 })),
+    )
+    .await;
+    let choice = walk.expect(201, "POST", "/v1/restaurant/choices", Some(cafe_bearer), Some(json!({ "name": "Which relish?", "options": [{ "name": "Beans", "price_change_minor": 0 }, { "name": "Fish", "price_change_minor": 1000 }] }))).await;
+    let fish = text(&choice["options"][1], "option_id");
+    let choice = text(&choice, "choice_id");
+    let grown = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/choices/{choice}/options"),
+            Some(cafe_bearer),
+            Some(json!({ "name": "Beef", "price_change_minor": 1500 })),
+        )
+        .await;
+    let beef = text(&grown["options"][2], "option_id");
+    walk.expect(200, "PUT", &format!("/v1/restaurant/menu/dishes/{dish}"), Some(cafe_bearer), Some(json!({ "version": 0, "group_id": group, "station": "kitchen", "choice_ids": [choice] }))).await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/menu/dishes/{dish}/off-today"),
+        Some(cafe_bearer),
+        Some(json!({})),
+    )
+    .await;
+    for bearer in [cafe_bearer, &cafe_pos] {
+        walk.expect(200, "GET", "/v1/restaurant/menu", Some(bearer), None)
+            .await;
+    }
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/menu/dishes/{dish}/back-on"),
+        Some(cafe_bearer),
+        Some(json!({})),
+    )
+    .await;
+    // V33: an order whose line answers the question, changes its answer, goes to
+    // the kitchen, and is cancelled.
+    let asked = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": asked })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{asked}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 1, "option_ids": [beef] })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{asked}/tickets"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "PATCH",
+        &format!("/v1/restaurant/orders/{asked}/lines/1"),
+        Some(&cafe_pos),
+        Some(json!({ "option_ids": [fish] })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{asked}/tickets"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/orders/{asked}/cancel"),
+        Some(&cafe_pos),
+        Some(json!({ "reason": "customer left" })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/choices/{choice}/options/{beef}/retire"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/choices/{choice}/retire"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/menu/groups/{group}/retire"),
+        Some(cafe_bearer),
+        Some(json!({ "version": 2 })),
+    )
+    .await;
     // V5: a takeaway order at the cafe's till: opened, read, listed, a line added,
     // changed and removed, a line with a modifier whose modifiers are then
     // cleared, then cancelled by its opener.

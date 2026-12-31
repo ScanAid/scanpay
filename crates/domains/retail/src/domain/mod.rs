@@ -8,6 +8,7 @@ pub mod report;
 pub mod restaurant;
 pub mod restaurant_bill;
 pub mod restaurant_kitchen;
+pub mod restaurant_menu;
 pub mod restaurant_modifier;
 pub mod restaurant_order;
 pub mod sale;

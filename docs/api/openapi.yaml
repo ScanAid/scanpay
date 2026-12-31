@@ -3143,6 +3143,560 @@ paths:
           description: "`modifier_retired` or `version_conflict` (stored). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu:
+    get:
+      tags: [restaurant]
+      summary: Read the Restaurant menu
+      description: |
+        What the menu adds to the catalogue (V33), in one answer: the active
+        groups in order, what is said about each dish, the active questions
+        with their options, and the dishes off today in one branch. Names and
+        prices of dishes are the products'. A product not among `dishes` is in
+        no group and made in the kitchen. At most 100 groups, 200 questions
+        and 2,000 dishes, so it is not paged (Proposed). Permission
+        `catalogue.read` (every role) with a member's token, or a till's
+        cashier token.
+      operationId: readRestaurantMenu
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: branch_id
+          in: query
+          required: false
+          description: "For a member: whose `off_today` to read; the default branch when left out. A till reads its own."
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The menu.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantMenu" } } }
+        "400":
+          description: "`invalid_request`: a bad `branch_id`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted`, `device_not_bound`, `device_revoked` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found` (at a till, also any other branch)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/groups:
+    post:
+      tags: [restaurant]
+      summary: Add a menu group
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. The group goes last. An active
+        group's name is unique, ignoring case.
+      operationId: createRestaurantMenuGroup
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40, example: From the grill }
+      responses:
+        "201":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantMenuGroup" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `name_required`, `name_too_long`, `name_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`menu_group_name_taken` or `too_many_menu_groups` (100; stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/groups/{id}:
+    patch:
+      tags: [restaurant]
+      summary: Rename or move a menu group
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. Send the group's current
+        `version` and a `name`, a `position` or both. Groups show by position, then
+        name.
+      operationId: updateRestaurantMenuGroup
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+                name: { type: [string, "null"], minLength: 1, maxLength: 40 }
+                position: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantMenuGroup" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `name_required`, `name_too_long`, `name_has_control_character`, `position_invalid` or `nothing_to_change`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`menu_group_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`, `menu_group_retired` or `menu_group_name_taken` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/groups/{id}/retire:
+    post:
+      tags: [restaurant]
+      summary: Retire a menu group
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. Final: its dishes are then in
+        no group, and its name is free.
+      operationId: retireRestaurantMenuGroup
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantMenuGroup" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`menu_group_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict` or `menu_group_retired` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/dishes/{id}:
+    put:
+      tags: [restaurant]
+      summary: Say how a dish is on the menu
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id.
+        Replaces all the menu says about the product `id`: its group, who makes it,
+        its position and the questions a waiter must ask, in order. Orders taken
+        before keep their answers.
+      operationId: setRestaurantMenuDish
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version, station, choice_ids]
+              properties:
+                version: { type: integer, minimum: 0, description: "The dish's `version` in the menu, or 0 for a product the menu says nothing of yet." }
+                group_id: { type: [string, "null"], format: uuid, description: "`null` or left out: in no group." }
+                station: { type: string, enum: [kitchen, bar], description: Who makes it. }
+                position: { type: [integer, "null"], minimum: 1, maximum: 100000, description: "Left out: as it was, or last for a new one." }
+                choice_ids:
+                  type: array
+                  maxItems: 5
+                  uniqueItems: true
+                  items: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantMenuDish" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `position_invalid`, `too_many_choices` or `choice_repeated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`product_not_found`, `menu_group_not_found` or `choice_not_found` (also a retired one) (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict` or `too_many_menu_dishes` (2,000; stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/dishes/{id}/off-today:
+    post:
+      tags: [restaurant]
+      summary: Take a dish off for today
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. In one branch, until it is put
+        back or the day ends in Lusaka, no order takes the dish (`dish_off_today`).
+        Lines already ordered stay.
+      operationId: takeRestaurantDishOffToday
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                branch_id: { type: [string, "null"], format: uuid, description: "For a member: the branch, or the default when left out. A till uses its own, and is refused another." }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantDishToday" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found` or `product_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`dish_already_off` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/menu/dishes/{id}/back-on:
+    post:
+      tags: [restaurant]
+      summary: Put a dish back on today
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. In one branch.
+      operationId: putRestaurantDishBack
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                branch_id: { type: [string, "null"], format: uuid, description: "For a member: the branch, or the default when left out. A till uses its own, and is refused another." }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantDishToday" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found` or `product_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`dish_not_off` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/choices:
+    post:
+      tags: [restaurant]
+      summary: Add a question a waiter must ask
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. A question has 1 to 20 options,
+        each adding zero or more to a unit, and is put on dishes with their
+        settings. An active question's name is unique, ignoring case, and so is an
+        option's within it.
+      operationId: createRestaurantChoice
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, options]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 60, example: How cooked? }
+                options:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [name, price_change_minor]
+                    properties:
+                      name: { type: string, minLength: 1, maxLength: 60, example: Medium }
+                      price_change_minor: { type: integer, format: int64, minimum: 0, maximum: 10000000 }
+      responses:
+        "201":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantChoice" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `name_required`, `name_too_long`, `name_has_control_character`, `price_change_invalid`, `options_required` or `too_many_options`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`choice_name_taken`, `option_name_taken` or `too_many_menu_choices` (200; stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/choices/{id}/retire:
+    post:
+      tags: [restaurant]
+      summary: Retire a question
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. Final: no dish asks it any more.
+        Lines that answered it keep their answers.
+      operationId: retireRestaurantChoice
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantChoice" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`choice_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict` or `choice_retired` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/choices/{id}/options:
+    post:
+      tags: [restaurant]
+      summary: Add an option to a question
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. It goes last. An option's name
+        and price never change: retire it and add another.
+      operationId: addRestaurantChoiceOption
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, price_change_minor]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 60, example: Medium }
+                price_change_minor: { type: integer, format: int64, minimum: 0, maximum: 10000000 }
+      responses:
+        "201":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantChoice" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `name_required`, `name_too_long`, `name_has_control_character`, `price_change_invalid` or `too_many_options` (20 active; stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`choice_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`option_name_taken` or `choice_retired` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/choices/{id}/options/{option_id}/retire:
+    post:
+      tags: [restaurant]
+      summary: Retire an option
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token or
+        signed in at a till (V33). Audited by id. Final. Send the option's current
+        `version`. Lines that chose it keep it. A question's last option can't go:
+        retire the question.
+      operationId: retireRestaurantChoiceOption
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: option_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Done. A retry with the same key and body returns the same answer.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantChoice" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`choice_not_found` or `option_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`version_conflict`, `option_retired`, `choice_retired` or `last_option` (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/orders:
     get:
       tags: [restaurant]
@@ -3281,7 +3835,9 @@ paths:
         (R3). At most 200 lines an order. `modifier_ids` (optional, at most
         10, each once) puts modifiers from the organization's active list on
         the line, in the order given; the unit price is the product's price
-        plus each modifier's change, as they are now.
+        plus each modifier's change, as they are now. `option_ids` answers
+        the questions the dish asks (V33), one option for each, in any order;
+        each adds its price change, as the menu has it now.
       operationId: addRestaurantOrderLine
       security: [{ cashier: [] }]
       parameters:
@@ -3310,12 +3866,18 @@ paths:
                   maxItems: 10
                   uniqueItems: true
                   items: { type: string, format: uuid }
+                option_ids:
+                  type: array
+                  maxItems: 5
+                  uniqueItems: true
+                  description: "One option for each question the dish asks."
+                  items: { type: string, format: uuid }
       responses:
         "201":
           description: Added; the body is the whole order. A retry with the same key and body returns the same answer.
           content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantOrder" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `quantity_invalid`, `too_many_modifiers`, `modifier_repeated` (not stored) or `currency_mismatch` (stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `quantity_invalid`, `too_many_modifiers`, `modifier_repeated`, `too_many_answers` (not stored), `answer_repeated` (two options of one question) or `currency_mismatch` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first; a member's own token is not a cashier token."
@@ -3324,26 +3886,29 @@ paths:
           description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`order_not_found`, `product_not_found` or `modifier_not_found` (stored; a modifier must be active and on this organization's list)."
+          description: "`order_not_found`, `product_not_found`, `modifier_not_found` (a modifier must be active and on this organization's list) or `option_not_found` (retired, or not one this dish offers), all stored."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`order_not_open`, `too_many_lines`, `product_inactive`, `unit_price_too_high` (a unit with its modifiers over K1,000,000) or `session_closed` (stored). `idempotency_conflict`: this key was used with a different body."
+          description: "`order_not_open`, `too_many_lines`, `product_inactive`, `choice_required` (a question of the dish isn't answered), `dish_off_today`, `unit_price_too_high` (a unit with its modifiers and answers over K1,000,000) or `session_closed` (stored). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/orders/{id}/lines/{line_no}:
     patch:
       tags: [restaurant]
-      summary: Change a line's quantity or modifiers on an open Restaurant order
+      summary: Change a line's quantity, modifiers or answers on an open Restaurant order
       description: |
         Any cashier session at the order's till. Send exactly one of
-        `quantity` or `modifier_ids`. A quantity change keeps the line's
-        price and modifiers; lowering a line below what the kitchen was last
+        `quantity`, `modifier_ids` or `option_ids`. A quantity change keeps
+        the line's price, modifiers and answers; lowering a line below what the kitchen was last
         sent needs someone at the till holding `till.manage` (Owner,
         Manager), else `not_permitted`, and a `reason`, else
         `reason_required` (both stored), which goes on the next ticket. `modifier_ids` replaces the line's modifiers
         (an empty list removes them): the product keeps the price it was
-        added at and each modifier is priced as it is now. Either is a new
-        record with who made it (R3).
+        added at and each modifier is priced as it is now. `option_ids`
+        answers the dish's questions anew (V33), as the menu has them now.
+        Each is a new record with who made it (R3). A modifier retired since
+        stays on the line when its quantity or answers change; a list in
+        `modifier_ids` takes only active ones.
       operationId: changeRestaurantOrderLine
       security: [{ cashier: [] }]
       parameters:
@@ -3377,12 +3942,18 @@ paths:
                   maxItems: 10
                   uniqueItems: true
                   items: { type: string, format: uuid }
+                option_ids:
+                  type: array
+                  maxItems: 5
+                  uniqueItems: true
+                  description: "One option for each question the dish asks."
+                  items: { type: string, format: uuid }
       responses:
         "200":
           description: Changed; the body is the whole order.
           content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantOrder" } } }
         "400":
-          description: "`invalid_request` (neither or both of `quantity` and `modifier_ids`, or a `reason` without `quantity`), `invalid_idempotency_key`, `quantity_invalid`, `too_many_modifiers`, `modifier_repeated`, `reason_too_long`, `reason_invalid` (not stored) or `reason_required` (a blank reason, not stored; no reason for a cut, stored)."
+          description: "`invalid_request` (not exactly one of `quantity`, `modifier_ids` and `option_ids`, or a `reason` without `quantity`), `invalid_idempotency_key`, `quantity_invalid`, `too_many_modifiers`, `modifier_repeated`, `too_many_answers`, `answer_repeated` (stored when two options answer one question), `reason_too_long`, `reason_invalid` (not stored) or `reason_required` (a blank reason, not stored; no reason for a cut, stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first; a member's own token is not a cashier token."
@@ -3391,10 +3962,10 @@ paths:
           description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`order_not_found`, `line_not_found` or `modifier_not_found` (stored)."
+          description: "`order_not_found`, `line_not_found`, `modifier_not_found` or `option_not_found` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`order_not_open`, `unit_price_too_high` or `session_closed` (stored). `idempotency_conflict`: this key was used with a different body."
+          description: "`order_not_open`, `choice_required`, `unit_price_too_high` or `session_closed` (stored). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
     delete:
@@ -8766,13 +9337,13 @@ components:
           type: array
           items:
             type: object
-            required: [line_no, product_id, product_name, base_price_minor, unit_price_minor, quantity, modifiers]
+            required: [line_no, product_id, product_name, base_price_minor, unit_price_minor, quantity, modifiers, choices]
             properties:
               line_no: { type: integer, minimum: 1, maximum: 1000 }
               product_id: { type: string, format: uuid }
               product_name: { type: string }
               base_price_minor: { type: integer, format: int64, minimum: 1, description: "The catalogue price when the line was added, tax included." }
-              unit_price_minor: { type: integer, format: int64, minimum: 1, description: "`base_price_minor` plus the modifiers' changes." }
+              unit_price_minor: { type: integer, format: int64, minimum: 1, description: "`base_price_minor` plus the modifiers' and answers' changes." }
               quantity: { type: integer, minimum: 1, maximum: 9999 }
               modifiers:
                 type: array
@@ -8784,6 +9355,19 @@ components:
                   properties:
                     modifier_id: { type: string, format: uuid }
                     name: { type: string }
+                    price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, as it was when put on the line." }
+              choices:
+                type: array
+                maxItems: 5
+                description: "The answers to the dish's questions (V33), in the dish's order."
+                items:
+                  type: object
+                  required: [choice_id, name, option_id, option_name, price_change_minor]
+                  properties:
+                    choice_id: { type: string, format: uuid }
+                    name: { type: string, example: How cooked? }
+                    option_id: { type: string, format: uuid }
+                    option_name: { type: string, example: Medium }
                     price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, as it was when put on the line." }
         total_minor: { type: integer, format: int64, minimum: 0 }
     RestaurantSplitBill:
@@ -8822,13 +9406,13 @@ components:
           type: array
           items:
             type: object
-            required: [line_no, product_id, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor, modifiers]
+            required: [line_no, product_id, product_name, base_price_minor, unit_price_minor, quantity, line_total_minor, modifiers, choices]
             properties:
               line_no: { type: integer, minimum: 1, maximum: 1000, description: The order's line number. }
               product_id: { type: string, format: uuid }
               product_name: { type: string }
               base_price_minor: { type: integer, format: int64, minimum: 1 }
-              unit_price_minor: { type: integer, format: int64, minimum: 1, description: "`base_price_minor` plus the frozen modifiers' changes." }
+              unit_price_minor: { type: integer, format: int64, minimum: 1, description: "`base_price_minor` plus the frozen modifiers' and answers' changes." }
               quantity: { type: integer, minimum: 1, maximum: 9999 }
               line_total_minor: { type: integer, format: int64, minimum: 1 }
               modifiers:
@@ -8841,6 +9425,19 @@ components:
                   properties:
                     modifier_id: { type: string, format: uuid }
                     name: { type: string }
+                    price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, frozen when the bill was produced." }
+              choices:
+                type: array
+                maxItems: 5
+                description: "The answers to the dish's questions (V33), in the dish's order."
+                items:
+                  type: object
+                  required: [choice_id, name, option_id, option_name, price_change_minor]
+                  properties:
+                    choice_id: { type: string, format: uuid }
+                    name: { type: string, example: How cooked? }
+                    option_id: { type: string, format: uuid }
+                    option_name: { type: string, example: Medium }
                     price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, frozen when the bill was produced." }
         tenders:
           type: array
@@ -8921,10 +9518,11 @@ components:
           minItems: 1
           items:
             type: object
-            required: [line_no, change, product_name, quantity, previous_quantity, modifiers, previous_modifiers, reason]
+            required: [line_no, change, station, product_name, quantity, previous_quantity, modifiers, previous_modifiers, choices, previous_choices, reason]
             properties:
               line_no: { type: integer, minimum: 1, maximum: 1000 }
               change: { type: string, enum: [new, changed, removed] }
+              station: { type: string, enum: [kitchen, bar], description: "Who makes it (V33): as the menu said when the line was first sent." }
               product_name: { type: string }
               quantity: { type: [integer, "null"], minimum: 1, maximum: 9999, description: "`null` when removed." }
               previous_quantity: { type: [integer, "null"], minimum: 1, maximum: 9999, description: "What the kitchen had; `null` when new." }
@@ -8946,7 +9544,87 @@ components:
                   properties:
                     modifier_id: { type: string, format: uuid }
                     name: { type: string }
+              choices:
+                type: array
+                description: "The answers to the dish's questions (V33), as for `modifiers`."
+                items:
+                  type: object
+                  required: [choice_id, name, option_id, option_name]
+                  properties:
+                    choice_id: { type: string, format: uuid }
+                    name: { type: string }
+                    option_id: { type: string, format: uuid }
+                    option_name: { type: string }
+              previous_choices:
+                type: [array, "null"]
+                description: "What the kitchen had; `null` when new."
+                items:
+                  type: object
+                  required: [choice_id, name, option_id, option_name]
+                  properties:
+                    choice_id: { type: string, format: uuid }
+                    name: { type: string }
+                    option_id: { type: string, format: uuid }
+                    option_name: { type: string }
               reason: { type: [string, "null"], description: "Why a line the kitchen had was cut." }
+    RestaurantMenu:
+      type: object
+      required: [branch_id, groups, dishes, choices, off_today]
+      properties:
+        branch_id: { type: string, format: uuid, description: Whose `off_today` this is. }
+        groups: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/RestaurantMenuGroup" }, description: "Active ones, by position, then name." }
+        dishes: { type: array, maxItems: 2000, items: { $ref: "#/components/schemas/RestaurantMenuDish" }, description: By position. }
+        choices: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/RestaurantChoice" }, description: "Active ones, by name." }
+        off_today: { type: array, items: { type: string, format: uuid }, description: The products no order takes in this branch today. }
+    RestaurantMenuGroup:
+      type: object
+      required: [group_id, name, position, status, version]
+      properties:
+        group_id: { type: string, format: uuid }
+        name: { type: string, example: From the grill }
+        position: { type: integer, minimum: 1, maximum: 1000 }
+        status: { type: string, enum: [active, retired], description: "Retired is final." }
+        version: { type: integer, minimum: 1, description: Send it back when changing or retiring. }
+    RestaurantMenuDish:
+      type: object
+      required: [product_id, group_id, station, position, version, choice_ids]
+      properties:
+        product_id: { type: string, format: uuid }
+        group_id: { type: [string, "null"], format: uuid, description: "`null`: in no group, or its group was retired." }
+        station: { type: string, enum: [kitchen, bar], description: Who makes it. }
+        position: { type: integer, minimum: 1, maximum: 100000 }
+        version: { type: integer, minimum: 1, description: Send it back when changing it. }
+        choice_ids: { type: array, maxItems: 5, items: { type: string, format: uuid }, description: "The active questions a waiter must ask, in order." }
+    RestaurantDishToday:
+      type: object
+      required: [product_id, branch_id, off_today]
+      properties:
+        product_id: { type: string, format: uuid }
+        branch_id: { type: string, format: uuid }
+        off_today: { type: boolean }
+    RestaurantChoice:
+      type: object
+      required: [choice_id, name, status, version, options]
+      properties:
+        choice_id: { type: string, format: uuid }
+        name: { type: string, example: How cooked? }
+        status: { type: string, enum: [active, retired], description: "Retired is final." }
+        version: { type: integer, minimum: 1, description: "Send it back when retiring the question; adding or retiring an option doesn't change it." }
+        options:
+          type: array
+          minItems: 1
+          maxItems: 20
+          description: Active ones, in order.
+          items:
+            type: object
+            required: [option_id, name, price_change_minor, currency, position, version]
+            properties:
+              option_id: { type: string, format: uuid }
+              name: { type: string, example: Medium }
+              price_change_minor: { type: integer, format: int64, minimum: 0, maximum: 10000000, description: Added to a unit's price. }
+              currency: { type: string, enum: [ZMW] }
+              position: { type: integer, minimum: 1, maximum: 1000 }
+              version: { type: integer, minimum: 1, description: Send it back when retiring the option. }
     RestaurantModifier:
       type: object
       required: [modifier_id, name, price_change_minor, currency, status, version, created_at]

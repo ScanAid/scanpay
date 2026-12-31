@@ -44,10 +44,10 @@ Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW g
 | --- | --- | --- | --- |
 | Which product's screens to show | `GET /v1/tills/current` (built 31 Dec 2026) | Ready | None |
 | Tables, takeaways | `GET /v1/restaurant/tables` (a till's cashier token since 31 Dec 2026: its own branch's), `GET /v1/restaurant/orders`, `GET /v1/restaurant/bills` (built 31 Dec 2026: billed, unpaid) | Ready | None |
-| Order, extras, send to the kitchen | `POST /v1/restaurant/orders`, `/lines`, `/tickets`, `GET /v1/restaurant/modifiers`, `GET /v1/products` | Ready | Extras are one list for every dish |
+| Order, extras, send to the kitchen | `POST /v1/restaurant/orders`, `/lines`, `/tickets`, `GET /v1/restaurant/modifiers`, `GET /v1/restaurant/menu`, `GET /v1/products` | Ready | Extras are one list for every dish; a dish's questions are answered with `option_ids` |
 | Bill, split, cash, receipt | `/bill`, `/split-bill`, `/v1/restaurant/bills/{id}/tenders`, `/void`, `/v1/restaurant/receipts/{number}` | Ready | Only the cashier who opened the till session takes the cash |
 | Set up tables and extras | `/v1/restaurant/tables`, `/v1/restaurant/modifiers` | Ready | A member's own token only |
-| Menu: groups, made in kitchen or bar, choices the waiter must ask, off today | `/v1/products` (name, price, on or off sale, stock) | Gap | Agreed as drawn (V33); groups, kitchen or bar, and choices per dish aren't built and need a migration |
+| Menu: groups, made in kitchen or bar, choices the waiter must ask, off today | `GET /v1/restaurant/menu`, `/v1/restaurant/menu/groups`, `/v1/restaurant/menu/dishes/{id}` (`/off-today`, `/back-on`), `/v1/restaurant/choices`, `/v1/products` (name, price, on or off sale, stock) | Ready | Built 31 Dec 2026 (V33). A member's own token, or a Manager or Owner signed in at the till |
 | Guests' web app: table QR code, menu, order, split, pay | None | Gap | V32, decided, migration design approved, not built; a client repo of its own. Paying in it waits for G5 |
 
 ## LATER (endpoint work planned, not in the first build)

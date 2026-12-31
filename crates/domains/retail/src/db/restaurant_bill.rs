@@ -76,7 +76,16 @@ macro_rules! bill_json {
                            'price_change_minor', m.price_change_minor) ORDER BY m.position) \
                          FROM retail.restaurant_bill_line_modifiers m \
                          WHERE m.organization_id = l.organization_id AND m.bill_id = l.bill_id \
-                           AND m.line_no = l.line_no), '[]'::json)) ORDER BY l.line_no) \
+                           AND m.line_no = l.line_no), '[]'::json), \
+                       'choices', COALESCE((SELECT json_agg(json_build_object( \
+                           'choice_id', c.choice_ref, \
+                           'name', c.choice_name, \
+                           'option_id', c.option_ref, \
+                           'option_name', c.option_name, \
+                           'price_change_minor', c.price_change_minor) ORDER BY c.position) \
+                         FROM retail.restaurant_bill_line_choices c \
+                         WHERE c.organization_id = l.organization_id AND c.bill_id = l.bill_id \
+                           AND c.line_no = l.line_no), '[]'::json)) ORDER BY l.line_no) \
                      FROM retail.restaurant_bill_lines l \
                      WHERE l.organization_id = b.organization_id AND l.bill_id = b.id), '[]'::json), \
            'tenders', COALESCE((SELECT json_agg(json_build_object( \
@@ -388,6 +397,25 @@ async fn insert_bill(
                  FROM unnest($3::smallint[], $4::int[]) AS x(no, seq) \
                  JOIN retail.restaurant_order_line_modifiers m \
                    ON m.organization_id = $1 AND m.order_id = $5 AND m.seq = x.seq",
+            )
+            .bind(organization)
+            .bind(bill_id)
+            .bind(&line_nos)
+            .bind(&seqs)
+            .bind(order_id),
+        )
+        .await?;
+        // Its answers too (V33).
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.restaurant_bill_line_choices \
+                   (organization_id, bill_id, line_no, position, choice_ref, option_ref, \
+                    choice_name, option_name, price_change_minor) \
+                 SELECT $1, $2, x.no, c.position, c.choice_ref, c.option_ref, c.choice_name, \
+                        c.option_name, c.price_change_minor \
+                 FROM unnest($3::smallint[], $4::int[]) AS x(no, seq) \
+                 JOIN retail.restaurant_order_line_choices c \
+                   ON c.organization_id = $1 AND c.order_id = $5 AND c.seq = x.seq",
             )
             .bind(organization)
             .bind(bill_id)

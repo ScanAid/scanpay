@@ -338,3 +338,58 @@ async fn v5_modifiers_are_refused_outside_restaurant() {
         Err(CommandError::Refused("product_not_enabled"))
     ));
 }
+
+/// Retiring a modifier leaves the lines that carry it alone, and they still
+/// change: a guest who ordered it can have two (found 31 Dec 2026; migration
+/// `20261231000001`). Choosing the line's modifiers again, it is gone.
+#[tokio::test]
+async fn v5_a_line_with_a_modifier_retired_since_keeps_it_when_its_quantity_changes() {
+    let kitchen = kitchen(1_990).await;
+    let pool = pool().await;
+    let cheese = succeeded(
+        db::create_modifier(
+            &pool,
+            &kitchen.owner,
+            key(),
+            "req",
+            &ModifierName::parse("Cheese").unwrap(),
+            500,
+        )
+        .await,
+    );
+    let id = uuid(&cheese, "modifier_id");
+    let order = Uuid::now_v7();
+    succeeded(db::open_order(&pool, &kitchen.waiter, "req", order, None).await);
+    succeeded(
+        db::add_order_line_with_modifiers(
+            &pool,
+            &kitchen.waiter,
+            key(),
+            "req",
+            order,
+            kitchen.burger,
+            1,
+            &[id],
+        )
+        .await,
+    );
+    succeeded(db::retire_modifier(&pool, &kitchen.owner, key(), "req", id, 1).await);
+    let two = async || {
+        db::set_order_line_quantity(&pool, &kitchen.waiter, key(), "req", order, 1, 2).await
+    };
+    let changed = succeeded(two().await);
+    assert_eq!(changed["lines"][0]["modifiers"][0]["name"], "Cheese");
+    assert_eq!(changed["total_minor"], 11_000);
+    // Its answers too, of which it has none to give.
+    let answered = succeeded(
+        db::set_order_line_choices(&pool, &kitchen.waiter, key(), "req", order, 1, &[]).await,
+    );
+    assert_eq!(answered["total_minor"], 11_000);
+    assert_eq!(
+        refused(
+            db::set_order_line_modifiers(&pool, &kitchen.waiter, key(), "req", order, 1, &[id])
+                .await
+        ),
+        "modifier_not_found"
+    );
+}

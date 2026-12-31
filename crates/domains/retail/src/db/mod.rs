@@ -11,6 +11,7 @@ mod report;
 mod restaurant_bill;
 mod restaurant_bill_receipt;
 mod restaurant_kitchen;
+mod restaurant_menu;
 mod restaurant_modifier;
 mod restaurant_order;
 mod restaurant_table;
@@ -51,10 +52,15 @@ pub use restaurant_bill::{
 };
 pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
 pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
+pub use restaurant_menu::{
+    add_choice_option, create_choice, create_menu_group, put_dish_back, read_menu, retire_choice,
+    retire_choice_option, retire_menu_group, set_menu_dish, take_dish_off_today, update_menu_group,
+};
 pub use restaurant_modifier::{create_modifier, list_modifiers, retire_modifier};
 pub use restaurant_order::{
-    OrderPage, add_order_line, add_order_line_with_modifiers, cancel_order, cancel_order_as_member,
-    get_order, list_open_orders, open_order, remove_order_line, remove_order_line_with_reason,
+    OrderPage, add_order_line, add_order_line_with_choices, add_order_line_with_modifiers,
+    cancel_order, cancel_order_as_member, get_order, list_open_orders, open_order,
+    remove_order_line, remove_order_line_with_reason, set_order_line_choices,
     set_order_line_modifiers, set_order_line_quantity, set_order_line_quantity_with_reason,
 };
 pub use restaurant_table::{
