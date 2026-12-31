@@ -1156,7 +1156,7 @@ pub async fn get_order(
         .map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))
 }
 
-/// A page of a branch's open orders.
+/// A page of a branch's open or billed orders.
 #[derive(Debug)]
 pub struct OrderPage {
     pub orders: Vec<Value>,

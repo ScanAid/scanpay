@@ -7,6 +7,7 @@
 //! sale tender's body and rules; the bill's producer, or anyone at the till
 //! holding `till.manage`, voids it before any tender. An organization that
 //! doesn't run Restaurant is refused `product_not_enabled` (POS-26).
+//! Any till lists its branch's unpaid bills, order by order.
 //! A paid bill's receipt is read by its number (`/v1/restaurant/receipts`)
 //! and reprinted at a till, by the same rule as a sale's receipt (POS-08,
 //! POS-09; decided by Mwapsam 27 Dec 2026); receipt numbers are never logged. The
@@ -16,8 +17,8 @@
 use axum::{
     Extension, Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -36,6 +37,7 @@ use crate::{
     bearer::idempotency_key,
     caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    restaurant_orders::{LIST_LIMIT, LIST_LIMIT_MAX, ListQuery},
     sales::{TenderBody, tender_intent_with},
 };
 
@@ -57,6 +59,7 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
     Router::new()
         .route("/v1/restaurant/orders/{id}/bill", post(produce))
         .route("/v1/restaurant/orders/{id}/split-bill", post(split))
+        .route("/v1/restaurant/bills", get(list))
         .route("/v1/restaurant/bills/{id}", get(read))
         .route("/v1/restaurant/bills/{id}/tenders", post(tender))
         .route("/v1/restaurant/bills/{id}/void", post(void))
@@ -311,6 +314,38 @@ async fn read(
         Ok(None) => refusal(&headers, "bill_not_found"),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "read_bill"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+/// `GET /v1/restaurant/bills`: the till's branch's billed, unpaid orders with
+/// the parts of their bills, oldest first, a page at a time.
+async fn list(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(LIST_LIMIT);
+    if !(1..=LIST_LIMIT_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    match db::list_unpaid_bills(&pool, &cashier, query.cursor, limit).await {
+        Ok(page) => {
+            let body =
+                serde_json::json!({ "orders": page.orders, "next_cursor": page.next_cursor });
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_unpaid_bills"),
         Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
             unauthenticated(&headers)
         }
@@ -1557,6 +1592,121 @@ mod tests {
         .await;
         assert_eq!(
             refusal(reprint, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+    }
+
+    async fn unpaid(router: &Router, bearer: Option<&str>, query: &str) -> Response<Body> {
+        send(
+            router,
+            "GET",
+            &format!("/v1/restaurant/bills{query}"),
+            bearer,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn v5_a_till_lists_its_branchs_unpaid_bills_a_page_at_a_time() {
+        let router = router().await;
+        let cafe = restaurant(860).await;
+        let theirs = restaurant(870).await;
+        ordered(&router, &cafe, 1).await;
+        let paid = billed(&router, &cafe, 1).await;
+        tender(&router, &cafe.host, paid, cash(1_500, 1_500, 0)).await;
+        let shared = ordered(&router, &cafe, 2).await;
+        let parts = split(
+            &router,
+            &cafe.waiter,
+            shared,
+            &key(),
+            json!({ "equal_parts": 2 }),
+        )
+        .await;
+        let parts = json_body(parts).await;
+        let first_part = parts["bills"][0]["bill_id"].clone();
+        let whole = billed(&router, &cafe, 3).await;
+
+        let all = unpaid(&router, Some(&cafe.waiter), "").await;
+        assert_eq!(all.status(), StatusCode::OK);
+        let all = json_body(all).await;
+        let orders = all["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2, "open and paid orders are left out: {all}");
+        assert_eq!(orders[0]["order_id"], shared.to_string());
+        assert_eq!(orders[0]["table_id"], Value::Null);
+        assert_eq!(orders[0]["till_session_id"], cafe.till_session.to_string());
+        assert_eq!(orders[0]["total_minor"], 3_000);
+        assert_eq!(orders[0]["remaining_minor"], 3_000);
+        assert_eq!(
+            orders[1]["bills"],
+            json!([{ "bill_id": whole, "part_no": null, "status": "open",
+                     "total_minor": 4_500, "remaining_minor": 4_500 }])
+        );
+        assert_eq!(all["next_cursor"], Value::Null);
+
+        // A paid part stays with its split until every part is paid.
+        let id = first_part.as_str().unwrap().parse().unwrap();
+        tender(&router, &cafe.host, id, cash(1_500, 1_500, 0)).await;
+        let page = json_body(unpaid(&router, Some(&cafe.host), "?limit=1").await).await;
+        assert_eq!(page["orders"].as_array().unwrap().len(), 1);
+        let split_order = &page["orders"][0];
+        assert_eq!(split_order["total_minor"], 3_000);
+        assert_eq!(split_order["remaining_minor"], 1_500);
+        assert_eq!(split_order["bills"][0]["bill_id"], first_part);
+        assert_eq!(split_order["bills"][0]["part_no"], 1);
+        assert_eq!(split_order["bills"][0]["status"], "paid");
+        assert_eq!(split_order["bills"][0]["remaining_minor"], 0);
+        assert_eq!(split_order["bills"][1]["status"], "open");
+        assert_eq!(page["next_cursor"], shared.to_string());
+        let rest = unpaid(
+            &router,
+            Some(&cafe.host),
+            &format!("?limit=1&cursor={shared}"),
+        )
+        .await;
+        let rest = json_body(rest).await;
+        assert_eq!(rest["orders"][0]["bills"][0]["bill_id"], whole.to_string());
+        assert_eq!(rest["next_cursor"], Value::Null);
+
+        // A voided bill leaves the list; its order is open again.
+        void(&router, &cafe.waiter, whole, "wrong table").await;
+        let after = json_body(unpaid(&router, Some(&cafe.host), "").await).await;
+        assert_eq!(after["orders"].as_array().unwrap().len(), 1);
+
+        let other = json_body(unpaid(&router, Some(&theirs.waiter), "").await).await;
+        assert_eq!(other["orders"], json!([]));
+        for bearer in [None, Some(cafe.owner.as_str())] {
+            assert_eq!(
+                unpaid(&router, bearer, "").await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v5_unpaid_bill_list_refusals() {
+        let router = router().await;
+        let ours = restaurant(880).await;
+        for query in ["?limit=0", "?limit=101", "?cursor=nope", "?status=open"] {
+            assert_eq!(
+                refusal(
+                    unpaid(&router, Some(&ours.waiter), query).await,
+                    StatusCode::BAD_REQUEST
+                )
+                .await,
+                "invalid_request",
+                "{query}"
+            );
+        }
+        let shop = cafe(890, Product::Retail).await;
+        assert_eq!(
+            refusal(
+                unpaid(&router, Some(&shop.waiter), "").await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
             "product_not_enabled"
         );
     }

@@ -83,9 +83,14 @@ async fn close(
 }
 
 async fn list(who: &SignedIn, branch: Option<Uuid>, closed: bool) -> Vec<Value> {
-    db::list_restaurant_tables(&pool().await, who, branch, closed)
-        .await
-        .unwrap()
+    db::list_restaurant_tables(
+        &pool().await,
+        db::ProductReader::Member(who),
+        branch,
+        closed,
+    )
+    .await
+    .unwrap()
 }
 
 async fn default_branch(org: OrganizationId) -> Uuid {
@@ -304,7 +309,13 @@ async fn pos_26_an_organization_that_does_not_run_restaurant_is_refused() {
             refused(close(&cafe.owner, Uuid::now_v7(), 1).await),
             "product_not_enabled"
         );
-        let read = db::list_restaurant_tables(&pool().await, &cafe.owner, None, false).await;
+        let read = db::list_restaurant_tables(
+            &pool().await,
+            db::ProductReader::Member(&cafe.owner),
+            None,
+            false,
+        )
+        .await;
         assert!(
             matches!(read, Err(CommandError::Refused("product_not_enabled"))),
             "{read:?}"

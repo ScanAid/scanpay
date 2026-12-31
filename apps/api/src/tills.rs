@@ -4,7 +4,8 @@
 //! Creating needs `till.manage` (DEC-31: Owner and Manager); any active
 //! member may list (05 §2: all roles read). Both are checked inside the
 //! transaction; the organization comes from the session, never the body
-//! (R-01). The handler authenticates, then parses, then calls retail, so an
+//! (R-01). `GET /v1/tills/current` is the terminal's own till and the product
+//! its business runs, with the cashier token (POS-26). The handler authenticates, then parses, then calls retail, so an
 //! unauthenticated caller learns nothing about their key or body. Names and
 //! bodies are never logged.
 
@@ -27,7 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, signed_in},
+    caller::{Api, cashier, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -37,6 +38,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/tills", get(list).post(create))
+        .route("/v1/tills/current", get(current))
         .route("/v1/tills/{id}", patch(move_till))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(api)
@@ -64,6 +66,8 @@ fn not_allowed(headers: &HeaderMap, code: &'static str) -> Response {
         "membership_inactive" => "your membership here is not active",
         "organization_inactive" => "this organization is not active",
         "step_up_required" => "confirm it's you, then try again",
+        "device_not_bound" => "this device isn't enrolled in this organization",
+        "device_revoked" => "this device has been revoked",
         _ => "your role can't do that",
     };
     refuse(headers, StatusCode::FORBIDDEN, code, message)
@@ -265,6 +269,27 @@ async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Re
     }
 }
 
+async fn current(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    match db::current_till(&pool, &cashier).await {
+        Ok(till) => (StatusCode::OK, Json(json!(till))).into_response(),
+        Err(CommandError::Refused("session_not_active")) => refuse(
+            &headers,
+            StatusCode::UNAUTHORIZED,
+            "session_not_active",
+            "this cashier session has ended; sign in at the till again",
+        ),
+        Err(CommandError::Refused(code)) => not_allowed(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "current_till"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{
@@ -274,7 +299,7 @@ mod tests {
     };
     use http_body_util::BodyExt;
     use scanpay_tx::testing::{self, SeededUser};
-    use scanpay_types::OrganizationId;
+    use scanpay_types::{OrganizationId, Product};
     use serde_json::{Value, json};
     use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
     use tokio::sync::OnceCell;
@@ -400,6 +425,60 @@ mod tests {
         let response = list(&router, Some(&bearer)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await, json!({ "tills": [created] }));
+    }
+
+    async fn current(router: &Router, authorization: Option<&str>) -> Response<Body> {
+        let mut request = Request::get("/v1/tills/current").header("x-request-id", "req-tills");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// `POS-26`: the till's app shows the screens of the product its business
+    /// runs, before any till session is open.
+    #[tokio::test]
+    async fn pos_26_a_till_reads_itself_and_the_product_its_business_runs() {
+        let router = router().await;
+        for (n, product, shown) in [
+            (900, Some(Product::Restaurant), json!("restaurant")),
+            (901, Some(Product::Retail), json!("retail")),
+            (902, None, Value::Null),
+        ] {
+            let options = options().await;
+            let owner = user(n).await;
+            let org = organization(&owner).await;
+            match product {
+                Some(product) => testing::seed_product(&options, org, product).await,
+                None => testing::clear_product(&options, org).await,
+            }
+            let till = testing::seed_till(&options, org).await;
+            let device = testing::seed_device(&options, org, till, till.as_bytes()).await;
+            let at_till = testing::seed_cashier_session(&options, &owner, org, device)
+                .await
+                .bearer;
+            let bearer = bound(&owner, org).await;
+
+            let response = current(&router, Some(&at_till)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut expected =
+                json_body(list(&router, Some(&bearer)).await).await["tills"][0].take();
+            assert_eq!(expected["till_id"], till.to_string());
+            expected["product"] = shown;
+            assert_eq!(json_body(response).await, expected);
+
+            // A member's own token is at no till.
+            for token in [None, Some(bearer.as_str())] {
+                assert_eq!(
+                    refusal(current(&router, token).await, StatusCode::UNAUTHORIZED).await,
+                    "unauthenticated"
+                );
+            }
+        }
     }
 
     async fn default_branch(org: OrganizationId) -> Uuid {

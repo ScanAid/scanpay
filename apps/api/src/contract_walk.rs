@@ -1354,7 +1354,11 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     let table = text(&table, "table_id");
-    walk.expect(200, "GET", "/v1/restaurant/tables", Some(cafe_bearer), None)
+    for bearer in [cafe_bearer, &cafe_pos] {
+        walk.expect(200, "GET", "/v1/restaurant/tables", Some(bearer), None)
+            .await;
+    }
+    walk.expect(200, "GET", "/v1/tills/current", Some(&cafe_pos), None)
         .await;
     walk.expect(
         200,
@@ -1657,6 +1661,15 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(&cafe_pos),
         Some(json!({ "currency": "ZMW", "payable_minor": 4500,
                      "cash_received_minor": 4500, "change_minor": 0 })),
+    )
+    .await;
+    // Until its last part is paid, the split is in the branch's unpaid bills.
+    walk.expect(
+        200,
+        "GET",
+        "/v1/restaurant/bills?limit=10",
+        Some(&cafe_pos),
+        None,
     )
     .await;
     // The paid bills as CSV (V5, POS-18), for the Restaurant only.

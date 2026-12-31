@@ -33,6 +33,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::restaurant_order::OrderPage;
 use super::sale::{canonical_tender, currency};
 use super::stock::{take_out_billed, take_out_split};
 use crate::domain::restaurant_bill::{
@@ -1010,4 +1011,81 @@ pub async fn get_bill(
     text.map(|(text,)| serde_json::from_str(&text))
         .transpose()
         .map_err(|e| CommandError::Database(sqlx::Error::Decode(Box::new(e))))
+}
+
+/// `list_unpaid_bills` (V5): at a till, the billed, unpaid orders of every
+/// till session in that till's branch, oldest first, each with every live
+/// part of its bill, paid parts included, so a till that restarts finds
+/// what is still to pay. A page at a time after the order `after`; a bill
+/// is still read, paid and voided only at its own till. Refused
+/// `product_not_enabled` outside Restaurant.
+pub async fn list_unpaid_bills(
+    pool: &PgPool,
+    cashier: &Cashier,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<OrderPage, CommandError> {
+    let mut tx = ReadTx::<Retail>::begin_pos(pool, cashier, None).await?;
+    require_product_for_read(&mut tx, Product::Restaurant).await?;
+    let rows: Vec<(Uuid, String)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT o.id, json_build_object( \
+                   'order_id', o.id, \
+                   'call_number', o.call_number, \
+                   'table_id', o.table_id, \
+                   'table_name', rt.name, \
+                   'till_session_id', o.till_session_id, \
+                   'till_code', t.code, \
+                   'created_at', to_char(o.created_at AT TIME ZONE 'UTC', \
+                                         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                   'currency', ts.currency::text, \
+                   'total_minor', s.total_minor, \
+                   'remaining_minor', s.remaining_minor, \
+                   'bills', s.bills)::text \
+                 FROM retail.till_sessions ts \
+                 JOIN retail.tills t ON t.id = ts.till_id AND t.organization_id = ts.organization_id \
+                 JOIN retail.restaurant_orders o \
+                   ON o.organization_id = ts.organization_id AND o.till_session_id = ts.id \
+                 LEFT JOIN retail.restaurant_tables rt \
+                   ON rt.organization_id = o.organization_id AND rt.id = o.table_id \
+                 CROSS JOIN LATERAL (SELECT sum(b.total_minor)::bigint AS total_minor, \
+                     sum(r.remaining)::bigint AS remaining_minor, \
+                     json_agg(json_build_object( \
+                       'bill_id', b.id, \
+                       'part_no', b.part_no, \
+                       'status', b.status, \
+                       'total_minor', b.total_minor, \
+                       'remaining_minor', r.remaining) ORDER BY b.part_no) AS bills \
+                   FROM retail.restaurant_bills b \
+                   CROSS JOIN LATERAL (SELECT b.total_minor \
+                       - COALESCE(sum(bt.amount_minor), 0)::bigint AS remaining \
+                     FROM retail.restaurant_bill_tenders bt \
+                     WHERE bt.organization_id = b.organization_id AND bt.bill_id = b.id) r \
+                   WHERE b.organization_id = o.organization_id AND b.order_id = o.id \
+                     AND b.status <> 'voided') s \
+                 WHERE ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $1) \
+                   AND o.id IN (SELECT order_id FROM retail.restaurant_bills WHERE status = 'open') \
+                   AND ($2::uuid IS NULL OR (o.created_at, o.id) > \
+                        (SELECT a.created_at, a.id FROM retail.restaurant_orders a \
+                          WHERE a.id = $2)) \
+                 ORDER BY o.created_at, o.id LIMIT $3",
+            )
+            .bind(cashier.till_id())
+            .bind(after)
+            .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    tx.finish().await?;
+    let more = rows.len() > usize::from(limit);
+    let mut orders = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for (id, text) in rows.into_iter().take(usize::from(limit)) {
+        orders.push(parse(&text).map_err(CommandError::Database)?);
+        last = Some(id);
+    }
+    Ok(OrderPage {
+        orders,
+        next_cursor: if more { last } else { None },
+    })
 }

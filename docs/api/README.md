@@ -18,6 +18,7 @@ This page walks through the endpoints on your own machine, from sign-in to choos
 | `POST /v1/sessions/organization` | Chooses the organization the session works in | Yes |
 | `POST /v1/tills` | Creates a till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `GET /v1/tills` | Lists the organization's tills (every role) | Yes, bound to an organization |
+| `GET /v1/tills/current` | The terminal's own till and the product its business runs | The cashier token |
 | `POST /v1/device-enrollment-codes` | Issues a 10-minute, single-use code for one till (Owner, Manager) | Yes, bound to an organization, plus `Idempotency-Key` |
 | `POST /v1/devices` | A terminal enrolls with the code and its key | No (the code is the credential) |
 | `GET /v1/devices` · `DELETE /v1/devices/{id}` | Lists or revokes devices (Owner, Manager) | Yes, bound to an organization; revoke also needs `Idempotency-Key` |
