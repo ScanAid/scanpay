@@ -34,7 +34,8 @@ pub use offline::{
 };
 pub use organization_product::require_product;
 pub use product::{
-    Product, ProductPage, ProductReader, create_product, list_products, update_product,
+    Product, ProductEditor, ProductPage, ProductReader, create_product, list_products,
+    update_product,
 };
 pub use receipt::{read_receipt, reprint_receipt};
 pub use refund::{

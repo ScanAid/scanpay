@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::product::read_product;
+use super::product::{ProductEditor, read_product};
 use crate::domain::stock::{RecordedMovement, opening_count};
 
 /// DEC-31 (extended 21 Dec 2026): Owner and Manager change stock.
@@ -388,11 +388,11 @@ pub(super) async fn put_back_returned(
 /// is tracked from `count` units (0 to 1,000,000, else `quantity_invalid`,
 /// not stored). Stored refusals: `product_not_found` (also another
 /// organization's) and `stock_already_tracked`. Starting again after a stop
-/// takes a new count, and the movement holds the difference. Returns the
-/// product.
+/// takes a new count, and the movement holds the difference. A member's own
+/// token or a till session (slice 2e). Returns the product.
 pub async fn start_stock_tracking(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    editor: impl Into<ProductEditor<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     product_id: Uuid,
@@ -406,13 +406,10 @@ pub async fn start_stock_tracking(
         correlation_id,
     )
     .sensitive();
-    let user_id = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        MANAGE,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let editor = editor.into();
+    let user_id = editor.user_id();
+    editor
+        .run(pool, MANAGE, command, move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
                 if read_product(tx, product_id).await?.is_none() {
                     return refuse("product_not_found");
@@ -476,9 +473,8 @@ pub async fn start_stock_tracking(
                     events: vec![],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// `stop_stock_tracking`: permission `stock.manage`, sensitive. Sales and

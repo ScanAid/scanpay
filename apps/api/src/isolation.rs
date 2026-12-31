@@ -1509,20 +1509,38 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         "{}",
         sku_reused.text()
     );
+    // With a member's token, and at B's till (slice 2e).
     let price = json!({"version": 1, "unit_price_minor": 1});
-    client
-        .as_unknown(
-            "PATCH",
-            "/v1/products/{id}",
-            (&format!("/v1/products/{product}"), Some(price.clone())),
-            (&format!("/v1/products/{}", nobody()), Some(price)),
-            &b_bearer,
-        )
-        .await;
+    let count = json!({"count": 1});
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .as_unknown(
+                "PATCH",
+                "/v1/products/{id}",
+                (&format!("/v1/products/{product}"), Some(price.clone())),
+                (&format!("/v1/products/{}", nobody()), Some(price.clone())),
+                bearer,
+            )
+            .await;
+        client
+            .as_unknown(
+                "POST",
+                "/v1/products/{id}/stock/tracking",
+                (
+                    &format!("/v1/products/{product}/stock/tracking"),
+                    Some(count.clone()),
+                ),
+                (
+                    &format!("/v1/products/{}/stock/tracking", nobody()),
+                    Some(count.clone()),
+                ),
+                bearer,
+            )
+            .await;
+    }
 
     // Stock: B's owner may change stock, but not of A's product (POS-13).
     for (method, tail, body) in [
-        ("POST", "tracking", Some(json!({"count": 1}))),
         ("DELETE", "tracking", None),
         (
             "POST",

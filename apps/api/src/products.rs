@@ -2,9 +2,10 @@
 //! the session organization's product catalogue (04 §8.4; POS-10; 05 §2).
 //!
 //! Creating and updating need `catalogue.manage` (DEC-31: Owner and
-//! Manager); reading needs `catalogue.read` (every role), with a member's
-//! token bound to the organization or a till terminal's cashier token (02
-//! §6.2). Every check runs inside the transaction; the organization comes
+//! Manager); reading needs `catalogue.read` (every role). Each takes a
+//! member's token bound to the organization or a till terminal's cashier
+//! token (02 §6.2): a Manager's PIN sign-in at a till is enough to add and
+//! change products (decided 27 Dec 2026, slice 2e). Every check runs inside the transaction; the organization comes
 //! from the session, never the body (R-01). The handlers authenticate, then
 //! parse, then call retail, so an unauthenticated caller learns nothing
 //! about their key or body. Names, codes and bodies are never logged.
@@ -20,10 +21,10 @@ use axum::{
     routing::{get, patch},
 };
 use scanpay_retail::{
-    db::{self, ProductReader},
+    db::{self, ProductEditor, ProductReader},
     domain::product::{self, NewProduct, ProductChange, ProductError},
 };
-use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
+use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use tracing::info;
@@ -31,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, Reader, reader, signed_in},
+    caller::{Api, Reader, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -196,11 +197,13 @@ fn command_response(
     }
 }
 
-fn organization_of(signed_in: &SignedIn) -> String {
-    signed_in
-        .organization()
-        .map(|o| o.organization_id().to_string())
-        .unwrap_or_default()
+impl<'a> From<&'a Reader> for ProductEditor<'a> {
+    fn from(caller: &'a Reader) -> Self {
+        match caller {
+            Reader::Member(signed_in) => signed_in.into(),
+            Reader::Terminal(cashier) => cashier.into(),
+        }
+    }
 }
 
 async fn create(
@@ -208,8 +211,8 @@ async fn create(
     headers: HeaderMap,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -228,8 +231,8 @@ async fn create(
         Ok(request) => request,
         Err(err) => return invalid(&headers, err),
     };
-    let result = db::create_product(&pool, &signed_in, key, request_id(&headers), &request).await;
-    let organization_id = organization_of(&signed_in);
+    let result = db::create_product(&pool, &caller, key, request_id(&headers), &request).await;
+    let organization_id = caller.organization_id();
     command_response(
         &headers,
         "create_product",
@@ -245,8 +248,8 @@ async fn update(
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -268,14 +271,14 @@ async fn update(
     };
     let result = db::update_product(
         &pool,
-        &signed_in,
+        &caller,
         key,
         request_id(&headers),
         product_id,
         &change,
     )
     .await;
-    let organization_id = organization_of(&signed_in);
+    let organization_id = caller.organization_id();
     command_response(
         &headers,
         "update_product",
@@ -716,11 +719,98 @@ mod tests {
             json_body(response).await,
             json!({ "products": [kept], "next_cursor": null })
         );
-        let response = create(&router, &till, 18, soda()).await;
+    }
+
+    #[tokio::test]
+    async fn pos10_a_manager_at_a_till_adds_and_changes_products_and_a_cashier_there_does_not() {
+        let router = router().await;
+        let (owner, manager, cashier) = (user(30).await, user(31).await, user(32).await);
+        let org = organization(&owner).await;
+        for (who, role) in [(&manager, "manager"), (&cashier, "cashier")] {
+            testing::seed_member(&options().await, org, who.user_id, role, "active").await;
+        }
+        let till = terminal(&manager, org, 30).await;
+
+        let product = created(&router, &till, 300, soda()).await;
         assert_eq!(
-            refusal(response, StatusCode::UNAUTHORIZED).await,
-            "unauthenticated",
-            "a cashier token only reads the catalogue"
+            created(&router, &till, 300, soda()).await,
+            product,
+            "a retry"
+        );
+        let mut other = soda();
+        other["name"] = json!("Water");
+        let response = create(&router, &till, 300, other).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        let id = product["product_id"].as_str().unwrap();
+        let change = json!({ "version": 1, "unit_price_minor": 1600, "active": false });
+        for _ in 0..2 {
+            let response = update(&router, &till, 301, id, change.clone()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let changed = json_body(response).await;
+            assert_eq!(
+                (&changed["unit_price_minor"], &changed["active"]),
+                (&json!(1600), &json!(false))
+            );
+            assert_eq!(changed["version"], 2, "a retry changes nothing more");
+        }
+        let response = update(
+            &router,
+            &till,
+            301,
+            id,
+            json!({ "version": 2, "name": "x" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+
+        let till = terminal(&cashier, org, 31).await;
+        let body = json!({ "name": "Gum", "unit_price_minor": 500, "currency": "ZMW" });
+        let response = create(&router, &till, 302, body).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        let response = update(
+            &router,
+            &till,
+            303,
+            id,
+            json!({ "version": 2, "name": "x" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+        assert_eq!(products_in(org).await, 1);
+    }
+
+    #[tokio::test]
+    async fn r08_a_till_never_changes_another_organizations_product() {
+        let router = router().await;
+        let (a, b) = (user(33).await, user(34).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let product = created(&router, &bound(&a, org_a).await, 310, soda()).await;
+        let till = terminal(&b, org_b, 32).await;
+
+        let id = product["product_id"].as_str().unwrap();
+        let response = update(
+            &router,
+            &till,
+            311,
+            id,
+            json!({ "version": 1, "name": "x" }),
+        )
+        .await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "product_not_found"
         );
     }
 

@@ -495,7 +495,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 
 ### 6.9 Industry products (Phase 4; outline, Proposed)
 
-V1 as amended on 17 Dec 2026: each organization runs one product, and each product has its own transaction lifecycle, built as a module inside `retail` (04 §8.4). Restaurant comes first, then Fuel, then Transit. The journeys below are outlines. Nothing is built until each product's decisions are made and its tests are written.
+V1 as amended on 17 Dec 2026: each organization runs one product, and each product has its own transaction lifecycle, built as a module inside `retail` (04 §8.4). Restaurant comes first, then Transit, then Fuel (order set by Mwapsam, 30 Dec 2026). The journeys below are outlines. Nothing is built until each product's decisions are made and its tests are written.
 
 **Every product:**
 - Each command is refused with `product_not_enabled` if the organization runs a different product. Branches inherit the organization's product, and changing the product waits for V30.

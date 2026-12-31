@@ -71,6 +71,20 @@ pub enum Reader {
     Terminal(Cashier),
 }
 
+impl Reader {
+    /// The organization the session is for, as text for the logs; empty when
+    /// a member hasn't selected one.
+    pub fn organization_id(&self) -> String {
+        match self {
+            Reader::Member(signed_in) => signed_in
+                .organization()
+                .map(|o| o.organization_id().to_string())
+                .unwrap_or_default(),
+            Reader::Terminal(cashier) => cashier.organization_id().to_string(),
+        }
+    }
+}
+
 pub async fn reader(
     pool: &PgPool,
     limits: &Limits,

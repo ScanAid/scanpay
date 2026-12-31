@@ -115,7 +115,7 @@ Give every business, whatever its industry, one dependable system for selling an
 | Reporting and export | Sales, products, cashiers, branches; data export | P0 (Phase 2) | read models |
 | Approvals | Supervisor approval for refunds and cash-up variances | P0 (Phase 2 minimum) | `workflow` |
 | POS reliability | Offline cash sales, sync, device management | P1 (Phase 3) | `retail`, `shared` |
-| Industry products | Restaurant, then Fuel, then Transit: each its own module and lifecycle; one product per organization (V30) | P1 (Phase 4) | `retail` modules (V2 for transit) |
+| Industry products | Restaurant, then Transit, then Fuel: each its own module and lifecycle; one product per organization (V30) | P1 (Phase 4) | `retail` modules (V2 for transit) |
 | Customers | Customer records and purchase history | P1 (Phase 2+, V24) | `commerce` |
 | Payments | Provider-backed tenders, verification, receipts, recovery | P2 (Phase 5) | `payments` |
 | Ledger and reconciliation | Accounts, postings, statement matching | P2 (Phase 5; V27) | `finance` |
@@ -344,7 +344,7 @@ Each requirement is stated as what the **API guarantees**: this repo is the back
 - **POS-23** An offline receipt carries a provisional reference, unique per device. The final number is assigned at sync, and the two stay linked (V28).
 - **POS-24** Device registration, revocation and audit trails for every sensitive POS action (R9). **Connecting a till by the branch's connect reference and a 6-digit code built test first 27 Dec 2026 (slice 2b; decided by Mwapsam 27 Dec 2026):** the code can be checked first, the device takes a name and a kind (countertop, handheld or phone), five wrong codes at a branch cancel its codes and pause new ones for 15 minutes, and the Owner can change the reference.
 
-**Phase 4: industry products** (V1 amended 17 Dec 2026; Proposed). In this order: Restaurant, then Fuel, then Transit. Each is an independently bounded module within the `retail` domain with its own transaction lifecycle; it shares tills, cash movements, tenders and receipts through documented contracts, and never extends another product's lifecycle (04 §8.4). Nothing here is built until its decisions are made and its tests written.
+**Phase 4: industry products** (V1 amended 17 Dec 2026; Proposed). In this order: Restaurant, then Transit, then Fuel (order set by Mwapsam, 30 Dec 2026). Each is an independently bounded module within the `retail` domain with its own transaction lifecycle; it shares tills, cash movements, tenders and receipts through documented contracts, and never extends another product's lifecycle (04 §8.4). Nothing here is built until its decisions are made and its tests written.
 - **POS-26** Each organization runs exactly one product. The server checks it on every command and refuses another product's commands (`product_not_enabled`). Branches inherit it. Changing it waits for V30.
 - **Restaurant** (V5, decided 26 Dec 2026; see §9): tables, open orders, modifiers, kitchen tickets, bills and split bills.
 - **Fuel** (V3): attendant-driven; no forecourt automation is assumed. The attendant records the fuel product and the litres actually dispensed; the server prices it from the fuel price in force and keeps that price on the transaction. Payment is taken either at the vehicle or at the kiosk, and both are supported (02 §6.9). Attendant shifts carry their own cash. The station's shop and foodservice sales are part of Scanpay Fuel. Card or mobile money on an external terminal waits for V25; corrections after tender wait for V31. Forecourt controller and tank gauge integration are deferred.
@@ -427,7 +427,7 @@ The scope is full; delivery is gated by risk and dependency. Finishing a feature
 1. **G0 POS core (Phase 1).** Business accounts, branches, users, roles, tills, devices, sessions, the minimum catalogue, cash-only sales, voids, receipts and reprints. Proven end to end on staging, with tests written first and evidence reviewed.
 2. **G1 Retail operations (Phase 2).** Inventory, returns, controlled cash refunds, cash-up, reports and export. Split and recorded tenders only after V25; customers only after V24.
 3. **G2 POS reliability (Phase 3).** Offline cash sales and sync, duplicate protection, device management (V17, V28 decided first).
-4. **G3 Industry products (Phase 4).** Restaurant (G3a), Fuel (G3b, also needs G2) and Transit (G3c), in that order; each its own module and lifecycle on the shared tills, cash, tenders and receipts.
+4. **G3 Industry products (Phase 4).** Restaurant (G3a), Transit (G3c) and Fuel (G3b, also needs G2), in that order; each its own module and lifecycle on the shared tills, cash, tenders and receipts.
 5. **G4 Payment integrations (Phase 5).** Per provider (MTN, then Airtel, then Zamtel): simulated F1–F15, then sandbox, then a declared settlement model.
 6. **G5 Production money (Phase 5).** Legal confirmation (V6), provider approval (V7 or equivalent), controls, restore drill, pen test, and the two-approver initiation switch (00 §8).
 
@@ -504,7 +504,7 @@ Each is tested against merchant willingness to pay, provider agreements, operati
 
 ### POS-first register (copied word for word from 06 §6)
 
-**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Fuel, Transit (amended specs Proposed; no Phase 4 build authorised) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026) · V20 open-sale lifecycle (17 Dec 2026, CR-V20).
+**Decided (product owner):** V1 POS-first, unified platform, retail first (15 Dec 2026), amended 17 Dec 2026: four products (Retail, Restaurant, Fuel, Transit), one per organization, each its own lifecycle as a module inside `retail`; Phase 4 order Restaurant, Transit, Fuel (order amended 30 Dec 2026; amended specs Proposed; Phase 4 started by owner override, 26 Dec 2026) · V22 provider-agnostic, payments in Phase 5 (15 Dec 2026) · freeze process removed (15 Dec 2026) · backend-only repo; TDD, SOLID, KISS (17 Dec 2026) · V20 open-sale lifecycle (17 Dec 2026, CR-V20).
 
 **Proposed:** OPEN-CODE (engineering lead) · PROV (engineering lead + compliance) · V19 destination versioning (Phase 5) · R-7y seven-year transaction records (Phase 5).
 
