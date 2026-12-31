@@ -4,7 +4,10 @@
 //! adjustment and read the history. Sales and returns move stock by
 //! themselves; there is no endpoint for that.
 //!
-//! Changing stock needs `stock.manage` (Owner, Manager); the history needs
+//! Changing stock needs `stock.manage` (Owner, Manager). The opening count
+//! also takes a till terminal's cashier token, so a Manager's PIN sign-in at
+//! a till is enough (decided 27 Dec 2026, slice 2e); the rest take a
+//! member's token only. The history needs
 //! `sale.read` (every role but Cashier); the level itself is the product's
 //! `stock_on_hand`, read with the catalogue by every role and by a till
 //! terminal. Every check runs inside the transaction and the organization
@@ -34,7 +37,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, signed_in},
+    caller::{Api, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -88,6 +91,15 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "session_not_active" => (
+            StatusCode::UNAUTHORIZED,
+            "this cashier session has ended; sign in at the till again",
+        ),
+        "device_not_bound" => (
+            StatusCode::FORBIDDEN,
+            "this device isn't enrolled in this organization",
+        ),
+        "device_revoked" => (StatusCode::FORBIDDEN, "this device has been revoked"),
         "product_not_found" => (StatusCode::NOT_FOUND, "no such product here"),
         "stock_already_tracked" => (
             StatusCode::CONFLICT,
@@ -129,14 +141,10 @@ fn missing_key(headers: &HeaderMap) -> Response {
 fn command_response(
     headers: &HeaderMap,
     command_key: &'static str,
-    signed_in: &SignedIn,
+    organization_id: &str,
     result: Result<Completed, CommandError>,
     status: StatusCode,
 ) -> Response {
-    let organization_id = signed_in
-        .organization()
-        .map(|o| o.organization_id().to_string())
-        .unwrap_or_default();
     match result {
         Ok(Completed {
             outcome: Outcome::Succeeded(result),
@@ -175,6 +183,13 @@ fn command_response(
     }
 }
 
+fn organization_of(signed_in: &SignedIn) -> String {
+    signed_in
+        .organization()
+        .map(|o| o.organization_id().to_string())
+        .unwrap_or_default()
+}
+
 /// A malformed id is no product here.
 fn product_id(id: Result<Path<Uuid>, PathRejection>) -> Option<Uuid> {
     id.ok().map(|Path(id)| id)
@@ -186,8 +201,8 @@ async fn start(
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<StartBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -203,19 +218,13 @@ async fn start(
         Ok(count) => count,
         Err(err) => return invalid(&headers, err),
     };
-    let result = db::start_stock_tracking(
-        &pool,
-        &signed_in,
-        key,
-        request_id(&headers),
-        product_id,
-        count,
-    )
-    .await;
+    let result =
+        db::start_stock_tracking(&pool, &caller, key, request_id(&headers), product_id, count)
+            .await;
     command_response(
         &headers,
         "start_stock_tracking",
-        &signed_in,
+        &caller.organization_id(),
         result,
         StatusCode::OK,
     )
@@ -241,7 +250,7 @@ async fn stop(
     command_response(
         &headers,
         "stop_stock_tracking",
-        &signed_in,
+        &organization_of(&signed_in),
         result,
         StatusCode::OK,
     )
@@ -286,7 +295,7 @@ async fn record(
     command_response(
         &headers,
         "record_stock_movement",
-        &signed_in,
+        &organization_of(&signed_in),
         result,
         StatusCode::CREATED,
     )
@@ -852,7 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_till_terminal_sees_the_level_but_neither_changes_nor_reads_history() {
+    async fn a_till_terminal_sees_the_level_but_neither_moves_stock_nor_reads_history() {
         let router = router().await;
         let owner = user(11).await;
         let org = organization(&owner).await;
@@ -862,7 +871,7 @@ mod tests {
         let till = terminal(&owner, org, 1).await;
 
         assert_eq!(on_hand(&router, &till, &soda).await, 5);
-        let response = track(&router, &till, 212, &soda, json!({ "count": 1 })).await;
+        let response = untrack(&router, &till, 212, &soda).await;
         assert_eq!(
             refusal(response, StatusCode::UNAUTHORIZED).await,
             "unauthenticated"
@@ -878,6 +887,52 @@ mod tests {
             refusal(response, StatusCode::UNAUTHORIZED).await,
             "unauthenticated"
         );
+    }
+
+    #[tokio::test]
+    async fn pos13_a_manager_at_a_till_sets_the_opening_stock_and_a_cashier_there_does_not() {
+        let router = router().await;
+        let (owner, manager, cashier) = (user(30).await, user(31).await, user(32).await);
+        let org = organization(&owner).await;
+        for (who, role) in [(&manager, "manager"), (&cashier, "cashier")] {
+            testing::seed_member(&options().await, org, who.user_id, role, "active").await;
+        }
+        let bearer = bound(&owner, org).await;
+        let soda = new_product(&router, &bearer, 300, "Soda").await;
+
+        let till = terminal(&cashier, org, 30).await;
+        let response = track(&router, &till, 301, &soda, json!({ "count": 9 })).await;
+        assert_eq!(
+            refusal(response, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+
+        let till = terminal(&manager, org, 31).await;
+        for _ in 0..2 {
+            let response = track(&router, &till, 302, &soda, json!({ "count": 24 })).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await["stock_on_hand"], 24);
+        }
+        let response = track(&router, &till, 302, &soda, json!({ "count": 25 })).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        let response = track(&router, &till, 303, &soda, json!({ "count": 25 })).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "stock_already_tracked"
+        );
+
+        let stranger = user(33).await;
+        let elsewhere = organization(&stranger).await;
+        let till = terminal(&stranger, elsewhere, 32).await;
+        let response = track(&router, &till, 304, &soda, json!({ "count": 1 })).await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "product_not_found"
+        );
+        assert_eq!(on_hand(&router, &bearer, &soda).await, 24, "untouched");
     }
 
     #[tokio::test]

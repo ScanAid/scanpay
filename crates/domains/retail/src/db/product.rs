@@ -2,8 +2,8 @@
 //! `update_product` and the paged list, for a member or a till terminal.
 
 use scanpay_tx::{
-    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint,
+    HandlerFuture, ReadTx, SignedIn, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, new_id};
 use serde::Serialize;
@@ -70,6 +70,58 @@ impl Product {
     }
 }
 
+/// Who changes the catalogue or a product's opening stock: a member, with
+/// their own token bound to the organization, or whoever signed in at a till
+/// (a Manager's PIN there is enough: decided 27 Dec 2026, slice 2e). The
+/// permission is checked the same way for both; at a till the audit record
+/// names the member, the cashier session and the device.
+#[derive(Debug, Clone, Copy)]
+pub enum ProductEditor<'a> {
+    Member(&'a SignedIn),
+    Terminal(&'a Cashier),
+}
+
+impl<'a> From<&'a SignedIn> for ProductEditor<'a> {
+    fn from(signed_in: &'a SignedIn) -> Self {
+        Self::Member(signed_in)
+    }
+}
+
+impl<'a> From<&'a Cashier> for ProductEditor<'a> {
+    fn from(cashier: &'a Cashier) -> Self {
+        Self::Terminal(cashier)
+    }
+}
+
+impl ProductEditor<'_> {
+    pub(super) fn user_id(self) -> Uuid {
+        match self {
+            Self::Member(signed_in) => signed_in.user_id(),
+            Self::Terminal(cashier) => cashier.user_id(),
+        }
+    }
+
+    pub(super) async fn run<F>(
+        self,
+        pool: &PgPool,
+        permission: &'static str,
+        command: Command,
+        handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Retail>) -> HandlerFuture<'t> + Send,
+    {
+        match self {
+            Self::Member(signed_in) => {
+                CommandTx::run_member(pool, signed_in, permission, command, handler).await
+            }
+            Self::Terminal(cashier) => {
+                CommandTx::run_pos(pool, cashier, permission, command, handler).await
+            }
+        }
+    }
+}
+
 /// `create_product` (04 §8.4; POS-10): permission `catalogue.manage`. The
 /// product starts active at version 1. A SKU or barcode another product of
 /// the organization holds, active or not, is refused (`sku_taken`,
@@ -77,7 +129,7 @@ impl Product {
 /// one yet.
 pub async fn create_product(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    editor: impl Into<ProductEditor<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     request: &NewProduct,
@@ -88,13 +140,10 @@ pub async fn create_product(
         Fingerprint::new(1, &request.canonical()),
         correlation_id,
     );
-    let creator = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        MANAGE,
-        command,
-        |tx: &mut CommandTx<Retail>| {
+    let editor = editor.into();
+    let creator = editor.user_id();
+    editor
+        .run(pool, MANAGE, command, |tx: &mut CommandTx<Retail>| {
             let request = request.clone();
             Box::pin(async move {
                 let id = new_id();
@@ -147,9 +196,8 @@ pub async fn create_product(
                     events: vec![],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// Whether a product of the session organization other than `except` holds
@@ -205,7 +253,7 @@ async fn barcode_held(
 /// is refused.
 pub async fn update_product(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    editor: impl Into<ProductEditor<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     product_id: Uuid,
@@ -219,13 +267,10 @@ pub async fn update_product(
         Fingerprint::new(1, &canonical),
         correlation_id,
     );
-    let editor = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        MANAGE,
-        command,
-        |tx: &mut CommandTx<Retail>| {
+    let editor = editor.into();
+    let changer = editor.user_id();
+    editor
+        .run(pool, MANAGE, command, |tx: &mut CommandTx<Retail>| {
             let change = change.clone();
             Box::pin(async move {
                 let current: Option<Product> = tx
@@ -295,7 +340,7 @@ pub async fn update_product(
                         .bind(before.unit_price_minor)
                         .bind(after.unit_price_minor)
                         .bind(&current.currency)
-                        .bind(editor),
+                        .bind(changer),
                     )
                     .await?;
                 }
@@ -314,9 +359,8 @@ pub async fn update_product(
                     events: vec![],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// Who reads the catalogue: a member, with their own token bound to the

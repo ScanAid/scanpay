@@ -1,6 +1,6 @@
 # Scanpay
 
-Scanpay is a Zambia-first **POS platform** with four products on one foundation: **Retail** first, then **Restaurant**, **Fuel** and **Transit** (V1). Each organization runs exactly one product, and each product has its own transaction lifecycle, built as an independently bounded module inside the `retail` domain. It is **provider-agnostic**: the POS must be complete even if no payment provider ever integrates (V22). Payment integrations (MTN, then Airtel, then Zamtel) are Phase 5. Greenfield: no legacy code, schema or data.
+Scanpay is a Zambia-first **POS platform** with four products on one foundation: **Retail** first, then **Restaurant** and **Transit**, then **Fuel** (V1, order set 30 Dec 2026). Each organization runs exactly one product, and each product has its own transaction lifecycle, built as an independently bounded module inside the `retail` domain. It is **provider-agnostic**: the POS must be complete even if no payment provider ever integrates (V22). Payment integrations (MTN, then Airtel, then Zamtel) are Phase 5. Greenfield: no legacy code, schema or data.
 
 **This repo is the backend only**: APIs, the worker and migrations. Clients live in separate repos and depend only on the published API contracts (05). State every requirement as what the API guarantees, never as screen or device behaviour.
 

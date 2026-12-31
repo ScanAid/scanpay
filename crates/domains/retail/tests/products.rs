@@ -414,6 +414,48 @@ async fn dec31_a_cashier_reads_the_catalogue_but_never_writes_it() {
 }
 
 #[tokio::test]
+async fn pos10_a_managers_change_at_a_till_is_audited_with_the_member_the_session_and_the_device() {
+    let pool = pool().await;
+    let (owner, manager) = (user(30).await, user(31).await);
+    let org = organization(&owner).await;
+    testing::seed_member(&options().await, org, manager.user_id, "manager", "active").await;
+    let till = at_till(&pool, &manager, org, 30).await;
+
+    let soda = product("Soda", 1_500, None, None);
+    let made = db::create_product(&pool, &till, key(300), "req-product", &soda).await;
+    let id = id_of(&succeeded(made));
+    let change = price_to(1, 1_600);
+    succeeded(db::update_product(&pool, &till, key(301), "req-product", id, &change).await);
+    succeeded(db::start_stock_tracking(&pool, &till, key(302), "req-product", id, 24).await);
+
+    let audited: Vec<(String, Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT action, actor_ref, session_ref, device_ref FROM shared.audit_records \
+         WHERE organization_id = $1 AND target_id = $2 ORDER BY occurred_at",
+    )
+    .bind(org.as_uuid())
+    .bind(id)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    let by = |action: &str| {
+        (
+            action.to_owned(),
+            Some(manager.user_id),
+            Some(till.cashier_session_id()),
+            Some(till.device_id()),
+        )
+    };
+    assert_eq!(
+        audited,
+        [
+            by("create_product"),
+            by("update_product"),
+            by("start_stock_tracking")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
     let pool = pool().await;
     let owner = user(11).await;
