@@ -46,7 +46,9 @@ pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
     sales_report,
 };
-pub use restaurant_bill::{get_bill, produce_bill, produce_split_bill, tender_bill, void_bill};
+pub use restaurant_bill::{
+    get_bill, list_unpaid_bills, produce_bill, produce_split_bill, tender_bill, void_bill,
+};
 pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
 pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
 pub use restaurant_modifier::{create_modifier, list_modifiers, retire_modifier};
@@ -68,7 +70,7 @@ pub use stock::{
     stop_stock_tracking,
 };
 pub use tax::{TaxRatePage, create_tax_rate, list_tax_rates};
-pub use till::{Till, create_till, list_tills, move_till};
+pub use till::{CurrentTill, Till, create_till, current_till, list_tills, move_till};
 pub use till_session::{
     ApprovedVariance, TillSession, close_approved_variance, close_till_session,
     current_till_session, open_till_session,

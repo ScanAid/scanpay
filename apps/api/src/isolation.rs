@@ -852,6 +852,14 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &[&table],
         )
         .await;
+    client
+        .lists_none(
+            "/v1/restaurant/tables",
+            "/v1/restaurant/tables?include_closed=true",
+            &d_pos,
+            &[&table],
+        )
+        .await;
     let same_name = client
         .send(
             Some("/v1/restaurant/tables"),
@@ -1216,6 +1224,14 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
     client
+        .lists_none(
+            "/v1/restaurant/bills",
+            "/v1/restaurant/bills",
+            &d_pos,
+            &[&c_bill, &bill_order],
+        )
+        .await;
+    client
         .as_unknown(
             "GET",
             "/v1/restaurant/bills/{id}",
@@ -1475,6 +1491,9 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             ),
             &b_pos,
         )
+        .await;
+    client
+        .lists_none("/v1/tills/current", "/v1/tills/current", &b_pos, &theirs)
         .await;
     client
         .lists_none(

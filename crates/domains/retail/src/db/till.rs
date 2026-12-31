@@ -1,8 +1,8 @@
 //! Tills (04 §8.4): `create_till` and the list of an organization's tills.
 
 use scanpay_tx::{
-    Audit, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx, SignedIn,
-    domain::Retail,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
+    SignedIn, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, new_id};
 use serde::Serialize;
@@ -141,6 +141,35 @@ pub async fn list_tills(pool: &PgPool, signed_in: &SignedIn) -> Result<Vec<Till>
         .await?;
     tx.finish().await?;
     Ok(tills)
+}
+
+/// The till a terminal is at, and the product its business runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct CurrentTill {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub till: Till,
+    /// `None` when the organization has no stored product.
+    pub product: Option<String>,
+}
+
+/// The cashier's own till (POS-26: the terminal shows its business's product),
+/// whether or not a till session is open there.
+pub async fn current_till(pool: &PgPool, cashier: &Cashier) -> Result<CurrentTill, CommandError> {
+    let mut tx = ReadTx::<Retail>::begin_pos(pool, cashier, None).await?;
+    let till = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id AS till_id, code, name, status, branch_ref AS branch_id, \
+                        (SELECT product FROM organization.organization_product_v1) AS product \
+                 FROM retail.tills WHERE id = $1",
+            )
+            .bind(cashier.till_id()),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    tx.finish().await?;
+    Ok(till)
 }
 
 /// `move_till` (04 §8.4; U6): permission `till.manage`. Moves a till to

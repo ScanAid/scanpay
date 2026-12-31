@@ -53,6 +53,10 @@ If that happens, no repair command exists yet: a database administrator resets t
 
 This one concerns the API, not the worker. Slice 2b replaces `shared.enroll_device` with a version that takes the branch's connect reference, a name and a kind, and drops the old one. An API built before it answers `500` when a terminal tries to enroll, until the new API is running; every other request works. Codes issued before the migration are cancelled (they were 10 characters and can't match). Run the migration and start the new API close together, and don't ask anyone to connect a till in between.
 
+## `20261231000000` (the Restaurant menu) needs no stop
+
+It adds tables and one column an older API never uses, and the database fills that column itself. An older API and worker work as before on it, until a dish has a question to ask: from then an older API can't add that dish, or change a line that has an answer. So don't go back to an API from before the menu commands without first taking the questions off the dishes. It briefly holds writes to `retail.products` and the Restaurant order tables; run it when shops are quiet.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.

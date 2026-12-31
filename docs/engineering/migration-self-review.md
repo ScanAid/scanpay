@@ -1719,3 +1719,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | Concurrency: none; a read |
 | 9 | A new migration; no earlier one is edited. No backfill, no event. Run it before the new API, which refuses to start on an older schema. 04 §8.0.5, 05 and both READMEs updated |
 | 10 | Pending: complete on the pull request |
+
+### `20261231000000`: the Restaurant menu
+
+- **Status:** Drafted by Claude on 31 Dec 2026 from the evidence below. **Approved by Mwapsam 31 Dec 2026** (the design was approved separately that day).
+- **Why:** V33 (menu groups, kitchen or bar, choices a waiter must ask, off today), M1 of `docs/decisions/2026-12-31-restaurant-menu-guest-ordering-migration-design.md`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261231000000_retail_restaurant_menu.sql`, in the `retail` schema only. No cross-schema key: `restaurant_menu_absences.branch_ref` has none, so the command must check the branch |
+| 2 | Opens with the guard. Eight new tables: `restaurant_menu_groups`, `restaurant_menu_items`, `restaurant_choices`, `restaurant_choice_options`, `restaurant_menu_item_choices`, `restaurant_menu_absences`, `restaurant_order_line_choices`, `restaurant_bill_line_choices`. One new column, `restaurant_kitchen_ticket_lines.station` (nullable). No role |
+| 3 | **Grants** to `retail_producer` only. SELECT and INSERT on all eight; UPDATE by column on groups (name, position, retirement, version), items (all but the key), choices (retirement, version), options (position, retirement, version) and absences (the end). **DELETE on `restaurant_menu_item_choices` only**: it is a setting whose list is replaced, not a record; the command audits it. New functions are revoked from PUBLIC; `restaurant_order_record_choices` is granted to the producer |
+| 4 | RLS enabled and forced on the eight, with `own_organization` through `nullif`; `retail_tables.rs` lists them. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** Retired is final and versions move by one. A dish joins only an active group and asks only active questions, up to 5. An active question has 1 to 20 active options at commit, counted under its row's lock. Off today is one running row a branch, dish and Lusaka day, ended once. An answer is copied as the menu has it, or exactly as the line's previous record had it, on the open order's latest live record. At commit an added line answers every active question of its dish; a change of quantity or extras keeps the answers. A unit with extras and answers is at most K1,000,000. A bill line's unit price is its base plus both |
+| 6 | **Changes to existing objects**, all Restaurant's own: `restaurant_order_lines_action_check` replaced to allow `set_choices`; five functions replaced in place (`restaurant_order_line_modifiers_fit`, `restaurant_order_live_lines`, `restaurant_bill_line_priced_with_modifiers`, `restaurant_kitchen_ticket_lines_fit`, `restaurant_order_unsent_lines`), each the same for a line with no answer; new triggers on `restaurant_order_lines` and on the new tables. The ticket trigger sets `station` whoever writes the line. **No table a shop uses changes**: `v33_the_menu_migration_leaves_running_orders_and_bills_as_they_were` compares their columns, constraints, triggers, policies, grants and rows before and after |
+| 7 | Tests: 16 schema tests in `crates/infra/db/tests/restaurant_menu_tables.rs`, written first and all seen failing without the migration, then passing. With the migration applied and no other code changed (so today's API on the new schema): `scanpay-db` 382, `scanpay-retail` 501 and `api` 365 tests, 0 failed, clippy (`scanpay-db`) and fmt clean |
+| 8 | **Concurrency.** Two people adding a question's 20th option at once: one is refused (tested with two connections). A question added to a dish while a waiter adds that dish can make the waiter's commit fail; the command must lock the dish's menu row so it is a refusal instead (owed with the commands) |
+| 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). It briefly holds writes to `products` (two new foreign keys point to it) and the order tables. An older API works until a dish has a question. 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |

@@ -2216,6 +2216,27 @@ paths:
           description: "`till_code_taken`: another till here uses the code (stored: a retry gets the same answer). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/tills/current:
+    get:
+      tags: [tills]
+      summary: This terminal's own till, and the product its business runs
+      description: |
+        With the cashier token, whether or not a till session is open. The
+        client shows the screens of `product` (POS-26); it is `null` for an
+        organization with no stored product.
+      operationId: readCurrentTill
+      security: [{ cashier: [] }]
+      responses:
+        "200":
+          description: The till.
+          content: { application/json: { schema: { $ref: "#/components/schemas/CurrentTill" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/tills/{id}:
     patch:
       tags: [tills]
@@ -2797,12 +2818,13 @@ paths:
       tags: [restaurant]
       summary: List the organization's Restaurant tables, by name
       description: |
-        Any active member may list, as for tills. Closed tables are left out
+        Any active member may list, as for tills. A till's cashier token lists
+        its own branch's tables, and nothing for another `branch_id`. Closed tables are left out
         unless `include_closed` is `true`; `branch_id` narrows the list to one
         branch. At most 500 are returned, unpaged (Proposed). An organization
         that doesn't run Restaurant is refused `product_not_enabled`.
       operationId: listRestaurantTables
-      security: [{ bearer: [] }]
+      security: [{ bearer: [] }, { cashier: [] }]
       parameters:
         - name: branch_id
           in: query
@@ -2828,10 +2850,10 @@ paths:
           description: "`invalid_request`: a bad `branch_id` or `include_closed`, or an unknown parameter."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated`. Checked first."
+          description: "`unauthenticated` or `session_not_active`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `product_not_enabled`."
+          description: "`organization_not_selected`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive` or `product_not_enabled`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
     post:
@@ -3135,7 +3157,7 @@ paths:
         back as `cursor` until it is `null`. An unknown cursor returns an
         empty page. Refused `product_not_enabled` outside Restaurant.
       operationId: listOpenRestaurantOrders
-      security: [{ bearer: [] }]
+      security: [{ cashier: [] }]
       parameters:
         - name: cursor
           in: query
@@ -3182,8 +3204,7 @@ paths:
         in its till session (`call_number`: 1, 2, 3 …, for staff to call out;
         not a receipt number). An order sits at one active table or none
         (takeaway); a table has at most one open order at a time. A till
-        session can't close while it has an open order. Billing is not built
-        yet. An organization that doesn't run Restaurant is refused
+        session can't close while it has an open order. An organization that doesn't run Restaurant is refused
         `product_not_enabled`.
       operationId: openRestaurantOrder
       security: [{ cashier: [] }]
@@ -3227,7 +3248,7 @@ paths:
         till's or organization's order is `order_not_found`. Lines show each
         line's latest quantity, with the catalogue price kept when the line was
         added; a removed line is left out. `total_minor` is the sum of the
-        lines; tax is worked out when the bill is made (not built yet).
+        lines; tax is worked out when the bill is made.
       operationId: readRestaurantOrder
       security: [{ cashier: [] }]
       parameters:
@@ -3725,6 +3746,56 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`order_not_open`: billed (whole or split), closed or cancelled (stored). `order_empty` (stored). `session_closed` (stored). `split_too_small`: an equal part would be under 1 ngwee (stored). `split_lines_mismatch`: the parts don't place every live line once, or a part is empty (stored). `idempotency_conflict`: this key was used with a different body."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bills:
+    get:
+      tags: [restaurant]
+      summary: List a till's branch's unpaid Restaurant bills
+      description: |
+        With the cashier token of any till: the billed, unpaid orders of
+        every till in the same branch, oldest first, each with every part of
+        its bill. A split keeps its paid parts here until the last one is
+        paid, so a till that restarts can show the whole split again. A
+        voided bill is left out (its order is open again, in
+        `GET /v1/restaurant/orders`). A bill is read, paid and voided only at
+        its own till (`till_code`). Pass `next_cursor` back as `cursor` until
+        it is `null`. An unknown cursor returns an empty page. Refused
+        `product_not_enabled` outside Restaurant.
+      operationId: listUnpaidRestaurantBills
+      security: [{ cashier: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Orders per page, 1 to 100 (default 50).
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orders, next_cursor]
+                properties:
+                  orders:
+                    type: array
+                    items: { $ref: "#/components/schemas/UnpaidRestaurantOrder" }
+                  next_cursor: { type: [string, "null"], format: uuid, description: "`null` on the last page." }
+        "400":
+          description: "`invalid_request`: a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first; a member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/bills/{id}:
@@ -8650,6 +8721,34 @@ components:
         currency: { type: string, pattern: '^[A-Z]{3}$' }
         line_count: { type: integer, minimum: 0, description: "Lines on the order now, removed ones left out." }
         total_minor: { type: integer, format: int64, minimum: 0, description: "What the live lines come to, modifiers included, in minor units." }
+    UnpaidRestaurantOrder:
+      type: object
+      description: "One billed, unpaid order in a branch's list (V5), with the parts of its bill."
+      required: [order_id, call_number, table_id, table_name, till_session_id, till_code, created_at, currency, total_minor, remaining_minor, bills]
+      properties:
+        order_id: { type: string, format: uuid }
+        call_number: { type: integer, minimum: 1, maximum: 99999, description: "The order's number in its till session, for staff to call out." }
+        table_id: { type: [string, "null"], format: uuid, description: "`null` for takeaway." }
+        table_name: { type: [string, "null"], description: "The table's name now; `null` for takeaway." }
+        till_session_id: { type: string, format: uuid }
+        till_code: { type: string, description: "The code of the till where the bill is read, paid and voided." }
+        created_at: { type: string, format: date-time, description: "When the order was opened." }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        total_minor: { type: integer, format: int64, minimum: 1, description: "The whole order's bill, every part together, in minor units." }
+        remaining_minor: { type: integer, format: int64, minimum: 1, description: "What is still to pay on every part together." }
+        bills:
+          type: array
+          minItems: 1
+          description: "The whole bill, or every part of a split in order, paid parts included."
+          items:
+            type: object
+            required: [bill_id, part_no, status, total_minor, remaining_minor]
+            properties:
+              bill_id: { type: string, format: uuid }
+              part_no: { type: [integer, "null"], minimum: 1, maximum: 20, description: "`null` for a whole bill." }
+              status: { type: string, enum: [open, paid] }
+              total_minor: { type: integer, format: int64, minimum: 1 }
+              remaining_minor: { type: integer, format: int64, minimum: 0 }
     RestaurantOrder:
       type: object
       required: [order_id, status, call_number, table_id, till_session_id, currency, cancel_reason, version, created_at, lines, total_minor]
@@ -9088,6 +9187,16 @@ components:
         name: { type: string }
         status: { type: string, enum: [active, retired] }
         branch_id: { type: string, format: uuid, description: The branch the till is in (U6). }
+    CurrentTill:
+      type: object
+      required: [till_id, code, name, status, branch_id, product]
+      properties:
+        till_id: { type: string, format: uuid }
+        code: { type: string, example: T01 }
+        name: { type: string }
+        status: { type: string, enum: [active, retired] }
+        branch_id: { type: string, format: uuid }
+        product: { type: [string, "null"], enum: [retail, restaurant, fuel, transit, null], description: "What the business runs; it never changes (V30)." }
     Branch:
       type: object
       required: [branch_id, code, name, status, is_default, connect_ref]

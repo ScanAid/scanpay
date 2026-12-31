@@ -102,13 +102,13 @@ struct FeedQuery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListQuery {
-    cursor: Option<Uuid>,
-    limit: Option<u16>,
+pub(crate) struct ListQuery {
+    pub(crate) cursor: Option<Uuid>,
+    pub(crate) limit: Option<u16>,
 }
 
-const LIST_LIMIT: u16 = 50;
-const LIST_LIMIT_MAX: u16 = 100;
+pub(crate) const LIST_LIMIT: u16 = 50;
+pub(crate) const LIST_LIMIT_MAX: u16 = 100;
 
 const FEED_LIMIT: u32 = 100;
 const FEED_LIMIT_MAX: u32 = 200;

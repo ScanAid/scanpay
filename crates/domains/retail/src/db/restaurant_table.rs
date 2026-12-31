@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::product::ProductReader;
 use crate::domain::restaurant::TableName;
 
 const MANAGE: &str = "table.manage";
@@ -358,16 +359,26 @@ pub async fn close_restaurant_table(
 }
 
 /// The session organization's tables by name, for any active member: every
-/// role reads tables, as they read tills. `branch_id` narrows it to one
+/// role reads tables, as they read tills. A till reads only its own branch's,
+/// the tables it can open an order at. `branch_id` narrows it to one
 /// branch; closed tables are left out unless `include_closed`. Bounded at
 /// 500 rows and unpaged (Proposed, 05 §2).
 pub async fn list_restaurant_tables(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    reader: ProductReader<'_>,
     branch_id: Option<Uuid>,
     include_closed: bool,
 ) -> Result<Vec<Value>, CommandError> {
-    let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, None).await?;
+    let (mut tx, till) = match reader {
+        ProductReader::Member(signed_in) => (
+            ReadTx::<Retail>::begin_member(pool, signed_in, None).await?,
+            None,
+        ),
+        ProductReader::Terminal(cashier) => (
+            ReadTx::<Retail>::begin_pos(pool, cashier, None).await?,
+            Some(cashier.till_id()),
+        ),
+    };
     require_product_for_read(&mut tx, Product::Restaurant).await?;
     let rows: Vec<(String,)> = tx
         .fetch_all(
@@ -375,11 +386,14 @@ pub async fn list_restaurant_tables(
                 table_json!(),
                 " WHERE ($1::uuid IS NULL OR t.branch_ref = $1) \
                    AND ($2 OR t.status = 'active') \
+                   AND ($4::uuid IS NULL OR t.branch_ref = \
+                        (SELECT branch_ref FROM retail.tills WHERE id = $4)) \
                   ORDER BY lower(t.name), t.id LIMIT $3"
             ))
             .bind(branch_id)
             .bind(include_closed)
-            .bind(LIST_LIMIT),
+            .bind(LIST_LIMIT)
+            .bind(till),
         )
         .await?;
     tx.finish().await?;

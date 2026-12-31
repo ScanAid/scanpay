@@ -562,3 +562,54 @@ async fn v5_bills_are_refused_outside_restaurant_and_another_tills_bill_is_not_f
         "product_not_enabled"
     );
 }
+
+async fn unpaid(who: &Cashier) -> Vec<Uuid> {
+    db::list_unpaid_bills(&pool().await, who, None, 50)
+        .await
+        .unwrap()
+        .orders
+        .iter()
+        .map(|order| uuid(order, "order_id"))
+        .collect()
+}
+
+/// V5: a till lists the unpaid bills of its own branch, whichever till there
+/// they sit at, and never another branch's.
+#[tokio::test]
+async fn v5_unpaid_bills_are_the_tills_own_branchs() {
+    let cafe = cafe(960).await;
+    let pool = pool().await;
+    let options = options().await;
+    let here = new_order(&cafe, None).await;
+    succeeded(produce(&cafe.waiter, here).await);
+
+    let branch = Uuid::now_v7();
+    let mut conn = superuser().await;
+    sqlx::query(
+        "INSERT INTO shared.branches \
+         (id, organization_id, code, name, status, is_default, created_by_user_id, created_at, \
+          version) \
+         VALUES ($1, $2, 'B02', 'Patio', 'active', false, $2, clock_timestamp(), 1)",
+    )
+    .bind(branch)
+    .bind(cafe.org.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let next_till = testing::seed_till(&options, cafe.org).await;
+    let next_user = member(cafe.org, 968, "cashier").await;
+    let next = at_till(&pool, &next_user, cafe.org, next_till).await;
+    assert_eq!(unpaid(&next).await, vec![here], "same branch, another till");
+
+    let patio_till = testing::seed_till(&options, cafe.org).await;
+    sqlx::query("UPDATE retail.tills SET branch_ref = $1 WHERE id = $2")
+        .bind(branch)
+        .bind(patio_till)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let patio_user = member(cafe.org, 969, "cashier").await;
+    let patio = at_till(&pool, &patio_user, cafe.org, patio_till).await;
+    assert_eq!(unpaid(&patio).await, Vec::<Uuid>::new());
+    assert_eq!(unpaid(&cafe.host).await, vec![here]);
+}

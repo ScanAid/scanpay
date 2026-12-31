@@ -2,7 +2,8 @@
 //! Mwapsam 26 Dec 2026).
 //!
 //! Creating, renaming and closing need `table.manage` (Owner and Manager);
-//! any active member lists. An organization that doesn't run Restaurant is
+//! any active member lists, and a till lists its own branch's with its
+//! cashier token. An organization that doesn't run Restaurant is
 //! refused `product_not_enabled` on every route (POS-26). Each command is
 //! checked inside its transaction; the organization comes from the session,
 //! never the body (R-01). The handler authenticates, then parses, then calls
@@ -19,7 +20,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use scanpay_retail::{db, domain::restaurant::TableName};
+use scanpay_retail::{
+    db::{self, ProductReader},
+    domain::restaurant::TableName,
+};
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::json;
@@ -28,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, signed_in},
+    caller::{Api, Reader, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -80,6 +84,8 @@ fn not_allowed(headers: &HeaderMap, code: &'static str) -> Response {
         "organization_inactive" => "this organization is not active",
         "step_up_required" => "confirm it's you, then try again",
         "product_not_enabled" => "this organization doesn't run Restaurant",
+        "device_not_bound" => "this device isn't enrolled in this organization",
+        "device_revoked" => "this device has been revoked",
         _ => "your role can't do that",
     };
     refuse(headers, StatusCode::FORBIDDEN, code, message)
@@ -326,8 +332,8 @@ async fn list(
     headers: HeaderMap,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let reader = match reader(&pool, &limits, &headers).await {
+        Ok(reader) => reader,
         Err(response) => return *response,
     };
     let Ok(Query(query)) = query else {
@@ -335,13 +341,22 @@ async fn list(
     };
     match db::list_restaurant_tables(
         &pool,
-        &signed_in,
+        match &reader {
+            Reader::Member(signed_in) => ProductReader::Member(signed_in),
+            Reader::Terminal(cashier) => ProductReader::Terminal(cashier),
+        },
         query.branch_id,
         query.include_closed.unwrap_or(false),
     )
     .await
     {
         Ok(tables) => (StatusCode::OK, Json(json!({ "tables": tables }))).into_response(),
+        Err(CommandError::Refused("session_not_active")) => refuse(
+            &headers,
+            StatusCode::UNAUTHORIZED,
+            "session_not_active",
+            "this cashier session has ended; sign in at the till again",
+        ),
         Err(CommandError::Refused(code)) => not_allowed(&headers, code),
         Err(CommandError::Database(err)) => {
             error::internal(&headers, &err, "list_restaurant_tables")
@@ -364,7 +379,7 @@ mod tests {
     use scanpay_tx::testing::{self, SeededUser};
     use scanpay_types::{OrganizationId, Product};
     use serde_json::{Value, json};
-    use sqlx::postgres::PgConnectOptions;
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
     use tokio::sync::OnceCell;
     use tower::ServiceExt;
 
@@ -817,6 +832,79 @@ mod tests {
         let response = list(&router, Some(&retail.owner), "").await;
         assert_eq!(
             refusal(response, StatusCode::FORBIDDEN).await,
+            "product_not_enabled"
+        );
+    }
+
+    /// A cashier token at a till of `org`, in the default branch.
+    async fn at_till(org: OrganizationId, n: u32) -> String {
+        let options = options().await;
+        let who = user(n).await;
+        testing::seed_member(&options, org, who.user_id, "cashier", "active").await;
+        let till = testing::seed_till(&options, org).await;
+        let device =
+            testing::seed_device(&options, org, till, uuid::Uuid::now_v7().as_bytes()).await;
+        testing::seed_cashier_session(&options, &who, org, device)
+            .await
+            .bearer
+    }
+
+    async fn second_branch(org: OrganizationId) -> uuid::Uuid {
+        let id = uuid::Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.branches (id, organization_id, code, name, status, is_default, \
+             created_by_user_id, created_at, version) \
+             VALUES ($1, $2, 'B02', 'Branch', 'active', false, $1, clock_timestamp(), 1)",
+        )
+        .bind(id)
+        .bind(org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn v5_a_till_lists_the_tables_of_its_own_branch_only() {
+        let router = router().await;
+        let (org, bearers) = organization(20_080, Some(Product::Restaurant)).await;
+        let till = at_till(org, 20_086).await;
+        let elsewhere = second_branch(org).await;
+        let ours = made(&router, &bearers.owner, 1, "Window").await;
+        let closed = made(&router, &bearers.owner, 2, "Old").await;
+        let closed = closed["table_id"].as_str().unwrap();
+        close(&router, &bearers.owner, 3, closed, json!({ "version": 1 })).await;
+        let theirs = create(
+            &router,
+            &bearers.owner,
+            4,
+            json!({ "name": "Garden", "branch_id": elsewhere }),
+        )
+        .await;
+        assert_eq!(theirs.status(), StatusCode::CREATED);
+
+        let read = list(&router, Some(&till), "").await;
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(json_body(read).await["tables"], json!([ours]));
+        // Asking for another branch shows a till nothing.
+        let read = list(&router, Some(&till), &format!("?branch_id={elsewhere}")).await;
+        assert_eq!(json_body(read).await["tables"], json!([]));
+        // A till reads; only a member's own token changes tables.
+        let response = create(&router, &till, 5, json!({ "name": "T9" })).await;
+        assert_eq!(
+            refusal(response, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn pos_26_a_shops_till_is_refused_the_tables() {
+        let router = router().await;
+        let (org, _) = organization(20_090, Some(Product::Retail)).await;
+        let till = at_till(org, 20_096).await;
+        assert_eq!(
+            refusal(list(&router, Some(&till), "").await, StatusCode::FORBIDDEN).await,
             "product_not_enabled"
         );
     }
