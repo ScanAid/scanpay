@@ -22,7 +22,7 @@ use axum::{
 };
 use scanpay_retail::{
     db::{self, ProductEditor, ProductReader},
-    domain::product::{self, NewProduct, ProductChange, ProductError},
+    domain::product::{NewProduct, ProductChange, ProductError, ProductFilter},
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::{Deserialize, Deserializer};
@@ -87,6 +87,10 @@ struct ListQuery {
     limit: Option<u16>,
     active: Option<bool>,
     barcode: Option<String>,
+    /// Any part of a name or SKU, or the start of a barcode.
+    q: Option<String>,
+    /// An `as_of` this list returned.
+    changed_since: Option<String>,
 }
 
 /// A member's token, or else a till terminal's cashier token.
@@ -308,21 +312,16 @@ async fn list(
         Reader::Member(signed_in) => ProductReader::Member(signed_in),
         Reader::Terminal(cashier) => ProductReader::Terminal(cashier),
     };
-    let barcode = match query.barcode.as_deref().map(product::barcode).transpose() {
-        Ok(barcode) => barcode,
+    let filter = match ProductFilter::parse(
+        query.active.unwrap_or(false),
+        query.barcode.as_deref(),
+        query.q.as_deref(),
+        query.changed_since.as_deref(),
+    ) {
+        Ok(filter) => filter,
         Err(err) => return invalid(&headers, err),
     };
-    let active_only = query.active.unwrap_or(false);
-    match db::list_products(
-        &pool,
-        reader,
-        query.cursor,
-        limit,
-        active_only,
-        barcode.as_deref(),
-    )
-    .await
-    {
+    match db::list_products(&pool, reader, query.cursor, limit, &filter).await {
         Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_products"),
@@ -488,6 +487,13 @@ mod tests {
         json_body(response).await
     }
 
+    /// A page without its `as_of`, which the clock sets.
+    async fn page(response: Response<Body>) -> Value {
+        let mut page = json_body(response).await;
+        page.as_object_mut().unwrap().remove("as_of").unwrap();
+        page
+    }
+
     async fn products_in(org: OrganizationId) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM retail.products WHERE organization_id = $1")
             .bind(org.as_uuid())
@@ -528,7 +534,7 @@ mod tests {
         let response = list(&router, Some(&bearer), "").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            json_body(response).await,
+            page(response).await,
             json!({ "products": [product], "next_cursor": null })
         );
 
@@ -645,7 +651,7 @@ mod tests {
         );
         let response = list(&router, Some(&bearer_b), "").await;
         assert_eq!(
-            json_body(response).await,
+            page(response).await,
             json!({ "products": [], "next_cursor": null }),
             "R8: never another organization's products"
         );
@@ -716,7 +722,7 @@ mod tests {
         let response = list(&router, Some(&till), "?active=true").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            json_body(response).await,
+            page(response).await,
             json!({ "products": [kept], "next_cursor": null })
         );
     }
@@ -831,19 +837,19 @@ mod tests {
             let response = list(&router, Some(who), "?barcode=6001234567890").await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
-                json_body(response).await,
+                page(response).await,
                 json!({ "products": [soda], "next_cursor": null })
             );
         }
         let response = list(&router, Some(&bearer_a), "?barcode=0000").await;
         assert_eq!(
-            json_body(response).await,
+            page(response).await,
             json!({ "products": [], "next_cursor": null }),
             "an unknown barcode is an empty page"
         );
         let response = list(&router, Some(&bearer_b), "?barcode=6001234567890").await;
         assert_eq!(
-            json_body(response).await,
+            page(response).await,
             json!({ "products": [], "next_cursor": null }),
             "R8: another organization's barcode is unknown"
         );
@@ -852,6 +858,72 @@ mod tests {
             assert_eq!(
                 refusal(response, StatusCode::BAD_REQUEST).await,
                 "barcode_invalid",
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pos10_a_search_finds_products_and_only_in_the_callers_organization() {
+        let router = router().await;
+        let (a, b) = (user(20).await, user(21).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let (bearer_a, bearer_b) = (bound(&a, org_a).await, bound(&b, org_b).await);
+        let soda = created(&router, &bearer_a, 80, soda()).await;
+        let till = terminal(&a, org_a, 6).await;
+
+        for who in [&bearer_a, &till] {
+            let response = list(&router, Some(who), "?q=SODA%20500").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                page(response).await,
+                json!({ "products": [soda], "next_cursor": null })
+            );
+        }
+        let response = list(&router, Some(&bearer_b), "?q=soda").await;
+        assert_eq!(
+            page(response).await,
+            json!({ "products": [], "next_cursor": null }),
+            "R8: another organization's product is not found"
+        );
+        let response = list(&router, Some(&bearer_a), &format!("?q={}", "x".repeat(81))).await;
+        assert_eq!(
+            refusal(response, StatusCode::BAD_REQUEST).await,
+            "search_invalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn pos10_a_till_reads_only_what_changed_since_its_last_read() {
+        let router = router().await;
+        let (a, b) = (user(22).await, user(23).await);
+        let (org_a, org_b) = (organization(&a).await, organization(&b).await);
+        let (bearer_a, bearer_b) = (bound(&a, org_a).await, bound(&b, org_b).await);
+        let till = terminal(&a, org_a, 7).await;
+        let empty = json_body(list(&router, Some(&till), "").await).await;
+        let since = format!("?changed_since={}", empty["as_of"].as_str().unwrap());
+
+        let soda = created(&router, &bearer_a, 81, soda()).await;
+        assert_eq!(
+            page(list(&router, Some(&till), &since).await).await,
+            json!({ "products": [soda], "next_cursor": null })
+        );
+        assert_eq!(
+            page(list(&router, Some(&bearer_b), &since).await).await,
+            json!({ "products": [], "next_cursor": null }),
+            "R8"
+        );
+        for bad in [
+            "?changed_since=".to_owned(),
+            "?changed_since=yesterday".to_owned(),
+            format!("{since}&active=true"),
+            format!("{since}&q=soda"),
+            format!("{since}&barcode=6001"),
+        ] {
+            let response = list(&router, Some(&till), &bad).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "changed_since_invalid",
                 "{bad}"
             );
         }

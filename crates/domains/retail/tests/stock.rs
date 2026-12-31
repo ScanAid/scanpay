@@ -9,6 +9,7 @@
 use scanpay_retail::{
     db::{self, ProductReader, SaleLineRequest},
     domain::{
+        product::ProductFilter,
         refund::ReturnLine,
         sale::ClientFigures,
         stock::{RecordedKind, RecordedMovement},
@@ -49,8 +50,7 @@ async fn on_hand(who: &SignedIn, product: Uuid) -> Option<i64> {
         ProductReader::Member(who),
         None,
         100,
-        false,
-        None,
+        &ProductFilter::default(),
     )
     .await
     .unwrap()

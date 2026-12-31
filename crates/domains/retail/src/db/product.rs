@@ -11,7 +11,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::product::{NewProduct, ProductChange, ProductFields};
+use crate::domain::product::{NewProduct, ProductChange, ProductFields, ProductFilter};
 
 /// DEC-31: Owner and Manager create and edit products and prices.
 const MANAGE: &str = "catalogue.manage";
@@ -379,19 +379,29 @@ pub struct ProductPage {
     /// The last product's id when more follow; pass it as `after` for the
     /// next page.
     pub next_cursor: Option<Uuid>,
+    /// Send the first page's back as `changed_since` to read only what
+    /// changed after it.
+    pub as_of: String,
 }
 
+/// The time a reader may next ask for changes since: before the list is read,
+/// by twice the 5 s a command's transaction may last (`transaction_timeout`,
+/// scanpay-tx). A change is stamped before it commits, so without that a
+/// change being saved during this read would be missed by every later one.
+const AS_OF: &str = "SELECT to_char((clock_timestamp() - interval '10 seconds') \
+                     AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
+
 /// The session organization's products by id, after `after`, at most
-/// `limit` (the caller bounds it), only active ones if `active_only`, only
-/// the one with `barcode` if given (POS-13).
+/// `limit` (the caller bounds it), narrowed by `filter` (POS-10, POS-13).
+/// Stock never makes a product changed (decided 27 Dec 2026): every sale
+/// would. Stock levels get their own read.
 /// Permission `catalogue.read` (every role).
 pub async fn list_products(
     pool: &PgPool,
     reader: ProductReader<'_>,
     after: Option<Uuid>,
     limit: u16,
-    active_only: bool,
-    barcode: Option<&str>,
+    filter: &ProductFilter,
 ) -> Result<ProductPage, CommandError> {
     let mut tx = match reader {
         ProductReader::Member(signed_in) => {
@@ -401,17 +411,24 @@ pub async fn list_products(
             ReadTx::<Retail>::begin_pos(pool, cashier, Some(READ)).await?
         }
     };
+    let as_of = tx.fetch_scalar(sqlx::query_scalar(AS_OF)).await?;
+    // strpos and starts_with, not LIKE, so a % or _ in a search is a character.
     let mut products: Vec<Product> = tx
         .fetch_all(
             sqlx::query_as(select_products!(
                 "WHERE ($1::uuid IS NULL OR p.id > $1) AND (NOT $2 OR p.active) \
                    AND ($4::text IS NULL OR p.barcode = $4) \
+                   AND ($5::text IS NULL OR strpos(lower(p.name), lower($5)) > 0 \
+                        OR strpos(p.sku, upper($5)) > 0 OR starts_with(p.barcode, $5)) \
+                   AND ($6::text IS NULL OR p.updated_at >= $6::timestamptz) \
                  ORDER BY p.id LIMIT $3"
             ))
             .bind(after)
-            .bind(active_only)
+            .bind(filter.active_only())
             .bind(i64::from(limit) + 1)
-            .bind(barcode),
+            .bind(filter.barcode())
+            .bind(filter.search())
+            .bind(filter.changed_since()),
         )
         .await?;
     tx.finish().await?;
@@ -423,5 +440,6 @@ pub async fn list_products(
     Ok(ProductPage {
         products,
         next_cursor,
+        as_of,
     })
 }

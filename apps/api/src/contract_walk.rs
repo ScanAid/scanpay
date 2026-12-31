@@ -713,8 +713,22 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "version": 1, "unit_price_minor": 1200 })),
     )
     .await;
-    walk.expect(200, "GET", "/v1/products?limit=100", Some(&pos), None)
-        .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/products?limit=100&q=soda",
+        Some(&pos),
+        None,
+    )
+    .await;
+    walk.expect(
+        200,
+        "GET",
+        "/v1/products?changed_since=2026-01-01T00:00:00Z",
+        Some(&pos),
+        None,
+    )
+    .await;
 
     // Stock, tracked and stopped again before any sale.
     let stock = format!("/v1/products/{product}/stock");

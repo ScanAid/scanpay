@@ -1487,9 +1487,16 @@ async fn r08_no_operation_reaches_another_organizations_records() {
 
     // Products.
     for bearer in [&b_bearer, &b_pos] {
-        client
-            .lists_none("/v1/products", "/v1/products", bearer, &theirs)
-            .await;
+        for query in ["", "?q=soda", "?changed_since=2026-01-01T00:00:00Z"] {
+            client
+                .lists_none(
+                    "/v1/products",
+                    &format!("/v1/products{query}"),
+                    bearer,
+                    &theirs,
+                )
+                .await;
+        }
     }
     let sku_reused = client
         .send(
