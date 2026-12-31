@@ -8,7 +8,7 @@
 
 use scanpay_retail::{
     db::{self, ProductReader},
-    domain::product::{NewProduct, ProductChange},
+    domain::product::{NewProduct, ProductChange, ProductFilter},
 };
 use scanpay_tx::{
     Cashier, CommandError, Completed, Outcome, SignedIn, authenticate, authenticate_cashier,
@@ -140,9 +140,15 @@ async fn pos10_an_owner_creates_a_product_and_a_retry_returns_it() {
     assert!(replay.replayed);
     assert_eq!(replay.outcome, Outcome::Succeeded(created.clone()));
 
-    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false, None)
-        .await
-        .unwrap();
+    let page = db::list_products(
+        &pool,
+        ProductReader::Member(&owner),
+        None,
+        100,
+        &ProductFilter::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(page.next_cursor, None);
     assert_eq!(
         serde_json::to_value(&page.products).unwrap(),
@@ -273,9 +279,15 @@ async fn a_stale_version_is_refused_version_conflict_and_nothing_changes() {
         refused(update(&pool, &owner, 12, id, &price_to(1, 1_300)).await),
         "version_conflict"
     );
-    let page = db::list_products(&pool, ProductReader::Member(&owner), None, 100, false, None)
-        .await
-        .unwrap();
+    let page = db::list_products(
+        &pool,
+        ProductReader::Member(&owner),
+        None,
+        100,
+        &ProductFilter::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         (page.products[0].unit_price_minor, page.products[0].version),
         (1_400, 2)
@@ -374,9 +386,15 @@ async fn r08_another_organizations_product_is_not_found_and_never_listed() {
         refused(update(&pool, &b, 25, Uuid::now_v7(), &price_to(1, 1)).await),
         "product_not_found"
     );
-    let page = db::list_products(&pool, ProductReader::Member(&b), None, 100, false, None)
-        .await
-        .unwrap();
+    let page = db::list_products(
+        &pool,
+        ProductReader::Member(&b),
+        None,
+        100,
+        &ProductFilter::default(),
+    )
+    .await
+    .unwrap();
     assert!(page.products.is_empty());
     succeeded(create(&pool, &b, 26, &product("Soda", 1_500, Some("S"), None)).await);
 }
@@ -405,8 +423,7 @@ async fn dec31_a_cashier_reads_the_catalogue_but_never_writes_it() {
         ProductReader::Member(&cashier),
         None,
         100,
-        false,
-        None,
+        &ProductFilter::default(),
     )
     .await
     .unwrap();
@@ -472,7 +489,7 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
     succeeded(update(&pool, &owner, 33, ids[1], &retire).await);
     let reader = ProductReader::Member(&owner);
 
-    let first = db::list_products(&pool, reader, None, 2, false, None)
+    let first = db::list_products(&pool, reader, None, 2, &ProductFilter::default())
         .await
         .unwrap();
     assert_eq!(
@@ -484,9 +501,15 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
         ids[..2]
     );
     assert_eq!(first.next_cursor, Some(ids[1]));
-    let second = db::list_products(&pool, reader, first.next_cursor, 2, false, None)
-        .await
-        .unwrap();
+    let second = db::list_products(
+        &pool,
+        reader,
+        first.next_cursor,
+        2,
+        &ProductFilter::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         second
             .products
@@ -497,7 +520,7 @@ async fn the_list_pages_by_id_and_can_leave_out_inactive_products() {
     );
     assert_eq!(second.next_cursor, None);
 
-    let sellable = db::list_products(&pool, reader, None, 100, true, None)
+    let sellable = db::list_products(&pool, reader, None, 100, &active())
         .await
         .unwrap();
     assert_eq!(
@@ -531,8 +554,7 @@ async fn a_till_terminal_reads_its_organizations_catalogue() {
         ProductReader::Terminal(&terminal),
         None,
         100,
-        true,
-        None,
+        &active(),
     )
     .await
     .unwrap();
@@ -563,8 +585,7 @@ async fn pos13_a_barcode_finds_its_one_product() {
             ProductReader::Member(who),
             None,
             100,
-            false,
-            Some(code),
+            &ProductFilter::parse(false, Some(code), None, None).unwrap(),
         )
         .await
         .unwrap()
@@ -575,4 +596,188 @@ async fn pos13_a_barcode_finds_its_one_product() {
     assert_eq!(found[0].product_id, id_of(&soda));
     assert!(find(&a, "600").await.is_empty(), "the whole code only");
     assert!(find(&b, "6001").await.is_empty(), "R8");
+}
+
+fn active() -> ProductFilter {
+    ProductFilter::parse(true, None, None, None).unwrap()
+}
+
+#[tokio::test]
+async fn pos10_a_search_is_part_of_a_name_or_sku_or_the_start_of_a_barcode() {
+    let pool = pool().await;
+    let owner = user(70).await;
+    let org = organization(&owner).await;
+    let owner = signed_in(&pool, &owner, org).await;
+    for (n, name, sku, barcode) in [
+        (400, "Washing powder 1 kg", Some("WP-1"), Some("6001")),
+        (401, "White bread", None, Some("7600")),
+        (402, "Sugar 100% cane", Some("SUG_1"), None),
+    ] {
+        succeeded(create(&pool, &owner, n, &product(name, 100, sku, barcode)).await);
+    }
+    let find = async |q| {
+        let filter = ProductFilter::parse(false, None, Some(q), None).unwrap();
+        db::list_products(&pool, ProductReader::Member(&owner), None, 100, &filter)
+            .await
+            .unwrap()
+            .products
+            .into_iter()
+            .map(|p| p.name)
+            .collect::<Vec<_>>()
+    };
+    let powder = ["Washing powder 1 kg"];
+    assert_eq!(find("POWDER").await, powder, "any part, any case");
+    assert_eq!(find("wp-").await, powder, "a SKU");
+    assert_eq!(find("60").await, powder, "a barcode from its start only");
+    assert_eq!(find("%").await, ["Sugar 100% cane"], "% is a character");
+    assert_eq!(find("_").await, ["Sugar 100% cane"], "_ is a character");
+    assert!(find("soap").await.is_empty());
+    assert_eq!(find("w").await.len(), 2, "every match, in the list's order");
+}
+
+/// Everything in the organization last changed an hour ago.
+async fn an_hour_ago(org: OrganizationId) {
+    sqlx::query(
+        "UPDATE retail.products SET updated_at = clock_timestamp() - interval '1 hour', \
+         version = version + 1 WHERE organization_id = $1",
+    )
+    .bind(org.as_uuid())
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+}
+
+async fn changed(pool: &PgPool, owner: &SignedIn, since: &str) -> Vec<(String, bool)> {
+    let filter = ProductFilter::parse(false, None, None, Some(since)).unwrap();
+    db::list_products(pool, ProductReader::Member(owner), None, 100, &filter)
+        .await
+        .unwrap()
+        .products
+        .into_iter()
+        .map(|p| (p.name, p.active))
+        .collect()
+}
+
+async fn as_of(pool: &PgPool, owner: &SignedIn) -> String {
+    let all = ProductFilter::default();
+    db::list_products(pool, ProductReader::Member(owner), None, 100, &all)
+        .await
+        .unwrap()
+        .as_of
+}
+
+#[tokio::test]
+async fn pos10_what_changed_since_is_new_changed_or_stopped_products_and_never_stock() {
+    let pool = pool().await;
+    let owner = user(71).await;
+    let org = organization(&owner).await;
+    let owner = signed_in(&pool, &owner, org).await;
+    let mut ids = Vec::new();
+    for (n, name) in (410..).zip(["Same", "Dearer", "Stopped", "Counted"]) {
+        ids.push(id_of(&succeeded(
+            create(&pool, &owner, n, &product(name, 100, None, None)).await,
+        )));
+    }
+    an_hour_ago(org).await;
+    let since = as_of(&pool, &owner).await;
+    assert!(changed(&pool, &owner, &since).await.is_empty());
+
+    let dearer = ProductChange::parse(2, None, Some(200), None, None, None).unwrap();
+    succeeded(update(&pool, &owner, 414, ids[1], &dearer).await);
+    let stopped = ProductChange::parse(2, None, None, None, None, Some(false)).unwrap();
+    succeeded(update(&pool, &owner, 415, ids[2], &stopped).await);
+    succeeded(db::start_stock_tracking(&pool, &owner, key(416), "req-product", ids[3], 5).await);
+    succeeded(create(&pool, &owner, 417, &product("New", 100, None, None)).await);
+    assert_eq!(
+        changed(&pool, &owner, &since).await,
+        [
+            ("Dearer".to_owned(), true),
+            ("Stopped".to_owned(), false),
+            ("New".to_owned(), true),
+        ],
+        "a stopped product too, so a till drops it; a count is not a change \
+         (decided 27 Dec 2026: stock never moves a product's change cursor)"
+    );
+}
+
+#[tokio::test]
+async fn pos10_a_change_still_being_saved_during_a_read_is_in_the_next_one() {
+    let pool = pool().await;
+    let owner = user(72).await;
+    let org = organization(&owner).await;
+    let owner = signed_in(&pool, &owner, org).await;
+    let id = id_of(&succeeded(
+        create(&pool, &owner, 420, &product("Slow", 100, None, None)).await,
+    ));
+    an_hour_ago(org).await;
+
+    let mut db = superuser().await;
+    let mut saving = db.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE retail.products SET unit_price_minor = 300, updated_at = clock_timestamp(), \
+         version = version + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *saving)
+    .await
+    .unwrap();
+    // Times are whole seconds: be past the one the change was made in.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let since = as_of(&pool, &owner).await;
+    saving.commit().await.unwrap();
+
+    assert_eq!(
+        changed(&pool, &owner, &since).await,
+        [("Slow".to_owned(), true)]
+    );
+}
+
+/// The size planned for (decided 27 Dec 2026): about 5,000 products.
+#[tokio::test]
+async fn pos10_five_thousand_products_are_paged_searched_and_kept_current() {
+    let pool = pool().await;
+    let seeded = user(73).await;
+    let org = organization(&seeded).await;
+    let owner = signed_in(&pool, &seeded, org).await;
+    sqlx::query(
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+                currency, created_by_user_id, created_at, updated_at, version) \
+         SELECT gen_random_uuid(), $1, 'Item ' || n, true, 100, 'ZMW', $2, t, t, 1 \
+         FROM generate_series(1, 5000) n, (SELECT clock_timestamp() - interval '1 hour' AS t)",
+    )
+    .bind(org.as_uuid())
+    .bind(seeded.user_id)
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+
+    let (mut after, mut seen, mut pages) = (None, std::collections::HashSet::new(), 0);
+    let mut since = None;
+    loop {
+        let all = ProductFilter::default();
+        let page = db::list_products(&pool, ProductReader::Member(&owner), after, 500, &all)
+            .await
+            .unwrap();
+        since.get_or_insert(page.as_of);
+        seen.extend(page.products.into_iter().map(|p| p.product_id));
+        pages += 1;
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!((seen.len(), pages), (5_000, 10), "each once");
+
+    succeeded(create(&pool, &owner, 430, &product("Soap", 100, None, None)).await);
+    assert_eq!(
+        changed(&pool, &owner, &since.unwrap()).await,
+        [("Soap".to_owned(), true)],
+        "one product, not five thousand"
+    );
+    let filter = ProductFilter::parse(false, None, Some("item 4999"), None).unwrap();
+    let found = db::list_products(&pool, ProductReader::Member(&owner), None, 100, &filter)
+        .await
+        .unwrap()
+        .products;
+    assert_eq!(found.len(), 1);
 }

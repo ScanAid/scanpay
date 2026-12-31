@@ -3893,6 +3893,14 @@ paths:
         to the organization, or a till terminal's cashier token: the terminal
         caches the catalogue to build sales. Pages run in creation order; pass
         `next_cursor` back as `cursor` until it is `null`.
+
+        To keep a copy up to date, read the whole list once and keep the
+        `as_of` of its first page. Next time send it as `changed_since`, with
+        no other filter, and read every page: each product in the answer
+        replaces the copy's, and one with `active: false` is no longer sold.
+        Stock moves with every sale and is not a change here, so the copy's
+        `stock_on_hand` can be out of date.
+        Then keep the first page's new `as_of`.
       operationId: listProducts
       security: [{ bearer: [] }, { cashier: [] }]
       parameters:
@@ -3916,6 +3924,16 @@ paths:
           required: false
           description: "The product with exactly this barcode, as scanned (1 to 64 letters and digits): a page of one, or an empty page when none matches (POS-13)."
           schema: { type: string, pattern: "^[A-Za-z0-9]{1,64}$" }
+        - name: q
+          in: query
+          required: false
+          description: Any part of a name or SKU, any case, or the start of a barcode (at most 80 characters; Proposed). `%` and `_` are ordinary characters. A blank `q` is no search.
+          schema: { type: string, maxLength: 80 }
+        - name: changed_since
+          in: query
+          required: false
+          description: "Only products that are new, or whose name, price, SKU, barcode or `active` changed, since this time, stopped ones included. A change in stock alone doesn't count. Send an `as_of` this list returned, never the device's own time. Not with `active`, `barcode` or `q`."
+          schema: { type: string, format: date-time, example: "2026-12-31T08:00:00Z" }
       responses:
         "200":
           description: One page.
@@ -3923,7 +3941,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [products, next_cursor]
+                required: [products, next_cursor, as_of]
                 properties:
                   products:
                     type: array
@@ -3932,8 +3950,13 @@ paths:
                     type: [string, "null"]
                     format: uuid
                     description: "`null` on the last page."
+                  as_of:
+                    type: string
+                    format: date-time
+                    example: "2026-12-31T08:00:00Z"
+                    description: "Send the first page's as `changed_since` next time. It is a few seconds before the read, so a change being saved at that moment is never missed; a product can come twice, which is harmless."
         "400":
-          description: "`invalid_request`: a bad `cursor`, `limit` or `active`. `barcode_invalid`: a `barcode` that is empty, too long or not letters and digits."
+          description: "`invalid_request`: a bad `cursor`, `limit` or `active`. `barcode_invalid`: a `barcode` that is empty, too long or not letters and digits. `search_invalid`: a `q` that is too long or has a control character. `changed_since_invalid`: not a time this list returns, or sent with `active=true`, `barcode` or `q`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."

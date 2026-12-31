@@ -10,11 +10,15 @@
 use scanpay_types::Currency;
 use serde::Serialize;
 
+use super::tax::parse_instant;
+
 /// The lowest and highest unit price, in ngwee.
 pub const PRICE_MIN: i64 = 1;
 pub const PRICE_MAX: i64 = 100_000_000;
 const NAME_MAX_CHARS: usize = 120;
 const CODE_MAX_CHARS: usize = 64;
+/// Proposed: as a customer search.
+const SEARCH_MAX_CHARS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ProductError {
@@ -36,6 +40,10 @@ pub enum ProductError {
     VersionInvalid,
     #[error("send at least one field to change")]
     NothingToChange,
+    #[error("a search is at most 80 characters, with no control character")]
+    SearchInvalid,
+    #[error("changed_since is an `as_of` this list returned, with no other filter")]
+    ChangedSinceInvalid,
 }
 
 impl ProductError {
@@ -51,6 +59,8 @@ impl ProductError {
             Self::BarcodeInvalid => "barcode_invalid",
             Self::VersionInvalid => "version_invalid",
             Self::NothingToChange => "nothing_to_change",
+            Self::SearchInvalid => "search_invalid",
+            Self::ChangedSinceInvalid => "changed_since_invalid",
         }
     }
 }
@@ -105,6 +115,15 @@ pub fn barcode(raw: &str) -> Result<String, ProductError> {
     }
 }
 
+/// Trimmed; a blank search is none.
+fn search(raw: &str) -> Result<Option<String>, ProductError> {
+    let search = raw.trim();
+    if search.chars().count() > SEARCH_MAX_CHARS || search.chars().any(char::is_control) {
+        return Err(ProductError::SearchInvalid);
+    }
+    Ok((!search.is_empty()).then(|| search.to_owned()))
+}
+
 /// A validated `create_product` request. A new product is active.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NewProduct {
@@ -156,6 +175,59 @@ impl NewProduct {
     /// version 1 is this struct as JSON, fields in declaration order.
     pub fn canonical(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("strings and numbers always serialize")
+    }
+}
+
+/// Which products a list returns; the default is all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProductFilter {
+    active_only: bool,
+    barcode: Option<String>,
+    search: Option<String>,
+    changed_since: Option<String>,
+}
+
+impl ProductFilter {
+    /// `search`: any part of a name or SKU, any case, or the start of a
+    /// barcode; a blank one is no search. `changed_since`: an instant the
+    /// list itself returned. It stands alone, because a caller that also
+    /// asked for active products only would never hear that one was stopped.
+    pub fn parse(
+        active_only: bool,
+        barcode: Option<&str>,
+        search: Option<&str>,
+        changed_since: Option<&str>,
+    ) -> Result<Self, ProductError> {
+        let barcode = barcode.map(self::barcode).transpose()?;
+        let search = search.map(self::search).transpose()?.flatten();
+        if let Some(instant) = changed_since {
+            parse_instant(instant).map_err(|_| ProductError::ChangedSinceInvalid)?;
+            if active_only || barcode.is_some() || search.is_some() {
+                return Err(ProductError::ChangedSinceInvalid);
+            }
+        }
+        Ok(Self {
+            active_only,
+            barcode,
+            search,
+            changed_since: changed_since.map(str::to_owned),
+        })
+    }
+
+    pub fn active_only(&self) -> bool {
+        self.active_only
+    }
+
+    pub fn barcode(&self) -> Option<&str> {
+        self.barcode.as_deref()
+    }
+
+    pub fn search(&self) -> Option<&str> {
+        self.search.as_deref()
+    }
+
+    pub fn changed_since(&self) -> Option<&str> {
+        self.changed_since.as_deref()
     }
 }
 
@@ -273,6 +345,38 @@ mod tests {
             (soda().unwrap().sku(), soda().unwrap().barcode()),
             (None, None)
         );
+    }
+
+    #[test]
+    fn pos10_a_search_is_trimmed_short_and_printable_and_a_blank_one_is_none() {
+        let search = |q: &str| ProductFilter::parse(false, None, Some(q), None);
+        assert_eq!(search("  soap ").unwrap().search(), Some("soap"));
+        assert_eq!(search("  ").unwrap(), ProductFilter::default());
+        assert!(search(&"é".repeat(80)).is_ok());
+        for bad in ["x".repeat(81), "a\u{7}b".to_owned()] {
+            assert_eq!(search(&bad), Err(ProductError::SearchInvalid), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pos10_changed_since_is_an_instant_and_stands_alone() {
+        let at = "2026-12-31T08:00:00Z";
+        let filter = ProductFilter::parse(false, None, None, Some(at)).unwrap();
+        assert_eq!(filter.changed_since(), Some(at));
+        for (active, barcode, search, since) in [
+            (false, None, None, ""),
+            (false, None, None, "yesterday"),
+            (false, None, None, "2026-02-30T08:00:00Z"),
+            (true, None, None, at),
+            (false, Some("6001"), None, at),
+            (false, None, Some("soap"), at),
+        ] {
+            assert_eq!(
+                ProductFilter::parse(active, barcode, search, Some(since)),
+                Err(ProductError::ChangedSinceInvalid),
+                "{active} {barcode:?} {search:?} {since:?}"
+            );
+        }
     }
 
     #[test]

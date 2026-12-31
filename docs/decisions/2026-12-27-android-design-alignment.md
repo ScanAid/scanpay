@@ -44,7 +44,7 @@ Where an item changes an earlier decision, the earlier one is named. Until its s
 **Shop and catalogue**
 - The Owner edits each branch's phone and address. The business name and TPIN are ScanPay-only. **A receipt keeps the contact details in force when it was issued**, so a reprint never changes (slice 2d).
 - A Manager's PIN sign-in at a till is enough to create and change products and set opening stock, audited with member, till and device; a Cashier is refused (slice 2e; built 31 Dec 2026: the audit record names the member, the cashier session and the device, which is enrolled for one till).
-- Plan and test for about 5,000 products: a paged, searchable list, and a till copy kept current by changes since its last sync. Stock changes don't move a product's change cursor (slice 2e). Product import comes before the pilot (slice 2e).
+- Plan and test for about 5,000 products: a paged, searchable list, and a till copy kept current by changes since its last sync. Stock changes don't move a product's change cursor (slice 2e; the API's search and changes-only read built 31 Dec 2026). Product import comes before the pilot (slice 2e).
 - Sizes are one product row per size under a parent group holding the shared name and category (slice 4).
 
 **Held offline sales** (slice 2f)
