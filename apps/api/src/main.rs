@@ -18,6 +18,7 @@ mod receipts;
 mod refunds;
 mod reports;
 mod restaurant_bills;
+mod restaurant_menu;
 mod restaurant_modifiers;
 mod restaurant_orders;
 mod restaurant_tables;
@@ -237,6 +238,7 @@ fn api_routes(
     .merge(transit_trips::routes(api.clone()))
     .merge(transit_tickets::routes(api.clone(), recorded_tenders))
     .merge(restaurant_bills::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_menu::routes(api.clone()))
     .merge(restaurant_modifiers::routes(api.clone()))
     .merge(restaurant_orders::routes(api.clone()))
     .merge(sales::routes(api.clone(), recorded_tenders))

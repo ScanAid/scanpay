@@ -55,7 +55,11 @@ This one concerns the API, not the worker. Slice 2b replaces `shared.enroll_devi
 
 ## `20261231000000` (the Restaurant menu) needs no stop
 
-It adds tables and one column an older API never uses, and the database fills that column itself. An older API and worker work as before on it, until a dish has a question to ask: from then an older API can't add that dish, or change a line that has an answer. So don't go back to an API from before the menu commands without first taking the questions off the dishes. It briefly holds writes to `retail.products` and the Restaurant order tables; run it when shops are quiet.
+Run it **before** starting an API with the menu commands: that API reads the new tables for every Restaurant order, bill and ticket, and answers `500` for them without it. It adds tables and one column an older API never uses, and the database fills that column itself. An older API and worker work as before on it, until a dish has a question to ask: from then an older API can't add that dish, or change a line that has an answer. So don't go back to an API from before the menu commands without first taking the questions off the dishes. It briefly holds writes to `retail.products` and the Restaurant order tables; run it when shops are quiet.
+
+## `20261231000001` (a line keeps a retired modifier) needs no stop
+
+It replaces one function and changes no table or row. Without it, changing the quantity of a Restaurant line that carries a modifier retired since answers `500`, whichever API runs. Run it with `20261231000000`.
 
 ## Order
 

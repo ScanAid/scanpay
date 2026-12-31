@@ -71,9 +71,12 @@ struct AddBody {
     /// From the organization's list; none when absent.
     #[serde(default)]
     modifier_ids: Vec<Uuid>,
+    /// One for each question the dish asks (V33); none when absent.
+    #[serde(default)]
+    option_ids: Vec<Uuid>,
 }
 
-/// Exactly one of `quantity` and `modifier_ids`; a `reason` only with a
+/// Exactly one of `quantity`, `modifier_ids` and `option_ids`; a `reason` only with a
 /// quantity (a cut of a line the kitchen has needs one). Anything else is
 /// `invalid_request`.
 #[derive(Deserialize)]
@@ -81,6 +84,7 @@ struct AddBody {
 struct ChangeBody {
     quantity: Option<i64>,
     modifier_ids: Option<Vec<Uuid>>,
+    option_ids: Option<Vec<Uuid>>,
     reason: Option<String>,
 }
 
@@ -171,8 +175,19 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "modifier_not_found" => (StatusCode::NOT_FOUND, "no such active modifier here"),
         "unit_price_too_high" => (
             StatusCode::CONFLICT,
-            "a unit with its modifiers costs at most K1,000,000",
+            "a unit with its modifiers and answers costs at most K1,000,000",
         ),
+        "too_many_answers" => (StatusCode::BAD_REQUEST, "a line carries at most 5 answers"),
+        "answer_repeated" => (StatusCode::BAD_REQUEST, "a line answers each question once"),
+        "option_not_found" => (
+            StatusCode::NOT_FOUND,
+            "this dish doesn't offer that option; read the menu again",
+        ),
+        "choice_required" => (
+            StatusCode::CONFLICT,
+            "this dish asks a question that isn't answered; read the menu again",
+        ),
+        "dish_off_today" => (StatusCode::CONFLICT, "this dish is off today"),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
             "the product is priced in another currency than the order",
@@ -321,7 +336,7 @@ async fn add_line(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let added = db::add_order_line_with_modifiers(
+    let added = db::add_order_line_with_choices(
         &pool,
         &cashier,
         key,
@@ -330,6 +345,7 @@ async fn add_line(
         body.product_id,
         quantity_of(body.quantity),
         &body.modifier_ids,
+        &body.option_ids,
     )
     .await;
     command_response(
@@ -360,8 +376,13 @@ async fn change_line(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let (command_key, changed) = match (body.quantity, body.modifier_ids, body.reason) {
-        (Some(quantity), None, reason) => (
+    let (command_key, changed) = match (
+        body.quantity,
+        body.modifier_ids,
+        body.option_ids,
+        body.reason,
+    ) {
+        (Some(quantity), None, None, reason) => (
             "set_order_line_quantity",
             db::set_order_line_quantity_with_reason(
                 &pool,
@@ -375,7 +396,7 @@ async fn change_line(
             )
             .await,
         ),
-        (None, Some(modifiers), None) => (
+        (None, Some(modifiers), None, None) => (
             "set_order_line_modifiers",
             db::set_order_line_modifiers(
                 &pool,
@@ -385,6 +406,19 @@ async fn change_line(
                 order_id,
                 line_no,
                 &modifiers,
+            )
+            .await,
+        ),
+        (None, None, Some(options), None) => (
+            "set_order_line_choices",
+            db::set_order_line_choices(
+                &pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                order_id,
+                line_no,
+                &options,
             )
             .await,
         ),
@@ -634,6 +668,7 @@ mod tests {
         let api = crate::caller::Api::for_tests(pool);
         crate::app(
             super::routes(api.clone())
+                .merge(crate::restaurant_menu::routes(api.clone()))
                 .merge(crate::restaurant_tables::routes(api))
                 .merge(pos::routes(pos)),
         )
@@ -1963,6 +1998,136 @@ mod tests {
         assert_eq!(
             cancel(&router, &manager, order, "duplicate").await.status(),
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn v33_a_line_answers_its_dishs_questions_or_is_refused() {
+        let router = router().await;
+        let cafe = restaurant(900).await;
+        let soda = cafe.soda;
+        let menu = async |method: &str, path: String, body: Value| {
+            let uri = format!("/v1/restaurant/{path}");
+            let done = send(
+                &router,
+                method,
+                &uri,
+                Some(&cafe.owner),
+                Some(&key()),
+                Some(body),
+            )
+            .await;
+            assert!(done.status().is_success(), "{path}: {}", done.status());
+            json_body(done).await
+        };
+        let ice = menu(
+            "POST",
+            "choices".into(),
+            json!({ "name": "Ice?", "options": [
+                { "name": "Yes", "price_change_minor": 0 },
+                { "name": "Crushed", "price_change_minor": 200 } ] }),
+        )
+        .await;
+        let (yes, crushed) = (
+            ice["options"][0]["option_id"].clone(),
+            ice["options"][1]["option_id"].clone(),
+        );
+        menu(
+            "PUT",
+            format!("menu/dishes/{soda}"),
+            json!({ "version": 0, "group_id": null, "station": "bar",
+                    "choice_ids": [ice["choice_id"]] }),
+        )
+        .await;
+        let order = opened(&router, &cafe.waiter).await;
+        let lines = format!("/v1/restaurant/orders/{order}/lines");
+        let line = async |options: Value| {
+            let body = json!({ "product_id": soda, "quantity": 2, "option_ids": options });
+            send(
+                &router,
+                "POST",
+                &lines,
+                Some(&cafe.waiter),
+                Some(&key()),
+                Some(body),
+            )
+            .await
+        };
+        for (options, status, code) in [
+            (json!([]), StatusCode::CONFLICT, "choice_required"),
+            (
+                json!([yes, crushed]),
+                StatusCode::BAD_REQUEST,
+                "answer_repeated",
+            ),
+            (json!([key()]), StatusCode::NOT_FOUND, "option_not_found"),
+            (
+                (0..6).map(|_| key()).collect(),
+                StatusCode::BAD_REQUEST,
+                "too_many_answers",
+            ),
+        ] {
+            assert_eq!(refusal(line(options).await, status).await, code);
+        }
+        let added = line(json!([crushed])).await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+        let added = json_body(added).await;
+        assert_eq!(added["lines"][0]["choices"][0]["option_name"], "Crushed");
+        assert_eq!(added["total_minor"], 3_400);
+
+        let change = async |key: &str, body: Value| {
+            let uri = format!("{lines}/1");
+            send(
+                &router,
+                "PATCH",
+                &uri,
+                Some(&cafe.waiter),
+                Some(key),
+                Some(body),
+            )
+            .await
+        };
+        let same = key();
+        let first = json_body(change(&same, json!({ "option_ids": [yes] })).await).await;
+        assert_eq!(first["total_minor"], 3_000);
+        let again = change(&same, json!({ "option_ids": [yes] })).await;
+        assert_eq!(json_body(again).await, first);
+        assert_eq!(
+            refusal(
+                change(&same, json!({ "option_ids": [crushed] })).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        for body in [
+            json!({ "option_ids": [yes], "quantity": 1 }),
+            json!({ "option_ids": [yes], "modifier_ids": [] }),
+            json!({ "option_ids": [yes], "reason": "x" }),
+        ] {
+            assert_eq!(
+                refusal(change(&key(), body).await, StatusCode::BAD_REQUEST).await,
+                "invalid_request"
+            );
+        }
+
+        let ticket = send(
+            &router,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/tickets"),
+            Some(&cafe.waiter),
+            Some(&key()),
+            None,
+        )
+        .await;
+        let ticket = json_body(ticket).await;
+        assert_eq!(ticket["lines"][0]["station"], "bar");
+        assert_eq!(ticket["lines"][0]["choices"][0]["option_name"], "Yes");
+
+        menu("POST", format!("menu/dishes/{soda}/off-today"), json!({})).await;
+        assert_eq!(
+            refusal(line(json!([yes])).await, StatusCode::CONFLICT).await,
+            "dish_off_today"
         );
     }
 }

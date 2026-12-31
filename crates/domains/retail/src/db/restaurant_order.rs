@@ -7,12 +7,14 @@
 //! each line. Every command first checks the organization runs Restaurant
 //! (POS-26). A line carries up to 10 modifiers from the organization's list,
 //! each priced as the list had it then; a new record changes them, and a
-//! quantity change keeps them. An Owner or Manager may also cancel from the
+//! quantity change keeps them. It answers each question its dish asks (V33,
+//! [`super::restaurant_menu`]), kept and changed the same way. An Owner or Manager may also cancel from the
 //! workspace with a member token (27 Dec 2026); lines change only at the
 //! till. A cancel tells the kitchen when it has seen the order.
 //!
 //! Lock order (TX-6): the till session, then the order, then (for an order
 //! at a table) never the table again: the table is locked first, only to open.
+//! A line's answers then share the menu's lock.
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
@@ -25,7 +27,9 @@ use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
 use super::restaurant_kitchen::tell_kitchen_cancelled;
+use super::restaurant_menu::{is_off_today, offered, share_menu};
 use crate::domain::restaurant_kitchen::check_cut;
+use crate::domain::restaurant_menu::{Answer, answer, check_option_ids};
 use crate::domain::restaurant_modifier::{check_modifier_ids, unit_price_with};
 use crate::domain::restaurant_order::{
     OrderRefusal, OrderStatus, cancel_reason, check_may_cancel, check_open, check_order_id,
@@ -48,8 +52,9 @@ macro_rules! active_lines {
     };
 }
 
-/// The modifiers on each record `l`: what they add to a unit, and the list.
-macro_rules! line_modifiers {
+/// The modifiers (`mm`) and answers (`cc`) on each record `l`: what they add
+/// to a unit, and the list.
+macro_rules! line_extras {
     () => {
         " CROSS JOIN LATERAL (SELECT COALESCE(sum(m.price_change_minor), 0)::bigint AS changes, \
              COALESCE(json_agg(json_build_object( \
@@ -59,7 +64,18 @@ macro_rules! line_modifiers {
                AS list \
            FROM retail.restaurant_order_line_modifiers m \
            WHERE m.organization_id = l.organization_id AND m.order_id = l.order_id \
-             AND m.seq = l.seq) mm"
+             AND m.seq = l.seq) mm \
+           CROSS JOIN LATERAL (SELECT COALESCE(sum(c.price_change_minor), 0)::bigint AS changes, \
+             COALESCE(json_agg(json_build_object( \
+               'choice_id', c.choice_ref, \
+               'name', c.choice_name, \
+               'option_id', c.option_ref, \
+               'option_name', c.option_name, \
+               'price_change_minor', c.price_change_minor) ORDER BY c.position), '[]'::json) \
+               AS list \
+           FROM retail.restaurant_order_line_choices c \
+           WHERE c.organization_id = l.organization_id AND c.order_id = l.order_id \
+             AND c.seq = l.seq) cc"
     };
 }
 
@@ -82,18 +98,19 @@ macro_rules! order_json {
                            'product_id', l.product_ref, \
                            'product_name', l.product_name, \
                            'base_price_minor', l.unit_price_minor, \
-                           'unit_price_minor', l.unit_price_minor + mm.changes, \
+                           'unit_price_minor', l.unit_price_minor + mm.changes + cc.changes, \
                            'quantity', l.quantity, \
-                           'modifiers', mm.list) ORDER BY l.line_no) \
+                           'modifiers', mm.list, \
+                           'choices', cc.list) ORDER BY l.line_no) \
                          FROM ",
             active_lines!(),
-            line_modifiers!(),
+            line_extras!(),
             " WHERE l.action <> 'remove'), '[]'::json), \
-               'total_minor', COALESCE((SELECT sum((l.unit_price_minor + mm.changes) \
+               'total_minor', COALESCE((SELECT sum((l.unit_price_minor + mm.changes + cc.changes) \
                                                    * l.quantity)::bigint \
                          FROM ",
             active_lines!(),
-            line_modifiers!(),
+            line_extras!(),
             " WHERE l.action <> 'remove'), 0) \
              )::text \
              FROM retail.restaurant_orders o \
@@ -180,13 +197,15 @@ async fn lock_open_order(
 type ChosenModifier = (Uuid, String, i64);
 
 /// The latest record of a line that has not been removed, or the line about
-/// to be added: its product as it was added, its quantity and its modifiers.
+/// to be added: its product as it was added, its quantity, its modifiers and
+/// its answers.
 struct LineNow {
     product_ref: Uuid,
     product_name: String,
     unit_price_minor: i64,
     quantity: i32,
     modifiers: Vec<ChosenModifier>,
+    answers: Vec<Answer>,
 }
 
 async fn line_now(
@@ -222,6 +241,29 @@ async fn line_now(
             .bind(seq),
         )
         .await?;
+    let answers: Vec<(Uuid, Uuid, String, String, i64)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT choice_ref, option_ref, choice_name, option_name, price_change_minor \
+                 FROM retail.restaurant_order_line_choices \
+                 WHERE order_id = $1 AND seq = $2 ORDER BY position",
+            )
+            .bind(order)
+            .bind(seq),
+        )
+        .await?;
+    let answers = answers
+        .into_iter()
+        .map(
+            |(choice, option, choice_name, option_name, price_change_minor)| Answer {
+                choice,
+                option,
+                choice_name,
+                option_name,
+                price_change_minor,
+            },
+        )
+        .collect();
     Ok(Some(LineNow {
         product_ref,
         product_name,
@@ -229,6 +271,7 @@ async fn line_now(
         quantity: quantity
             .ok_or_else(|| sqlx::Error::Protocol("a live line has no quantity".into()))?,
         modifiers,
+        answers,
     }))
 }
 
@@ -257,13 +300,23 @@ async fn chosen_modifiers(
     Ok(ordered.ok_or("modifier_not_found"))
 }
 
-/// A unit's price with `modifiers`, or `unit_price_too_high`.
-fn priced_with(base: i64, modifiers: &[ChosenModifier]) -> Result<i64, &'static str> {
-    let changes: Vec<i64> = modifiers.iter().map(|m| m.2).collect();
-    unit_price_with(base, &changes).map_err(|refusal| refusal.code())
+impl LineNow {
+    /// A unit with its modifiers and answers is within K1,000,000, or
+    /// `unit_price_too_high`.
+    fn check_price(&self) -> Result<(), &'static str> {
+        let changes: Vec<i64> = self
+            .modifiers
+            .iter()
+            .map(|m| m.2)
+            .chain(self.answers.iter().map(|a| a.price_change_minor))
+            .collect();
+        unit_price_with(self.unit_price_minor, &changes)
+            .map(|_| ())
+            .map_err(|refusal| refusal.code())
+    }
 }
 
-fn modifiers_canonical(ids: &[Uuid]) -> String {
+fn ids_canonical(ids: &[Uuid]) -> String {
     ids.iter()
         .map(Uuid::to_string)
         .collect::<Vec<_>>()
@@ -373,6 +426,36 @@ async fn record_line(
             .bind(&positions)
             .bind(&ids)
             .bind(&names)
+            .bind(&changes),
+        )
+        .await?;
+    }
+    if action != "remove" && !line.answers.is_empty() {
+        let positions: Vec<i16> = (1..).take(line.answers.len()).collect();
+        let choices: Vec<Uuid> = line.answers.iter().map(|a| a.choice).collect();
+        let options: Vec<Uuid> = line.answers.iter().map(|a| a.option).collect();
+        let choice_names: Vec<&str> = line.answers.iter().map(|a| &*a.choice_name).collect();
+        let option_names: Vec<&str> = line.answers.iter().map(|a| &*a.option_name).collect();
+        let changes: Vec<i64> = line.answers.iter().map(|a| a.price_change_minor).collect();
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.restaurant_order_line_choices \
+                   (organization_id, order_id, seq, position, choice_ref, option_ref, \
+                    choice_name, option_name, price_change_minor) \
+                 SELECT $1, $2, $3, x.position, x.choice, x.option, x.choice_name, \
+                        x.option_name, x.change \
+                 FROM unnest($4::smallint[], $5::uuid[], $6::uuid[], $7::text[], $8::text[], \
+                             $9::bigint[]) \
+                      AS x(position, choice, option, choice_name, option_name, change)",
+            )
+            .bind(organization)
+            .bind(order)
+            .bind(seq)
+            .bind(&positions)
+            .bind(&choices)
+            .bind(&options)
+            .bind(&choice_names)
+            .bind(&option_names)
             .bind(&changes),
         )
         .await?;
@@ -543,18 +626,8 @@ pub async fn add_order_line(
     .await
 }
 
-/// `add_order_line` (V5): permission `sale.create`, by any cashier at the
-/// order's till. The line takes the product's name and price as they are now
-/// and keeps them; a later price change never reaches it. It carries
-/// `modifiers` (at most 10, each once: `too_many_modifiers`,
-/// `modifier_repeated`, before the transaction), each with its name and
-/// price change as the list has them now. `quantity` is 1 to 9999
-/// (`quantity_invalid`, before the transaction). Refusals stored:
-/// `product_not_enabled`, `order_not_found`, `order_not_open`,
-/// `too_many_lines` (200 at once), `product_not_found`, `product_inactive`,
-/// `currency_mismatch`, `modifier_not_found` (also a retired one),
-/// `unit_price_too_high` (a unit with its modifiers over K1,000,000).
-/// Audited.
+/// `add_order_line` (V5) that answers no question: see
+/// [`add_order_line_with_choices`].
 #[allow(clippy::too_many_arguments)]
 pub async fn add_order_line_with_modifiers(
     pool: &PgPool,
@@ -566,18 +639,65 @@ pub async fn add_order_line_with_modifiers(
     quantity: u32,
     modifiers: &[Uuid],
 ) -> Result<Completed, CommandError> {
+    add_order_line_with_choices(
+        pool,
+        cashier,
+        key,
+        correlation_id,
+        order_id,
+        product_id,
+        quantity,
+        modifiers,
+        &[],
+    )
+    .await
+}
+
+/// `add_order_line` (V5): permission `sale.create`, by any cashier at the
+/// order's till. The line takes the product's name and price as they are now
+/// and keeps them; a later price change never reaches it. It carries
+/// `modifiers` (at most 10, each once: `too_many_modifiers`,
+/// `modifier_repeated`, before the transaction), each with its name and
+/// price change as the list has them now, and `options`, one for each question
+/// the dish asks (V33: `too_many_answers`, `answer_repeated`, before the
+/// transaction), as the menu has them now. `quantity` is 1 to 9999
+/// (`quantity_invalid`, before the transaction). Refusals stored:
+/// `product_not_enabled`, `order_not_found`, `order_not_open`,
+/// `too_many_lines` (200 at once), `product_not_found`, `product_inactive`,
+/// `currency_mismatch`, `dish_off_today` (in the order's branch),
+/// `modifier_not_found` (also a retired one), `option_not_found` (retired, or
+/// not one the dish offers), `answer_repeated` (two for one question),
+/// `choice_required` (a question unanswered), `unit_price_too_high` (a unit
+/// with its modifiers and answers over K1,000,000).
+/// Audited.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_order_line_with_choices(
+    pool: &PgPool,
+    cashier: &Cashier,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    order_id: Uuid,
+    product_id: Uuid,
+    quantity: u32,
+    modifiers: &[Uuid],
+    options: &[Uuid],
+) -> Result<Completed, CommandError> {
     check_quantity(quantity).map_err(refused)?;
     check_modifier_ids(modifiers).map_err(|e| CommandError::Refused(e.code()))?;
-    // Without modifiers, the fingerprint is the one a plain line always had.
-    let canonical = if modifiers.is_empty() {
-        format!("{order_id}|{product_id}|{quantity}")
-    } else {
-        format!(
-            "{order_id}|{product_id}|{quantity}|{}",
-            modifiers_canonical(modifiers)
-        )
-    };
+    check_option_ids(options).map_err(|e| CommandError::Refused(e.code()))?;
+    // Without modifiers or answers, the fingerprint is the one a plain line
+    // always had; without answers, the one a line with modifiers had.
+    let mut canonical = format!("{order_id}|{product_id}|{quantity}");
+    if !modifiers.is_empty() || !options.is_empty() {
+        canonical.push('|');
+        canonical.push_str(&ids_canonical(modifiers));
+    }
+    if !options.is_empty() {
+        canonical.push('|');
+        canonical.push_str(&ids_canonical(options));
+    }
     let modifiers = modifiers.to_vec();
+    let options = options.to_vec();
     let command = Command::new(
         "add_order_line",
         key,
@@ -593,6 +713,7 @@ pub async fn add_order_line_with_modifiers(
         command,
         |tx: &mut CommandTx<Retail>| {
             let modifiers = modifiers.clone();
+            let options = options.clone();
             Box::pin(async move {
                 if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refusal);
@@ -626,20 +747,29 @@ pub async fn add_order_line_with_modifiers(
                 if product_currency != locked.session_currency {
                     return refuse("currency_mismatch");
                 }
+                share_menu(tx).await?;
+                if is_off_today(tx, order_id, product_id).await? {
+                    return refuse("dish_off_today");
+                }
                 let chosen = match chosen_modifiers(tx, &modifiers).await? {
                     Ok(chosen) => chosen,
                     Err(code) => return refuse(code),
                 };
-                if let Err(code) = priced_with(price, &chosen) {
-                    return refuse(code);
-                }
+                let answers = match answer(&offered(tx, product_id).await?, &options) {
+                    Ok(answers) => answers,
+                    Err(refusal) => return refuse(refusal.code()),
+                };
                 let line = LineNow {
                     product_ref: product_id,
                     product_name: name,
                     unit_price_minor: price,
                     quantity: quantity as i32,
                     modifiers: chosen,
+                    answers,
                 };
+                if let Err(code) = line.check_price() {
+                    return refuse(code);
+                }
                 record_line(
                     tx,
                     order_id,
@@ -834,7 +964,7 @@ pub async fn set_order_line_modifiers(
     modifiers: &[Uuid],
 ) -> Result<Completed, CommandError> {
     check_modifier_ids(modifiers).map_err(|e| CommandError::Refused(e.code()))?;
-    let canonical = format!("{order_id}|{line_no}|{}", modifiers_canonical(modifiers));
+    let canonical = format!("{order_id}|{line_no}|{}", ids_canonical(modifiers));
     let command = Command::new(
         "set_order_line_modifiers",
         key,
@@ -865,7 +995,7 @@ pub async fn set_order_line_modifiers(
                     Ok(chosen) => chosen,
                     Err(code) => return refuse(code),
                 };
-                if let Err(code) = priced_with(line.unit_price_minor, &line.modifiers) {
+                if let Err(code) = line.check_price() {
                     return refuse(code);
                 }
                 let next = next_record(tx, order_id).await?;
@@ -885,6 +1015,83 @@ pub async fn set_order_line_modifiers(
                 Ok(Decision::Commit {
                     result: shown(tx, order_id).await?,
                     audit: Audit::new("set_order_line_modifiers", "restaurant_order", order_id),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
+}
+
+/// `set_order_line_choices` (V33): permission `sale.create`, by any cashier
+/// at the order's till. A new record for the line (action `set_choices`), at
+/// the product price it was added at, with its quantity and modifiers,
+/// answering its dish's questions as the menu has them now; `options` as for
+/// [`add_order_line_with_choices`]. Refusals stored: `product_not_enabled`,
+/// `order_not_found`, `order_not_open`, `line_not_found`,
+/// `option_not_found`, `answer_repeated`, `choice_required`, `unit_price_too_high`. Audited.
+pub async fn set_order_line_choices(
+    pool: &PgPool,
+    cashier: &Cashier,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    order_id: Uuid,
+    line_no: i16,
+    options: &[Uuid],
+) -> Result<Completed, CommandError> {
+    check_option_ids(options).map_err(|e| CommandError::Refused(e.code()))?;
+    let canonical = format!("{order_id}|{line_no}|{}", ids_canonical(options));
+    let command = Command::new(
+        "set_order_line_choices",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let till = cashier.till_id();
+    let actor = Actor::of(cashier);
+    let options = options.to_vec();
+    CommandTx::run_pos(
+        pool,
+        cashier,
+        CREATE,
+        command,
+        |tx: &mut CommandTx<Retail>| {
+            let options = options.clone();
+            Box::pin(async move {
+                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+                    return Ok(refusal);
+                }
+                if let Err(code) = lock_open_order(tx, till, order_id).await? {
+                    return refuse(code);
+                }
+                let Some(mut line) = line_now(tx, order_id, line_no).await? else {
+                    return refuse("line_not_found");
+                };
+                share_menu(tx).await?;
+                line.answers = match answer(&offered(tx, line.product_ref).await?, &options) {
+                    Ok(answers) => answers,
+                    Err(refusal) => return refuse(refusal.code()),
+                };
+                if let Err(code) = line.check_price() {
+                    return refuse(code);
+                }
+                let next = next_record(tx, order_id).await?;
+                let quantity = Some(line.quantity);
+                record_line(
+                    tx,
+                    order_id,
+                    next.seq,
+                    line_no,
+                    "set_choices",
+                    &line,
+                    quantity,
+                    None,
+                    actor,
+                )
+                .await?;
+                Ok(Decision::Commit {
+                    result: shown(tx, order_id).await?,
+                    audit: Audit::new("set_order_line_choices", "restaurant_order", order_id),
                     events: vec![],
                 })
             })
@@ -1201,11 +1408,11 @@ pub async fn list_open_orders(
                  LEFT JOIN retail.restaurant_tables rt \
                    ON rt.organization_id = o.organization_id AND rt.id = o.table_id \
                  CROSS JOIN LATERAL (SELECT count(*)::int AS line_count, \
-                     COALESCE(sum((l.unit_price_minor + mm.changes) * l.quantity), 0)::bigint \
+                     COALESCE(sum((l.unit_price_minor + mm.changes + cc.changes) * l.quantity), 0)::bigint \
                        AS total_minor \
                    FROM ",
                 active_lines!(),
-                line_modifiers!(),
+                line_extras!(),
                 " WHERE l.action <> 'remove') s \
                  WHERE ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $1) \
                    AND ($2::uuid IS NULL OR (o.created_at, o.id) > \

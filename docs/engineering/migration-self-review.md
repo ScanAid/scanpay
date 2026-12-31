@@ -1737,3 +1737,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** Two people adding a question's 20th option at once: one is refused (tested with two connections). A question added to a dish while a waiter adds that dish can make the waiter's commit fail; the command must lock the dish's menu row so it is a refusal instead (owed with the commands) |
 | 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). It briefly holds writes to `products` (two new foreign keys point to it) and the order tables. An older API works until a dish has a question. 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |
+
+### `20261231000001`: a line keeps a retired modifier
+
+- **Status:** Drafted by Claude on 31 Dec 2026 from the evidence below. **Approved by Mwapsam 31 Dec 2026.**
+- **Why:** V5 says a retired modifier stays on the lines that carry it. The trigger from `20261226000015` refused it on any new record, so changing such a line's quantity failed with a server error.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20261231000001_retail_restaurant_kept_modifiers.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No table, column, index or role |
+| 3 | No grant changes. `CREATE OR REPLACE` keeps the function's owner and its revoke from PUBLIC |
+| 4 | RLS untouched. The function is not SECURITY DEFINER and its reads name the organization |
+| 5 | **Rule changed.** A `set_quantity` or `set_choices` record may carry a modifier the list no longer has, if the same line's record just before carried it by the same name at the same price. An `add` or `set_modifiers` record still takes only active modifiers. The latest-live-record and K1,000,000 rules are as they were |
+| 6 | **Change to an existing object:** `restaurant_order_line_modifiers_fit`, Restaurant's own, otherwise word for word as in `20261231000000`. Nothing a shop uses |
+| 7 | Tests, both seen failing without the migration, then passing: `v5_a_line_keeps_a_modifier_retired_since_when_something_else_changes` (also refuses another price, name or line, a new line, modifiers chosen again, and one already taken off) and `v5_a_line_with_a_modifier_retired_since_keeps_it_when_its_quantity_changes`. Full suites: RESULTS |
+| 8 | **Concurrency.** Order commands hold the order's row, so a line's previous record can't change under the check |
+| 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). An older API works on it. 02 and 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |

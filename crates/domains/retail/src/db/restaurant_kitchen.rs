@@ -43,6 +43,23 @@ macro_rules! modifiers_of {
     };
 }
 
+/// The answers on record `$seq` of ticket line `k`'s order (V33).
+macro_rules! choices_of {
+    ($seq:literal) => {
+        concat!(
+            "(SELECT COALESCE(json_agg(json_build_object( \
+                 'choice_id', c.choice_ref, 'name', c.choice_name, \
+                 'option_id', c.option_ref, 'option_name', c.option_name) ORDER BY c.position), \
+                 '[]'::json) \
+               FROM retail.restaurant_order_line_choices c \
+              WHERE c.organization_id = k.organization_id AND c.order_id = k.order_id \
+                AND c.seq = ",
+            $seq,
+            ")"
+        )
+    };
+}
+
 /// One ticket `t` (with its order `o` and table `tb`) as the API shows it.
 macro_rules! ticket_object {
     () => {
@@ -61,6 +78,7 @@ macro_rules! ticket_object {
                'lines', (SELECT json_agg(json_build_object( \
                    'line_no', k.line_no, \
                    'change', k.change, \
+                   'station', COALESCE(k.station, 'kitchen'), \
                    'product_name', r.product_name, \
                    'quantity', k.quantity, \
                    'previous_quantity', k.previous_quantity, \
@@ -69,6 +87,12 @@ macro_rules! ticket_object {
             ", \
                    'previous_modifiers', CASE WHEN prev.seq IS NULL THEN NULL ELSE ",
             modifiers_of!("prev.seq"),
+            " END, \
+                   'choices', ",
+            choices_of!("k.seq"),
+            ", \
+                   'previous_choices', CASE WHEN prev.seq IS NULL THEN NULL ELSE ",
+            choices_of!("prev.seq"),
             " END, \
                    'reason', r.reason) ORDER BY k.line_no) \
                  FROM retail.restaurant_kitchen_ticket_lines k \
@@ -105,13 +129,13 @@ fn decode(text: &str) -> Result<Value, CommandError> {
 }
 
 /// A line's latest record, or its latest ticket line: number, record,
-/// quantity and its modifiers as a set.
+/// quantity and its modifiers and answers as one set.
 type LineRow = (i16, i32, Option<i32>, Vec<Uuid>);
 
 /// `send_order` (V5): permission `sale.create`, by any cashier at the
 /// order's till. Records a ticket of what changed since the last one: lines
-/// never sent (`new`), sent lines whose quantity or modifiers differ
-/// (`changed`), and sent lines since removed (`removed`). Refusals stored:
+/// never sent (`new`), sent lines whose quantity, modifiers or answers
+/// differ (`changed`), and sent lines since removed (`removed`). Refusals stored:
 /// `product_not_enabled`, `order_not_found` (also another till's or another
 /// organization's), `order_cancelled`, `nothing_to_send`. Audited.
 pub async fn send_order(
@@ -223,6 +247,7 @@ async fn lines_of(
             sqlx::query_as(
                 "SELECT l.line_no, l.seq, l.quantity, \
                         retail.restaurant_order_record_modifiers($1, $2, l.seq) \
+                        || retail.restaurant_order_record_choices($1, $2, l.seq) \
                  FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
                          FROM retail.restaurant_order_lines \
                         WHERE order_id = $2 ORDER BY line_no, seq DESC) l",
@@ -236,6 +261,7 @@ async fn lines_of(
             sqlx::query_as(
                 "SELECT k.line_no, k.seq, k.quantity, \
                         retail.restaurant_order_record_modifiers($1, $2, k.seq) \
+                        || retail.restaurant_order_record_choices($1, $2, k.seq) \
                  FROM (SELECT DISTINCT ON (line_no) line_no, seq, quantity \
                          FROM retail.restaurant_kitchen_ticket_lines \
                         WHERE order_id = $2 ORDER BY line_no, seq DESC) k",

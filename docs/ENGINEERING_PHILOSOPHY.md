@@ -1,4 +1,39 @@
-# Engineering Philosophy — Evidence-Driven Software Development
+# Engineering Philosophy
+
+**Correctness First, Simplicity Always, Scale by Evidence.**
+
+> **Build software that behaves correctly under normal conditions, remains safe under abnormal conditions, and scales without compromising either.**
+
+**Status:** Accepted (Mwapsam, 31 Dec 2026): this part, for ScanPay's backend and its clients.
+
+## The eight principles
+
+1. **Security by default.** Deny access unless explicitly authorised. Least privilege, encryption and audit trails everywhere.
+2. **Correctness over convenience.** Never sacrifice financial integrity, data consistency or transaction safety for speed.
+3. **Predictability.** Every action has defined outcomes, errors, states and recovery paths.
+4. **Fail safely.** Network failures, crashes and retries never cause duplicate transactions, lost orders or unexplained money.
+5. **Simplicity over cleverness.** Prefer understandable, maintainable solutions over unnecessary abstractions.
+6. **Scale through evidence.** Benchmark, load-test and measure before claiming scalability. Don't optimise prematurely.
+7. **User-centred engineering.** Design around real merchant workflows, reducing errors, training and operational friction.
+8. **Continuous verification.** Automated tests, independent reviews, CI, staging evidence and controlled production deployments.
+
+## The governing rule
+
+**Nothing is done merely because it works once. It is done when it is secure, tested, recoverable, understandable and demonstrably reliable.**
+
+Before calling work done, answer each, and say plainly which can't be answered yet:
+
+| Done means | The question | Evidence |
+| --- | --- | --- |
+| Secure | Who may do this, and is everyone else refused? | Permission, cross-organization and audit tests (05) |
+| Tested | Did a failing test demand it, and do all suites pass on the final change? | `docs/engineering/verification.md`; CI |
+| Recoverable | What happens on a retry, a lost answer, a crash halfway, a second person at once? | Idempotency and concurrency tests; the recovery path in 02 |
+| Understandable | Could another engineer change it, and would a shop worker know what to do next? | Review; contract and documents in step; the screen on a real phone (client repos) |
+| Demonstrably reliable | Has it run where it will be used, at the load claimed? | Staging evidence; a measurement for any claim about speed or scale (`docs/engineering/performance-baseline.md`) |
+
+"Done" doesn't replace the status words. Work that is built and tested but not yet on staging, or not yet independently reviewed, is described as exactly that; **Verified** still needs an independent review, and no reviewer has been engaged yet (31 Dec 2026). If two principles pull apart, correctness and safety come before speed and convenience.
+
+# Evidence-driven development: how it is worked
 
 **Version:** 1.0  
 **Status:** Proposed  

@@ -101,6 +101,14 @@ impl ProductEditor<'_> {
         }
     }
 
+    /// The till someone is signed in at, for what a till decides.
+    pub(super) fn till_id(self) -> Option<Uuid> {
+        match self {
+            Self::Member(_) => None,
+            Self::Terminal(cashier) => Some(cashier.till_id()),
+        }
+    }
+
     pub(super) async fn run<F>(
         self,
         pool: &PgPool,

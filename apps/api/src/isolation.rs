@@ -1115,6 +1115,225 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         )
         .await;
 
+    // The Restaurant menu: D reads none of C's, can't change it, can't put
+    // C's group or question on its own dish, or C's dish off, and can't answer
+    // with C's option.
+    let group = client
+        .own(
+            "POST",
+            "/v1/restaurant/menu/groups",
+            &c_bearer,
+            Some(json!({"name": "Grill"})),
+        )
+        .await;
+    let group = group["group_id"].as_str().unwrap().to_owned();
+    let choice = client.own("POST", "/v1/restaurant/choices", &c_bearer, Some(json!({"name": "How cooked?", "options": [{"name": "Medium", "price_change_minor": 0}]}))).await;
+    let option = choice["options"][0]["option_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let choice = choice["choice_id"].as_str().unwrap().to_owned();
+    let d_dish = format!("/v1/restaurant/menu/dishes/{d_product}");
+    client
+        .own(
+            "PUT",
+            &format!("/v1/restaurant/menu/dishes/{c_product}"),
+            &c_bearer,
+            Some(
+                json!({"version": 0, "group_id": group, "station": "bar", "choice_ids": [choice]}),
+            ),
+        )
+        .await;
+    for bearer in [&d_bearer, &d_pos] {
+        client
+            .lists_none(
+                "/v1/restaurant/menu",
+                "/v1/restaurant/menu",
+                bearer,
+                &[&group, &choice, &option, &c_product],
+            )
+            .await;
+    }
+    // The same names are free for D.
+    for (path, body) in [
+        ("/v1/restaurant/menu/groups", json!({"name": "Grill"})),
+        (
+            "/v1/restaurant/choices",
+            json!({"name": "How cooked?", "options": [{"name": "Medium", "price_change_minor": 0}]}),
+        ),
+    ] {
+        let made = client
+            .send(Some(path), "POST", path, &d_bearer, Some(body))
+            .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    }
+    client
+        .as_unknown(
+            "PATCH",
+            "/v1/restaurant/menu/groups/{id}",
+            (
+                &format!("/v1/restaurant/menu/groups/{group}"),
+                Some(json!({"version": 1, "position": 3})),
+            ),
+            (
+                &format!("/v1/restaurant/menu/groups/{}", nobody()),
+                Some(json!({"version": 1, "position": 3})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/menu/groups/{id}/retire",
+            (
+                &format!("/v1/restaurant/menu/groups/{group}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/menu/groups/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/choices/{id}/retire",
+            (
+                &format!("/v1/restaurant/choices/{choice}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!("/v1/restaurant/choices/{}/retire", nobody()),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/choices/{id}/options",
+            (
+                &format!("/v1/restaurant/choices/{choice}/options"),
+                Some(json!({"name": "Rare", "price_change_minor": 0})),
+            ),
+            (
+                &format!("/v1/restaurant/choices/{}/options", nobody()),
+                Some(json!({"name": "Rare", "price_change_minor": 0})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/choices/{id}/options/{option_id}/retire",
+            (
+                &format!("/v1/restaurant/choices/{choice}/options/{option}/retire"),
+                Some(json!({"version": 1})),
+            ),
+            (
+                &format!(
+                    "/v1/restaurant/choices/{}/options/{option}/retire",
+                    nobody()
+                ),
+                Some(json!({"version": 1})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PUT",
+            "/v1/restaurant/menu/dishes/{id}",
+            (
+                &format!("/v1/restaurant/menu/dishes/{c_product}"),
+                Some(json!({"version": 0, "group_id": null, "station": "bar", "choice_ids": []})),
+            ),
+            (
+                &format!("/v1/restaurant/menu/dishes/{}", nobody()),
+                Some(json!({"version": 0, "group_id": null, "station": "bar", "choice_ids": []})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "PUT",
+            "/v1/restaurant/menu/dishes/{id}",
+            (
+                &d_dish,
+                Some(json!({"version": 0, "group_id": group, "station": "bar", "choice_ids": []})),
+            ),
+            (
+                &d_dish,
+                Some(
+                    json!({"version": 0, "group_id": nobody(), "station": "bar", "choice_ids": []}),
+                ),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client.as_unknown("PUT", "/v1/restaurant/menu/dishes/{id}", (&d_dish, Some(json!({"version": 0, "group_id": null, "station": "bar", "choice_ids": [choice]}))), (&d_dish, Some(json!({"version": 0, "group_id": null, "station": "bar", "choice_ids": [nobody()]}))), &d_bearer).await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/menu/dishes/{id}/off-today",
+            (
+                &format!("/v1/restaurant/menu/dishes/{c_product}/off-today"),
+                Some(json!({})),
+            ),
+            (
+                &format!("/v1/restaurant/menu/dishes/{}/off-today", nobody()),
+                Some(json!({})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/menu/dishes/{id}/back-on",
+            (
+                &format!("/v1/restaurant/menu/dishes/{c_product}/back-on"),
+                Some(json!({})),
+            ),
+            (
+                &format!("/v1/restaurant/menu/dishes/{}/back-on", nobody()),
+                Some(json!({})),
+            ),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/orders/{id}/lines",
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "option_ids": [option]})),
+            ),
+            (
+                &format!("/v1/restaurant/orders/{d_order}/lines"),
+                Some(json!({"product_id": d_product, "quantity": 1, "option_ids": [nobody()]})),
+            ),
+            &d_pos,
+        )
+        .await;
+
+    // C's dish asks nothing again, for the orders below.
+    client
+        .own(
+            "PUT",
+            &format!("/v1/restaurant/menu/dishes/{c_product}"),
+            &c_bearer,
+            Some(json!({"version": 1, "group_id": null, "station": "bar", "choice_ids": []})),
+        )
+        .await;
+
     // Kitchen tickets: D's terminal can't send C's order nor read its
     // tickets, and D's feed holds none of C's.
     let c_ticket = client

@@ -575,3 +575,122 @@ async fn v5_a_lines_modifiers_change_by_a_new_record_that_keeps_its_quantity() {
     .await
     .unwrap();
 }
+
+/// Record `$seq` of line `$line`, the burger, two of it.
+macro_rules! burger {
+    ($seq:literal, $line:literal, $action:literal) => {
+        concat!(
+            "INSERT INTO retail.restaurant_order_lines (organization_id, order_id, seq, line_no, \
+               action, product_ref, product_name, unit_price_minor, quantity, \
+               recorded_by_user_id, recorded_at) \
+             VALUES ($1::uuid, $6::uuid, ",
+            $seq,
+            ", ",
+            $line,
+            ", '",
+            $action,
+            "', $4::uuid, 'Burger', 5000, 2, $2::uuid, clock_timestamp())"
+        )
+    };
+}
+
+/// Retiring a modifier leaves the lines that carry it as they are, and they
+/// still change (found 31 Dec 2026): a new record that isn't about modifiers
+/// keeps it exactly as the line's record before had it. It goes on nothing
+/// else.
+#[tokio::test]
+async fn v5_a_line_keeps_a_modifier_retired_since_when_something_else_changes() {
+    seed(40).await;
+    let mut conn = producer(&org(40)).await;
+    run(
+        &mut conn,
+        40,
+        &[
+            CHEESE_ON_1,
+            "UPDATE retail.restaurant_modifiers SET status = 'retired', \
+               retired_by_user_id = $2::uuid, retired_at = clock_timestamp(), \
+               version = version + 1 WHERE id = $5::uuid",
+        ],
+    )
+    .await
+    .unwrap();
+    for (why, statements) in [
+        (
+            "not at another price",
+            [
+                burger!("2", "1", "set_quantity"),
+                on_record!("2", "1", "$5::uuid", "Extra cheese", "0"),
+            ],
+        ),
+        (
+            "not under another name",
+            [
+                burger!("2", "1", "set_quantity"),
+                on_record!("2", "1", "$5::uuid", "Cheese", "500"),
+            ],
+        ),
+        (
+            "not when the modifiers are chosen anew",
+            [
+                burger!("2", "1", "set_modifiers"),
+                on_record!("2", "1", "$5::uuid", "Extra cheese", "500"),
+            ],
+        ),
+        (
+            "not on a new line",
+            [
+                burger!("2", "2", "add"),
+                on_record!("2", "1", "$5::uuid", "Extra cheese", "500"),
+            ],
+        ),
+    ] {
+        let error = run(&mut conn, 40, &statements)
+            .await
+            .expect_err(why)
+            .to_string();
+        assert!(error.contains("a modifier is copied"), "{why}: {error}");
+    }
+    run(
+        &mut conn,
+        40,
+        &[
+            burger!("2", "1", "set_quantity"),
+            on_record!("2", "1", "$5::uuid", "Extra cheese", "500"),
+            burger!("3", "1", "set_choices"),
+            on_record!("3", "1", "$5::uuid", "Extra cheese", "500"),
+            // Another line never had it, though its neighbour does.
+            burger!("4", "2", "add"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(
+        run(
+            &mut conn,
+            40,
+            &[
+                burger!("5", "2", "set_quantity"),
+                on_record!("5", "1", "$5::uuid", "Extra cheese", "500"),
+            ],
+        )
+        .await
+        .is_err(),
+        "a line's own modifiers only"
+    );
+    // Once off the line, it doesn't come back.
+    run(&mut conn, 40, &[burger!("5", "1", "set_modifiers")])
+        .await
+        .unwrap();
+    assert!(
+        run(
+            &mut conn,
+            40,
+            &[
+                burger!("6", "1", "set_quantity"),
+                on_record!("6", "1", "$5::uuid", "Extra cheese", "500"),
+            ],
+        )
+        .await
+        .is_err()
+    );
+}
