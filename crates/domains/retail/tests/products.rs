@@ -428,7 +428,8 @@ async fn pos10_a_managers_change_at_a_till_is_audited_with_the_member_the_sessio
     succeeded(db::update_product(&pool, &till, key(301), "req-product", id, &change).await);
     succeeded(db::start_stock_tracking(&pool, &till, key(302), "req-product", id, 24).await);
 
-    let audited: Vec<(String, Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+    type Audited = (String, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    let audited: Vec<Audited> = sqlx::query_as(
         "SELECT action, actor_ref, session_ref, device_ref FROM shared.audit_records \
          WHERE organization_id = $1 AND target_id = $2 ORDER BY occurred_at",
     )
