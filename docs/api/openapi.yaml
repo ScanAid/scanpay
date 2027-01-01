@@ -1951,8 +1951,9 @@ paths:
         names a subject it knows (its till session, a refund it asked for) and
         sees nothing else. There a `till_variance` has no `amount_minor`
         unless the signed-in member holds `cash.approve`, so a cashier can't
-        count again to match it; a manager sees it with their own token, or
-        signed in at the till. The cashier session must be live
+        count again to match it; a manager sees it with their own token,
+        signed in at the till, or with their PIN at the cashier's till
+        (`POST /v1/approvals/{id}/view`). The cashier session must be live
         (`session_not_active`, `device_revoked`) and the cashier hold
         `till.operate`.
       operationId: listApprovals
@@ -1996,6 +1997,89 @@ paths:
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/approvals/{id}/view:
+    post:
+      tags: [approvals]
+      summary: See a pending request at a till, with a manager's PIN
+      description: >-
+        For a manager about to decide a request at a till where a cashier is
+        signed in: send the till's cashier token and `approver`, the manager's
+        `user_id` and 4-digit `pin`. The answer is the request with its
+        `amount_minor`, which the cashier's list leaves out for a
+        `till_variance` (decided by Mwapsam 1 Jan 2027). Show it before asking
+        the manager to approve or reject, and clear it when they finish, so
+        the cashier doesn't count again to match it. Only a pending
+        `till_variance` or `cash_refund`. Permission `cash.approve`, checked
+        for the PIN's owner. The PIN is checked and counted on that till
+        exactly as for a decision, and authorizes this one look: the decision
+        carries the PIN again. Nothing else changes, so it takes no
+        Idempotency-Key. With a member's own token it is `invalid_request`:
+        `GET /v1/approvals` shows them the amount. The client never keeps the
+        PIN after the manager finishes, and never logs it.
+      operationId: viewApprovalAtTill
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approver]
+              additionalProperties: false
+              properties:
+                approver:
+                  type: object
+                  required: [user_id, pin]
+                  additionalProperties: false
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: "^[0-9]{4}$" }
+      responses:
+        "200":
+          description: The pending request.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
+                properties:
+                  approval_id: { type: string, format: uuid }
+                  kind: { type: string, enum: [till_variance, cash_refund] }
+                  subject_id: { type: string, format: uuid }
+                  subject_ref: { type: string, format: uuid }
+                  currency: { type: string }
+                  amount_minor: { type: integer, format: int64, description: "A variance is counted less expected: negative when cash is short." }
+                  requested_by_user_id: { type: string, format: uuid }
+                  created_at: { type: string, format: date-time }
+        "400":
+          description: "`invalid_request` (also with a member's own token) or `invalid_pin`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, `pin_invalid`, `session_not_active` or `device_revoked`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`membership_inactive`, `organization_inactive`, `not_permitted`, `pin_locked` or `pin_not_set`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`approval_not_found` (also another organization's)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`approval_not_pending`: already decided, or replaced by a newer count."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429":
+          description: |
+            `pin_rate_limited`: ten wrong PINs at this till in 15 minutes (send it
+            again after `Retry-After` seconds); or `rate_limited`.
+          headers:
+            Retry-After:
+              description: Whole seconds until a PIN is admitted at this till again; at least 1.
+              schema: { type: integer, minimum: 1 }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/approvals/{id}/approve:
     post:
       tags: [approvals]
@@ -5606,7 +5690,11 @@ paths:
         or stock change: the printed provisional receipt stays the
         customer's, so the shop settles it itself. Not the member who synced
         it (`self_review`), unless they are the organization's only active
-        member, audited as self-reviewed. Send an `Idempotency-Key`; a retry replays.
+        member, audited as self-reviewed. One who may have made it (`possible_maker_user_ids`)
+        can't either (`self_review`) while another active Owner or Manager
+        who can't have made it could; with nobody else they may, and the
+        audit says so (1 Jan 2027).
+        Send an `Idempotency-Key`; a retry replays.
       operationId: rejectHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -5671,8 +5759,10 @@ paths:
 
         - `duplicate`: the existing sale is completed and is the same
           transaction (same products and quantities, same total). The hold is
-          closed with the reason (status `rejected`); nothing else changes.
-        - `reconcile`: the existing sale is open and is the same transaction.
+          closed with the reason (status `rejected`); nothing else changes. Like rejecting, not by
+          one who may have made the sale while someone else could review it.
+        - `reconcile`: the existing sale is open, on the same till, and is the
+          same transaction (`not_same_transaction` otherwise).
           It is completed with the device's cash and linked to the device's
           provisional reference, taking its stock out once. Answers the sale.
         - `new_sale`: a different transaction. It is accepted as a sale under
@@ -9154,7 +9244,11 @@ paths:
         or ticket. The printed provisional receipt stays the passenger's, so
         the operator settles it itself. Not the member who synced it
         (`self_review`), unless they are the organization's only active
-        member. Send an `Idempotency-Key`; a retry replays.
+        member. One who may have made it (`possible_maker_user_ids`)
+        can't either (`self_review`) while another active Owner or Manager
+        who can't have made it could; with nobody else they may, and the
+        audit says so (1 Jan 2027).
+        Send an `Idempotency-Key`; a retry replays.
       operationId: rejectHeldTicketSale
       security: [{ bearer: [] }]
       parameters:

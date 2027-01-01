@@ -680,6 +680,142 @@ async fn accountability_one_who_may_have_made_a_sale_never_decides_whose_it_is()
     succeeded(accept_by(&shop.owner, sale.sale_id, named).await);
 }
 
+/// A sale of `shop` the manager may have made, uploaded by another cashier,
+/// while the till is open in the manager's name.
+async fn maybe_the_managers(shop: &Shop, sale: &OfflineSale, n: u32) {
+    close(shop, &shop.cashier, shop.till_session, 10_000).await;
+    set_times(shop.till_session, 200, Some(70)).await;
+    let till = shop.cashier.till_id();
+    let manager = at_till(&pool().await, &shop.manager, shop.org, till).await;
+    set_times(open(&manager, 1_000).await, 65, None).await;
+    let other = member(shop.org, n, "cashier").await;
+    let other = at_till(&pool().await, &other, shop.org, till).await;
+    let held = succeeded(db::sync_sale(&pool().await, &other, "req", sale).await);
+    assert_eq!(held["status"], "held_for_review", "{held}");
+}
+
+async fn set_member(shop: &Shop, user: Uuid, status: &str) {
+    let mut conn = superuser().await;
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let done = sqlx::query(
+        "UPDATE organization.memberships SET status = $3 \
+         WHERE organization_id = $1 AND user_id = $2",
+    )
+    .bind(shop.org.as_uuid())
+    .bind(user)
+    .bind(status)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
+const MAY_HAVE_MADE: &str =
+    "the reviewer may have made this sale; nobody else here could review it";
+
+/// Dropping a sale leaves its cash expected in no drawer, so one who may have
+/// made it drops it only when nobody else could, and the audit says so
+/// (review of pull request 34, Mwapsam, 1 Jan 2027).
+#[tokio::test]
+async fn accountability_one_who_may_have_made_a_sale_rejects_it_only_when_nobody_else_can() {
+    let shop = offline_shop(590).await;
+    let sale = at_price(&shop, HOUR_MS, 1, 1_400).await;
+    maybe_the_managers(&shop, &sale, 599).await;
+    assert_eq!(
+        refused(reject(&shop.manager_in, sale.sale_id, "never sold").await),
+        "self_review",
+        "the Owner could review it"
+    );
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "held");
+
+    // The Owner gone, nobody else can: allowed, and marked.
+    let owner = shop.owner.user_id();
+    set_member(&shop, owner, "suspended").await;
+    assert_eq!(
+        refused(accept_by(&shop.manager_in, sale.sale_id, shop.cashier.user_id()).await),
+        "self_review",
+        "but never to put it on someone else"
+    );
+    succeeded(reject(&shop.manager_in, sale.sale_id, "never sold").await);
+    let reason = audited_reason("reject_held_sale", sale.sale_id).await;
+    assert_eq!(reason.as_deref(), Some(MAY_HAVE_MADE));
+}
+
+/// Another reviewer who may have made it too is no one to leave it to.
+#[tokio::test]
+async fn accountability_a_reviewer_who_may_also_have_made_a_sale_does_not_count_as_another() {
+    let shop = offline_shop(600).await;
+    let sale = at_price(&shop, HOUR_MS, 1, 1_400).await;
+    close(&shop, &shop.cashier, shop.till_session, 10_000).await;
+    set_times(shop.till_session, 200, Some(75)).await;
+    let (pool, till) = (pool().await, shop.cashier.till_id());
+    let second = member(shop.org, 609, "manager").await;
+    let second_in = signed_in(&pool, &second, shop.org).await;
+    let second = at_till(&pool, &second, shop.org, till).await;
+    set_times(open(&second, 1_000).await, 65, None).await;
+    let first = at_till(&pool, &shop.manager, shop.org, till).await;
+    succeeded(db::sync_sale(&pool, &first, "req", &sale).await);
+    set_member(&shop, shop.owner.user_id(), "suspended").await;
+    assert_eq!(
+        refused(reject(&shop.manager_in, sale.sale_id, "no").await),
+        "self_review",
+        "who uploaded it never reviews it while another member is active"
+    );
+    succeeded(reject(&second_in, sale.sale_id, "no").await);
+    let reason = audited_reason("reject_held_sale", sale.sale_id).await;
+    assert_eq!(reason.as_deref(), Some(MAY_HAVE_MADE));
+}
+
+/// Closing a held sale as a duplicate drops it just as rejecting it does.
+#[tokio::test]
+async fn accountability_one_who_may_have_made_a_sale_never_calls_it_a_duplicate() {
+    let shop = offline_shop(610).await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    online_paid(&shop, sale.sale_id, &[(shop.soda, 2)], 3_000).await;
+    close(&shop, &shop.cashier, shop.till_session, 13_000).await;
+    let till = shop.cashier.till_id();
+    let manager = at_till(&pool().await, &shop.manager, shop.org, till).await;
+    open(&manager, 1_000).await;
+    hold(&shop, &sale).await;
+    let duplicate = async |who: &SignedIn| {
+        resolve(who, sale.sale_id, db::Resolution::Duplicate, "already paid").await
+    };
+    assert_eq!(refused(duplicate(&shop.manager_in).await), "self_review");
+    set_member(&shop, shop.owner.user_id(), "suspended").await;
+    succeeded(duplicate(&shop.manager_in).await);
+    let reason = audited_reason("resolve_held_sale", sale.sale_id).await;
+    assert_eq!(reason, Some(format!("{MAY_HAVE_MADE}; already paid")));
+}
+
+/// A held copy never completes a sale of another till: its stock and its
+/// count would be read in one branch and moved in another.
+#[tokio::test]
+async fn accountability_a_held_sale_never_completes_one_of_another_till() {
+    let shop = offline_shop(620).await;
+    let pool = pool().await;
+    let sale = two_sodas(&shop, 0, 1).await;
+    let till = scanpay_tx::testing::seed_till(&options().await, shop.org).await;
+    let elsewhere = at_till(&pool, &shop.cashier_user, shop.org, till).await;
+    let opened = db::open_till_session(&pool, &elsewhere, key(), "req", till, k(500)).await;
+    let session = uuid(&succeeded(opened), "till_session_id");
+    let lines = [db::SaleLineRequest {
+        product_id: shop.soda,
+        quantity: 2,
+    }];
+    succeeded(db::create_sale(&pool, &elsewhere, "req", sale.sale_id, &lines).await);
+    hold(&shop, &sale).await;
+    let reconcile = db::Resolution::Reconcile;
+    assert_eq!(
+        refused(resolve(&shop.manager_in, sale.sale_id, reconcile, "same").await),
+        "not_same_transaction"
+    );
+    assert_eq!(expected_in(session).await, 500);
+    assert_eq!(held_status(shop.org, sale.sale_id).await, "held");
+}
+
 /// Each branch must be accountable on its own (Mwapsam, 1 Jan 2027): a sale
 /// made before its till moved to another branch is not that branch's.
 #[tokio::test]

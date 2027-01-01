@@ -2,6 +2,10 @@
 
 **Status: a requirement, not a rehearsed procedure.** Rehearsing it on staging is G1 evidence still to be collected (06 §4). Until then treat the steps as the rule and the rehearsal as owed.
 
+## Hold: the Android app first (Mwapsam, 1 Jan 2027)
+
+`expected_cash_minor` and `variance_minor` are `null` for a cashier until the till session closes. An app that requires the expected cash can't let a cashier into an open till. **Merge pull request 34 only when the Android app accepts `null` there, checked against this backend:** every staging deploy after the merge includes it, whatever else it carries. Before that deploy, tell every business with more than one branch, closed ones included, that their stock numbers are blank until each branch counts again (`20270102000000`, below).
+
 ## Why
 
 The API and the worker refuse to start on a schema that is *behind* their build, but a binary built *before* a migration keeps running against a schema that is *ahead* of it (the database is "newer than the build", which is only warned about). Most migrations are harmless for an old binary. A migration that adds a rule the old code does not know about is not.

@@ -530,9 +530,6 @@ pub async fn sync_sale_at(
     .await
 }
 
-/// Takes the transaction-scoped lock of a device's provisional references:
-/// every path that creates or accepts one takes it before reading either
-/// `offline_sales` or `held_sales`, and keeps it until commit.
 /// The audit reason of a review by the member who synced the sale.
 pub(super) const SELF_REVIEWED: &str = "self-reviewed: sole active member";
 
@@ -549,6 +546,51 @@ pub(super) async fn sole_active_member(tx: &mut CommandTx<Retail>) -> Result<boo
     Ok(members == 1)
 }
 
+/// The audit reason of a sale dropped by one who may have made it.
+const MAY_HAVE_MADE: &str =
+    "the reviewer may have made this sale; nobody else here could review it";
+
+/// Whether `reviewer` may drop a held sale (reject it, or call it a
+/// duplicate), which leaves its cash expected in no drawer, and the audit
+/// reason if that needs saying. One who may have made it drops it only when
+/// no other active member with `sync.review` could, someone who may have made
+/// it too not counted (`self_review` otherwise), so a two-person business
+/// isn't stuck (Mwapsam, review of 1 Jan 2027). Unlike [`maker_of`], it says
+/// nothing about who made the sale. `self_reviewed`: the only active member
+/// reviews what they uploaded.
+pub(super) async fn dropped_by(
+    tx: &mut CommandTx<Retail>,
+    possible: &[Uuid],
+    reviewer: Uuid,
+    self_reviewed: bool,
+) -> Result<Result<Option<&'static str>, &'static str>, sqlx::Error> {
+    if self_reviewed {
+        return Ok(Ok(Some(SELF_REVIEWED)));
+    }
+    if !possible.contains(&reviewer) {
+        return Ok(Ok(None));
+    }
+    let another: bool = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                 WHERE permission_code = $1 AND membership_status = 'active' \
+                   AND user_id <> ALL ($2))",
+            )
+            .bind(REVIEW)
+            .bind(possible),
+        )
+        .await?;
+    Ok(if another {
+        Err("self_review")
+    } else {
+        Ok(Some(MAY_HAVE_MADE))
+    })
+}
+
+/// Takes the transaction-scoped lock of a device's provisional references:
+/// every path that creates or accepts one takes it before reading either
+/// `offline_sales` or `held_sales`, and keeps it until commit.
 pub(super) async fn lock_device_references(
     tx: &mut CommandTx<Retail>,
     device_id: Uuid,
@@ -972,7 +1014,8 @@ pub async fn accept_held_sale(
 /// **never becomes a sale**: no receipt, cash or stock. The printed
 /// provisional receipt stays the customer's, so the shop settles it itself.
 /// Stored refusals: `held_sale_not_found`, `held_sale_not_open`,
-/// `self_review`. Audited.
+/// `self_review` (who uploaded it, and one who may have made it while someone
+/// else could review it: [`dropped_by`]). Audited.
 pub async fn reject_held_sale(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -1016,6 +1059,11 @@ pub async fn reject_held_sale(
                 if self_reviewed && !sole_active_member(tx).await? {
                     return refuse("self_review");
                 }
+                let possible = &held.possible_makers;
+                let note = match dropped_by(tx, possible, reviewer, self_reviewed).await? {
+                    Ok(note) => note,
+                    Err(code) => return refuse(code),
+                };
                 tx.execute(
                     sqlx::query(
                         "UPDATE retail.held_sales SET status = 'rejected', \
@@ -1035,11 +1083,11 @@ pub async fn reject_held_sale(
                         "provisional_reference": held.provisional_ref,
                         "reasons": held.reasons,
                     }),
-                    audit: if self_reviewed {
-                        Audit::new("reject_held_sale", "held_sale", sale_id)
-                            .reason(SELF_REVIEWED.into())
-                    } else {
-                        Audit::new("reject_held_sale", "held_sale", sale_id)
+                    audit: match note {
+                        Some(note) => {
+                            Audit::new("reject_held_sale", "held_sale", sale_id).reason(note.into())
+                        }
+                        None => Audit::new("reject_held_sale", "held_sale", sale_id),
                     },
                     events: vec![],
                 })
@@ -1177,7 +1225,7 @@ async fn same_transaction(
 /// No path voids or changes a paid sale. Stored refusals:
 /// `held_sale_not_found`, `held_sale_not_open`, `self_review`,
 /// `not_a_collision` (it was held for other reasons: accept or reject it),
-/// `not_same_transaction`, `existing_sale_not_completed` (`Duplicate`),
+/// `not_same_transaction` (`Reconcile`: also a sale of another till), `existing_sale_not_completed` (`Duplicate`),
 /// `existing_sale_not_open` (`Reconcile`), `session_closed` (`NewSale`: open a
 /// session first), `session_not_makers` (both: another cashier's session would
 /// take the cash), `till_in_another_branch` (`NewSale`), `maker_unclear`, `not_a_possible_maker` (both, as for
@@ -1249,6 +1297,7 @@ pub async fn resolve_held_sale(
                     ));
                 };
 
+                let mut review = review_reason(self_reviewed, made_by);
                 let (made_id, decided_status, reject_reason, mut result, audit, events) =
                     match resolution {
                         Resolution::Duplicate | Resolution::Reconcile => {
@@ -1268,6 +1317,14 @@ pub async fn resolve_held_sale(
                                 return refuse("not_same_transaction");
                             }
                             if resolution == Resolution::Duplicate {
+                                let possible = &held.possible_makers;
+                                let dropped =
+                                    dropped_by(tx, possible, reviewer, self_reviewed).await?;
+                                match dropped {
+                                    Ok(Some(note)) => review = Some(note.to_owned()),
+                                    Ok(None) => {}
+                                    Err(code) => return refuse(code),
+                                }
                                 (
                                     sale_id,
                                     "rejected",
@@ -1283,6 +1340,12 @@ pub async fn resolve_held_sale(
                                     vec![],
                                 )
                             } else {
+                                // One cashier can have two tills open. Another
+                                // till's may be in another branch, whose count
+                                // and stock aren't the held sale's.
+                                if existing.till_id != held.till_id {
+                                    return refuse("not_same_transaction");
+                                }
                                 let possible = &held.possible_makers;
                                 let maker = match maker_of(tx, possible, made_by, reviewer).await? {
                                     Ok(maker) => maker,
@@ -1410,7 +1473,7 @@ pub async fn resolve_held_sale(
                 }
                 Ok(Decision::Commit {
                     result,
-                    audit: audit.reason(match review_reason(self_reviewed, made_by) {
+                    audit: audit.reason(match review {
                         Some(review) => format!("{review}; {reason}"),
                         None => reason,
                     }),

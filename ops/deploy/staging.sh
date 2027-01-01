@@ -58,8 +58,11 @@ test -z "$(git status --porcelain --untracked-files=no)" || fail "the checkout h
 # WAL archiving) is applied on its own, deliberately (backup-and-restore.md).
 test -n "$(compose ps -q --status running postgres)" || fail "postgres is not running"
 
-previous_image="$(docker inspect --format '{{.Config.Image}}' "$(container_of api)" 2>/dev/null || true)"
+# The API's container even if it is stopped: a failed deploy can have left it so.
+previous_api="$(compose ps -a -q api | head -n 1)"
+previous_image="$(docker inspect --format '{{.Config.Image}}' "$previous_api" 2>/dev/null || true)"
 previous_tag="${previous_image##*:}"
+api_was_running="$(compose ps -q --status running api)"
 previous_commit="$(git rev-parse HEAD)"
 log "running now: commit $previous_commit, image ${previous_image:-none}"
 
@@ -95,6 +98,19 @@ pending="$(comm -23 \
   <(find migrations -maxdepth 1 -name '*.sql' -printf '%f\n' | cut -d_ -f1 | sort) \
   <(printf '%s\n' "$before" | sed '/^$/d' | sort))"
 
+# Whether the previous build can serve the schema as it is now: it was serving
+# it, or its own commit (its tag) holds every migration the database has. After
+# a deploy that stopped halfway, it may not.
+previous_fits() {
+  local own
+  [ -n "$previous_tag" ] || return 1
+  [ -z "$api_was_running" ] || return 0
+  own="$(git ls-tree --name-only "$previous_tag" migrations/ 2>/dev/null)" && [ -n "$own" ] || return 1
+  [ -z "$(comm -13 \
+    <(sed 's|^migrations/||' <<<"$own" | cut -d_ -f1 | sort) \
+    <(sed '/^$/d' <<<"$before" | sort))" ]
+}
+
 # ---------------------------------------------------------------- 4. stop
 log "stopping every worker"
 compose stop worker
@@ -114,13 +130,18 @@ fi
 # ---------------------------------------------------------------- 5. migrate
 log "running migrate"
 if ! compose run --rm --no-deps migrate; then
-  after="$(applied_migrations || true)"
-  if [ "$after" = "$before" ] && [ -n "$previous_tag" ]; then
+  stopped="The worker is left STOPPED"
+  [ -n "$(compose ps -q --status running api)" ] || stopped="The worker and the API are left STOPPED"
+  recover="Fix forward, or restore $dump with Mwapsam's approval (staging-verification-checklist.md §A, After)"
+  after="$(applied_migrations)" \
+    || fail "migrate failed, and what it applied could not be read. $stopped. $recover"
+  [ "$after" = "$before" ] || fail "migrate failed after applying some migrations. $stopped. $recover"
+  if previous_fits; then
     log "migrate failed and applied nothing: restarting the previous worker and API (scanpay:$previous_tag)"
     SCANPAY_IMAGE_TAG="$previous_tag" compose up -d --no-deps worker api
     fail "migrate failed; the previous build is running again"
   fi
-  fail "migrate failed after applying some migrations. The worker and the API are left STOPPED. Fix forward, or restore $dump with Mwapsam's approval (staging-verification-checklist.md §A, After)"
+  fail "migrate failed and applied nothing, but no previous build is known to fit this schema (an earlier deploy may have stopped halfway). $stopped. $recover"
 fi
 after="$(applied_migrations)"
 applied="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$after" | sed '/^$/d'))"

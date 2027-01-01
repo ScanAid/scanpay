@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::offline::{
-    HeldPage, SELF_REVIEWED, decisions, lock_device_references, maker_of, makers_session,
+    HeldPage, decisions, dropped_by, lock_device_references, maker_of, makers_session,
     possible_makers, review_reason, sole_active_member,
 };
 use super::organization_product::require_product;
@@ -909,7 +909,8 @@ pub async fn accept_held_ticket_sale(
 /// held sale stays a record with who rejected it, when and why, and never
 /// becomes a sale: no receipt, cash or tickets. Stored refusals:
 /// `product_not_enabled`, `held_sale_not_found`, `held_sale_not_open`,
-/// `self_review`. Audited.
+/// `self_review` (also one who may have made it while someone else could
+/// review it, as for a Retail sale). Audited.
 pub async fn reject_held_ticket_sale(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -943,6 +944,11 @@ pub async fn reject_held_ticket_sale(
                     Ok(found) => found,
                     Err(code) => return refuse(code),
                 };
+                let possible = &held.possible_makers;
+                let note = match dropped_by(tx, possible, reviewer, self_reviewed).await? {
+                    Ok(note) => note,
+                    Err(code) => return refuse(code),
+                };
                 tx.execute(
                     sqlx::query(
                         "UPDATE retail.transit_held_ticket_sales SET status = 'rejected', \
@@ -963,10 +969,9 @@ pub async fn reject_held_ticket_sale(
                         "provisional_reference": held.provisional_ref,
                         "reasons": held.reasons,
                     }),
-                    audit: if self_reviewed {
-                        audit.reason(SELF_REVIEWED.into())
-                    } else {
-                        audit
+                    audit: match note {
+                        Some(note) => audit.reason(note.into()),
+                        None => audit,
                     },
                     events: vec![],
                 })

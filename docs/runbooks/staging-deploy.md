@@ -20,7 +20,7 @@ Each run:
    4. **Dump.** It runs `pg_dump` to `~/scanpay-backups/pre-deploy-<time>-<sha>.dump` on the host (`SCANPAY_BACKUP_DIR` overrides the folder). If the dump fails or is empty, the deploy stops before anything changes.
    5. **Stop workers, and the API if a migration is waiting.** It stops every worker and confirms none is running. If the checkout holds a migration the database doesn't have, it stops the API too, since an older API can fail on a newer schema; staging answers nothing until step 8. With none waiting, the API keeps serving until it is replaced. The script does this on every deploy, whatever the migrations, so it never depends on someone reading the list correctly.
    6. **Migrate.** It runs `migrate`.
-      - If `migrate` fails and applied nothing, the script restarts the previous worker and API and the deploy fails.
+      - If `migrate` fails and applied nothing, the script restarts the previous worker and API and the deploy fails. It knows the previous version even if an earlier failed deploy left its API stopped. It restarts that version only if it was serving when this deploy began, or its commit holds every migration the database has; otherwise both are left **stopped**, and the message says nothing was applied.
       - If it applied some migrations before failing, the worker and the API are left **stopped** and the deploy fails. Fix forward, or restore the dump with Mwapsam's approval.
    7. **New worker.** It starts the new worker and checks that the worker is still running, with no restarts, after 10 s. If not, the new API is started all the same, so sales go on, and then the deploy fails: events wait for a worker.
    8. **New API.** It starts the new API and waits for `/health`.

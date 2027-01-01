@@ -2422,6 +2422,16 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "pin": "3691" })),
     )
     .await;
+    // And at that till they see what a cash difference comes to, then decide.
+    let difference = pending_approval(&pool, org, cashier.user_id).await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/approvals/{difference}/view"),
+        Some(&pos),
+        Some(json!({ "approver": { "user_id": owner.user_id, "pin": "3691" } })),
+    )
+    .await;
     lock_pin(cashier.user_id).await;
     let challenge = walk
         .expect(

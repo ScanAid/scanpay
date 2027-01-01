@@ -8,7 +8,8 @@
 //!   subject it knows (its till session, a refund it asked for);
 //! - `decide_approval_at_till`: the PIN's owner decides it, exactly as with
 //!   their own token, audited with the till's cashier session and device;
-//!   never their own request (R7).
+//!   never their own request (R7);
+//! - `view_approval_at_till`: the PIN's owner sees what they would decide.
 //!
 //! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_workflow_till_test`.
 
@@ -298,12 +299,9 @@ async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
     assert!(matches!(replayed.outcome, Outcome::Succeeded(_)));
 }
 
-/// Mwapsam, 1 Jan 2027: a cashier who knew how much the count is out could
-/// count again to match it. The till still finds the request to decide.
-#[tokio::test]
-async fn accountability_a_cashier_finds_their_variance_request_without_its_amount() {
-    let pool = pool().await;
-    let (org, cashier_user, cashier) = shop(&pool, 90).await;
+/// A pending variance request of K5 short, counted by `counter`: its till
+/// session.
+async fn variance_request(pool: &PgPool, org: OrganizationId, counter: Uuid) -> Uuid {
     let session = Uuid::now_v7();
     let event = OutboxEvent {
         event_id: Uuid::now_v7(),
@@ -320,13 +318,23 @@ async fn accountability_a_cashier_finds_their_variance_request_without_its_amoun
             "count_id": Uuid::now_v7(),
             "currency": "ZMW",
             "variance_minor": -500,
-            "counted_by_user_id": cashier_user.user_id,
+            "counted_by_user_id": counter,
         }),
         attempts: 0,
     };
-    consumers::till_session_variance_held(&pool, &event)
+    consumers::till_session_variance_held(pool, &event)
         .await
         .unwrap();
+    session
+}
+
+/// Mwapsam, 1 Jan 2027: a cashier who knew how much the count is out could
+/// count again to match it. The till still finds the request to decide.
+#[tokio::test]
+async fn accountability_a_cashier_finds_their_variance_request_without_its_amount() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 90).await;
+    let session = variance_request(&pool, org, cashier_user.user_id).await;
     let amount = async |who: &Cashier, subject: Uuid| {
         let found = db::list_approvals_at_till(&pool, who, subject).await;
         found.unwrap()[0].amount_minor
@@ -344,4 +352,84 @@ async fn accountability_a_cashier_finds_their_variance_request_without_its_amoun
     let manager = authenticate_cashier(&pool, &seeded.token).await;
     let manager = manager.unwrap().unwrap();
     assert_eq!(amount(&manager, session).await, Some(-500));
+}
+
+/// Review of pull request 34 (Mwapsam, 1 Jan 2027): a manager sees how much
+/// the count is out before deciding it with their PIN at a cashier's till.
+#[tokio::test]
+async fn accountability_a_managers_pin_at_the_till_shows_the_difference_they_decide() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 100).await;
+    let manager = member(org, 103, "manager").await;
+    let session = variance_request(&pool, org, cashier_user.user_id).await;
+    let found = db::list_approvals_at_till(&pool, &cashier, session).await;
+    let approval = found.unwrap()[0].approval_id;
+    let view = async |who: Uuid, approval: Uuid| {
+        let at_till = Terminal::at_till(&cashier, who);
+        match db::view_approval_at_till(&pool, &at_till, approval).await {
+            Ok(seen) => Ok((seen.approval_id, seen.amount_minor)),
+            Err(CommandError::Refused(code)) => Err(code),
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        view(manager.user_id, approval).await,
+        Ok((approval, Some(-500)))
+    );
+    assert_eq!(
+        view(cashier_user.user_id, approval).await,
+        Err("not_permitted"),
+        "never the cashier, whatever their PIN"
+    );
+    assert_eq!(
+        view(manager.user_id, Uuid::now_v7()).await,
+        Err("approval_not_found")
+    );
+    // Another organization's is unknown.
+    let (other, their_cashier, _) = shop(&pool, 110).await;
+    let theirs = variance_request(&pool, other, their_cashier.user_id).await;
+    let theirs: Uuid =
+        sqlx::query_scalar("SELECT id FROM workflow.approval_requests WHERE subject_id = $1")
+            .bind(theirs)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert_eq!(
+        view(manager.user_id, theirs).await,
+        Err("approval_not_found")
+    );
+    // Once decided there is nothing to show.
+    let at_till = Terminal::at_till(&cashier, manager.user_id);
+    let (pin_of, no) = (&at_till, Verdict::Reject);
+    outcome(
+        db::decide_approval_at_till(&pool, pin_of, key(), "req", approval, no, &reason()).await,
+    )
+    .unwrap();
+    assert_eq!(
+        view(manager.user_id, approval).await,
+        Err("approval_not_pending")
+    );
+    // Nor at a till nobody is signed in at any more.
+    sqlx::query(
+        "UPDATE shared.cashier_sessions SET state = 'ended', ended_at = clock_timestamp(), \
+         ended_reason = 'signed_out', version = version + 1 WHERE id = $1",
+    )
+    .bind(cashier.cashier_session_id())
+    .execute(&mut replica().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        view(manager.user_id, approval).await,
+        Err("session_not_active")
+    );
+}
+
+/// A superuser connection with triggers off.
+async fn replica() -> PgConnection {
+    let mut conn = superuser().await;
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn
 }

@@ -2174,6 +2174,18 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     client
         .lists_none("/v1/approvals", "/v1/approvals", &b_bearer, &theirs)
         .await;
+    let pin = json!({ "pin": "3691" });
+    client.own("POST", "/v1/me/pin", &b_bearer, Some(pin)).await;
+    let by = json!({ "approver": { "user_id": b_owner.user_id, "pin": "3691" } });
+    client
+        .as_unknown(
+            "POST",
+            "/v1/approvals/{id}/view",
+            (&format!("/v1/approvals/{approval}/view"), Some(by.clone())),
+            (&format!("/v1/approvals/{}/view", nobody()), Some(by)),
+            &b_pos,
+        )
+        .await;
     for decision in ["approve", "reject"] {
         let reason = json!({"reason": "not mine"});
         client
