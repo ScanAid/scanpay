@@ -311,6 +311,18 @@ async fn record(
         .bind(user_id),
     )
     .await?;
+    // Goods go back to the branch that sold them (Mwapsam, 1 Jan 2027).
+    let branch: Uuid = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT t.branch_ref FROM retail.pos_sales s \
+                 JOIN retail.till_sessions t \
+                   ON t.organization_id = s.organization_id AND t.id = s.till_session_id \
+                 WHERE s.id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?;
     if lines.iter().any(|l| l.restock) {
         // What goes back is decided and done under the same locks,
         // so tracking can't stop in between. After the sale's own
@@ -323,13 +335,14 @@ async fn record(
             .fetch_all(
                 sqlx::query_as(
                     "SELECT s.product_id FROM retail.stock_levels s \
-                     WHERE s.tracked AND s.product_id IN \
+                     WHERE s.tracked AND s.branch_ref = $3 AND s.product_id IN \
                        (SELECT product_ref FROM retail.sale_lines \
                         WHERE sale_id = $1 AND line_no = ANY($2)) \
                      ORDER BY s.product_id FOR UPDATE",
                 )
                 .bind(sale_id)
-                .bind(&wanted),
+                .bind(&wanted)
+                .bind(branch),
             )
             .await?;
     }
@@ -349,6 +362,7 @@ async fn record(
                           JOIN retail.stock_levels lv \
                             ON lv.organization_id = sl.organization_id \
                            AND lv.product_id = sl.product_ref AND lv.tracked \
+                           AND lv.branch_ref = $8 \
                           WHERE sl.sale_id = $3 AND sl.line_no = $4)",
             )
             .bind(organization)
@@ -357,11 +371,12 @@ async fn record(
             .bind(i16::try_from(line.line_no).unwrap_or(i16::MAX))
             .bind(i32::try_from(line.quantity).unwrap_or(i32::MAX))
             .bind(line_amount)
-            .bind(line.restock),
+            .bind(line.restock)
+            .bind(branch),
         )
         .await?;
     }
-    put_back_returned(tx, return_id, user_id).await?;
+    put_back_returned(tx, return_id, branch, user_id).await?;
     Ok(Decision::Commit {
         result: json_of(tx, return_json!(), return_id).await?,
         audit: Audit::new("record_return", "return", return_id),

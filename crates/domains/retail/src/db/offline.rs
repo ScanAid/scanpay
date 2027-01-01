@@ -103,7 +103,7 @@ async fn stock_choice(
 ) -> Result<Result<Option<Uuid>, &'static str>, sqlx::Error> {
     let products = held_products(&held.lines)?;
     lock_till_for_stock(tx, held.till_id, true).await?;
-    if !count_unclear(tx, &products, held.made_at_ms).await? {
+    if !count_unclear(tx, held.till_id, &products, held.made_at_ms).await? {
         return Ok(Ok(None));
     }
     Ok(match decision {
@@ -405,7 +405,7 @@ pub async fn sync_sale_at(
                 products.sort();
                 products.dedup();
                 lock_till_for_stock(tx, device_till, false).await?;
-                let unclear = count_unclear(tx, &products, sale.made_at_ms).await?;
+                let unclear = count_unclear(tx, device_till, &products, sale.made_at_ms).await?;
                 let reasons: Vec<&str> = REASON_ORDER
                     .into_iter()
                     .filter(|r| match *r {
@@ -610,21 +610,139 @@ struct Held {
     cash_received_minor: i64,
     change_minor: i64,
     currency: String,
+    possible_makers: Vec<Uuid>,
 }
 
-const HELD: &str = "SELECT status, till_id, device_ref, synced_by_user_id, cashier_session_ref, \
-                    provisional_ref, (extract(epoch FROM made_at) * 1000)::bigint AS made_at_ms, \
-                    reasons, lines, payable_minor, cash_received_minor, change_minor, \
-                    currency::text AS currency \
-                    FROM retail.held_sales WHERE sale_id = $1 FOR UPDATE";
+const HELD: &str = concat!(
+    "SELECT h.status, h.till_id, h.device_ref, h.synced_by_user_id, h.cashier_session_ref, \
+            h.provisional_ref, (extract(epoch FROM h.made_at) * 1000)::bigint AS made_at_ms, \
+            h.reasons, h.lines, h.payable_minor, h.cash_received_minor, h.change_minor, \
+            h.currency::text AS currency, ",
+    possible_makers!(),
+    " AS possible_makers FROM retail.held_sales h WHERE h.sale_id = $1 FOR UPDATE OF h"
+);
 
-/// Makes the held sale a completed sale under `sale_id`, on the till's open
-/// session: the device's prices, its cash figures, the reasons it waited for
+/// Who may have made the held sale of row `h`, as an array of user ids: who
+/// uploaded it, and whoever had its till open when its device says it was
+/// made, give or take 10 minutes for a device's clock; if nobody had, whoever
+/// had the till open last before and first after.
+macro_rules! possible_makers {
+    () => {
+        "ARRAY(SELECT DISTINCT m.who FROM ( \
+           SELECT h.synced_by_user_id AS who \
+           UNION ALL \
+           SELECT s.opened_by_user_id FROM retail.till_sessions s \
+           WHERE s.till_id = h.till_id AND s.opened_at <= h.made_at + interval '10 minutes' \
+             AND (s.closed_at IS NULL OR s.closed_at >= h.made_at - interval '10 minutes') \
+           UNION ALL \
+           SELECT n.who FROM ( \
+             (SELECT s.opened_by_user_id AS who FROM retail.till_sessions s \
+              WHERE s.till_id = h.till_id AND s.closed_at < h.made_at \
+              ORDER BY s.closed_at DESC LIMIT 1) \
+             UNION ALL \
+             (SELECT s.opened_by_user_id FROM retail.till_sessions s \
+              WHERE s.till_id = h.till_id AND s.opened_at > h.made_at \
+              ORDER BY s.opened_at LIMIT 1)) n \
+           WHERE NOT EXISTS (SELECT 1 FROM retail.till_sessions s \
+                             WHERE s.till_id = h.till_id AND s.opened_at <= h.made_at \
+                               AND (s.closed_at IS NULL OR s.closed_at >= h.made_at)) \
+         ) m ORDER BY m.who)"
+    };
+}
+pub(super) use possible_makers;
+
+/// Who made a held sale, out of its `possible` makers, so that one cashier's
+/// cash never lands on another's (Mwapsam, 1 Jan 2027): the only one there
+/// is, or else the one the reviewer names. Who uploaded it, and the device's
+/// clock, are never enough alone. Refusals: `self_review` (the reviewer may
+/// have made it, so they don't say who did, unless they are the only active
+/// member), `maker_unclear` (several, none named), `not_a_possible_maker`.
+pub(super) async fn maker_of(
+    tx: &mut CommandTx<Retail>,
+    possible: &[Uuid],
+    named: Option<Uuid>,
+    reviewer: Uuid,
+) -> Result<Result<Uuid, &'static str>, sqlx::Error> {
+    if possible.contains(&reviewer) && !sole_active_member(tx).await? {
+        return Ok(Err("self_review"));
+    }
+    Ok(match (named, possible) {
+        (None, [only]) => Ok(*only),
+        (None, _) => Err("maker_unclear"),
+        (Some(named), _) if possible.contains(&named) => Ok(named),
+        (Some(_), _) => Err("not_a_possible_maker"),
+    })
+}
+
+/// The till's open session and its currency, if the sale's maker opened it,
+/// in the branch the till was in when they made the sale: the only one its
+/// cash and goods may go on. That branch is of the maker's own session then
+/// (the last begun before the sale, else their first after), or of anyone's
+/// if they never had one there. Refusals: `session_closed` (none is open),
+/// `session_not_makers`, `till_in_another_branch` (the till was moved since).
+pub(super) async fn makers_session(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+    maker: Uuid,
+    made_at_ms: i64,
+) -> Result<Result<(Uuid, String), &'static str>, sqlx::Error> {
+    let open: Option<(Uuid, String, Uuid, Uuid)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id, currency::text, opened_by_user_id, branch_ref \
+                 FROM retail.till_sessions \
+                 WHERE till_id = $1 AND state = 'open' FOR SHARE",
+            )
+            .bind(till),
+        )
+        .await?;
+    let (id, currency, branch) = match open {
+        None => return Ok(Err("session_closed")),
+        Some((_, _, opener, _)) if opener != maker => return Ok(Err("session_not_makers")),
+        Some((id, currency, _, branch)) => (id, currency, branch),
+    };
+    // The open session is one of them, so there is always a row.
+    let made_in: Uuid = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT s.branch_ref FROM retail.till_sessions s \
+                 CROSS JOIN (SELECT to_timestamp($3::double precision / 1000) AS made) at \
+                 WHERE s.till_id = $1 \
+                 ORDER BY s.opened_by_user_id = $2 DESC, s.opened_at <= at.made DESC, \
+                          CASE WHEN s.opened_at <= at.made THEN at.made - s.opened_at \
+                               ELSE s.opened_at - at.made END \
+                 LIMIT 1",
+            )
+            .bind(till)
+            .bind(maker)
+            .bind(made_at_ms),
+        )
+        .await?;
+    if made_in != branch {
+        return Ok(Err("till_in_another_branch"));
+    }
+    Ok(Ok((id, currency)))
+}
+
+/// A review's audit reason: reviewed by the member who uploaded or made the
+/// sale, and whom the reviewer named as its maker, if they had to.
+pub(super) fn review_reason(self_reviewed: bool, named: Option<Uuid>) -> Option<String> {
+    let named = named.map(|maker| format!("made by {maker}, as the reviewer says"));
+    match (self_reviewed, named) {
+        (false, named) => named,
+        (true, None) => Some(SELF_REVIEWED.into()),
+        (true, Some(named)) => Some(format!("{SELF_REVIEWED}; {named}")),
+    }
+}
+
+/// Makes the held sale a completed sale under `sale_id`, on `session`, its
+/// maker's ([`makers_session`]): the device's prices, its cash figures, the reasons it waited for
 /// review kept as flags (not `sale_exists`: that is why it needed a person).
-/// A refusal (`session_closed`, a product gone) rolls the caller back.
+/// A refusal (a product gone) rolls the caller back.
 async fn make_sale_from_held(
     tx: &mut CommandTx<Retail>,
     held: &Held,
+    (maker, (session_id, session_currency)): (Uuid, (Uuid, String)),
     sale_id: Uuid,
     action: &'static str,
     stock_skip_by: Option<Uuid>,
@@ -635,18 +753,6 @@ async fn make_sale_from_held(
         .filter(|r| r.as_str() != "sale_exists")
         .cloned()
         .collect();
-    let session: Option<(Uuid, String)> = tx
-        .fetch_optional(
-            sqlx::query_as(
-                "SELECT id, currency::text FROM retail.till_sessions \
-                 WHERE till_id = $1 AND state = 'open' FOR SHARE",
-            )
-            .bind(held.till_id),
-        )
-        .await?;
-    let Some((session_id, session_currency)) = session else {
-        return refuse("session_closed");
-    };
     let session_currency = currency(&session_currency)?;
 
     let device_lines: Vec<(Uuid, u32, i64)> = held
@@ -692,7 +798,7 @@ async fn make_sale_from_held(
     let context = SaleContext {
         sale_id,
         session_id,
-        user_id: held.synced_by_user_id,
+        user_id: maker,
         device_id: held.device_ref,
         cashier_session: held.cashier_session_ref,
         currency: session_currency,
@@ -728,7 +834,7 @@ async fn make_sale_from_held(
         intent,
         Tendering {
             split_enabled: false,
-            user_id: held.synced_by_user_id,
+            user_id: maker,
             action,
             stock_skip_by,
         },
@@ -739,9 +845,13 @@ async fn make_sale_from_held(
 /// `accept_held_sale` (POS-22; V17): permission `sync.review` (Owner,
 /// Manager), sensitive, keyed by the caller's `Idempotency-Key`. The held
 /// sale becomes a sale **at the prices the device charged** and its cash
-/// figures, made by the cashier who synced it at that device, completed with
+/// figures, as made by its maker ([`maker_of`]), completed with
 /// a receipt, and its reasons are kept as its `review_flags`. Its cash goes
-/// on the till's session open now. Stored refusals: `held_sale_not_found`
+/// on the till's open session, only if that cashier opened it
+/// (`session_not_makers`), in the branch the till was in then
+/// (`till_in_another_branch`). When more than one cashier may have made it, the
+/// reviewer names which (`made_by`; `maker_unclear`, `not_a_possible_maker`),
+/// which the audit keeps. Stored refusals: `held_sale_not_found`
 /// (also another organization's), `held_sale_not_open` (already accepted or
 /// rejected), `self_review` (the member who synced it, unless the only active
 /// member), `session_closed` (the
@@ -758,18 +868,13 @@ pub async fn accept_held_sale(
     correlation_id: &str,
     sale_id: Uuid,
     stock: Option<StockDecision>,
+    made_by: Option<Uuid>,
 ) -> Result<Completed, CommandError> {
+    let canonical = format!("{sale_id}{}", decisions(stock, made_by));
     let command = Command::new(
         "accept_held_sale",
         key,
-        Fingerprint::new(
-            1,
-            match stock {
-                None => sale_id.to_string(),
-                Some(decision) => format!("{sale_id}\nstock={}", decision.word()),
-            }
-            .as_bytes(),
-        ),
+        Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     )
     .sensitive()
@@ -815,12 +920,24 @@ pub async fn accept_held_sale(
                 if taken {
                     return refuse("sale_exists");
                 }
+                let found = maker_of(tx, &held.possible_makers, made_by, reviewer).await?;
+                let maker = match found {
+                    Ok(maker) => maker,
+                    Err(code) => return refuse(code),
+                };
+                let found = makers_session(tx, held.till_id, maker, held.made_at_ms).await?;
+                let session = match found {
+                    Ok(session) => session,
+                    Err(code) => return refuse(code),
+                };
                 let skip_by = match stock_choice(tx, &held, stock, reviewer).await? {
                     Ok(skip_by) => skip_by,
                     Err(code) => return refuse(code),
                 };
+                let made = (maker, session);
                 let decided =
-                    make_sale_from_held(tx, &held, sale_id, "accept_held_sale", skip_by).await?;
+                    make_sale_from_held(tx, &held, made, sale_id, "accept_held_sale", skip_by)
+                        .await?;
                 let Decision::Commit { audit, events, .. } = decided else {
                     return Ok(decided);
                 };
@@ -836,10 +953,9 @@ pub async fn accept_held_sale(
                 .await?;
                 Ok(Decision::Commit {
                     result: sale_json(tx, sale_id).await?,
-                    audit: if self_reviewed {
-                        audit.reason(SELF_REVIEWED.into())
-                    } else {
-                        audit
+                    audit: match review_reason(self_reviewed, made_by) {
+                        Some(reason) => audit.reason(reason),
+                        None => audit,
                     },
                     events,
                 })
@@ -933,6 +1049,19 @@ pub async fn reject_held_sale(
     .await
 }
 
+/// A review's optional decisions as its command fingerprint takes them;
+/// nothing when there are none, so keys stored before still match.
+pub(super) fn decisions(stock: Option<StockDecision>, made_by: Option<Uuid>) -> String {
+    let mut text = String::new();
+    if let Some(stock) = stock {
+        text.push_str(&format!("\nstock={}", stock.word()));
+    }
+    if let Some(maker) = made_by {
+        text.push_str(&format!("\nmade_by={maker}"));
+    }
+    text
+}
+
 /// What a reviewer asks of [`resolve_held_sale`]: how, why, and (when a stock
 /// count came after the sale) what to do about stock.
 #[derive(Debug, Clone, Copy)]
@@ -940,6 +1069,8 @@ pub struct Resolve<'a> {
     pub resolution: Resolution,
     pub reason: &'a str,
     pub stock: Option<StockDecision>,
+    /// Who made the sale, when that isn't clear (`maker_unclear`).
+    pub made_by: Option<Uuid>,
 }
 
 /// How a reviewer resolves a held sale whose id an online sale already uses
@@ -1040,7 +1171,7 @@ async fn same_transaction(
 ///   reference. Payment and stock are recorded once, by this.
 /// - `NewSale`: a different transaction; the held sale is accepted as a sale
 ///   under a **new id the server issues**, at the price the device charged,
-///   on the till's open session. The held record keeps the original id and
+///   on its maker's open session, as for an accepted one. The held record keeps the original id and
 ///   provisional reference, and the existing sale is left as it is.
 ///
 /// No path voids or changes a paid sale. Stored refusals:
@@ -1048,7 +1179,9 @@ async fn same_transaction(
 /// `not_a_collision` (it was held for other reasons: accept or reject it),
 /// `not_same_transaction`, `existing_sale_not_completed` (`Duplicate`),
 /// `existing_sale_not_open` (`Reconcile`), `session_closed` (`NewSale`: open a
-/// session first), `stock_decision_required` (`Reconcile`, `NewSale`: a count came
+/// session first), `session_not_makers` (both: another cashier's session would
+/// take the cash), `till_in_another_branch` (`NewSale`), `maker_unclear`, `not_a_possible_maker` (both, as for
+/// [`accept_held_sale`]), `stock_decision_required` (`Reconcile`, `NewSale`: a count came
 /// after the sale; see [`accept_held_sale`]). Two reviewers at once: the second sees
 /// `held_sale_not_open`. Audited.
 pub async fn resolve_held_sale(
@@ -1063,23 +1196,18 @@ pub async fn resolve_held_sale(
         resolution,
         reason,
         stock,
+        made_by,
     } = resolve;
     let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let canonical = format!(
+        "{sale_id}\n{}\n{reason}{}",
+        resolution.requested(),
+        decisions(stock, made_by)
+    );
     let command = Command::new(
         "resolve_held_sale",
         key,
-        Fingerprint::new(
-            1,
-            match stock {
-                None => format!("{sale_id}\n{}\n{reason}", resolution.requested()),
-                Some(decision) => format!(
-                    "{sale_id}\n{}\n{reason}\nstock={}",
-                    resolution.requested(),
-                    decision.word()
-                ),
-            }
-            .as_bytes(),
-        ),
+        Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     )
     .sensitive()
@@ -1155,6 +1283,15 @@ pub async fn resolve_held_sale(
                                     vec![],
                                 )
                             } else {
+                                let possible = &held.possible_makers;
+                                let maker = match maker_of(tx, possible, made_by, reviewer).await? {
+                                    Ok(maker) => maker,
+                                    Err(code) => return refuse(code),
+                                };
+                                // The cash goes on the existing sale's session.
+                                if existing.opener != maker {
+                                    return refuse("session_not_makers");
+                                }
                                 let currency = existing.payable.currency();
                                 let skip_by = match stock_choice(tx, &held, stock, reviewer).await?
                                 {
@@ -1192,7 +1329,7 @@ pub async fn resolve_held_sale(
                                     intent,
                                     Tendering {
                                         split_enabled: false,
-                                        user_id: held.synced_by_user_id,
+                                        user_id: maker,
                                         action: "resolve_held_sale",
                                         stock_skip_by: skip_by,
                                     },
@@ -1213,6 +1350,17 @@ pub async fn resolve_held_sale(
                         }
                         Resolution::NewSale => {
                             let new_sale_id = scanpay_types::new_id();
+                            let possible = &held.possible_makers;
+                            let maker = match maker_of(tx, possible, made_by, reviewer).await? {
+                                Ok(maker) => maker,
+                                Err(code) => return refuse(code),
+                            };
+                            let (till, made_at) = (held.till_id, held.made_at_ms);
+                            let found = makers_session(tx, till, maker, made_at).await?;
+                            let session = match found {
+                                Ok(session) => session,
+                                Err(code) => return refuse(code),
+                            };
                             let skip_by = match stock_choice(tx, &held, stock, reviewer).await? {
                                 Ok(skip_by) => skip_by,
                                 Err(code) => return refuse(code),
@@ -1220,6 +1368,7 @@ pub async fn resolve_held_sale(
                             let decided = make_sale_from_held(
                                 tx,
                                 &held,
+                                (maker, session),
                                 new_sale_id,
                                 "resolve_held_sale",
                                 skip_by,
@@ -1261,10 +1410,9 @@ pub async fn resolve_held_sale(
                 }
                 Ok(Decision::Commit {
                     result,
-                    audit: audit.reason(if self_reviewed {
-                        format!("{SELF_REVIEWED}; {reason}")
-                    } else {
-                        reason
+                    audit: audit.reason(match review_reason(self_reviewed, made_by) {
+                        Some(review) => format!("{review}; {reason}"),
+                        None => reason,
                     }),
                     events,
                 })
@@ -1300,7 +1448,9 @@ pub async fn list_held_sales(
     let rows: Vec<(Uuid, String)> = tx
         .fetch_all(
             sqlx::query_as(
-                "SELECT h.sale_id, json_build_object( \
+                concat!("SELECT h.sale_id, json_build_object( \
+                   'possible_maker_user_ids', CASE WHEN h.status = 'held' THEN \
+                     to_json(", possible_makers!(), ") ELSE '[]'::json END, \
                    'sale_id', h.sale_id, 'status', h.status, 'reasons', h.reasons, \
                    'provisional_reference', h.provisional_ref, \
                    'made_at_ms', (extract(epoch FROM h.made_at) * 1000)::bigint, \
@@ -1316,7 +1466,7 @@ pub async fn list_held_sales(
                  WHERE ($1::text IS NULL OR h.status = $1) \
                    AND ($2::uuid IS NULL OR h.sale_id < $2) \
                    AND ($4::text IS NULL OR h.provisional_ref = $4) \
-                 ORDER BY h.sale_id DESC LIMIT $3",
+                 ORDER BY h.sale_id DESC LIMIT $3"),
             )
             .bind(status)
             .bind(after)

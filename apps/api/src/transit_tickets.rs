@@ -21,6 +21,7 @@
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -201,6 +202,22 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "the till doesn't hold enough cash for this refund",
         ),
         "session_closed" => (StatusCode::CONFLICT, "this till has no open session"),
+        "session_not_makers" => (
+            StatusCode::CONFLICT,
+            "only a till session opened by the cashier who made this sale can take its cash",
+        ),
+        "till_in_another_branch" => (
+            StatusCode::CONFLICT,
+            "this till was in another branch when the sale was made; move it back to accept it",
+        ),
+        "maker_unclear" => (
+            StatusCode::CONFLICT,
+            "more than one cashier may have made this sale; say who did",
+        ),
+        "not_a_possible_maker" => (
+            StatusCode::CONFLICT,
+            "that person didn't have this till when the sale was made",
+        ),
         "trip_departed" => (StatusCode::CONFLICT, "this trip has departed"),
         "trip_cancelled" => (StatusCode::CONFLICT, "this trip was cancelled"),
         "fare_not_set" => (
@@ -846,12 +863,20 @@ async fn held_list(
     }
 }
 
+/// Who made a held ticket sale, when that isn't clear (optional body).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptBody {
+    made_by_user_id: Uuid,
+}
+
 /// `POST /v1/transit/sync/held/{id}/accept`: makes a held ticket sale a
 /// paid sale (V17).
 async fn held_accept(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
+    body: Bytes,
 ) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
@@ -863,8 +888,23 @@ async fn held_accept(
     let Some(key) = idempotency_key(&headers) else {
         return missing_key(&headers);
     };
-    let accepted =
-        db::accept_held_ticket_sale(&pool, &signed_in, key, request_id(&headers), sale_id).await;
+    let made_by = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<AcceptBody>(&body) {
+            Ok(body) => Some(body.made_by_user_id),
+            Err(_) => return invalid_request(&headers),
+        }
+    };
+    let accepted = db::accept_held_ticket_sale(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        sale_id,
+        made_by,
+    )
+    .await;
     command_response(
         &headers,
         "accept_held_ticket_sale",
@@ -2257,6 +2297,33 @@ mod tests {
             .await,
             "not_permitted"
         );
+
+        // Naming who made it (Mwapsam, 1 Jan 2027): only one who may have.
+        let third = offline_body(depot.trip, now, &format!("P-{code}-6"), 11_000, false);
+        assert_eq!(
+            sync(&router, &depot.host, third.clone()).await.status(),
+            StatusCode::ACCEPTED
+        );
+        let named = format!(
+            "/v1/transit/sync/held/{}/accept",
+            third["sale_id"].as_str().unwrap()
+        );
+        let maker = list["held"][0]["possible_maker_user_ids"][0].clone();
+        let name = async |body: Value| {
+            let (owner, key) = (Some(depot.owner.as_str()), key());
+            send(&router, "POST", &named, owner, Some(&key), Some(body)).await
+        };
+        assert_eq!(
+            refusal(name(json!({})).await, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+        let stranger = json!({ "made_by_user_id": Uuid::now_v7() });
+        assert_eq!(
+            refusal(name(stranger).await, StatusCode::CONFLICT).await,
+            "not_a_possible_maker"
+        );
+        let accepted = name(json!({ "made_by_user_id": maker })).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
 
         let accept = format!(
             "/v1/transit/sync/held/{}/accept",

@@ -11,12 +11,13 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::stock::{STOCK_BRANCH, one_branch, stock_branch};
 use crate::domain::product::{NewProduct, ProductChange, ProductFields, ProductFilter};
 
 /// DEC-31: Owner and Manager create and edit products and prices.
 const MANAGE: &str = "catalogue.manage";
 /// DEC-31: every role reads products.
-const READ: &str = "catalogue.read";
+pub(super) const READ: &str = "catalogue.read";
 
 /// One product, as the API returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -29,12 +30,17 @@ pub struct Product {
     pub barcode: Option<String>,
     pub active: bool,
     pub version: i32,
-    /// How many are on hand, or `None` when stock isn't tracked (POS-13).
-    /// Below zero when more were sold than were counted.
+    /// How many are on hand in the reader's branch (a till's own, or the
+    /// business's only one), or `None` when stock isn't tracked there (POS-13)
+    /// or a member's business has several branches: those levels have their
+    /// own read, [`super::list_stock_levels`], and this field goes once the
+    /// apps use it (decided by Mwapsam 1 Jan 2027). Below zero when more were
+    /// sold than were counted.
     pub stock_on_hand: Option<i64>,
 }
 
-/// Products as [`Product`] reads them; the caller adds the rest.
+/// Products as [`Product`] reads them, with the stock of branch `$1`; the
+/// caller adds the rest, from `$2`.
 macro_rules! select_products {
     ($rest:literal) => {
         concat!(
@@ -42,20 +48,25 @@ macro_rules! select_products {
                     p.active, p.version, \
                     (SELECT l.on_hand FROM retail.stock_levels l \
                      WHERE l.organization_id = p.organization_id AND l.product_id = p.id \
-                       AND l.tracked) AS stock_on_hand \
+                       AND l.branch_ref = $1 AND l.tracked) AS stock_on_hand \
              FROM retail.products p ",
             $rest
         )
     };
 }
 
-/// The session organization's product, or `None`.
+/// The session organization's product with the stock of `branch`, or `None`.
 pub(super) async fn read_product(
     tx: &mut CommandTx<Retail>,
     product_id: Uuid,
+    branch: Option<Uuid>,
 ) -> Result<Option<Product>, sqlx::Error> {
-    tx.fetch_optional(sqlx::query_as(select_products!("WHERE p.id = $1")).bind(product_id))
-        .await
+    tx.fetch_optional(
+        sqlx::query_as(select_products!("WHERE p.id = $2"))
+            .bind(branch)
+            .bind(product_id),
+    )
+    .await
 }
 
 impl Product {
@@ -277,13 +288,16 @@ pub async fn update_product(
     );
     let editor = editor.into();
     let changer = editor.user_id();
+    let till = editor.till_id();
     editor
         .run(pool, MANAGE, command, |tx: &mut CommandTx<Retail>| {
             let change = change.clone();
             Box::pin(async move {
+                let branch = stock_branch(tx, till, None).await?.ok();
                 let current: Option<Product> = tx
                     .fetch_optional(
-                        sqlx::query_as(select_products!("WHERE p.id = $1 FOR UPDATE OF p"))
+                        sqlx::query_as(select_products!("WHERE p.id = $2 FOR UPDATE OF p"))
+                            .bind(branch)
                             .bind(product_id),
                     )
                     .await?;
@@ -380,6 +394,16 @@ pub enum ProductReader<'a> {
     Terminal(&'a Cashier),
 }
 
+impl ProductReader<'_> {
+    /// The till read from, if it is one.
+    pub(super) fn till_id(self) -> Option<Uuid> {
+        match self {
+            Self::Member(_) => None,
+            Self::Terminal(cashier) => Some(cashier.till_id()),
+        }
+    }
+}
+
 /// One page of the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProductPage {
@@ -396,7 +420,7 @@ pub struct ProductPage {
 /// by twice the 5 s a command's transaction may last (`transaction_timeout`,
 /// scanpay-tx). A change is stamped before it commits, so without that a
 /// change being saved during this read would be missed by every later one.
-const AS_OF: &str = "SELECT to_char((clock_timestamp() - interval '10 seconds') \
+pub(super) const AS_OF: &str = "SELECT to_char((clock_timestamp() - interval '10 seconds') \
                      AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
 
 /// The session organization's products by id, after `after`, at most
@@ -420,17 +444,26 @@ pub async fn list_products(
         }
     };
     let as_of = tx.fetch_scalar(sqlx::query_scalar(AS_OF)).await?;
+    let branches = tx
+        .fetch_all(
+            sqlx::query_as(STOCK_BRANCH)
+                .bind(reader.till_id())
+                .bind(None::<Uuid>),
+        )
+        .await?;
+    let branch = one_branch(branches).ok();
     // strpos and starts_with, not LIKE, so a % or _ in a search is a character.
     let mut products: Vec<Product> = tx
         .fetch_all(
             sqlx::query_as(select_products!(
-                "WHERE ($1::uuid IS NULL OR p.id > $1) AND (NOT $2 OR p.active) \
-                   AND ($4::text IS NULL OR p.barcode = $4) \
-                   AND ($5::text IS NULL OR strpos(lower(p.name), lower($5)) > 0 \
-                        OR strpos(p.sku, upper($5)) > 0 OR starts_with(p.barcode, $5)) \
-                   AND ($6::text IS NULL OR p.updated_at >= $6::timestamptz) \
-                 ORDER BY p.id LIMIT $3"
+                "WHERE ($2::uuid IS NULL OR p.id > $2) AND (NOT $3 OR p.active) \
+                   AND ($5::text IS NULL OR p.barcode = $5) \
+                   AND ($6::text IS NULL OR strpos(lower(p.name), lower($6)) > 0 \
+                        OR strpos(p.sku, upper($6)) > 0 OR starts_with(p.barcode, $6)) \
+                   AND ($7::text IS NULL OR p.updated_at >= $7::timestamptz) \
+                 ORDER BY p.id LIMIT $4"
             ))
+            .bind(branch)
             .bind(after)
             .bind(filter.active_only())
             .bind(i64::from(limit) + 1)

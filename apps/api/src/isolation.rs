@@ -1827,6 +1827,10 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             .await;
     }
 
+    client
+        .lists_none("/v1/stock", "/v1/stock", &b_bearer, &[&product])
+        .await;
+
     // Stock: B's owner may change stock, but not of A's product (POS-13).
     for (method, tail, body) in [
         ("DELETE", "tracking", None),

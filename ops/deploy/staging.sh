@@ -8,8 +8,8 @@
 #
 # It scripts the safe manual deploy (docs/engineering/staging-verification-checklist.md
 # §A, docs/runbooks/staging-deploy.md) and always takes the order
-# docs/runbooks/deploy-order.md requires: stop every worker, migrate, start the
-# new workers, then the new API.
+# docs/runbooks/deploy-order.md requires: stop every worker (and the API, when
+# a migration is waiting), migrate, start the new workers, then the new API.
 #
 # Prints the deploy record to stdout. Never prints .env values, connection
 # strings or container logs.
@@ -73,6 +73,8 @@ test "$(git rev-parse HEAD)" = "$commit" || fail "checkout did not land on $comm
 export SCANPAY_IMAGE_TAG="${commit:0:12}"
 log "building image scanpay:$SCANPAY_IMAGE_TAG"
 compose build --quiet migrate
+built_image_id="$(docker image inspect --format '{{.Id}}' "scanpay:$SCANPAY_IMAGE_TAG")" \
+  || fail "the built image scanpay:$SCANPAY_IMAGE_TAG is missing"
 
 # ---------------------------------------------------------------- backup
 # Migrations are forward-only (V21) and no other backups exist yet. The dump
@@ -87,22 +89,38 @@ test -s "$dump" || fail "the dump is empty; nothing was changed"
 
 before="$(applied_migrations)" || fail "could not read the applied migrations; nothing was changed"
 
-# ---------------------------------------------------------------- 4. stop workers
+# What this deploy will apply: the migrations in the checkout that the
+# database doesn't have.
+pending="$(comm -23 \
+  <(find migrations -maxdepth 1 -name '*.sql' -printf '%f\n' | cut -d_ -f1 | sort) \
+  <(printf '%s\n' "$before" | sed '/^$/d' | sort))"
+
+# ---------------------------------------------------------------- 4. stop
 log "stopping every worker"
 compose stop worker
 test -z "$(compose ps -q --status running worker)" || fail "a worker is still running"
 worker_stopped_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# An older API can fail on a newer schema (stock per branch, 20270102000000),
+# so it never runs across a migration, whatever the migration. With none
+# waiting it serves until the new one replaces it.
+api_stopped_at="not stopped (no migration waiting)"
+if [ -n "$pending" ]; then
+  log "stopping the API: migrations are waiting"
+  compose stop api
+  test -z "$(compose ps -q --status running api)" || fail "the API is still running; nothing was migrated. The worker is left STOPPED"
+  api_stopped_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+fi
 
 # ---------------------------------------------------------------- 5. migrate
 log "running migrate"
 if ! compose run --rm --no-deps migrate; then
   after="$(applied_migrations || true)"
   if [ "$after" = "$before" ] && [ -n "$previous_tag" ]; then
-    log "migrate failed and applied nothing: restarting the previous worker (scanpay:$previous_tag)"
-    SCANPAY_IMAGE_TAG="$previous_tag" compose up -d --no-deps worker
+    log "migrate failed and applied nothing: restarting the previous worker and API (scanpay:$previous_tag)"
+    SCANPAY_IMAGE_TAG="$previous_tag" compose up -d --no-deps worker api
     fail "migrate failed; the previous build is running again"
   fi
-  fail "migrate failed after applying some migrations. The worker is left STOPPED. Fix forward, or restore $dump with Mwapsam's approval (staging-verification-checklist.md §A, After)"
+  fail "migrate failed after applying some migrations. The worker and the API are left STOPPED. Fix forward, or restore $dump with Mwapsam's approval (staging-verification-checklist.md §A, After)"
 fi
 after="$(applied_migrations)"
 applied="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$after" | sed '/^$/d'))"
@@ -110,8 +128,6 @@ applied="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$a
 # The service's running container must be one created from the image this
 # deploy built: the same image id, not only the same name. A worker that is
 # merely running, or an API that answers /health, could still be the old one.
-built_image_id="$(docker image inspect --format '{{.Id}}' "scanpay:$SCANPAY_IMAGE_TAG")" \
-  || fail "the built image scanpay:$SCANPAY_IMAGE_TAG is missing"
 check_replaced() {
   local service="$1" container running_image running_name
   container="$(container_of "$service")"
@@ -124,13 +140,20 @@ check_replaced() {
 }
 
 # ---------------------------------------------------------------- 6. new workers
+# A worker that doesn't start, or doesn't stay up, fails the deploy, but only
+# after the new API is up: the old one may be stopped, and can't serve this
+# schema. Events wait for a worker.
+worker_problem=
 log "starting the new worker"
-compose up -d --no-deps --force-recreate worker
-check_replaced worker
 worker_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-sleep 10
-state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(container_of worker)")"
-[ "$state" = "true 0" ] || fail "the new worker is not running steadily (running, restarts: $state). The API was not replaced"
+if (compose up -d --no-deps --force-recreate worker && check_replaced worker); then
+  sleep 10
+  state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(container_of worker)" || true)"
+  [ "$state" = "true 0" ] || worker_problem="it is not running steadily (running, restarts: $state)"
+else
+  worker_problem="it did not start from the new image"
+fi
+[ -z "$worker_problem" ] || log "the new worker has a problem: $worker_problem. Starting the API all the same"
 
 # ---------------------------------------------------------------- 7. new API
 log "starting the new API"
@@ -143,6 +166,8 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ "$healthy" = yes ] || fail "the new API does not answer /health"
+[ -z "$worker_problem" ] \
+  || fail "the new API is serving, but the new worker has a problem: $worker_problem. Nothing it delivers happens until it is fixed"
 
 # ---------------------------------------------------------------- record
 cat <<RECORD
@@ -157,6 +182,7 @@ cat <<RECORD
 | Database dump (on the host) | \`$dump\` |
 | Worker stopped | $worker_stopped_at |
 | Worker started | $worker_started_at |
+| API stopped | $api_stopped_at |
 | API | answers /health |
 
 Migrations applied:

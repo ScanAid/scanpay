@@ -371,11 +371,14 @@ async fn v5_a_paid_bill_takes_exactly_its_units_out_of_stock_once() {
         10,
         &[
             "INSERT INTO retail.stock_levels (organization_id, product_id, tracked, on_hand, \
-               last_seq, updated_at) VALUES ($1::uuid, $4::uuid, true, 10, 1, clock_timestamp())",
+               last_seq, updated_at, branch_ref) \
+             VALUES ($1::uuid, $4::uuid, true, 10, 1, clock_timestamp(), \
+                     (SELECT branch_ref FROM retail.till_sessions WHERE id = $3::uuid)), \
+                    ($1::uuid, $4::uuid, true, 10, 1, clock_timestamp(), $2::uuid)",
             "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
-               quantity, on_hand_after, recorded_by_user_id, recorded_at) \
-             VALUES (gen_random_uuid(), $1::uuid, $4::uuid, 1, 'opening_count', 10, 10, \
-               $2::uuid, clock_timestamp())",
+               quantity, on_hand_after, recorded_by_user_id, recorded_at, branch_ref) \
+             SELECT gen_random_uuid(), $1::uuid, $4::uuid, 1, 'opening_count', 10, 10, $2::uuid, \
+               clock_timestamp(), branch_ref FROM retail.stock_levels WHERE product_id = $4::uuid",
         ],
     )
     .await
@@ -383,14 +386,32 @@ async fn v5_a_paid_bill_takes_exactly_its_units_out_of_stock_once() {
     let mut conn = producer(&org(10)).await;
     run(&mut conn, 10, &[PRODUCE, LINE, BILLED]).await.unwrap();
     const LEVEL: &str = "UPDATE retail.stock_levels SET on_hand = on_hand - 2, \
-           last_seq = last_seq + 1 WHERE product_id = $4::uuid";
+           last_seq = last_seq + 1 \
+         WHERE product_id = $4::uuid AND branch_ref = (SELECT branch_ref FROM retail.till_sessions WHERE id = $3::uuid)";
     const TAKE: &str = "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, \
-           kind, quantity, on_hand_after, bill_id, recorded_by_user_id, recorded_at) \
+           kind, quantity, on_hand_after, bill_id, recorded_by_user_id, recorded_at, \
+           branch_ref) \
          SELECT gen_random_uuid(), $1::uuid, $4::uuid, last_seq, 'bill', -2, on_hand, $7::uuid, \
-           $2::uuid, clock_timestamp() FROM retail.stock_levels WHERE product_id = $4::uuid";
+           $2::uuid, clock_timestamp(), branch_ref FROM retail.stock_levels \
+         WHERE product_id = $4::uuid AND branch_ref = (SELECT branch_ref FROM retail.till_sessions WHERE id = $3::uuid)";
     assert!(
         failed(run(&mut conn, 10, &[LEVEL, TAKE]).await),
         "only a paid bill moves stock"
+    );
+    // The same bill out of the other branch's stock ($2 stands for it).
+    const LEVEL_THERE: &str = "UPDATE retail.stock_levels SET on_hand = on_hand - 2, \
+           last_seq = last_seq + 1 WHERE product_id = $4::uuid AND branch_ref = $2::uuid";
+    const TAKE_THERE: &str = "INSERT INTO retail.stock_movements (id, organization_id, \
+           product_id, seq, kind, quantity, on_hand_after, bill_id, recorded_by_user_id, \
+           recorded_at, branch_ref) \
+         SELECT gen_random_uuid(), $1::uuid, $4::uuid, last_seq, 'bill', -2, on_hand, $7::uuid, \
+           $2::uuid, clock_timestamp(), branch_ref FROM retail.stock_levels \
+         WHERE product_id = $4::uuid AND branch_ref = $2::uuid";
+    let elsewhere = [CASH, PAID, CLOSED, LEVEL_THERE, TAKE_THERE];
+    let refused = run(&mut conn, 10, &elsewhere).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("in its own branch"),
+        "{refused}"
     );
     run(&mut conn, 10, &[CASH, PAID, CLOSED, LEVEL, TAKE])
         .await
@@ -400,9 +421,10 @@ async fn v5_a_paid_bill_takes_exactly_its_units_out_of_stock_once() {
         "once per bill and product"
     );
     let wrong = "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
-           quantity, on_hand_after, recorded_by_user_id, recorded_at) \
+           quantity, on_hand_after, recorded_by_user_id, recorded_at, branch_ref) \
          SELECT gen_random_uuid(), $1::uuid, $4::uuid, last_seq, 'bill', -2, on_hand, $2::uuid, \
-           clock_timestamp() FROM retail.stock_levels WHERE product_id = $4::uuid";
+           clock_timestamp(), branch_ref FROM retail.stock_levels \
+         WHERE product_id = $4::uuid AND branch_ref = (SELECT branch_ref FROM retail.till_sessions WHERE id = $3::uuid)";
     assert!(
         failed(run(&mut conn, 10, &[LEVEL, wrong]).await),
         "a bill movement names its bill"

@@ -83,9 +83,10 @@ tags:
       Stock levels (Phase 2, POS-13). A product is tracked from an opening
       count; completed sales take units out and returns put back only the lines
       their recorder says, in the same transaction, and Owners and Managers
-      record goods received and adjustments. The level is the product's
-      `stock_on_hand` (`null` when not tracked); it may go below zero when more
-      was sold than counted. Whole units only. Movements are never edited.
+      record goods received and adjustments. Each branch has its own stock
+      (1 Jan 2027): a sale takes from its till's branch, and returned goods go
+      back to the branch that sold them. The levels are at `GET /v1/stock`; one
+      may go below zero when more was sold than counted. Whole units only. Movements are never edited.
   - name: devices
   - name: pos
     description: Cashier sessions and till sessions. POS requests carry the cashier token.
@@ -1948,7 +1949,10 @@ paths:
         and the list holds that subject's pending `till_variance` or
         `cash_refund` request, so a manager's PIN can decide it there: the till
         names a subject it knows (its till session, a refund it asked for) and
-        sees nothing else. The cashier session must be live
+        sees nothing else. There a `till_variance` has no `amount_minor`
+        unless the signed-in member holds `cash.approve`, so a cashier can't
+        count again to match it; a manager sees it with their own token, or
+        signed in at the till. The cashier session must be live
         (`session_not_active`, `device_revoked`) and the cashier hold
         `till.operate`.
       operationId: listApprovals
@@ -4924,6 +4928,78 @@ paths:
           description: "`version_conflict`: someone changed it since you read it, so read it again (stored). `sku_taken` or `barcode_taken` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/stock:
+    get:
+      tags: [stock]
+      summary: Stock levels, branch by branch, and what changed since
+      description: |
+        Permission `catalogue.read` (every role), with a member's token or a
+        till terminal's cashier token. Each branch has its own stock of a
+        product (decided by Mwapsam 1 Jan 2027). A till gets its own branch's
+        levels; a member gets every branch's, or one's with `branch_id`.
+        Tracked products only, by product then branch.
+
+        To keep a copy up to date, read every page once and keep the `as_of`
+        of the first. Next time send it as `changed_since`: the answer holds
+        only levels that moved since, and those whose tracking stopped
+        (`tracked: false`). A level may come twice, never be missed. A till
+        moved to another branch has none of its levels, so its old `as_of` is
+        refused (`full_read_needed`): read everything again. Match
+        levels on `product_id` and `branch_id` together. Why a level changed
+        is in `GET /v1/products/{id}/stock/movements`.
+      operationId: listStockLevels
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: branch_id
+          in: query
+          required: false
+          description: One branch's levels. At a till, only its own is accepted.
+          schema: { type: string, format: uuid }
+        - name: changed_since
+          in: query
+          required: false
+          description: An `as_of` this list returned, unchanged.
+          schema: { type: string, example: 2027-01-01T09:31:50Z.all }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          description: Levels per page, 1 to 500 (default 100; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [levels, as_of, next_cursor]
+                properties:
+                  levels:
+                    type: array
+                    items: { $ref: "#/components/schemas/StockLevel" }
+                  as_of: { type: string, example: 2027-01-01T09:31:50Z.all, description: "When this was read, less ten seconds, and for which branch. Don't take it apart: send the first page's as `changed_since` next time." }
+                  next_cursor: { type: [string, "null"], description: "`null` on the last page." }
+        "400":
+          description: "`invalid_request` (a bad parameter or an unknown one) or `changed_since_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: closed, another organization's, or at a till any branch but its own."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`full_read_needed`: that `changed_since` was read for another branch, for example before the till was moved. Read every page without it, and drop the copy of the old branch."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products/{id}/stock/tracking:
     post:
       tags: [stock]
@@ -4960,6 +5036,7 @@ paths:
               required: [count]
               properties:
                 count: { type: integer, format: int64, minimum: 0, maximum: 1000000, example: 24 }
+                branch_id: { type: string, format: uuid, description: "Which branch (decided by Mwapsam 1 Jan 2027: each keeps its own stock). Needed once the business has several active branches (`branch_required`). At a till: its own, and may be left out." }
       responses:
         "200":
           description: Tracked. A retry with the same key and body returns the same product.
@@ -4974,10 +5051,10 @@ paths:
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `not_permitted` (a Cashier, at a till too)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          description: "`branch_not_found`: closed, another organization's, or at a till any branch but its own. `product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`stock_already_tracked` (stored) or `idempotency_conflict`."
+          description: "`branch_required`: the business has several branches, so name one. `stock_already_tracked` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
     delete:
@@ -4999,12 +5076,17 @@ paths:
           required: true
           description: A lower-case UUID, new for each request.
           schema: { type: string, format: uuid }
+        - name: branch_id
+          in: query
+          required: false
+          description: "Which branch (decided by Mwapsam 1 Jan 2027: each keeps its own stock). Needed once the business has several active branches (`branch_required`)."
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: Stopped. A retry with the same key returns the same product.
           content: { application/json: { schema: { $ref: "#/components/schemas/Product" } } }
         "400":
-          description: "`invalid_idempotency_key`."
+          description: "`invalid_idempotency_key` or `invalid_request` (a bad `branch_id`)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` (a cashier token is not accepted here). Checked first."
@@ -5013,10 +5095,10 @@ paths:
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          description: "`branch_not_found`: closed, another organization's, or at a till any branch but its own. `product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`stock_not_tracked` (stored) or `idempotency_conflict`."
+          description: "`branch_required`: the business has several branches, so name one. `stock_not_tracked` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products/{id}/stock/movements:
@@ -5054,6 +5136,7 @@ paths:
                 kind: { type: string, enum: [received, adjustment] }
                 quantity: { type: integer, format: int64, minimum: -1000000, maximum: 1000000, description: "Not 0. `received` is 1 or more; an adjustment may be negative.", example: 12 }
                 reason: { type: string, minLength: 1, maxLength: 200, example: Stock take }
+                branch_id: { type: string, format: uuid, description: "Which branch (decided by Mwapsam 1 Jan 2027: each keeps its own stock). Needed once the business has several active branches (`branch_required`)." }
       responses:
         "201":
           description: Recorded. A retry with the same key and body returns the same movement.
@@ -5068,10 +5151,10 @@ paths:
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
+          description: "`branch_not_found`: closed, another organization's, or at a till any branch but its own. `product_not_found`: no such product in this organization, or a malformed id (stored for a well-formed one)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`stock_not_tracked` (stored) or `idempotency_conflict`."
+          description: "`branch_required`: the business has several branches, so name one. `stock_not_tracked` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
     get:
@@ -5099,6 +5182,11 @@ paths:
           required: false
           description: Movements per page, 1 to 200 (default 50; Proposed).
           schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: "Which branch (decided by Mwapsam 1 Jan 2027: each keeps its own stock). Needed once the business has several active branches (`branch_required`)."
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: One page.
@@ -5125,7 +5213,10 @@ paths:
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
-          description: "`product_not_found`: no such product in this organization, or a malformed id."
+          description: "`branch_not_found`: closed, another organization's, or at a till any branch but its own. `product_not_found`: no such product in this organization, or a malformed id."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`branch_required`: the business has several branches, so name one."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales:
@@ -5436,8 +5527,21 @@ paths:
         prices the device charged** and its cash figures, made by the
         cashier who synced it at that device, completed with a receipt. Its
         `review_flags` are the reasons it was held. Its cash goes on the
-        till's session open now: with none open the answer is
-        `session_closed` and the sale stays held. Not the member who synced
+        till's open session, only if the cashier who made the sale opened it
+        (decided by Mwapsam 1 Jan 2027); otherwise it is refused
+        (`session_closed`, `session_not_makers`, or `till_in_another_branch`
+        if the till has moved since) and the sale stays held.
+
+        **Who made it.** Neither who uploaded the sale nor the device's clock
+        proves who made it, so `possible_maker_user_ids` on the held sale
+        lists who may have: the uploader, and whoever had the till open at
+        that time, give or take 10 minutes (or last before and first after,
+        if nobody had). With one, it is theirs. With several the answer is
+        `maker_unclear` until the reviewer names one in `made_by_user_id`;
+        one of the several can't be that reviewer (`self_review`), unless they
+        are the only active member. The sale is recorded as made by that cashier, and the
+        audit keeps that the reviewer said so.
+        Not the member who synced
         it (`self_review`), unless they are the organization's only active
         member, audited as self-reviewed (decided by Mwapsam 27 Dec 2026).
         Send an `Idempotency-Key`; a retry replays.
@@ -5467,15 +5571,16 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [stock]
+              minProperties: 1
               properties:
                 stock: { type: string, enum: [deduct, skip], description: Whether the product's latest opening count already holds this sale. }
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several." }
       responses:
         "200":
           description: The sale, completed, with `provisional_reference`, `made_at_ms` and `review_flags`.
           content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
         "400":
-          description: "`invalid_request` (a body that is not `{\"stock\": \"deduct\" or \"skip\"}`) or `invalid_idempotency_key`."
+          description: "`invalid_request` (an empty object, an unknown field, or a `stock` other than `deduct` or `skip`) or `invalid_idempotency_key`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first."
@@ -5487,7 +5592,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sync/held/{id}/reject:
@@ -5594,6 +5699,7 @@ paths:
                 resolution: { type: string, enum: [duplicate, reconcile, new_sale] }
                 reason: { type: string, minLength: 1, maxLength: 200, description: Why; no control characters. }
                 stock: { type: string, enum: [deduct, skip], description: "For `reconcile` and `new_sale` when a product's opening count was recorded after the sale was made: whether that count already holds it. Without it, `stock_decision_required` (stored; send it with a new `Idempotency-Key`). Ignored otherwise." }
+                made_by_user_id: { type: string, format: uuid, description: "For `reconcile` and `new_sale`: who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
       responses:
         "200":
           description: "The record (`duplicate`) or the completed sale (`reconcile`, `new_sale`), with how it was resolved. `sale_id` is the sale's own id: the original for the first two, the new one for `new_sale`."
@@ -5620,7 +5726,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`held_sale_not_open`, `not_a_collision`, `not_same_transaction`, `stock_decision_required`, `existing_sale_not_completed` (`duplicate`), `existing_sale_not_open` (`reconcile`), `session_closed` (`new_sale`, or `reconcile` if the sale's session is closed), `total_mismatch` or `change_mismatch` (all stored) or `idempotency_conflict`."
+          description: "`held_sale_not_open`, `not_a_collision`, `not_same_transaction`, `stock_decision_required`, `existing_sale_not_completed` (`duplicate`), `existing_sale_not_open` (`reconcile`), `session_closed` (`new_sale`, or `reconcile` if the sale's session is closed), `session_not_makers` (the cash would go on another cashier's session), `till_in_another_branch` (`new_sale`), `maker_unclear` or `not_a_possible_maker` (`reconcile` and `new_sale`, as for accepting), `total_mismatch` or `change_mismatch` (all stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sales/{id}:
@@ -6733,7 +6839,10 @@ paths:
         cash is the float plus the cash received by tenders, less the change
         given. Every count is kept. With no variance the session
         closes (200). With a variance it is held in `counting` and the answer
-        is `409 variance_needs_approval` carrying the figures; the count is
+        is `409 variance_needs_approval`. It carries the expected cash and the
+        variance only for a caller holding `till.manage` (Owner, Manager): a
+        cashier isn't shown them until the session closes, or a second count
+        could be made to match (decided by Mwapsam 1 Jan 2027). The count is
         recorded, so a retry with the same key gets the same answer. A later
         count with no variance closes it, and the worker then ends its
         pending approval request. Every variance needs approval
@@ -6814,7 +6923,7 @@ paths:
                   state: { type: string, enum: [open, counting] }
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
-                  expected_cash_minor: { type: integer, format: int64 }
+                  expected_cash_minor: { type: [integer, "null"], format: int64, description: "Only for a caller holding `till.manage`; `null` for a cashier, who counts without knowing it." }
                   opened_by_user_id: { type: string, format: uuid }
                   opened_at: { type: string, format: date-time }
         "401":
@@ -8984,10 +9093,13 @@ paths:
         live ticket now holds is dropped (the ticket has no seat). A boarded
         ticket is validated at the time of sale. On a departed or cancelled
         trip its unboarded tickets show `expired` and can't be refunded
-        through Scanpay. Its cash goes on the till's session open now: with
-        none open the answer is `session_closed` and the sale stays held. Not
+        through Scanpay. Its cash goes on the till's open session, only if
+        the cashier who made the sale opened it, as for a Retail sale;
+        otherwise it is refused and the sale stays held. Not
         the member who synced it (`self_review`), unless they are the
-        organization's only active member, audited as self-reviewed. No body.
+        organization's only active member, audited as self-reviewed. When more
+        than one cashier may have made it (`possible_maker_user_ids`), the
+        reviewer names which, as for a Retail sale; otherwise no body.
         Send an `Idempotency-Key`; a retry replays.
       operationId: acceptHeldTicketSale
       security: [{ bearer: [] }]
@@ -9001,12 +9113,22 @@ paths:
           in: header
           required: true
           schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [made_by_user_id]
+              properties:
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
       responses:
         "200":
           description: The ticket sale, paid.
           content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
         "400":
-          description: "`invalid_idempotency_key`."
+          description: "`invalid_idempotency_key`, or `invalid_request` for a body that is not as above."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first."
@@ -9018,7 +9140,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/transit/sync/held/{id}/reject:
@@ -9182,9 +9304,9 @@ components:
         till_session_id: { type: string, format: uuid }
         state: { type: string, enum: [closed, counting] }
         currency: { type: string }
-        expected_cash_minor: { type: integer, format: int64 }
+        expected_cash_minor: { type: [integer, "null"], format: int64, description: "`null` for a cashier while the session is `counting`." }
         counted_cash_minor: { type: integer, format: int64 }
-        variance_minor: { type: integer, format: int64, description: Counted minus expected. }
+        variance_minor: { type: [integer, "null"], format: int64, description: "Counted minus expected; `null` for a cashier while the session is `counting`." }
     Product:
       type: object
       required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version, stock_on_hand]
@@ -9197,15 +9319,25 @@ components:
         barcode: { type: [string, "null"], example: "6001234567890" }
         active: { type: boolean }
         version: { type: integer, description: Send it back to change the product. }
-        stock_on_hand: { type: [integer, "null"], format: int64, example: 24, description: "Units on hand, or `null` when stock isn't tracked. Below zero when more was sold than counted. Changing stock doesn't change `version`. A retry with the same Idempotency-Key returns the product as it was when first answered, so this and `version` can then be out of date: read the catalogue for the level now." }
+        stock_on_hand: { type: [integer, "null"], format: int64, example: 24, description: "Being replaced by `GET /v1/stock`; it goes once the apps use that (1 Jan 2027). Units on hand in a till's own branch, or in the business's only one; `null` when stock isn't tracked there, and for a member whose business has several branches. Below zero when more was sold than counted. Changing stock doesn't change `version`. A retry with the same Idempotency-Key returns the product as it was when first answered, so this and `version` can then be out of date: read the catalogue for the level now." }
+    StockLevel:
+      type: object
+      required: [product_id, branch_id, tracked, on_hand, updated_at]
+      properties:
+        product_id: { type: string, format: uuid }
+        branch_id: { type: string, format: uuid }
+        tracked: { type: boolean, description: "`false` only in a `changed_since` answer: tracking stopped there." }
+        on_hand: { type: [integer, "null"], format: int64, example: 24, description: "Whole units; `null` when not tracked. Below zero when more was sold than counted." }
+        updated_at: { type: string, format: date-time }
     StockMovement:
       type: object
-      required: [movement_id, product_id, seq, kind, quantity, on_hand, sale_id, return_id, reason, recorded_by_user_id, recorded_at]
+      required: [movement_id, product_id, branch_id, seq, kind, quantity, on_hand, sale_id, return_id, reason, recorded_by_user_id, recorded_at]
       properties:
         movement_id: { type: string, format: uuid }
         product_id: { type: string, format: uuid }
-        seq: { type: integer, format: int64, description: "The product's movement number, rising by one; also the page cursor." }
-        kind: { type: string, enum: [opening_count, received, adjustment, sale, return] }
+        branch_id: { type: string, format: uuid, description: "The branch whose stock moved." }
+        seq: { type: integer, format: int64, description: "The product's movement number in its branch, rising by one; also the page cursor." }
+        kind: { type: string, enum: [opening_count, received, adjustment, sale, return, bill], description: "`bill`: a paid Restaurant bill." }
         quantity: { type: integer, format: int64, description: "Units added to the level, negative when removed. An opening count's is the count less the level before it (the count itself the first time)." }
         on_hand: { type: integer, format: int64, description: The level after this movement. }
         sale_id: { type: [string, "null"], format: uuid, description: "Set for `sale`." }
@@ -9224,7 +9356,7 @@ components:
         made_at_ms: { type: integer, format: int64 }
     HeldSale:
       type: object
-      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
+      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
       properties:
         sale_id: { type: string, format: uuid }
         status: { type: string, enum: [held, accepted, rejected] }
@@ -9232,7 +9364,8 @@ components:
         provisional_reference: { type: string }
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
-        synced_by_user_id: { type: string, format: uuid }
+        synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, description: What the device's own prices come to. }
@@ -10028,7 +10161,7 @@ components:
         made_at_ms: { type: integer, format: int64 }
     TransitHeldTicketSale:
       type: object
-      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
+      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
       properties:
         sale_id: { type: string, format: uuid }
         trip_id: { type: string, format: uuid }
@@ -10037,7 +10170,8 @@ components:
         provisional_reference: { type: string }
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
-        synced_by_user_id: { type: string, format: uuid }
+        synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64 }

@@ -2,7 +2,10 @@
 //! by hand. Sales and returns move stock by themselves. The tables' checks
 //! say the same (migration `20261221000004`). Whole units only (V3 is Open).
 
-use crate::domain::sale::{SaleRefusal, void_reason};
+use crate::domain::{
+    sale::{SaleRefusal, void_reason},
+    tax::parse_instant,
+};
 
 /// The most units one movement or opening count holds (Proposed).
 pub const MAX_UNITS: i64 = 1_000_000;
@@ -19,6 +22,8 @@ pub enum StockRefusal {
     ReasonTooLong,
     #[error("a reason can't contain control characters")]
     ReasonInvalid,
+    #[error("changed_since is an `as_of` this list returned")]
+    ChangedSinceInvalid,
 }
 
 impl StockRefusal {
@@ -29,8 +34,16 @@ impl StockRefusal {
             Self::ReasonRequired => "reason_required",
             Self::ReasonTooLong => "reason_too_long",
             Self::ReasonInvalid => "reason_invalid",
+            Self::ChangedSinceInvalid => "changed_since_invalid",
         }
     }
+}
+
+/// Checks an `as_of` handed back as `changed_since`.
+pub fn changed_since(text: &str) -> Result<(), StockRefusal> {
+    parse_instant(text)
+        .map(|_| ())
+        .map_err(|_| StockRefusal::ChangedSinceInvalid)
 }
 
 /// The movements a member records.

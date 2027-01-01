@@ -461,7 +461,10 @@ pub async fn list_approvals(
 /// The pending request for `subject_id` (a till session's variance, a cash
 /// refund), read at a till by its signed-in cashier (`till.operate`), so a
 /// manager's PIN can decide it there. Knowing the subject is what lets the
-/// till find it; nothing else is listed there. At most one per kind.
+/// till find it; nothing else is listed there. At most one per kind. A cash
+/// difference has no amount here unless the signed-in member holds
+/// `cash.approve`: a cashier who knew it could count again to match (Mwapsam,
+/// 1 Jan 2027).
 pub async fn list_approvals_at_till(
     pool: &PgPool,
     cashier: &Cashier,
@@ -472,7 +475,12 @@ pub async fn list_approvals_at_till(
         .fetch_all(
             sqlx::query_as(
                 "SELECT id AS approval_id, kind, subject_id, subject_ref, currency::text AS currency, \
-                        amount_minor, requested_by_user_id, \
+                        CASE WHEN kind <> 'till_variance' OR EXISTS ( \
+                            SELECT 1 FROM organization.member_permissions_v1 \
+                            WHERE user_id = $2 AND permission_code = 'cash.approve' \
+                              AND membership_status = 'active') THEN amount_minor END \
+                            AS amount_minor, \
+                        requested_by_user_id, \
                         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                             AS created_at \
                  FROM workflow.approval_requests \
@@ -480,7 +488,8 @@ pub async fn list_approvals_at_till(
                    AND kind IN ('till_variance', 'cash_refund') \
                  ORDER BY created_at DESC, id",
             )
-            .bind(subject_id),
+            .bind(subject_id)
+            .bind(cashier.user_id()),
         )
         .await?;
     tx.finish().await?;

@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::offline::{HeldPage, SELF_REVIEWED, lock_device_references, sole_active_member};
+use super::offline::{
+    HeldPage, SELF_REVIEWED, decisions, lock_device_references, maker_of, makers_session,
+    possible_makers, review_reason, sole_active_member,
+};
 use super::organization_product::require_product;
 use super::sale::currency;
 use super::transit_ticket::{complete_ticket_sale, shown};
@@ -697,13 +700,18 @@ struct Held {
     tickets: Value,
     cash_received_minor: i64,
     change_minor: i64,
+    possible_makers: Vec<Uuid>,
 }
 
-const HELD: &str = "SELECT status, trip_id, till_id, device_ref, synced_by_user_id, \
-                    cashier_session_ref, provisional_ref, \
-                    (extract(epoch FROM made_at) * 1000)::bigint AS made_at_ms, reasons, \
-                    currency::text AS currency, tickets, cash_received_minor, change_minor \
-                    FROM retail.transit_held_ticket_sales WHERE sale_id = $1 FOR UPDATE";
+const HELD: &str = concat!(
+    "SELECT h.status, h.trip_id, h.till_id, h.device_ref, h.synced_by_user_id, \
+            h.cashier_session_ref, h.provisional_ref, \
+            (extract(epoch FROM h.made_at) * 1000)::bigint AS made_at_ms, h.reasons, \
+            h.currency::text AS currency, h.tickets, h.cash_received_minor, h.change_minor, ",
+    possible_makers!(),
+    " AS possible_makers FROM retail.transit_held_ticket_sales h \
+     WHERE h.sale_id = $1 FOR UPDATE OF h"
+);
 
 /// Reads the held sale and checks the reviewer may decide it: the refusal
 /// code when not.
@@ -762,18 +770,24 @@ fn held_tickets(tickets: &Value) -> Result<Vec<OfflineTicket>, sqlx::Error> {
 /// organization's), `held_sale_not_open`, `self_review` (the member who
 /// synced it, unless the only active member), `sale_exists` (the id is
 /// already a ticket sale: reject this one), `session_closed` (the till has no
-/// open session: open one, then accept). Audited.
+/// open session: open one, then accept), `session_not_makers`,
+/// `till_in_another_branch`,
+/// `maker_unclear` and `not_a_possible_maker` (its cash goes only on a session
+/// opened by the cashier who made it, whom the reviewer names with `made_by`
+/// when that isn't clear, as for a Retail sale). Audited.
 pub async fn accept_held_ticket_sale(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
+    made_by: Option<Uuid>,
 ) -> Result<Completed, CommandError> {
+    let canonical = format!("{sale_id}{}", decisions(None, made_by));
     let command = Command::new(
         "accept_held_ticket_sale",
         key,
-        Fingerprint::new(1, sale_id.to_string().as_bytes()),
+        Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     )
     .sensitive()
@@ -806,17 +820,15 @@ pub async fn accept_held_ticket_sale(
                 if exists {
                     return refuse("sale_exists");
                 }
-                let session: Option<(Uuid,)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id FROM retail.till_sessions \
-                             WHERE till_id = $1 AND state = 'open' FOR SHARE",
-                        )
-                        .bind(held.till_id),
-                    )
-                    .await?;
-                let Some((session_id,)) = session else {
-                    return refuse("session_closed");
+                let found = maker_of(tx, &held.possible_makers, made_by, reviewer).await?;
+                let maker = match found {
+                    Ok(maker) => maker,
+                    Err(code) => return refuse(code),
+                };
+                let found = makers_session(tx, held.till_id, maker, held.made_at_ms).await?;
+                let (session_id, _) = match found {
+                    Ok(session) => session,
+                    Err(code) => return refuse(code),
                 };
                 let Some(trip) = lock_trip(tx, held.trip_id).await? else {
                     return Err(sqlx::Error::RowNotFound);
@@ -843,7 +855,7 @@ pub async fn accept_held_ticket_sale(
                         trip_id: held.trip_id,
                         session_id,
                         till_id: held.till_id,
-                        user_id: held.synced_by_user_id,
+                        user_id: maker,
                         device_ref: held.device_ref,
                         cashier_session_ref: held.cashier_session_ref,
                         currency: sale_currency,
@@ -879,10 +891,9 @@ pub async fn accept_held_ticket_sale(
                 let audit = Audit::new("accept_held_ticket_sale", "held_ticket_sale", sale_id);
                 Ok(Decision::Commit {
                     result: shown(tx, sale_id).await?,
-                    audit: if self_reviewed {
-                        audit.reason(SELF_REVIEWED.into())
-                    } else {
-                        audit
+                    audit: match review_reason(self_reviewed, made_by) {
+                        Some(reason) => audit.reason(reason),
+                        None => audit,
                     },
                     events: vec![event],
                 })
@@ -981,7 +992,9 @@ pub async fn list_held_ticket_sales(
     let rows: Vec<(Uuid, String)> = tx
         .fetch_all(
             sqlx::query_as(
-                "SELECT h.sale_id, json_build_object( \
+                concat!("SELECT h.sale_id, json_build_object( \
+                   'possible_maker_user_ids', CASE WHEN h.status = 'held' THEN \
+                     to_json(", possible_makers!(), ") ELSE '[]'::json END, \
                    'sale_id', h.sale_id, 'trip_id', h.trip_id, 'status', h.status, \
                    'reasons', h.reasons, 'provisional_reference', h.provisional_ref, \
                    'made_at_ms', (extract(epoch FROM h.made_at) * 1000)::bigint, \
@@ -995,7 +1008,7 @@ pub async fn list_held_ticket_sales(
                  FROM retail.transit_held_ticket_sales h \
                  WHERE ($1::text IS NULL OR h.status = $1) \
                    AND ($2::uuid IS NULL OR h.sale_id < $2) \
-                 ORDER BY h.sale_id DESC LIMIT $3",
+                 ORDER BY h.sale_id DESC LIMIT $3"),
             )
             .bind(status)
             .bind(after)

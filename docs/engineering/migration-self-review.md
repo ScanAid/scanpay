@@ -1820,3 +1820,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** As before: `fit` runs first and holds the bill's lock |
 | 9 | A new migration; no earlier one is edited. No backfill and no stop; safe with the API before or after it, which refuses the same case itself (`split_changed`). 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |
+
+### `20270102000000`: stock per branch
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027**, with returned goods going back to the branch that sold them. No independent review yet; item 10 is open.
+- **Why:** each branch must be accountable for its own stock (Mwapsam, 1 Jan 2027; U6 as amended 27 Dec 2026). Until now a product had one level for the whole business.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270102000000_retail_stock_per_branch.sql`. It changes `retail` only; its backfill reads `shared.branches` as the owner, as `20261223000003` did. No cross-schema key, so a command checks that a branch is the business's; a sale's, bill's or return's is checked here |
+| 2 | Opens with the guard. No new table |
+| 3 | No role and no grant. The producer's INSERT covers the new column and it can't update it |
+| 4 | RLS: FORCE is lifted on three tables for the backfill and restored in the same transaction; a test checks all three afterwards. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** Tracked stock has a branch, and no movement is written without one. Each branch's level starts at its own opening count and continues its own movements. A sale or bill takes only from its till session's branch, and a return puts back only in its sale's. Every earlier rule holds within a branch |
+| 6 | **Changes to existing objects:** one column each on `stock_levels` and `stock_movements`; the levels' primary key and the movements' number key now include the branch (`NULLS NOT DISTINCT`, so an old total stays one); two functions replaced. Products, sales, bills, returns and `stock_skips` don't change |
+| 7 | Tests: 4 new in `stock_tables.rs`, one of them the upgrade, and a bill refused another branch's stock in `restaurant_bill_tables.rs`; the earlier stock tests pass, now naming a branch. All 409 `scanpay-db` tests passed on PostgreSQL **18.7**, not 17; CI runs 17. Two older tests that Restaurant's migrations left Retail alone now stop at their own migrations, since this one changes stock on purpose |
+| 8 | **Concurrency.** As before: a level's row is locked by its update, in product order within a branch |
+| 9 | A new migration; no earlier one is edited. **Backfill** as in the register. Forward-only. **Not compatible with an older API** (11 of its 12 stock tests fail), so the API is stopped for it: `docs/runbooks/deploy-order.md` |
+| 10 | Pending: complete on the pull request |

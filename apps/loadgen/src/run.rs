@@ -23,7 +23,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    config::{LoadConfig, SignIn},
+    config::{Flow, LoadConfig, SignIn},
     report::{RunFacts, render},
     stats::{Sample, summarize},
 };
@@ -35,8 +35,9 @@ const PRODUCTS: [(&str, i64); 3] = [
     ("Load test item 2", 2_250),
     ("Load test item 3", 990),
 ];
-/// The owner reads the sales list this often during the measured phase.
-const OWNER_READ_EVERY: Duration = Duration::from_secs(5);
+/// The steady read beside the cycles happens this often: the owner's sales
+/// list, or the kitchen screen's feed.
+const STEADY_READ_EVERY: Duration = Duration::from_secs(5);
 /// Refresh the owner's access token (15 minutes) well before it expires.
 const OWNER_REFRESH_EVERY: Duration = Duration::from_secs(600);
 
@@ -684,6 +685,131 @@ async fn cashier(
     taken
 }
 
+/// The measured cycles at one Restaurant terminal: a takeaway order of two
+/// dishes, sent to the kitchen, billed, paid in cash and its receipt read. The
+/// cash taken.
+async fn waiter(
+    api: Api,
+    pos: String,
+    products: Arc<Vec<(String, i64)>>,
+    cycles: u32,
+    interval: Duration,
+    offset: Duration,
+) -> i64 {
+    tokio::time::sleep(offset).await;
+    let mut taken = 0;
+    for cycle in 0..cycles {
+        let due = Instant::now() + interval;
+        let order = Uuid::now_v7();
+        match serve(&api, &pos, &products, order, cycle as usize).await {
+            Ok(paid) => taken += paid,
+            Err(failure) => {
+                // An open order would stop the till session closing.
+                warn!(failure = %failure.0, "an order failed; cancelling it");
+                let _ = api
+                    .call(
+                        Some("order.cancel"),
+                        200,
+                        Method::POST,
+                        &format!("/v1/restaurant/orders/{order}/cancel"),
+                        Some(&pos),
+                        Some(json!({ "reason": "load test: a step failed" })),
+                    )
+                    .await;
+            }
+        }
+        tokio::time::sleep_until(due.into()).await;
+    }
+    taken
+}
+
+/// One order from opening to receipt: what was paid. A bill that isn't paid
+/// is voided, which opens its order again.
+async fn serve(
+    api: &Api,
+    pos: &str,
+    products: &[(String, i64)],
+    order: Uuid,
+    cycle: usize,
+) -> Step<i64> {
+    let post = async |op, expect, path: String, body| {
+        api.call(Some(op), expect, Method::POST, &path, Some(pos), body)
+            .await
+    };
+    let get = async |op, path: &str| {
+        api.call(Some(op), 200, Method::GET, path, Some(pos), None)
+            .await
+    };
+    let orders = "/v1/restaurant/orders";
+    let body = json!({ "order_id": order });
+    post("order.open", 201, orders.to_owned(), Some(body)).await?;
+    for n in 0..2 {
+        let body = json!({ "product_id": products[(cycle + n) % 3].0, "quantity": 1 + n });
+        post(
+            "order.line",
+            201,
+            format!("{orders}/{order}/lines"),
+            Some(body),
+        )
+        .await?;
+    }
+    post("order.send", 201, format!("{orders}/{order}/tickets"), None).await?;
+    let bill = post("bill.make", 201, format!("{orders}/{order}/bill"), None).await?;
+    let total = number(&bill, "total_minor")?;
+    let bill = format!("/v1/restaurant/bills/{}", text(&bill, "bill_id")?);
+    let received = (total + 4_999) / 5_000 * 5_000;
+    let cash = json!({
+        "currency": CURRENCY,
+        "payable_minor": total,
+        "cash_received_minor": received,
+        "change_minor": received - total,
+    });
+    let paid = match post("bill.tender", 200, format!("{bill}/tenders"), Some(cash)).await {
+        Ok(paid) => paid,
+        Err(failure) => {
+            let reason = json!({ "reason": "load test: tender failed" });
+            let _ = post("bill.void", 200, format!("{bill}/void"), Some(reason)).await;
+            return Err(failure);
+        }
+    };
+    // Paid: nothing after this can undo it, and failures are only counted.
+    if let Ok(receipt) = text(&paid, "receipt_number") {
+        let path = format!("/v1/restaurant/receipts/{receipt}");
+        let _ = get("bill_receipt.read", &path).await;
+        if cycle % 10 == 9 {
+            let _ = post(
+                "bill_receipt.reprint",
+                201,
+                format!("{path}/reprints"),
+                None,
+            )
+            .await;
+            let _ = get("menu.read", "/v1/restaurant/menu").await;
+            let _ = get("bills.list", "/v1/restaurant/bills?limit=50").await;
+        }
+    }
+    Ok(total)
+}
+
+/// Reads the kitchen feed after `after`, as a kitchen screen does: the last
+/// feed number it now has.
+async fn kitchen_feed(api: &Api, op: &'static str, pos: &str, after: i64) -> Step<i64> {
+    let page = api
+        .call(
+            Some(op),
+            200,
+            Method::GET,
+            &format!("/v1/restaurant/tickets?after={after}&limit=200"),
+            Some(pos),
+            None,
+        )
+        .await?;
+    let last = page["tickets"]
+        .as_array()
+        .and_then(|tickets| tickets.last());
+    last.map_or(Ok(after), |ticket| number(ticket, "feed_no"))
+}
+
 /// Closes a terminal's till session at its expected cash, after checking
 /// that figure is exactly the start plus the cash taken; then ends its
 /// cashier session and revokes the device. Every step is attempted.
@@ -834,6 +960,21 @@ pub async fn run(config: LoadConfig) -> ExitCode {
         }
     };
 
+    // The kitchen screen starts from what an earlier run left behind.
+    let mut fed = 0;
+    if config.flow == Flow::Restaurant {
+        loop {
+            match kitchen_feed(&api, "setup.kitchen_feed", &terminals[0].pos, fed).await {
+                Ok(last) if last > fed => fed = last,
+                Ok(_) => break,
+                Err(failure) => {
+                    error!(failure = %failure.0, "the kitchen feed can't be read");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
     info!("measuring");
     let started_at = now_rfc3339();
     let measured_from = Instant::now();
@@ -844,18 +985,18 @@ pub async fn run(config: LoadConfig) -> ExitCode {
         .iter()
         .enumerate()
         .map(|(i, terminal)| {
-            tokio::spawn(cashier(
-                api.clone(),
-                terminal.pos.clone(),
-                products.clone(),
-                config.cycles,
-                config.interval,
-                stagger * i as u32,
-            ))
+            let (api, pos, products) = (api.clone(), terminal.pos.clone(), products.clone());
+            let (cycles, interval, offset) = (config.cycles, config.interval, stagger * i as u32);
+            match config.flow {
+                Flow::Retail => tokio::spawn(cashier(api, pos, products, cycles, interval, offset)),
+                Flow::Restaurant => {
+                    tokio::spawn(waiter(api, pos, products, cycles, interval, offset))
+                }
+            }
         })
         .collect();
     let mut last_refresh = Instant::now();
-    let mut next_read = Instant::now() + OWNER_READ_EVERY;
+    let mut next_read = Instant::now() + STEADY_READ_EVERY;
     while !tasks.iter().all(|task| task.is_finished()) {
         if Instant::now() >= next_read {
             if last_refresh.elapsed() >= OWNER_REFRESH_EVERY {
@@ -864,17 +1005,27 @@ pub async fn run(config: LoadConfig) -> ExitCode {
                 }
                 last_refresh = Instant::now();
             }
-            let _ = api
-                .call(
-                    Some("sales.list"),
-                    200,
-                    Method::GET,
-                    "/v1/sales?limit=50",
-                    Some(&owner.access),
-                    None,
-                )
-                .await;
-            next_read += OWNER_READ_EVERY;
+            match config.flow {
+                Flow::Retail => {
+                    let _ = api
+                        .call(
+                            Some("sales.list"),
+                            200,
+                            Method::GET,
+                            "/v1/sales?limit=50",
+                            Some(&owner.access),
+                            None,
+                        )
+                        .await;
+                }
+                Flow::Restaurant => {
+                    let pos = &terminals[0].pos;
+                    if let Ok(last) = kitchen_feed(&api, "kitchen.feed", pos, fed).await {
+                        fed = last;
+                    }
+                }
+            }
+            next_read += STEADY_READ_EVERY;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -917,6 +1068,7 @@ pub async fn run(config: LoadConfig) -> ExitCode {
         .collect::<Vec<_>>()
         .join("/");
     let facts = RunFacts {
+        flow: config.flow.as_str(),
         started_at,
         target,
         terminals: config.terminals,

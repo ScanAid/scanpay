@@ -297,3 +297,51 @@ async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
     assert!(replayed.replayed);
     assert!(matches!(replayed.outcome, Outcome::Succeeded(_)));
 }
+
+/// Mwapsam, 1 Jan 2027: a cashier who knew how much the count is out could
+/// count again to match it. The till still finds the request to decide.
+#[tokio::test]
+async fn accountability_a_cashier_finds_their_variance_request_without_its_amount() {
+    let pool = pool().await;
+    let (org, cashier_user, cashier) = shop(&pool, 90).await;
+    let session = Uuid::now_v7();
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "till_session.variance_held".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "till_session_cash_up".to_owned(),
+        aggregate_id: session,
+        aggregate_version: 1,
+        correlation_id: "req-held".to_owned(),
+        payload: json!({
+            "till_session_id": session,
+            "count_id": Uuid::now_v7(),
+            "currency": "ZMW",
+            "variance_minor": -500,
+            "counted_by_user_id": cashier_user.user_id,
+        }),
+        attempts: 0,
+    };
+    consumers::till_session_variance_held(&pool, &event)
+        .await
+        .unwrap();
+    let amount = async |who: &Cashier, subject: Uuid| {
+        let found = db::list_approvals_at_till(&pool, who, subject).await;
+        found.unwrap()[0].amount_minor
+    };
+    assert_eq!(amount(&cashier, session).await, None);
+    // A refund's amount is what the cashier asked for, so it stays.
+    let refund = refund_request(&pool, org, cashier_user.user_id).await;
+    assert_eq!(amount(&cashier, refund).await, Some(1_500));
+    // A manager signed in at the till sees what they decide.
+    let manager = member(org, 93, "manager").await;
+    let options = options().await;
+    let till = testing::seed_till(&options, org).await;
+    let device = testing::seed_device(&options, org, till, &[93; 8]).await;
+    let seeded = testing::seed_cashier_session(&options, &manager, org, device).await;
+    let manager = authenticate_cashier(&pool, &seeded.token).await;
+    let manager = manager.unwrap().unwrap();
+    assert_eq!(amount(&manager, session).await, Some(-500));
+}

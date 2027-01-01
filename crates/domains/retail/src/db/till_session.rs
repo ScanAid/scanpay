@@ -155,7 +155,9 @@ const CASH_UP: &str = "till_session_cash_up";
 /// workflow's approval; a later count may close it, and so may the
 /// approval of the latest count ([`close_approved_variance`]). A later count
 /// that matches publishes `till_session.variance_cleared`, so workflow ends
-/// the pending request instead of leaving it to be approved for nothing. Stored
+/// the pending request instead of leaving it to be approved for nothing. Until
+/// the session closes, the expected cash and the variance are shown only to a
+/// caller holding `till.manage` (Mwapsam, 1 Jan 2027). Stored
 /// refusals: `till_session_not_found` (also for another till's or
 /// organization's), `session_closed`, `currency_mismatch`, and
 /// `open_sales_remain` while the session has an open sale (each is tendered
@@ -221,22 +223,20 @@ pub async fn close_till_session(
                         code: "currency_mismatch",
                     });
                 }
-                if opener != user_id {
-                    let manages: bool = tx
-                        .fetch_scalar(
-                            sqlx::query_scalar(
-                                "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                let manages: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
                              WHERE user_id = $1 AND permission_code = 'till.manage' \
                                AND membership_status = 'active')",
-                            )
-                            .bind(user_id),
                         )
-                        .await?;
-                    if !manages {
-                        return Ok(Decision::Refuse {
-                            code: "not_permitted",
-                        });
-                    }
+                        .bind(user_id),
+                    )
+                    .await?;
+                if opener != user_id && !manages {
+                    return Ok(Decision::Refuse {
+                        code: "not_permitted",
+                    });
                 }
 
                 let open_sales: bool = tx
@@ -371,14 +371,17 @@ pub async fn close_till_session(
                 } else {
                     "count_till_session"
                 };
+                // A later count may still close the session, so a cashier whose
+                // count doesn't match isn't told by how much.
+                let shows = manages || next == TillSessionState::Closed;
                 Ok(Decision::Commit {
                     result: json!({
                         "till_session_id": till_session_id,
                         "state": next.as_str(),
                         "currency": counted.currency().as_str(),
-                        "expected_cash_minor": expected,
+                        "expected_cash_minor": shows.then_some(expected),
                         "counted_cash_minor": counted.amount_minor(),
-                        "variance_minor": variance,
+                        "variance_minor": shows.then_some(variance),
                     }),
                     audit: Audit::new(action, "till_session", till_session_id),
                     events: match (state, next) {
@@ -531,7 +534,9 @@ pub struct TillSession {
     pub state: String,
     pub currency: String,
     pub float_minor: i64,
-    pub expected_cash_minor: i64,
+    /// Only for a caller holding `till.manage`: a cashier counts without
+    /// knowing what to find (Mwapsam, 1 Jan 2027).
+    pub expected_cash_minor: Option<i64>,
     pub opened_by_user_id: Uuid,
     pub opened_at: String,
 }
@@ -548,10 +553,13 @@ pub async fn current_till_session(
             sqlx::query_as(
                 "SELECT s.id AS till_session_id, s.till_id, s.branch_ref AS branch_id, s.state, s.currency::text AS currency, \
                         s.float_minor, \
-                        (SELECT coalesce(sum(CASE WHEN m.kind IN ('change_out', 'refund_out', 'abandon_out') \
-                                                  THEN -m.amount_minor \
-                                                  ELSE m.amount_minor END), 0)::bigint \
-                         FROM retail.cash_movements m WHERE m.till_session_id = s.id) \
+                        CASE WHEN EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                                          WHERE user_id = $2 AND permission_code = 'till.manage' \
+                                            AND membership_status = 'active') THEN \
+                          (SELECT coalesce(sum(CASE WHEN m.kind IN ('change_out', 'refund_out', 'abandon_out') \
+                                                    THEN -m.amount_minor \
+                                                    ELSE m.amount_minor END), 0)::bigint \
+                           FROM retail.cash_movements m WHERE m.till_session_id = s.id) END \
                             AS expected_cash_minor, \
                         s.opened_by_user_id, \
                         to_char(s.opened_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
@@ -559,7 +567,8 @@ pub async fn current_till_session(
                  FROM retail.till_sessions s \
                  WHERE s.till_id = $1 AND s.state IN ('open', 'counting')",
             )
-            .bind(cashier.till_id()),
+            .bind(cashier.till_id())
+            .bind(cashier.user_id()),
         )
         .await?;
     tx.finish().await?;

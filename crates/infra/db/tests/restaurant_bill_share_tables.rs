@@ -1028,7 +1028,7 @@ async fn v32_the_shares_migration_leaves_running_bills_and_retail_as_they_were()
     let before = common::shop_tables(&mut conn).await;
     assert!(before.iter().any(|(name, _)| name == "products"));
     conn.close().await.unwrap();
-    common::migrate_rest(&options).await.unwrap();
+    common::migrate_to(&options, 20_270_101_000_002).await;
 
     let mut conn = PgConnection::connect_with(&options).await.unwrap();
     assert_eq!(

@@ -240,6 +240,7 @@ Decided by Mwapsam while aligning the Android POS design with the backend (`docs
 **Held offline sales at cash-up (slice 2f).**
 1. Before cash-up the app uploads every unsent sale. A till session can't close while a sale it synced is held (`held_sales_remain`). The first time this happens in a till session, each Owner and each Manager with `sync.review` gets one SMS.
 2. A Manager or Owner decides each held sale with a step-up: at the till with their PIN, or from their phone. The member who made the sale never decides it; a Manager's own sale needs an Owner, except an Owner working alone (flagged).
+   Its cash goes only on a till session opened by the cashier who made it (built 1 Jan 2027, Retail and Transit): until they open the till it stays held (`session_not_makers`). Who made a held sale is never taken from who uploaded it or from the device's clock alone: each held sale lists who may have (`possible_maker_user_ids`: the uploader, and whoever had the till open then, give or take 10 minutes), and when there are several the reviewer names one (`made_by_user_id`, kept in the audit; `maker_unclear`, `not_a_possible_maker`). Nobody who may have made it decides whose it is (`self_review`). A sale made before its till moved to another branch is accepted only with the till back in that branch (`till_in_another_branch`), or rejected.
 3. A rejected sale needs a reason. Its cash shows as over at cash-up, and every rejected sale is named at cash-up and in reports, even when the drawer matches.
 
 **ScanPay staff actions on Owners (slice S).** With exactly two active Owners, ScanPay staff may suspend or remove one. For a sole Owner who has lost their number, staff may move the account to a new number. Each needs an identity check (an ID document plus a call back to the number on record, or an in-person check) and a second staff member's approval. Never the last active Owner. For a number move, the old number's sessions and devices are revoked, and both numbers get an SMS.
@@ -454,7 +455,7 @@ Two requests: create the sale open, then tender it (CR-V20, approved 17 Dec 2026
 ### 6.6 Cash-up (variance approval Phase 1; refunds Phase 2; both built 19 Dec 2026)
 
 1. Count the drawer: `POST /v1/till-sessions/{id}/close` with the counted cash.
-2. The server computes expected cash: float + net retained − refunds paid out. It records counted cash and the variance.
+2. The server computes expected cash: float + net retained − refunds paid out. It records counted cash and the variance. A cashier isn't shown the expected cash or the variance until the session closes; an Owner or Manager is (1 Jan 2027).
 3. **Refusal:** `variance_needs_approval`, until an Owner or Manager approves (DEC-37; safe default: every variance). The held count becomes a pending request: `GET /v1/approvals`. A newer count replaces it.
 4. An Owner or Manager who isn't the counter approves or rejects it with a reason: `POST /v1/approvals/{id}/approve` or `/reject`. Refusals: `self_approval` (for a variance, unless the organization has a single member), `approval_not_pending`, `approval_not_found`, `reason_required`.
 5. On approval the worker closes the session with the approved count, if it is still the session's latest; otherwise nothing closes and the cashier counts again. A rejection leaves the session in `counting`. Approval never moves money.

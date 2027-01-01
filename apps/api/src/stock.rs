@@ -2,15 +2,19 @@
 //! /v1/products/{id}/stock/tracking` start and stop tracking, and `POST` and
 //! `GET /v1/products/{id}/stock/movements` record goods received or an
 //! adjustment and read the history. Sales and returns move stock by
-//! themselves; there is no endpoint for that.
+//! themselves; there is no endpoint for that. `GET /v1/stock` reads the
+//! levels, branch by branch.
+//!
+//! Each branch has its own stock (decided by Mwapsam 1 Jan 2027). A till works
+//! on its own; a member names one with `branch_id`, unless the business has
+//! only one (`branch_required`).
 //!
 //! Changing stock needs `stock.manage` (Owner, Manager). The opening count
 //! also takes a till terminal's cashier token, so a Manager's PIN sign-in at
 //! a till is enough (decided 27 Dec 2026, slice 2e); the rest take a
 //! member's token only. The history needs
-//! `sale.read` (every role but Cashier); the level itself is the product's
-//! `stock_on_hand`, read with the catalogue by every role and by a till
-//! terminal. Every check runs inside the transaction and the organization
+//! `sale.read` (every role but Cashier); the levels need `catalogue.read`, every
+//! role, and also take a till terminal's token. Every check runs inside the transaction and the organization
 //! comes from the session (R-01). Handlers authenticate, then check the key,
 //! the id and the body, then call retail, so an unauthenticated caller learns
 //! nothing. Reasons and bodies are never logged.
@@ -23,10 +27,10 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use scanpay_retail::{
-    db,
+    db::{self, LevelCursor, ProductReader, StockFilter},
     domain::stock::{RecordedKind, RecordedMovement, StockRefusal, opening_count},
 };
 use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
@@ -37,7 +41,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, reader, signed_in},
+    caller::{Api, Reader, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
@@ -47,9 +51,13 @@ const BODY_LIMIT: usize = 4 * 1024;
 /// (Proposed, 05 §2).
 const PAGE_DEFAULT: u16 = 50;
 const PAGE_MAX: u16 = 200;
+/// Levels per page, as for products.
+const LEVELS_DEFAULT: u16 = 100;
+const LEVELS_MAX: u16 = 500;
 
 pub fn routes(api: Api) -> Router {
     Router::new()
+        .route("/v1/stock", get(levels))
         .route("/v1/products/{id}/stock/tracking", post(start).delete(stop))
         .route("/v1/products/{id}/stock/movements", post(record).get(list))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -60,6 +68,23 @@ pub fn routes(api: Api) -> Router {
 #[serde(deny_unknown_fields)]
 struct StartBody {
     count: i64,
+    branch_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchQuery {
+    branch_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LevelsQuery {
+    branch_id: Option<Uuid>,
+    /// An `as_of` this list returned.
+    changed_since: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -75,11 +100,13 @@ struct MovementBody {
     kind: Kind,
     quantity: i64,
     reason: Option<String>,
+    branch_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
+    branch_id: Option<Uuid>,
     before: Option<i64>,
     limit: Option<u16>,
 }
@@ -101,6 +128,18 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "device_revoked" => (StatusCode::FORBIDDEN, "this device has been revoked"),
         "product_not_found" => (StatusCode::NOT_FOUND, "no such product here"),
+        "branch_not_found" => (
+            StatusCode::NOT_FOUND,
+            "no such branch here, or not this till's",
+        ),
+        "full_read_needed" => (
+            StatusCode::CONFLICT,
+            "that was read for another branch; read this one in full",
+        ),
+        "branch_required" => (
+            StatusCode::CONFLICT,
+            "this business has several branches; say which one",
+        ),
         "stock_already_tracked" => (
             StatusCode::CONFLICT,
             "this product's stock is already tracked",
@@ -218,9 +257,9 @@ async fn start(
         Ok(count) => count,
         Err(err) => return invalid(&headers, err),
     };
+    let stock = (product_id, body.branch_id);
     let result =
-        db::start_stock_tracking(&pool, &caller, key, request_id(&headers), product_id, count)
-            .await;
+        db::start_stock_tracking(&pool, &caller, key, request_id(&headers), stock, count).await;
     command_response(
         &headers,
         "start_stock_tracking",
@@ -234,6 +273,7 @@ async fn stop(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
+    query: Result<Query<BranchQuery>, QueryRejection>,
 ) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
@@ -245,8 +285,11 @@ async fn stop(
     let Some(product_id) = product_id(id) else {
         return refusal(&headers, "product_not_found");
     };
-    let result =
-        db::stop_stock_tracking(&pool, &signed_in, key, request_id(&headers), product_id).await;
+    let Ok(Query(BranchQuery { branch_id })) = query else {
+        return invalid_request(&headers);
+    };
+    let stock = (product_id, branch_id);
+    let result = db::stop_stock_tracking(&pool, &signed_in, key, request_id(&headers), stock).await;
     command_response(
         &headers,
         "stop_stock_tracking",
@@ -288,7 +331,7 @@ async fn record(
         &signed_in,
         key,
         request_id(&headers),
-        product_id,
+        (product_id, body.branch_id),
         &movement,
     )
     .await;
@@ -321,11 +364,56 @@ async fn list(
     if !(1..=PAGE_MAX).contains(&limit) {
         return invalid_request(&headers);
     }
-    match db::list_stock_movements(&pool, &signed_in, product_id, query.before, limit).await {
+    let stock = (product_id, query.branch_id);
+    match db::list_stock_movements(&pool, &signed_in, stock, query.before, limit).await {
         Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_stock_movements"),
         // A read stores no key.
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+/// `GET /v1/stock`: the levels of a till's own branch, or for a member of one
+/// branch or all of them, by product then branch.
+async fn levels(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<LevelsQuery>, QueryRejection>,
+) -> Response {
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = query.limit.unwrap_or(LEVELS_DEFAULT);
+    let Ok(after) = query
+        .cursor
+        .as_deref()
+        .map(str::parse::<LevelCursor>)
+        .transpose()
+    else {
+        return invalid_request(&headers);
+    };
+    if !(1..=LEVELS_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    let filter = match StockFilter::parse(query.branch_id, query.changed_since.as_deref()) {
+        Ok(filter) => filter,
+        Err(err) => return invalid(&headers, err),
+    };
+    let who = match &caller {
+        Reader::Member(signed_in) => ProductReader::Member(signed_in),
+        Reader::Terminal(cashier) => ProductReader::Terminal(cashier),
+    };
+    match db::list_stock_levels(&pool, who, &filter, after, limit).await {
+        Ok(page) => (StatusCode::OK, Json(json!(page))).into_response(),
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_stock_levels"),
         Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
             unauthenticated(&headers)
         }
@@ -343,7 +431,7 @@ mod tests {
     use scanpay_tx::testing::{self, SeededUser};
     use scanpay_types::OrganizationId;
     use serde_json::{Value, json};
-    use sqlx::postgres::PgConnectOptions;
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
     use tokio::sync::OnceCell;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -933,6 +1021,195 @@ mod tests {
             "product_not_found"
         );
         assert_eq!(on_hand(&router, &bearer, &soda).await, 24, "untouched");
+    }
+
+    async fn stock(router: &Router, bearer: Option<&str>, query: &str) -> Response<Body> {
+        send(
+            router,
+            "GET",
+            &format!("/v1/stock{query}"),
+            bearer,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Mwapsam, 1 Jan 2027: each branch must be accountable on its own.
+    #[tokio::test]
+    async fn u6_each_branch_has_its_own_stock_and_a_member_names_it() {
+        let router = router().await;
+        let (owner, cashier) = (user(60).await, user(61).await);
+        let org = organization(&owner).await;
+        testing::seed_member(&options().await, org, cashier.user_id, "cashier", "active").await;
+        let bearer = bound(&owner, org).await;
+        let soda = new_product(&router, &bearer, 600, "Soda").await;
+        // One branch: nobody has to name it.
+        let counted = track(&router, &bearer, 601, &soda, json!({ "count": 9 })).await;
+        assert_eq!(counted.status(), StatusCode::OK);
+        let till = terminal(&cashier, org, 60).await;
+
+        let second = Uuid::now_v7();
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query(
+            "INSERT INTO shared.branches (id, organization_id, code, name, status, is_default, \
+               created_by_user_id, created_at, version) \
+             VALUES ($1, $2, 'B02', 'Second', 'active', false, $2, clock_timestamp(), 1)",
+        )
+        .bind(second)
+        .bind(org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let movements = format!("/v1/products/{soda}/stock/movements");
+        let tracking = format!("/v1/products/{soda}/stock/tracking");
+        let one = json!({ "kind": "received", "quantity": 1 });
+        for (n, method, uri, body) in [
+            (602, "POST", &tracking, Some(json!({ "count": 4 }))),
+            (603, "POST", &movements, Some(one)),
+            (604, "DELETE", &tracking, None),
+            (605, "GET", &movements, None),
+        ] {
+            let body = body.map(|b| b.to_string());
+            let k = key(n);
+            let sent = send(
+                &router,
+                method,
+                uri,
+                Some(&bearer),
+                Some(&k),
+                body.as_deref(),
+            )
+            .await;
+            assert_eq!(
+                refusal(sent, StatusCode::CONFLICT).await,
+                "branch_required",
+                "{method} {uri}"
+            );
+        }
+        let there = json!({ "count": 4, "branch_id": second });
+        let counted = track(&router, &bearer, 606, &soda, there.clone()).await;
+        assert_eq!(json_body(counted).await["stock_on_hand"], 4);
+        let again = track(&router, &bearer, 606, &soda, there).await;
+        assert_eq!(again.status(), StatusCode::OK, "a retry replays");
+        let elsewhere = json!({ "count": 4 });
+        assert_eq!(
+            refusal(
+                track(&router, &bearer, 606, &soda, elsewhere).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict",
+            "another branch is another request"
+        );
+        let took = json!({ "kind": "received", "quantity": 2, "branch_id": second });
+        let took = json_body(record(&router, &bearer, 607, &soda, took).await).await;
+        assert_eq!(
+            (&took["branch_id"], &took["on_hand"]),
+            (&json!(second), &json!(6))
+        );
+        let query = format!("?branch_id={second}");
+        let page = json_body(history(&router, Some(&bearer), &soda, &query).await).await;
+        assert_eq!(page["movements"].as_array().unwrap().len(), 2);
+
+        let all = json_body(stock(&router, Some(&bearer), "").await).await;
+        assert_eq!(all["levels"].as_array().unwrap().len(), 2, "{all}");
+        let first = json_body(stock(&router, Some(&bearer), "?limit=1").await).await;
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let rest = stock(&router, Some(&bearer), &format!("?limit=1&cursor={cursor}")).await;
+        let rest = json_body(rest).await;
+        assert_eq!(rest["levels"][0], all["levels"][1]);
+        assert!(rest["next_cursor"].is_null());
+        let one = json_body(stock(&router, Some(&bearer), &query).await).await;
+        assert_eq!(one["levels"][0]["on_hand"], 6);
+        // A cashier at a till: their own branch, and no other.
+        let own = json_body(stock(&router, Some(&till), "").await).await;
+        assert_eq!(own["levels"].as_array().unwrap().len(), 1);
+        assert_eq!(own["levels"][0]["on_hand"], 9);
+        assert_eq!(
+            refusal(
+                stock(&router, Some(&till), &query).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
+        assert_eq!(on_hand(&router, &till, &soda).await, 9);
+        assert_eq!(on_hand(&router, &bearer, &soda).await, Value::Null);
+
+        let stopped = send(
+            &router,
+            "DELETE",
+            &format!("{tracking}{query}"),
+            Some(&bearer),
+            Some(&key(608)),
+            None,
+        )
+        .await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        let as_of = all["as_of"].as_str().unwrap();
+        let changed = stock(&router, Some(&bearer), &format!("?changed_since={as_of}")).await;
+        let changed = json_body(changed).await;
+        let elsewhere = one["as_of"].as_str().unwrap();
+        assert_eq!(
+            refusal(
+                stock(&router, Some(&till), &format!("?changed_since={elsewhere}")).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "full_read_needed"
+        );
+        let gone = changed["levels"].as_array().unwrap().iter();
+        let gone = gone.filter(|l| l["tracked"] == false && l["on_hand"].is_null());
+        assert_eq!(gone.count(), 1, "{changed}");
+    }
+
+    #[tokio::test]
+    async fn u6_bad_stock_reads_are_refused_and_another_organization_shows_nothing() {
+        let router = router().await;
+        let owner = user(65).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        for (query, code) in [
+            ("?limit=0", "invalid_request"),
+            ("?limit=501", "invalid_request"),
+            ("?cursor=nope", "invalid_request"),
+            ("?branch_id=nope", "invalid_request"),
+            ("?product=1", "invalid_request"),
+            ("?changed_since=yesterday", "changed_since_invalid"),
+            (
+                "?changed_since=2027-01-01T00:00:00Z",
+                "changed_since_invalid",
+            ),
+        ] {
+            let refused = stock(&router, Some(&bearer), query).await;
+            assert_eq!(
+                refusal(refused, StatusCode::BAD_REQUEST).await,
+                code,
+                "{query}"
+            );
+        }
+        assert_eq!(
+            stock(&router, None, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let soda = new_product(&router, &bearer, 650, "Soda").await;
+        let counted = track(&router, &bearer, 651, &soda, json!({ "count": 9 })).await;
+        assert_eq!(counted.status(), StatusCode::OK);
+        let level = json_body(stock(&router, Some(&bearer), "").await).await["levels"][0].clone();
+        let stranger = user(66).await;
+        let other = bound(&stranger, organization(&stranger).await).await;
+        let none = json_body(stock(&router, Some(&other), "").await).await;
+        assert_eq!(none["levels"], json!([]));
+        let theirs = format!("?branch_id={}", level["branch_id"].as_str().unwrap());
+        assert_eq!(
+            refusal(
+                stock(&router, Some(&other), &theirs).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "branch_not_found"
+        );
     }
 
     #[tokio::test]

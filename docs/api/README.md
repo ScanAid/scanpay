@@ -78,7 +78,7 @@ With option (b), the code arrives as an SMS in Africa's Talking's sandbox simula
 
 ## Start everything
 
-In PowerShell, from the repo folder:
+On Linux, macOS or Git Bash, follow [the README](../../README.md#start-it). In PowerShell, from the repo folder:
 
 1. The database: `docker compose up -d`
 2. Migrations, as the migrator (see [the database-roles runbook](../runbooks/database-roles.md)):
@@ -93,15 +93,21 @@ In PowerShell, from the repo folder:
 
 The API and the worker refuse to start until every migration is applied ("schema not current"): run step 2 again after pulling new migrations.
 
-## Walk-through (Git Bash)
+## Walk-through
 
-Use Git Bash for this part: it has `curl` and `openssl`, which the device key needs. Run the steps in one Git Bash window, because later steps reuse variables from earlier ones.
+Use a Linux shell, or Git Bash on Windows: it needs `curl` and `openssl`. On macOS, write `base64` for `base64 -w0`. Run the steps in one Git Bash window, because later steps reuse variables from earlier ones.
 
 ```sh
 API=http://127.0.0.1:3000
 PHONE=+260971234567
 # Pulls one string field out of a JSON response: field <name> <json>
 field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+# A new lower-case UUID, for each command's Idempotency-Key
+newkey() {
+  cat /proc/sys/kernel/random/uuid 2>/dev/null \
+    || uuidgen 2>/dev/null | tr 'A-Z' 'a-z' | grep . \
+    || powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'
+}
 ```
 
 **0. Check the API is up.**
@@ -145,7 +151,7 @@ Expect `200` with tokens, and `"new_user":true` if this signed up an invited num
 **4. Register a business and accept it.** ScanPay registers businesses (slice R1): give your user the `register_business` grant first (`docs/runbooks/staff-grants.md`, "Give a grant"). On a developer's machine you can register your own phone as the owner, then accept the registration yourself. Each new command needs a new lower-case UUID as its key:
 
 ```sh
-KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+KEY=$(newkey)
 R=$(curl -s -X POST $API/v1/organizations -H 'content-type: application/json' \
   -H "authorization: Bearer $TOKEN" -H "idempotency-key: $KEY" \
   -d "{\"legal_name\":\"Kabwe Traders Ltd\",\"trading_name\":\"Kabwe Mart\",\"owner_phone\":\"$PHONE\",\"tpin\":\"1000000001\"}"); echo "$R"
@@ -153,10 +159,10 @@ ORG=$(field organization_id "$R")
 CLAIM=$(field founding_claim_id "$R")
 curl -s $API/v1/me/founding-claims -H "authorization: Bearer $TOKEN"; echo
 curl -s -X POST $API/v1/founding-claims/$CLAIM/accept -H "authorization: Bearer $TOKEN" \
-  -H "idempotency-key: $(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')"; echo
+  -H "idempotency-key: $(newkey)"; echo
 ```
 
-Expect `201` with `organization_id` and `founding_claim_id`, the claim listed, then the acceptance. Without the grant, `403 not_permitted`. Sending the same key and body again returns the same result; the same key with a different body gets `409 idempotency_conflict`.
+Expect `201` with `organization_id` and `founding_claim_id`, the claim listed, then the acceptance. Without the grant, `403 not_permitted`. The business runs Retail; for another product add `"product":"restaurant"` (or `transit`) to the body, because it can't be changed later. Sending the same key and body again returns the same result; the same key with a different body gets `409 idempotency_conflict`.
 
 **5. Choose the organization.** The worker makes you its Owner a moment after you accept, so it must be running:
 
@@ -171,7 +177,7 @@ Expect `200` with tokens and `organization_id`. Use `ORG_TOKEN` for commands in 
 **6. Create and list tills.** Needs the migration `20261218000003` applied.
 
 ```sh
-TILL_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+TILL_KEY=$(newkey)
 curl -s -X POST $API/v1/tills -H 'content-type: application/json' \
   -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $TILL_KEY" \
   -d '{"code":"T01","name":"Front counter"}'; echo
@@ -184,7 +190,7 @@ Expect `201` with `till_id`, then `200` with `{"tills":[…]}`. The same code ag
 
 ```sh
 TILL=$(curl -s $API/v1/tills -H "authorization: Bearer $ORG_TOKEN" | sed 's/.*"till_id":"\([^"]*\)".*/\1/')
-CODE_KEY=$(powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r')
+CODE_KEY=$(newkey)
 R=$(curl -s -X POST $API/v1/device-enrollment-codes -H 'content-type: application/json' \
   -H "authorization: Bearer $ORG_TOKEN" -H "idempotency-key: $CODE_KEY" \
   -d "{\"till_id\":\"$TILL\"}"); echo "$R"
@@ -205,7 +211,6 @@ Expect `201` with `code` (6 digits), `connect_ref` and `expires_at`, then `200` 
 **8. Sign in at the till and run a till session.** Needs migrations `20261218000006` and `20261218000007`, the terminal from step 7 (`terminal.pem`) and a fresh `ORG_TOKEN` (step 12 refreshes it). The terminal signs a challenge, you start a cashier session with your own token, and POS requests then carry the cashier token:
 
 ```sh
-newkey() { powershell -NoProfile -Command "[guid]::NewGuid().ToString()" | tr -d '\r'; }
 DEVICE=$(field device_id "$(curl -s $API/v1/devices -H "authorization: Bearer $ORG_TOKEN")")
 C=$(curl -s -X POST $API/v1/devices/$DEVICE/challenges -H "authorization: Bearer $ORG_TOKEN"); echo "$C"
 CHALLENGE=$(field challenge "$C")
@@ -230,7 +235,7 @@ curl -s -X DELETE $API/v1/cashier-sessions/current -H "authorization: Bearer $CA
   -H "idempotency-key: $(newkey)"; echo
 ```
 
-Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` with `expected_cash_minor` 50000. The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
+Expect `201` with a `challenge`, then `201` with a `cashier_token` (keep it out of logs), then the session `open` (the expected cash is `null` for a cashier, 50000 for an Owner or Manager). The first count is 500 ngwee short: `409 variance_needs_approval`, with the figures for an Owner or Manager only, and the session is held in `counting`. The recount matches and closes it. After signing out, the cashier token gets `401`. A challenge works once, for 2 minutes; your user token is not a cashier token, and a cashier token is not a user token.
 
 **8b. Sign in at the till with a PIN** (slice 1). Needs migrations `20261228000006` and `20261228000007`, `PIN_PEPPER` set, the terminal from step 7, and a sign-in with a code less than 15 minutes old (`TOKEN` from step 3, or sign in again). Set your PIN on "your phone", then let the till ask for a challenge with no token, list who may sign in, and start a session with your PIN:
 

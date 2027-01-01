@@ -87,11 +87,21 @@ async fn count(sql: &'static str, id: Uuid) -> i64 {
 }
 
 async fn expected_cash(shop: &Shop) -> i64 {
-    db::current_till_session(&pool().await, &shop.cashier)
-        .await
-        .unwrap()
-        .unwrap()
-        .expected_cash_minor
+    let current = db::current_till_session(&pool().await, &shop.cashier).await;
+    expected_cash_of(current.unwrap().unwrap().till_session_id).await
+}
+
+/// The cash a till session should hold, which a cashier isn't shown.
+async fn expected_cash_of(session: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(CASE WHEN kind IN ('change_out', 'refund_out', 'abandon_out') \
+                         THEN -amount_minor ELSE amount_minor END)::bigint \
+         FROM retail.cash_movements WHERE till_session_id = $1",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
 }
 
 /// The values of one column of `shared.outbox_events` payloads for a sale.

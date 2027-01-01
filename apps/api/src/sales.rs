@@ -263,6 +263,22 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             "a product on the sale is not sold any more",
         ),
         "session_closed" => (StatusCode::CONFLICT, "this till has no open session"),
+        "session_not_makers" => (
+            StatusCode::CONFLICT,
+            "only a till session opened by the cashier who made this sale can take its cash",
+        ),
+        "till_in_another_branch" => (
+            StatusCode::CONFLICT,
+            "this till was in another branch when the sale was made; move it back to accept it",
+        ),
+        "maker_unclear" => (
+            StatusCode::CONFLICT,
+            "more than one cashier may have made this sale; say who did",
+        ),
+        "not_a_possible_maker" => (
+            StatusCode::CONFLICT,
+            "that person didn't have this till when the sale was made",
+        ),
         "sale_not_found" => (StatusCode::NOT_FOUND, "no such sale here"),
         "sale_not_open" => (
             StatusCode::CONFLICT,
@@ -625,11 +641,13 @@ async fn held_list(
     }
 }
 
-/// What a reviewer says about stock when accepting (optional body).
+/// What a reviewer says when accepting, if they must (optional body): whether
+/// a count holds the sale, and who made it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AcceptBody {
-    stock: String,
+    stock: Option<String>,
+    made_by_user_id: Option<Uuid>,
 }
 
 async fn held_accept(
@@ -645,20 +663,29 @@ async fn held_accept(
     let Some(key) = idempotency_key(&headers) else {
         return missing_key(&headers);
     };
-    // No body at all is no decision; a body must be `{"stock": ...}`.
-    let stock = if body.is_empty() {
-        None
+    // No body at all is no decision; a body holds at least one.
+    let (stock, made_by) = if body.is_empty() {
+        (None, None)
     } else {
-        match serde_json::from_slice::<AcceptBody>(&body)
-            .ok()
-            .and_then(|b| db::StockDecision::parse(&b.stock))
-        {
-            Some(decision) => Some(decision),
-            None => return invalid_request(&headers),
+        let Ok(body) = serde_json::from_slice::<AcceptBody>(&body) else {
+            return invalid_request(&headers);
+        };
+        let stock = body.stock.as_deref().map(db::StockDecision::parse);
+        match (stock, body.made_by_user_id) {
+            (None, None) | (Some(None), _) => return invalid_request(&headers),
+            (stock, made_by) => (stock.flatten(), made_by),
         }
     };
-    let accepted =
-        db::accept_held_sale(&pool, &signed_in, key, request_id(&headers), sale_id, stock).await;
+    let accepted = db::accept_held_sale(
+        &pool,
+        &signed_in,
+        key,
+        request_id(&headers),
+        sale_id,
+        stock,
+        made_by,
+    )
+    .await;
     command_response(
         &headers,
         "accept_held_sale",
@@ -674,6 +701,7 @@ struct ResolveBody {
     resolution: String,
     reason: String,
     stock: Option<String>,
+    made_by_user_id: Option<Uuid>,
 }
 
 async fn held_resolve(
@@ -710,6 +738,7 @@ async fn held_resolve(
             resolution,
             reason: &body.reason,
             stock,
+            made_by: body.made_by_user_id,
         },
     )
     .await;
@@ -1613,9 +1642,9 @@ mod tests {
         ben_sales: [Uuid; 2],
     }
 
-    /// Ann opens a till and sells. Ben's two offline sales at that till are
-    /// held (it isn't his session) and the owner accepts them, which puts them
-    /// on Ann's drawer as sales Ben made.
+    /// Ann opens a till and sells, two of them offline. Those two are then
+    /// recorded as made by Ben, as a held sale accepted onto her session was
+    /// before 1 Jan 2027; nothing makes one now (`session_not_makers`).
     async fn shared_drawer(router: &Router, n: u32) -> SharedDrawer {
         let owner = user(n).await;
         let shop = shop(&owner).await;
@@ -1629,25 +1658,26 @@ mod tests {
         assert_eq!(paid.status(), StatusCode::OK);
 
         let ben = at_till(&ben_user, shop.org, shop.till).await;
-        let owner_bearer = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
         let code = till_code(shop.till).await;
+        let mut conn = PgConnection::connect_with(&options().await).await.unwrap();
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut conn)
+            .await
+            .unwrap();
         let mut ben_sales = [Uuid::nil(); 2];
         for (counter, slot) in (1..).zip(&mut ben_sales) {
             let made = now_ms();
             let sale = id_at(made);
             let mut body = offline_body(sale, made, &format!("P-{code}-{counter:06}"), 1_500);
             body["lines"][0]["product_id"] = json!(shop.soda);
-            let held = sync_sale(router, Some(&ben), body).await;
-            assert_eq!(held.status(), StatusCode::ACCEPTED);
-            let accepted = accept_held(router, Some(&owner_bearer), Some(&key()), sale).await;
-            assert_eq!(accepted.status(), StatusCode::OK);
-            let accepted = json_body(accepted).await;
-            assert_eq!(accepted["till_session_id"], ann_session.to_string());
-            assert_eq!(
-                accepted["created_by_user_id"],
-                ben_user.user_id.to_string(),
-                "Ben made it, on Ann's drawer"
-            );
+            let synced = sync_sale(router, Some(&ann), body).await;
+            assert_eq!(synced.status(), StatusCode::CREATED);
+            sqlx::query("UPDATE retail.pos_sales SET created_by_user_id = $2 WHERE id = $1")
+                .bind(sale)
+                .bind(ben_user.user_id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
             *slot = sale;
         }
         SharedDrawer {
@@ -2959,6 +2989,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Mwapsam, 1 Jan 2027: one cashier's cash never lands on another's, so
+    /// when two may have made a sale the reviewer says who did.
+    #[tokio::test]
+    async fn accountability_a_reviewer_names_who_made_a_held_sale() {
+        let router = reading_router().await;
+        let owner = user(740).await;
+        let shop = shop(&owner).await;
+        let ann_user = member(shop.org, 741, "cashier").await;
+        let ben_user = member(shop.org, 742, "cashier").await;
+        let ann = at_till(&ann_user, shop.org, shop.till).await;
+        let session = open_till(&ann).await;
+        let ben = at_till(&ben_user, shop.org, shop.till).await;
+        let code = till_code(shop.till).await;
+        let made = now_ms();
+        let sale = id_at(made);
+        let mut body = offline_body(sale, made, &format!("P-{code}-000001"), 1_500);
+        body["lines"][0]["product_id"] = json!(shop.soda);
+        // Ben uploads what was sold while Ann had the till.
+        let held = sync_sale(&router, Some(&ben), body).await;
+        assert_eq!(held.status(), StatusCode::ACCEPTED);
+
+        let reviewer = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let queue = json_body(held_list(&router, Some(&reviewer), "").await).await;
+        let makers = queue["held"][0]["possible_maker_user_ids"]
+            .as_array()
+            .unwrap();
+        assert_eq!(makers.len(), 2, "{queue}");
+        for who in [&ann_user, &ben_user] {
+            assert!(makers.contains(&json!(who.user_id)), "{queue}");
+        }
+
+        let uri = format!("/v1/sync/held/{sale}/accept");
+        let accept = async |key: &str, body: Option<Value>| {
+            send(&router, "POST", &uri, Some(&reviewer), Some(key), body).await
+        };
+        let by = |who: Uuid| Some(json!({ "made_by_user_id": who }));
+        for (body, status, code) in [
+            (None, StatusCode::CONFLICT, "maker_unclear"),
+            (
+                by(owner.user_id),
+                StatusCode::CONFLICT,
+                "not_a_possible_maker",
+            ),
+            (
+                by(ben_user.user_id),
+                StatusCode::CONFLICT,
+                "session_not_makers",
+            ),
+            (Some(json!({})), StatusCode::BAD_REQUEST, "invalid_request"),
+            (
+                Some(json!({ "made_by_user_id": "Ann" })),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            assert_eq!(refusal(accept(&key(), body).await, status).await, code);
+        }
+        let same = key();
+        let accepted = accept(&same, by(ann_user.user_id)).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let accepted = json_body(accepted).await;
+        assert_eq!(accepted["till_session_id"], session.to_string());
+        assert_eq!(accepted["created_by_user_id"], json!(ann_user.user_id));
+        let again = accept(&same, by(ann_user.user_id)).await;
+        assert_eq!(json_body(again).await, accepted, "a retry replays");
+        assert_eq!(
+            refusal(
+                accept(&same, by(ben_user.user_id)).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
     }
 
     #[tokio::test]

@@ -40,6 +40,8 @@ The latency of each POS operation, from sending the request to receiving the who
 | `sales.list` | `GET /v1/sales?limit=50` (as the owner) | Every 5 seconds, not per terminal |
 | `setup.*` | Sign-in, tills, enrollment, cashier and till sessions, cash-up, revoking | Once per terminal, reported separately |
 
+With `LOADGEN_FLOW=restaurant` (added 1 Jan 2027) each cycle is a takeaway order instead: `order.open`, `order.line` twice, `order.send` (the kitchen ticket), `bill.make`, `bill.tender` (cash) and `bill_receipt.read`; every tenth cycle also `bill_receipt.reprint`, `menu.read` and `bills.list` (unpaid bills). A kitchen screen on the first terminal reads `kitchen.feed` every 5 seconds instead of the owner's sales list.
+
 Throughput capacity is **not** measured. The accepted request limits (120 a minute per terminal, 1,200 per organization) cap what one organization can send, and turning them off for a test would need a setting that turns them off in production too. The tool refuses a pace above 100 a minute per terminal or 1,000 per organization, so a run measures latency, not the limiter. Capacity across many organizations is a later measurement, with several test owners.
 
 Each run also checks the money: at the end, every till session's expected cash on the server must equal its float plus exactly the cash the run's sales took, or the run fails.
@@ -52,13 +54,14 @@ Settings (`LOADGEN_*`):
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
+| `LOADGEN_FLOW` | `retail` or `restaurant`; the organization must run that product | `retail` |
 | `LOADGEN_BASE_URL` | The API, `http://` or `https://` | Required |
 | `LOADGEN_PHONE`, `LOADGEN_OTP_CODE` | Sign in with a fixed code (a local API with `AUTH_LOCAL_OTP_CODE`). Since sign-up closed (slice 1a, 27 Dec 2026) the phone must already be a user, or hold an invitation or founding claim | — |
 | `LOADGEN_REFRESH_TOKEN_FILE` | Or sign in by refreshing a session; the rotated token is written back to the file | — |
 | `LOADGEN_ORGANIZATION_ID` | An organization the person owns; unset accepts the business ScanPay staff registered for their phone (since 27 Dec 2026; needs the worker) | Unset |
 | `LOADGEN_TERMINALS` | Simulated tills, 1–20 | 4 |
 | `LOADGEN_CYCLES` | Sales per terminal, 1–10,000 | 25 |
-| `LOADGEN_INTERVAL_MS` | Time per cycle at a terminal, 500–600,000 | 2,000 |
+| `LOADGEN_INTERVAL_MS` | Time per cycle at a terminal, 500–600,000 | 2,000; 5,000 for `restaurant` |
 | `LOADGEN_OUT` | The report | `target/perf/baseline.md` |
 
 It creates tills `LG01`… and three products named "Load test item 1–3" if they don't exist, and reuses them on later runs. Each terminal is enrolled, gets a cashier session and a till session (float K100), and at the end its till session is closed at the expected cash, its cashier session ended and its device revoked. Tills and products stay, because the API has no way to remove them.
@@ -73,7 +76,45 @@ LOADGEN_BASE_URL=http://127.0.0.1:3100 LOADGEN_PHONE=+260970099001 LOADGEN_OTP_C
 
 ## Results
 
+Until 1 Jan 2027 the report's "measured phase" count included the set-up requests, so the totals in Runs 1 to 4 are a little high. The latencies are not affected.
+
 Recorded runs follow. Each names its environment, because a laptop's figures say nothing about staging's.
+
+### Run 5: local laptop, 1 Jan 2027, the Restaurant flow (reference only)
+
+- **What is new:** the first measurement of Restaurant: a takeaway order of two dishes, sent to the kitchen, billed, paid in cash and its receipt read, while a kitchen screen reads the feed every 5 seconds.
+- **Machine:** a laptop (Intel Core i7-4870HQ, 16 GB), Linux. Release builds of the API and worker; PostgreSQL **18.7**, not the 17 the servers use, on the same machine and writing to disk before it answers (`fsync` on).
+- **Not representative of staging or production:** no network between client, API and database, one organization, and a nearly empty database with three dishes, no modifiers and no questions.
+- **Load:** 10 terminals, 20 orders each, one every 5 s (888 requests a minute planned, under the 1,000 the tool allows).
+- **Outcome:** 1,480 measured requests over 104.6 s, none failed. Every till session's expected cash matched its float plus the cash taken, and every one closed at its count.
+
+| Operation | Requests | Failed | p50 ms | p95 ms | p99 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bill.make | 200 | 0 | 30.2 | 37.4 | 60.7 | 63.6 |
+| bill.tender | 200 | 0 | 32.2 | 39.1 | 56.7 | 65.1 |
+| bill_receipt.read | 200 | 0 | 19.1 | 27.2 | 32.1 | 63.9 |
+| bill_receipt.reprint | 20 | 0 | 28.3 | 33.0 | 34.3 | 34.3 |
+| bills.list | 20 | 0 | 19.5 | 24.1 | 24.9 | 24.9 |
+| kitchen.feed | 20 | 0 | 26.0 | 37.7 | 97.8 | 97.8 |
+| menu.read | 20 | 0 | 18.8 | 22.6 | 24.3 | 24.3 |
+| order.line | 400 | 0 | 25.8 | 32.3 | 40.1 | 50.7 |
+| order.open | 200 | 0 | 24.2 | 30.1 | 45.8 | 50.8 |
+| order.send | 200 | 0 | 29.0 | 40.7 | 59.6 | 68.2 |
+
+**What it shows:** on this laptop every Restaurant step answered within 41 ms for 95 requests in 100, and the seven steps of one order take about 0.2 s of waiting in all. The slowest single request was the kitchen feed, once, at 98 ms.
+
+**What it doesn't show:** speed over a mobile network, on staging, with a full menu or a long history, or how many restaurants the system can serve at once. Split bills were not measured.
+
+**Retail on the same laptop, straight after** (8 terminals, 24 sales each, one every 2.5 s; 620 measured requests, none failed), to compare the two products under like conditions. Run 1 was another machine, so don't compare with it:
+
+| Operation | Requests | Failed | p50 ms | p95 ms | p99 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| products.list | 16 | 0 | 14.9 | 20.2 | 20.2 | 20.2 |
+| receipt.read | 192 | 0 | 16.5 | 23.9 | 28.8 | 30.9 |
+| receipt.reprint | 16 | 0 | 25.7 | 38.4 | 38.4 | 38.4 |
+| sale.create | 192 | 0 | 27.1 | 33.3 | 46.8 | 53.0 |
+| sale.tender | 192 | 0 | 31.9 | 43.1 | 56.7 | 62.8 |
+| sales.list | 12 | 0 | 14.0 | 19.5 | 19.5 | 19.5 |
 
 ### Run 4: staging, 19 Dec 2026, API compressing its answers
 
