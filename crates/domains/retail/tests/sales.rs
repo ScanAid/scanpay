@@ -249,7 +249,10 @@ async fn pos02_pos04_a_sale_is_created_open_then_tendered_in_cash_with_a_receipt
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.expected_cash_minor, 10_000 + 5_500 + 2_500);
+    assert_eq!(
+        expected_cash_of(current.till_session_id).await,
+        10_000 + 5_500 + 2_500
+    );
     let closed =
         succeeded(db::close_till_session(&pool, &cashier, key(), "req", session, k(18_000)).await);
     assert_eq!(closed["state"], "closed");
@@ -686,4 +689,17 @@ async fn pos07_concurrent_submissions_of_one_sale_record_it_once() {
         rows("SELECT count(*) FROM retail.pos_sales WHERE id = $1", sale).await,
         1
     );
+}
+
+/// The cash a till session should hold, which a cashier isn't shown.
+async fn expected_cash_of(session: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(CASE WHEN kind IN ('change_out', 'refund_out', 'abandon_out') \
+                         THEN -amount_minor ELSE amount_minor END)::bigint \
+         FROM retail.cash_movements WHERE till_session_id = $1",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
 }

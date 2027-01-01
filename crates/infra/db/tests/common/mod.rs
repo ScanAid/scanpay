@@ -100,6 +100,20 @@ pub async fn database_before(database: &'static str, before: i64) -> PgConnectOp
     test_db
 }
 
+/// Applies the pending migrations up to `last`: for a test of what one
+/// migration leaves alone, which a later one may change.
+#[allow(dead_code)]
+pub async fn migrate_to(options: &PgConnectOptions, last: i64) {
+    let mut conn = PgConnection::connect_with(options).await.unwrap();
+    conn.execute(sqlx::raw_sql(
+        "SET SESSION AUTHORIZATION scanpay_migrator; SET ROLE scanpay_owner",
+    ))
+    .await
+    .unwrap();
+    scanpay_db::MIGRATOR.run_to(last, &mut conn).await.unwrap();
+    conn.close().await.unwrap();
+}
+
 /// Applies every migration still pending, as `migrate` does.
 #[allow(dead_code)]
 pub async fn migrate_rest(options: &PgConnectOptions) -> Result<(), sqlx::migrate::MigrateError> {

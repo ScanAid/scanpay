@@ -2,6 +2,12 @@
 //! an opening count, receiving, adjusting, and the movements sales and
 //! returns write in their own transactions.
 //!
+//! Each branch has its own level and history (U6 as amended; decided by
+//! Mwapsam 1 Jan 2027: each branch must be accountable on its own). A sale or
+//! bill takes from the branch of its till session and a return puts back in
+//! its sale's. By hand, a till works on its own branch, and a member names one
+//! unless the business has only one.
+//!
 //! Every change goes through [`apply`] or [`write_movements`]: the level
 //! steps first, then its movement, and the tables refuse any other order.
 //! Lock order: stock levels come last, after a sale's or return's own locks,
@@ -18,8 +24,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::product::{ProductEditor, read_product};
-use crate::domain::stock::{RecordedMovement, opening_count};
+use super::product::{AS_OF, ProductEditor, ProductReader, READ, read_product};
+use crate::domain::stock::{RecordedMovement, StockRefusal, changed_since, opening_count};
 
 /// DEC-31 (extended 21 Dec 2026): Owner and Manager change stock.
 const MANAGE: &str = "stock.manage";
@@ -33,6 +39,7 @@ macro_rules! movement_json {
             "SELECT json_build_object( \
                'movement_id', m.id, \
                'product_id', m.product_id, \
+               'branch_id', m.branch_ref, \
                'seq', m.seq, \
                'kind', m.kind, \
                'quantity', m.quantity, \
@@ -57,9 +64,77 @@ fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
     Ok(Decision::Refuse { code })
 }
 
-/// What moved the stock, and who recorded it.
+/// The branch stock is kept in, for a till (`$1`) or a member (none) who names
+/// one (`$2`) or doesn't: the till's own, whatever it is named; the active
+/// branch named; or every active one, which is an answer only when it is the
+/// only one ([`one_branch`]).
+pub(super) const STOCK_BRANCH: &str = "SELECT b.id FROM shared.branch_v1 b \
+     WHERE CASE WHEN $1::uuid IS NOT NULL \
+                THEN b.id = (SELECT t.branch_ref FROM retail.tills t WHERE t.id = $1) \
+                     AND ($2::uuid IS NULL OR b.id = $2) \
+                ELSE b.status = 'active' AND ($2::uuid IS NULL OR b.id = $2) END \
+     ORDER BY b.id LIMIT 2";
+
+/// The one branch of [`STOCK_BRANCH`]'s answer: `branch_not_found` (also a
+/// closed one, another organization's, or any but its own at a till), or
+/// `branch_required` when a member of a business with several named none.
+pub(super) fn one_branch(found: Vec<(Uuid,)>) -> Result<Uuid, &'static str> {
+    match found[..] {
+        [] => Err("branch_not_found"),
+        [(branch,)] => Ok(branch),
+        _ => Err("branch_required"),
+    }
+}
+
+pub(super) async fn stock_branch(
+    tx: &mut CommandTx<Retail>,
+    till: Option<Uuid>,
+    named: Option<Uuid>,
+) -> Result<Result<Uuid, &'static str>, sqlx::Error> {
+    let found = tx
+        .fetch_all(sqlx::query_as(STOCK_BRANCH).bind(till).bind(named))
+        .await?;
+    Ok(one_branch(found))
+}
+
+/// A product's stock in a branch; without one, in the till's own or the
+/// business's only one.
+#[derive(Debug, Clone, Copy)]
+pub struct StockOf {
+    product: Uuid,
+    branch: Option<Uuid>,
+}
+
+impl StockOf {
+    /// As a command's fingerprint takes it; with no branch named, as it was
+    /// before branches, so keys stored then still match.
+    fn canonical(self) -> String {
+        match self.branch {
+            None => self.product.to_string(),
+            Some(branch) => format!("{}\nbranch={branch}", self.product),
+        }
+    }
+}
+
+impl From<Uuid> for StockOf {
+    fn from(product: Uuid) -> Self {
+        Self {
+            product,
+            branch: None,
+        }
+    }
+}
+
+impl From<(Uuid, Option<Uuid>)> for StockOf {
+    fn from((product, branch): (Uuid, Option<Uuid>)) -> Self {
+        Self { product, branch }
+    }
+}
+
+/// What moved the stock, in which branch, and who recorded it.
 #[derive(Clone, Copy)]
 struct Source<'a> {
+    branch: Uuid,
     kind: &'static str,
     sale_id: Option<Uuid>,
     return_id: Option<Uuid>,
@@ -80,9 +155,11 @@ async fn apply(
         .fetch_all(
             sqlx::query_as(
                 "SELECT product_id FROM retail.stock_levels \
-                 WHERE product_id = ANY($1) AND tracked ORDER BY product_id FOR UPDATE",
+                 WHERE branch_ref = $2 AND product_id = ANY($1) AND tracked \
+                 ORDER BY product_id FOR UPDATE",
             )
-            .bind(&products),
+            .bind(&products)
+            .bind(source.branch),
         )
         .await?;
     if locked.is_empty() {
@@ -99,10 +176,11 @@ async fn apply(
              SET on_hand = l.on_hand + x.units, last_seq = l.last_seq + 1, \
                  updated_at = clock_timestamp() \
              FROM unnest($1::uuid[], $2::bigint[]) AS x(product, units) \
-             WHERE l.product_id = x.product",
+             WHERE l.product_id = x.product AND l.branch_ref = $3",
         )
         .bind(&products)
-        .bind(&units),
+        .bind(&units)
+        .bind(source.branch),
     )
     .await?;
     write_movements(tx, source, &products, &units).await
@@ -120,11 +198,11 @@ async fn write_movements(
         sqlx::query(
             "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
                quantity, on_hand_after, sale_id, return_id, reason, recorded_by_user_id, \
-               recorded_at, bill_id) \
+               recorded_at, bill_id, branch_ref) \
              SELECT x.id, l.organization_id, l.product_id, l.last_seq, $4, x.units, l.on_hand, \
-                    $5, $6, $7, $8, clock_timestamp(), $9 \
+                    $5, $6, $7, $8, clock_timestamp(), $9, l.branch_ref \
              FROM unnest($1::uuid[], $2::uuid[], $3::bigint[]) AS x(id, product, units) \
-             JOIN retail.stock_levels l ON l.product_id = x.product",
+             JOIN retail.stock_levels l ON l.product_id = x.product AND l.branch_ref = $10",
         )
         .bind(&ids)
         .bind(products)
@@ -134,7 +212,8 @@ async fn write_movements(
         .bind(source.return_id)
         .bind(source.reason)
         .bind(source.user_id)
-        .bind(source.bill_id),
+        .bind(source.bill_id)
+        .bind(source.branch),
     )
     .await?;
     Ok(ids)
@@ -158,14 +237,15 @@ pub(super) async fn lock_first_count(
     Ok(())
 }
 
-/// Whether a sale made at `made_at_ms` may already be in a product's stock
-/// count: one of `products` is tracked and its latest opening count was
+/// Whether a sale made at `made_at_ms` at `till` may already be in its
+/// branch's stock count of a product: one of `products` is tracked and its latest opening count was
 /// recorded after the sale was made. Locks those levels first (in product
 /// order), so a recount that commits at the same time is seen, not missed.
 /// The count's time is when it was recorded, not when the shelf was counted,
 /// so "after" means "possibly covered": a person decides (V17).
 pub(super) async fn count_unclear(
     tx: &mut CommandTx<Retail>,
+    till: Uuid,
     products: &[Uuid],
     made_at_ms: i64,
 ) -> Result<bool, sqlx::Error> {
@@ -180,9 +260,12 @@ pub(super) async fn count_unclear(
     tx.execute(
         sqlx::query(
             "SELECT s.product_id FROM retail.stock_levels s \
-             WHERE s.product_id = ANY($1) ORDER BY s.product_id FOR UPDATE",
+             WHERE s.product_id = ANY($1) \
+               AND s.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $2) \
+             ORDER BY s.product_id FOR UPDATE",
         )
-        .bind(products),
+        .bind(products)
+        .bind(till),
     )
     .await?;
     tx.fetch_scalar(
@@ -191,15 +274,18 @@ pub(super) async fn count_unclear(
                SELECT 1 FROM retail.stock_levels s \
                JOIN retail.stock_movements m \
                  ON m.organization_id = s.organization_id AND m.product_id = s.product_id \
-                AND m.kind = 'opening_count' \
+                AND m.branch_ref = s.branch_ref AND m.kind = 'opening_count' \
                 AND m.seq = (SELECT max(x.seq) FROM retail.stock_movements x \
                              WHERE x.organization_id = s.organization_id \
-                               AND x.product_id = s.product_id AND x.kind = 'opening_count') \
+                               AND x.product_id = s.product_id \
+                               AND x.branch_ref = s.branch_ref AND x.kind = 'opening_count') \
                WHERE s.product_id = ANY($1) AND s.tracked \
+                 AND s.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $3) \
                  AND m.recorded_at > to_timestamp($2::double precision / 1000.0))",
         )
         .bind(products)
-        .bind(made_at_ms),
+        .bind(made_at_ms)
+        .bind(till),
     )
     .await
 }
@@ -216,6 +302,17 @@ pub(super) async fn take_out_sold(
     user_id: Uuid,
     skip_covered_by: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
+    let branch: Uuid = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT t.branch_ref FROM retail.pos_sales s \
+                 JOIN retail.till_sessions t \
+                   ON t.organization_id = s.organization_id AND t.id = s.till_session_id \
+                 WHERE s.id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?;
     // Lock the sale's levels first, in product order, so the tracked flag and
     // the latest opening count read below cannot change under this sale (a
     // recount that commits first is seen; one that comes later waits).
@@ -224,9 +321,11 @@ pub(super) async fn take_out_sold(
             "SELECT s.product_id FROM retail.stock_levels s \
              WHERE s.product_id IN (SELECT l.product_ref FROM retail.sale_lines l \
                                     WHERE l.sale_id = $1) \
+               AND s.branch_ref = $2 \
              ORDER BY s.product_id FOR UPDATE",
         )
-        .bind(sale_id),
+        .bind(sale_id)
+        .bind(branch),
     )
     .await?;
     // A reviewer may have said an offline sale made before a product's latest
@@ -242,6 +341,7 @@ pub(super) async fn take_out_sold(
                    FROM retail.sale_lines l \
                    JOIN retail.stock_levels s ON s.organization_id = l.organization_id \
                                              AND s.product_id = l.product_ref AND s.tracked \
+                                             AND s.branch_ref = $3 \
                    WHERE l.sale_id = $1 GROUP BY l.organization_id, l.product_ref \
                  ), covered AS ( \
                    SELECT sold.organization_id, sold.product_id, sold.units, \
@@ -251,10 +351,12 @@ pub(super) async fn take_out_sold(
                                               AND o.sale_id = $1 \
                    JOIN retail.stock_movements m \
                      ON m.organization_id = sold.organization_id \
-                    AND m.product_id = sold.product_id AND m.kind = 'opening_count' \
+                    AND m.product_id = sold.product_id AND m.branch_ref = $3 \
+                    AND m.kind = 'opening_count' \
                     AND m.seq = (SELECT max(x.seq) FROM retail.stock_movements x \
                                  WHERE x.organization_id = sold.organization_id \
                                    AND x.product_id = sold.product_id \
+                                   AND x.branch_ref = $3 \
                                    AND x.kind = 'opening_count') \
                    WHERE m.recorded_at > o.made_at AND $2::uuid IS NOT NULL \
                  ), skipped AS ( \
@@ -269,11 +371,13 @@ pub(super) async fn take_out_sold(
                  WHERE product_id NOT IN (SELECT product_id FROM skipped)",
             )
             .bind(sale_id)
-            .bind(skip_covered_by),
+            .bind(skip_covered_by)
+            .bind(branch),
         )
         .await?;
     if !sold.is_empty() {
         let source = Source {
+            branch,
             kind: "sale",
             sale_id: Some(sale_id),
             return_id: None,
@@ -284,6 +388,20 @@ pub(super) async fn take_out_sold(
         apply(tx, source, &sold).await?;
     }
     Ok(())
+}
+
+/// The branch a bill was paid in: its till session's.
+async fn bill_branch(tx: &mut CommandTx<Retail>, bill: Uuid) -> Result<Uuid, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT t.branch_ref FROM retail.restaurant_bills b \
+             JOIN retail.till_sessions t \
+               ON t.organization_id = b.organization_id AND t.id = b.till_session_id \
+             WHERE b.id = $1",
+        )
+        .bind(bill),
+    )
+    .await
 }
 
 /// Takes a paid Restaurant bill's tracked products out of stock (V5), in the
@@ -305,6 +423,7 @@ pub(super) async fn take_out_billed(
         .await?;
     if !billed.is_empty() {
         let source = Source {
+            branch: bill_branch(tx, bill_id).await?,
             kind: "bill",
             sale_id: None,
             return_id: None,
@@ -339,6 +458,7 @@ pub(super) async fn take_out_split(
         .await?;
     if !billed.is_empty() {
         let source = Source {
+            branch: bill_branch(tx, bill_id).await?,
             kind: "bill",
             sale_id: None,
             return_id: None,
@@ -351,11 +471,12 @@ pub(super) async fn take_out_split(
     Ok(())
 }
 
-/// Puts a return's restocked lines back in stock, in the transaction that
-/// records it.
+/// Puts a return's restocked lines back in stock in `branch`, which sold them
+/// (decided by Mwapsam 1 Jan 2027), in the transaction that records it.
 pub(super) async fn put_back_returned(
     tx: &mut CommandTx<Retail>,
     return_id: Uuid,
+    branch: Uuid,
     user_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let back: Vec<(Uuid, i64)> = tx
@@ -372,6 +493,7 @@ pub(super) async fn put_back_returned(
         .await?;
     if !back.is_empty() {
         let source = Source {
+            branch,
             kind: "return",
             sale_id: None,
             return_id: Some(return_id),
@@ -386,7 +508,8 @@ pub(super) async fn put_back_returned(
 
 /// `start_stock_tracking`: permission `stock.manage`, sensitive. The product
 /// is tracked from `count` units (0 to 1,000,000, else `quantity_invalid`,
-/// not stored). Stored refusals: `product_not_found` (also another
+/// not stored), in one branch ([`StockOf`]). Stored refusals:
+/// `branch_not_found`, `branch_required`, `product_not_found` (also another
 /// organization's) and `stock_already_tracked`. Starting again after a stop
 /// takes a new count, and the movement holds the difference. A member's own
 /// token or a till session (slice 2e). Returns the product.
@@ -395,23 +518,29 @@ pub async fn start_stock_tracking(
     editor: impl Into<ProductEditor<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
-    product_id: Uuid,
+    stock: impl Into<StockOf>,
     count: i64,
 ) -> Result<Completed, CommandError> {
+    let stock = stock.into();
+    let product_id = stock.product;
     let count = opening_count(count).map_err(|e| CommandError::Refused(e.code()))?;
     let command = Command::new(
         "start_stock_tracking",
         key,
-        Fingerprint::new(1, format!("{product_id}\n{count}").as_bytes()),
+        Fingerprint::new(1, format!("{}\n{count}", stock.canonical()).as_bytes()),
         correlation_id,
     )
     .sensitive();
     let editor = editor.into();
-    let user_id = editor.user_id();
+    let (user_id, till) = (editor.user_id(), editor.till_id());
     editor
         .run(pool, MANAGE, command, move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
-                if read_product(tx, product_id).await?.is_none() {
+                let branch = match stock_branch(tx, till, stock.branch).await? {
+                    Ok(branch) => branch,
+                    Err(code) => return refuse(code),
+                };
+                if read_product(tx, product_id, None).await?.is_none() {
                     return refuse("product_not_found");
                 }
                 lock_first_count(tx, product_id).await?;
@@ -421,13 +550,15 @@ pub async fn start_stock_tracking(
                     .execute(
                         sqlx::query(
                             "INSERT INTO retail.stock_levels \
-                             (organization_id, product_id, tracked, on_hand, last_seq, updated_at) \
-                             VALUES ($1, $2, true, $3, 1, clock_timestamp()) \
-                             ON CONFLICT (organization_id, product_id) DO NOTHING",
+                             (organization_id, product_id, tracked, on_hand, last_seq, updated_at, \
+                              branch_ref) \
+                             VALUES ($1, $2, true, $3, 1, clock_timestamp(), $4) \
+                             ON CONFLICT (organization_id, product_id, branch_ref) DO NOTHING",
                         )
                         .bind(tx.organization_id().as_uuid())
                         .bind(product_id)
-                        .bind(count),
+                        .bind(count)
+                        .bind(branch),
                     )
                     .await?;
                 let changed = if made == 1 {
@@ -437,9 +568,10 @@ pub async fn start_stock_tracking(
                         .fetch_optional(
                             sqlx::query_as(
                                 "SELECT tracked, on_hand FROM retail.stock_levels \
-                                 WHERE product_id = $1 FOR UPDATE",
+                                 WHERE product_id = $1 AND branch_ref = $2 FOR UPDATE",
                             )
-                            .bind(product_id),
+                            .bind(product_id)
+                            .bind(branch),
                         )
                         .await?
                         .ok_or(sqlx::Error::RowNotFound)?;
@@ -450,15 +582,18 @@ pub async fn start_stock_tracking(
                         sqlx::query(
                             "UPDATE retail.stock_levels \
                              SET tracked = true, on_hand = $2, last_seq = last_seq + 1, \
-                                 updated_at = clock_timestamp() WHERE product_id = $1",
+                                 updated_at = clock_timestamp() \
+                             WHERE product_id = $1 AND branch_ref = $3",
                         )
                         .bind(product_id)
-                        .bind(count),
+                        .bind(count)
+                        .bind(branch),
                     )
                     .await?;
                     count - on_hand
                 };
                 let source = Source {
+                    branch,
                     kind: "opening_count",
                     sale_id: None,
                     return_id: None,
@@ -468,7 +603,7 @@ pub async fn start_stock_tracking(
                 };
                 write_movements(tx, source, &[product_id], &[changed]).await?;
                 Ok(Decision::Commit {
-                    result: json!(read_product(tx, product_id).await?),
+                    result: json!(read_product(tx, product_id, Some(branch)).await?),
                     audit: Audit::new("start_stock_tracking", "product", product_id),
                     events: vec![],
                 })
@@ -479,18 +614,26 @@ pub async fn start_stock_tracking(
 
 /// `stop_stock_tracking`: permission `stock.manage`, sensitive. Sales and
 /// returns no longer move the product; its movements are kept. Stored
-/// refusals: `product_not_found`, `stock_not_tracked`. Returns the product.
+/// refusals: `branch_not_found`, `branch_required`, `product_not_found`,
+/// `stock_not_tracked`. Returns the product.
 pub async fn stop_stock_tracking(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
-    product_id: Uuid,
+    stock: impl Into<StockOf>,
 ) -> Result<Completed, CommandError> {
+    let stock = stock.into();
+    let product_id = stock.product;
+    // With no branch named, as before branches, so stored keys still match.
+    let canonical = match stock.branch {
+        None => product_id.as_bytes().to_vec(),
+        Some(_) => stock.canonical().into_bytes(),
+    };
     let command = Command::new(
         "stop_stock_tracking",
         key,
-        Fingerprint::new(1, product_id.as_bytes()),
+        Fingerprint::new(1, &canonical),
         correlation_id,
     )
     .sensitive();
@@ -501,7 +644,11 @@ pub async fn stop_stock_tracking(
         command,
         move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
-                if read_product(tx, product_id).await?.is_none() {
+                let branch = match stock_branch(tx, None, stock.branch).await? {
+                    Ok(branch) => branch,
+                    Err(code) => return refuse(code),
+                };
+                if read_product(tx, product_id, None).await?.is_none() {
                     return refuse("product_not_found");
                 }
                 let stopped = tx
@@ -509,16 +656,17 @@ pub async fn stop_stock_tracking(
                         sqlx::query(
                             "UPDATE retail.stock_levels \
                              SET tracked = false, updated_at = clock_timestamp() \
-                             WHERE product_id = $1 AND tracked",
+                             WHERE product_id = $1 AND branch_ref = $2 AND tracked",
                         )
-                        .bind(product_id),
+                        .bind(product_id)
+                        .bind(branch),
                     )
                     .await?;
                 if stopped == 0 {
                     return refuse("stock_not_tracked");
                 }
                 Ok(Decision::Commit {
-                    result: json!(read_product(tx, product_id).await?),
+                    result: json!(read_product(tx, product_id, Some(branch)).await?),
                     audit: Audit::new("stop_stock_tracking", "product", product_id),
                     events: vec![],
                 })
@@ -530,18 +678,20 @@ pub async fn stop_stock_tracking(
 
 /// `record_stock_movement`: goods received, or an adjustment with its
 /// reason; permission `stock.manage`, sensitive, the reason audited. The
-/// level may go below zero. Stored refusals: `product_not_found`,
-/// `stock_not_tracked`. Returns the movement.
+/// level may go below zero. Stored refusals: `branch_not_found`,
+/// `branch_required`, `product_not_found`, `stock_not_tracked`. Returns the movement.
 pub async fn record_stock_movement(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
-    product_id: Uuid,
+    stock: impl Into<StockOf>,
     movement: &RecordedMovement,
 ) -> Result<Completed, CommandError> {
+    let stock = stock.into();
+    let product_id = stock.product;
     let canonical = json!([
-        product_id,
+        stock.canonical(),
         movement.kind.as_str(),
         movement.quantity,
         movement.reason
@@ -563,10 +713,15 @@ pub async fn record_stock_movement(
         |tx: &mut CommandTx<Retail>| {
             let movement = movement.clone();
             Box::pin(async move {
-                if read_product(tx, product_id).await?.is_none() {
+                let branch = match stock_branch(tx, None, stock.branch).await? {
+                    Ok(branch) => branch,
+                    Err(code) => return refuse(code),
+                };
+                if read_product(tx, product_id, None).await?.is_none() {
                     return refuse("product_not_found");
                 }
                 let source = Source {
+                    branch,
                     kind: movement.kind.as_str(),
                     sale_id: None,
                     return_id: None,
@@ -604,17 +759,26 @@ pub struct StockMovementPage {
     pub next_cursor: Option<i64>,
 }
 
-/// A product's movements before `before`, at most `limit` (the caller
+/// A product's movements in one branch ([`StockOf`]), before `before`, at most `limit` (the caller
 /// bounds it), kept ones included after tracking stops. Permission
-/// `sale.read`; `product_not_found`, also for another organization's.
+/// `sale.read`; `branch_not_found`, `branch_required`, and `product_not_found`,
+/// also for another organization's.
 pub async fn list_stock_movements(
     pool: &PgPool,
     signed_in: &SignedIn,
-    product_id: Uuid,
+    stock: impl Into<StockOf>,
     before: Option<i64>,
     limit: u16,
 ) -> Result<StockMovementPage, CommandError> {
     let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ_HISTORY)).await?;
+    let StockOf {
+        product: product_id,
+        branch,
+    } = stock.into();
+    let found = tx
+        .fetch_all(sqlx::query_as(STOCK_BRANCH).bind(None::<Uuid>).bind(branch))
+        .await?;
+    let branch = one_branch(found).map_err(CommandError::Refused)?;
     let known: bool = tx
         .fetch_scalar(
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM retail.products WHERE id = $1)")
@@ -627,12 +791,14 @@ pub async fn list_stock_movements(
     let rows: Vec<(String,)> = tx
         .fetch_all(
             sqlx::query_as(movement_json!(
-                "WHERE m.product_id = $1 AND ($2::bigint IS NULL OR m.seq < $2) \
+                "WHERE m.product_id = $1 AND m.branch_ref = $4 \
+                   AND ($2::bigint IS NULL OR m.seq < $2) \
                  ORDER BY m.seq DESC LIMIT $3"
             ))
             .bind(product_id)
             .bind(before)
-            .bind(i64::from(limit) + 1),
+            .bind(i64::from(limit) + 1)
+            .bind(branch),
         )
         .await?;
     tx.finish().await?;
@@ -647,6 +813,169 @@ pub async fn list_stock_movements(
         .flatten();
     Ok(StockMovementPage {
         movements,
+        next_cursor,
+    })
+}
+
+/// A product's stock in one branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct StockLevel {
+    pub product_id: Uuid,
+    pub branch_id: Uuid,
+    pub tracked: bool,
+    /// `None` once tracking stopped; below zero when more was sold than
+    /// counted.
+    pub on_hand: Option<i64>,
+    pub updated_at: String,
+}
+
+/// Which levels a list gives.
+#[derive(Debug, Clone, Default)]
+pub struct StockFilter {
+    branch: Option<Uuid>,
+    changed_since: Option<Since>,
+}
+
+/// An `as_of`, `<instant>.<branch>` or `<instant>.all`: when levels were read,
+/// and whose. What changed since says nothing about a branch not read then.
+#[derive(Debug, Clone)]
+struct Since {
+    instant: String,
+    /// None: every branch.
+    branch: Option<Uuid>,
+}
+
+impl Since {
+    fn parse(text: &str) -> Result<Self, StockRefusal> {
+        let invalid = StockRefusal::ChangedSinceInvalid;
+        let (instant, scope) = text.rsplit_once('.').ok_or(invalid)?;
+        changed_since(instant)?;
+        let branch = match scope {
+            "all" => None,
+            branch => Some(branch.parse().map_err(|_| invalid)?),
+        };
+        Ok(Self {
+            instant: instant.to_owned(),
+            branch,
+        })
+    }
+}
+
+impl StockFilter {
+    /// `changed_since` is an `as_of` the list returned
+    /// (`changed_since_invalid`).
+    pub fn parse(branch: Option<Uuid>, since: Option<&str>) -> Result<Self, StockRefusal> {
+        Ok(Self {
+            branch,
+            changed_since: since.map(Since::parse).transpose()?,
+        })
+    }
+}
+
+/// Where a page of levels ended: its last product and branch, written
+/// `<product>.<branch>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelCursor {
+    product: Uuid,
+    branch: Uuid,
+}
+
+impl std::str::FromStr for LevelCursor {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (product, branch) = text.split_once('.').unwrap_or((text, ""));
+        Ok(Self {
+            product: product.parse()?,
+            branch: branch.parse()?,
+        })
+    }
+}
+
+/// One page of stock levels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StockLevelPage {
+    pub levels: Vec<StockLevel>,
+    /// Send the first page's back as `changed_since` to read only what moved
+    /// after it, in the same branch.
+    pub as_of: String,
+    /// Pass it as `after` for the next page.
+    pub next_cursor: Option<String>,
+}
+
+/// `list_stock_levels` (`GET /v1/stock`; decided by Mwapsam 1 Jan 2027):
+/// permission `catalogue.read`, every role, by product then branch. A till
+/// gets its own branch's levels (`branch_not_found` for any other); a member
+/// one branch's, or every branch's. Tracked levels only, and with
+/// `changed_since` also those whose tracking stopped since; refused
+/// `full_read_needed` when it was read for another branch (a till moved
+/// since, say), whose levels the reader never had. A total from
+/// before branches belongs to none and is never listed.
+pub async fn list_stock_levels(
+    pool: &PgPool,
+    reader: ProductReader<'_>,
+    filter: &StockFilter,
+    after: Option<LevelCursor>,
+    limit: u16,
+) -> Result<StockLevelPage, CommandError> {
+    let mut tx = match reader {
+        ProductReader::Member(signed_in) => {
+            ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?
+        }
+        ProductReader::Terminal(cashier) => {
+            ReadTx::<Retail>::begin_pos(pool, cashier, Some(READ)).await?
+        }
+    };
+    let instant: String = tx.fetch_scalar(sqlx::query_scalar(AS_OF)).await?;
+    let till = reader.till_id();
+    let branch = if till.is_some() || filter.branch.is_some() {
+        let found = tx
+            .fetch_all(sqlx::query_as(STOCK_BRANCH).bind(till).bind(filter.branch))
+            .await?;
+        Some(one_branch(found).map_err(CommandError::Refused)?)
+    } else {
+        None
+    };
+    if let Some(Since {
+        branch: Some(read), ..
+    }) = filter.changed_since
+        && branch != Some(read)
+    {
+        return Err(CommandError::Refused("full_read_needed"));
+    }
+    let scope = branch.map_or_else(|| "all".to_owned(), |branch| branch.to_string());
+    let as_of = format!("{instant}.{scope}");
+    let mut levels: Vec<StockLevel> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT l.product_id, l.branch_ref AS branch_id, l.tracked, \
+                        CASE WHEN l.tracked THEN l.on_hand END AS on_hand, \
+                        to_char(l.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS updated_at \
+                 FROM retail.stock_levels l \
+                 WHERE l.branch_ref IS NOT NULL AND ($1::uuid IS NULL OR l.branch_ref = $1) \
+                   AND CASE WHEN $2::text IS NULL THEN l.tracked \
+                            ELSE l.updated_at >= $2::timestamptz END \
+                   AND ($3::uuid IS NULL OR (l.product_id, l.branch_ref) > ($3, $4)) \
+                 ORDER BY l.product_id, l.branch_ref LIMIT $5",
+            )
+            .bind(branch)
+            .bind(filter.changed_since.as_ref().map(|s| &s.instant))
+            .bind(after.map(|a| a.product))
+            .bind(after.map(|a| a.branch))
+            .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    tx.finish().await?;
+    let more = levels.len() > usize::from(limit);
+    levels.truncate(usize::from(limit));
+    let next_cursor = levels
+        .last()
+        .filter(|_| more)
+        .map(|l| format!("{}.{}", l.product_id, l.branch_id));
+    Ok(StockLevelPage {
+        levels,
+        as_of,
         next_cursor,
     })
 }

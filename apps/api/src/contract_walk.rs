@@ -737,7 +737,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "POST",
         &format!("{stock}/tracking"),
         Some(owner_bearer),
-        Some(json!({ "count": 24 })),
+        Some(json!({ "count": 24, "branch_id": branch })),
     )
     .await;
     walk.expect(
@@ -745,13 +745,18 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "POST",
         &format!("{stock}/movements"),
         Some(owner_bearer),
-        Some(json!({ "kind": "adjustment", "quantity": -2, "reason": "Broken" })),
+        Some(
+            json!({ "kind": "adjustment", "quantity": -2, "reason": "Broken",
+                     "branch_id": branch }),
+        ),
     )
     .await;
+    walk.expect(200, "GET", "/v1/stock?limit=50", Some(&pos), None)
+        .await;
     walk.expect(
         200,
         "GET",
-        &format!("{stock}/movements?limit=50"),
+        &format!("{stock}/movements?limit=50&branch_id={branch}"),
         Some(owner_bearer),
         None,
     )
@@ -759,7 +764,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(
         200,
         "DELETE",
-        &format!("{stock}/tracking"),
+        &format!("{stock}/tracking?branch_id={branch}"),
         Some(owner_bearer),
         None,
     )
@@ -2415,6 +2420,16 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         "/v1/me/pin",
         Some(&owner.bearer),
         Some(json!({ "pin": "3691" })),
+    )
+    .await;
+    // And at that till they see what a cash difference comes to, then decide.
+    let difference = pending_approval(&pool, org, cashier.user_id).await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/approvals/{difference}/view"),
+        Some(&pos),
+        Some(json!({ "approver": { "user_id": owner.user_id, "pin": "3691" } })),
     )
     .await;
     lock_pin(cashier.user_id).await;

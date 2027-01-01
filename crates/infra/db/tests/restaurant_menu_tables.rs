@@ -806,7 +806,7 @@ async fn v33_the_menu_migration_leaves_running_orders_and_bills_as_they_were() {
             .any(|(name, shape)| name == "products" && shape.contains("Steak"))
     );
     conn.close().await.unwrap();
-    common::migrate_rest(&options).await.unwrap();
+    common::migrate_to(&options, 20_261_231_000_001).await;
 
     let mut conn = PgConnection::connect_with(&options).await.unwrap();
     assert_eq!(

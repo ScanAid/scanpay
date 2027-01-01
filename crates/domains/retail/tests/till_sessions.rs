@@ -151,7 +151,10 @@ async fn pos01_a_cashier_opens_a_session_with_a_float_and_closes_it_when_the_cou
         (current.till_session_id, current.state.as_str()),
         (session, "open")
     );
-    assert_eq!(current.expected_cash_minor, 50_000);
+    assert_eq!(
+        current.expected_cash_minor, None,
+        "a cashier counts without knowing what to find"
+    );
 
     let closed = succeeded(close(&pool, &cashier, 2, session, 50_000).await);
     assert_eq!(closed["state"], "closed");
@@ -185,6 +188,36 @@ async fn pos01_a_cashier_opens_a_session_with_a_float_and_closes_it_when_the_cou
         (device_ref, session_ref),
         (cashier.device_id(), cashier.cashier_session_id())
     );
+}
+
+/// Mwapsam, 1 Jan 2027: a cashier who knew the expected cash could make the
+/// count match it. A second count may still close the session, so a count that
+/// doesn't match says only that.
+#[tokio::test]
+async fn accountability_a_cashier_never_sees_the_expected_cash_before_the_close() {
+    let pool = pool().await;
+    let owner = user(960).await;
+    let (org, till) = shop(&owner).await;
+    let cashier = at_till(&pool, &member(org, 961, "cashier").await, org, till, 160).await;
+    let session = id_of(&succeeded(open(&pool, &cashier, 600, till, 20_000).await));
+    let short = succeeded(close(&pool, &cashier, 601, session, 19_000).await);
+    assert_eq!(short["state"], "counting");
+    assert_eq!(short["counted_cash_minor"], 19_000);
+    assert!(short["expected_cash_minor"].is_null(), "{short}");
+    assert!(short["variance_minor"].is_null(), "{short}");
+    let seen = async |who: &Cashier| {
+        let current = db::current_till_session(&pool, who).await.unwrap();
+        current.unwrap().expected_cash_minor
+    };
+    assert_eq!(seen(&cashier).await, None);
+    // Whoever holds `till.manage` takes over and sees the figures.
+    let manager = at_till(&pool, &member(org, 962, "manager").await, org, till, 161).await;
+    assert_eq!(seen(&manager).await, Some(20_000));
+    let recount = succeeded(close(&pool, &manager, 602, session, 19_500).await);
+    assert_eq!(recount["expected_cash_minor"], 20_000);
+    assert_eq!(recount["variance_minor"], -500);
+    let closed = succeeded(close(&pool, &cashier, 603, session, 20_000).await);
+    assert_eq!(closed["expected_cash_minor"], 20_000, "closed: {closed}");
 }
 
 #[tokio::test]

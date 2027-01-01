@@ -426,8 +426,10 @@ async fn v17_a_recount_that_commits_while_a_sale_syncs_is_not_missed() {
     }
     sqlx::query(
         "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
-           quantity, on_hand_after, recorded_by_user_id, recorded_at) \
-         VALUES ($1, $2, $3, 2, 'opening_count', -90, 10, $4, clock_timestamp())",
+           quantity, on_hand_after, recorded_by_user_id, recorded_at, branch_ref) \
+         VALUES ($1, $2, $3, 2, 'opening_count', -90, 10, $4, clock_timestamp(), \
+                 (SELECT branch_ref FROM retail.stock_levels \
+                  WHERE organization_id = $2 AND product_id = $3))",
     )
     .bind(Uuid::now_v7())
     .bind(org)
@@ -599,17 +601,22 @@ async fn v17_a_sale_waits_for_a_first_count_being_written_and_is_then_held() {
     let (org, soda) = (shop.org.as_uuid(), shop.soda);
     sqlx::query(
         "INSERT INTO retail.stock_levels (organization_id, product_id, tracked, on_hand, \
-           last_seq, updated_at) VALUES ($1, $2, true, 50, 1, clock_timestamp())",
+           last_seq, updated_at, branch_ref) \
+         VALUES ($1, $2, true, 50, 1, clock_timestamp(), \
+                 (SELECT branch_ref FROM retail.till_sessions WHERE id = $3))",
     )
     .bind(org)
     .bind(soda)
+    .bind(shop.till_session)
     .execute(&mut *counting)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO retail.stock_movements (id, organization_id, product_id, seq, kind, \
-           quantity, on_hand_after, recorded_by_user_id, recorded_at) \
-         VALUES ($1, $2, $3, 1, 'opening_count', 50, 50, $4, clock_timestamp())",
+           quantity, on_hand_after, recorded_by_user_id, recorded_at, branch_ref) \
+         VALUES ($1, $2, $3, 1, 'opening_count', 50, 50, $4, clock_timestamp(), \
+                 (SELECT branch_ref FROM retail.stock_levels \
+                  WHERE organization_id = $2 AND product_id = $3))",
     )
     .bind(Uuid::now_v7())
     .bind(org)

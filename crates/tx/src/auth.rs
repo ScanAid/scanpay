@@ -200,6 +200,13 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn context(&self) -> Authenticated {
+        Authenticated {
+            organization_id: self.organization_id,
+            user_id: self.user_id,
+        }
+    }
+
     /// The till's cashier session, for a PIN given at a live till.
     pub fn cashier(&self) -> Option<&Cashier> {
         self.cashier.as_ref()

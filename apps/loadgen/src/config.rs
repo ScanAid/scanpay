@@ -16,8 +16,48 @@ pub enum SignIn {
     RefreshTokenFile(PathBuf),
 }
 
+/// What the terminals do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// Cash sales, in a Retail organization.
+    Retail,
+    /// Takeaway orders, sent to the kitchen, billed and paid in cash, in a
+    /// Restaurant organization.
+    Restaurant,
+}
+
+impl Flow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retail => "retail",
+            Self::Restaurant => "restaurant",
+        }
+    }
+
+    /// Requests one terminal makes per cycle, on average. Retail: a sale, its
+    /// tender and its receipt, plus a reprint and a catalogue read every
+    /// tenth cycle. Restaurant: an order, two lines, a kitchen ticket, a bill,
+    /// its tender and its receipt, plus a reprint, a menu read and the unpaid
+    /// bills every tenth.
+    fn requests_per_cycle(self) -> f64 {
+        match self {
+            Self::Retail => 3.2,
+            Self::Restaurant => 7.3,
+        }
+    }
+
+    /// The unhurried pace each keeps to unless told otherwise.
+    fn default_interval_ms(self) -> u32 {
+        match self {
+            Self::Retail => 2_000,
+            Self::Restaurant => 5_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadConfig {
+    pub flow: Flow,
     /// Without a trailing slash.
     pub base_url: String,
     pub sign_in: SignIn,
@@ -30,11 +70,9 @@ pub struct LoadConfig {
     pub out: PathBuf,
 }
 
-/// Requests one terminal makes per cycle, on average: a sale, its tender
-/// and its receipt, plus a reprint and a catalogue read every tenth cycle.
-pub const REQUESTS_PER_CYCLE: f64 = 3.2;
-/// The owner's sales-list reads, a minute.
-pub const OWNER_READS_PER_MINUTE: f64 = 12.0;
+/// The steady reads beside the terminals' cycles, a minute: the owner's sales
+/// list, or a kitchen screen on the first terminal reading the feed.
+pub const STEADY_READS_PER_MINUTE: f64 = 12.0;
 /// Planned rates stay this far under the accepted quotas (120 a minute per
 /// terminal, 1,200 per organization), so the run measures latency, not
 /// the limiter.
@@ -44,6 +82,18 @@ pub const MAX_PER_ORGANIZATION_PER_MINUTE: f64 = 1_000.0;
 impl LoadConfig {
     pub fn from_env(env: &impl Env) -> Result<Self, ConfigError> {
         let mut problems = ConfigError::default();
+
+        let flow = match problems.absorb(env.var("LOADGEN_FLOW")).flatten() {
+            None => Flow::Retail,
+            Some(raw) => match raw.trim() {
+                "retail" => Flow::Retail,
+                "restaurant" => Flow::Restaurant,
+                _ => {
+                    problems.push("LOADGEN_FLOW must be retail or restaurant");
+                    Flow::Retail
+                }
+            },
+        };
 
         let base_url = match problems.absorb(env.var("LOADGEN_BASE_URL")).flatten() {
             None => {
@@ -109,7 +159,7 @@ impl LoadConfig {
             env,
             &mut problems,
             "LOADGEN_INTERVAL_MS",
-            2_000,
+            flow.default_interval_ms(),
             500,
             600_000,
         );
@@ -121,6 +171,7 @@ impl LoadConfig {
         let config = match (base_url, sign_in, terminals, cycles, interval) {
             (Some(base_url), Some(sign_in), Some(terminals), Some(cycles), Some(interval)) => {
                 Some(LoadConfig {
+                    flow,
                     base_url,
                     sign_in,
                     organization,
@@ -153,14 +204,17 @@ impl LoadConfig {
         }
     }
 
-    /// Planned requests a minute: (per terminal, for the organization).
+    /// Planned requests a minute: (the busiest terminal, the organization).
     pub fn planned_rates(&self) -> (f64, f64) {
         let cycles_per_minute = 60_000.0 / self.interval.as_millis() as f64;
-        let terminal = REQUESTS_PER_CYCLE * cycles_per_minute;
-        (
-            terminal,
-            terminal * f64::from(self.terminals) + OWNER_READS_PER_MINUTE,
-        )
+        let terminal = self.flow.requests_per_cycle() * cycles_per_minute;
+        let organization = terminal * f64::from(self.terminals) + STEADY_READS_PER_MINUTE;
+        // The kitchen screen reads with the first terminal's token.
+        let busiest = match self.flow {
+            Flow::Retail => terminal,
+            Flow::Restaurant => terminal + STEADY_READS_PER_MINUTE,
+        };
+        (busiest, organization)
     }
 }
 
@@ -208,6 +262,7 @@ mod tests {
         assert_eq!(
             config,
             LoadConfig {
+                flow: Flow::Retail,
                 base_url: "http://127.0.0.1:3100".to_owned(),
                 sign_in: SignIn::FixedCode {
                     phone: "+260970099001".to_owned(),
@@ -248,6 +303,28 @@ mod tests {
         assert_eq!((config.terminals, config.cycles), (2, 10));
         assert_eq!(config.interval, Duration::from_secs(3));
         assert_eq!(config.out, PathBuf::from("out.md"));
+    }
+
+    #[test]
+    fn a_restaurant_run_keeps_its_own_pace_under_the_quotas() {
+        let mut env = local();
+        env.insert("LOADGEN_FLOW", "restaurant");
+        let config = LoadConfig::from_env(&env).unwrap();
+        assert_eq!(config.flow, Flow::Restaurant);
+        assert_eq!(config.interval, Duration::from_secs(5));
+        // 7.3 a cycle, 12 cycles a minute, and the kitchen screen's 12 reads.
+        let (terminal, organization) = config.planned_rates();
+        assert!((terminal - 99.6).abs() < 1e-9, "{terminal}");
+        assert!((organization - 362.4).abs() < 1e-9, "{organization}");
+
+        env.insert("LOADGEN_INTERVAL_MS", "4000");
+        assert!(
+            problems(env.clone())
+                .iter()
+                .any(|p| p.starts_with("a terminal would send 122 requests"))
+        );
+        env.insert("LOADGEN_FLOW", "transit");
+        assert!(problems(env).contains(&"LOADGEN_FLOW must be retail or restaurant".to_owned()));
     }
 
     #[test]

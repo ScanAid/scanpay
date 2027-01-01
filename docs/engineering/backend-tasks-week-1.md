@@ -16,6 +16,18 @@ By the end of the week the menu work is reviewed and can be merged, a cashier ca
 
 **Task 2 matters most:** those migrations can't be merged, or reach staging, until you have approved them.
 
+## Where it stands, 1 Jan 2027
+
+Done by Claude at Mwapsam's request, in the working copy or on the branch `week1/own-sales-and-bill-shares`. Nothing is merged, and CI has not been checked here.
+
+| # | State |
+| --- | --- |
+| 1 | README written (UTF-8). The guide's walk-through was done on Linux, and two faults in it fixed: it only had Windows commands, and `.env.example` stopped the API starting. Docker isn't on that laptop, so `docker compose up -d` itself was not tried; PostgreSQL 18 was used with the same role script |
+| 2 | [A review, not the independent one](menu-migrations-review.md): Claude drafted both migrations. Three Low findings, no blocker. **Still needs an engineer who didn't write them** |
+| 3 | Built. The rule on shared tills and reprints was then decided (below) |
+| 4 | Built and approved, with its commands and two follow-up migrations |
+| Early | Restaurant [measured](performance-baseline.md) as a laptop figure; [`GET /v1/stock` proposed](../decisions/2027-01-01-stock-levels-contract-proposal.md) decided by Mwapsam and built with stock per branch |
+
 ## Before you start
 
 Read these, in this order:
@@ -84,6 +96,8 @@ Every migration needs an approving review from an engineer who didn't write it (
 Say so plainly if part of this is outside your experience. A partial review that names its limits is more use than a full approval that doesn't.
 
 ## Task 3: a cashier sees their own sales on a shared till
+
+> **Changed by Mwapsam, 1 Jan 2027:** only the cashier who opened a till session sells on it, and reprints are not widened. Reading one's own sales was built as below; such a sale now comes only from an accepted offline sale.
 
 Several cashiers may sell on one till session (one drawer). Today a Cashier at a till sees only the sales of sessions **they opened**, so someone selling on a colleague's drawer can't find the sale they just made. The [27 Dec decisions](../decisions/2026-12-27-android-design-alignment.md) (slice 2c) say they should. No migration should be needed: a sale already stores who made it.
 

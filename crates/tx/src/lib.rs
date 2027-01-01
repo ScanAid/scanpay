@@ -282,6 +282,28 @@ impl<D: Domain> ReadTx<D> {
         Ok(read)
     }
 
+    /// Opens a read for a member whose PIN shared has just checked at a till
+    /// where a cashier is signed in ([`Terminal::at_till`]): as `begin_pos`
+    /// for that cashier's session and device, and as `begin_member` for the
+    /// PIN's owner, whose `permission` it checks. A refusal keeps nothing.
+    pub async fn begin_terminal(
+        pool: &PgPool,
+        at_till: &Terminal,
+        permission: &'static str,
+    ) -> Result<Self, CommandError> {
+        let mut read = Self::begin(pool, &at_till.context()).await?;
+        if let Some(cashier) = at_till.cashier()
+            && let Some(code) = command::cashier_refusal(&mut read.tx, cashier).await?
+        {
+            return Err(CommandError::Refused(code));
+        }
+        let (tx, user_id) = (&mut read.tx, at_till.user_id());
+        if let Some(code) = command::member_refusal(tx, user_id, Some(permission)).await? {
+            return Err(CommandError::Refused(code));
+        }
+        Ok(read)
+    }
+
     /// Runs a query that returns one value.
     pub async fn fetch_scalar<'q, O>(
         &mut self,

@@ -74,7 +74,8 @@ pub use sale::{
     list_sales, read_sale, record_tender, tender_sale, void_sale,
 };
 pub use stock::{
-    StockMovementPage, list_stock_movements, record_stock_movement, start_stock_tracking,
+    LevelCursor, StockFilter, StockLevel, StockLevelPage, StockMovementPage, StockOf,
+    list_stock_levels, list_stock_movements, record_stock_movement, start_stock_tracking,
     stop_stock_tracking,
 };
 pub use tax::{TaxRatePage, create_tax_rate, list_tax_rates};

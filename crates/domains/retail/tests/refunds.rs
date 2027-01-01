@@ -500,7 +500,10 @@ async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtract
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.expected_cash_minor, 10_000 + 5_500 - 3_000);
+    assert_eq!(
+        expected_cash_of(current.till_session_id).await,
+        10_000 + 5_500 - 3_000
+    );
     let closed = succeeded(
         db::close_till_session(&pool, &shop.cashier, key(), "req", shop.session, k(12_500)).await,
     );
@@ -815,7 +818,7 @@ async fn pos15_a_payout_is_refused_when_the_till_holds_too_little_cash() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.expected_cash_minor, 1_000);
+    assert_eq!(expected_cash_of(current.till_session_id).await, 1_000);
 }
 
 #[tokio::test]
@@ -850,7 +853,11 @@ async fn pos15_concurrent_payouts_never_spend_the_same_cash_twice() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.expected_cash_minor, 500, "never below zero");
+    assert_eq!(
+        expected_cash_of(current.till_session_id).await,
+        500,
+        "never below zero"
+    );
 }
 
 /// Audit records of `action` in `org` with `outcome`.
@@ -1114,4 +1121,17 @@ async fn slice_2_a_lost_reply_is_replayed_after_signing_in_again() {
         .await
         .unwrap();
     assert_eq!(returns, 1);
+}
+
+/// The cash a till session should hold, which a cashier isn't shown.
+async fn expected_cash_of(session: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT sum(CASE WHEN kind IN ('change_out', 'refund_out', 'abandon_out') \
+                         THEN -amount_minor ELSE amount_minor END)::bigint \
+         FROM retail.cash_movements WHERE till_session_id = $1",
+    )
+    .bind(session)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap()
 }

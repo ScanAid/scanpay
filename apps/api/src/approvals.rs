@@ -8,7 +8,9 @@
 //!
 //! At a till (slice 2; ADR-018): with the till's cashier token, `GET` takes
 //! `subject_id` (a till session, a cash refund) and finds its pending
-//! request; a decision carries `approver: {user_id, pin}`, the manager's PIN
+//! request; `POST /v1/approvals/{id}/view` with `approver` shows that manager
+//! the amount first (1 Jan 2027: a cashier's list leaves a cash difference
+//! out); a decision carries `approver: {user_id, pin}`, the manager's PIN
 //! checked and counted on that till, and runs as that manager, once.
 //!
 //! Tokens, PINs, reasons and bodies are never logged.
@@ -54,6 +56,7 @@ struct Approvals {
 pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/approvals", get(list))
+        .route("/v1/approvals/{id}/view", post(view))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/reject", post(reject))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -139,6 +142,56 @@ async fn list(
         Ok(approvals) => (StatusCode::OK, Json(json!({ "approvals": approvals }))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_approvals"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewBody {
+    approver: ApproverBody,
+}
+
+/// At a till: the request with its amount, for the manager whose PIN this is.
+/// It changes nothing but the count of PINs tried, so it takes no key.
+async fn view(
+    State(Approvals {
+        api: Api { pool, limits },
+        pepper,
+    }): State<Approvals>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<ViewBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "view_approval";
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, "approval_not_found");
+    };
+    // With a member's own token, the list shows the amount.
+    let (Reader::Terminal(cashier), Ok(Json(ViewBody { approver }))) = (caller, body) else {
+        return invalid_request(&headers);
+    };
+    let at_till = match approver_at_till(
+        &pool, &pepper, &cashier, &approver, &headers, COMMAND, refusal,
+    )
+    .await
+    {
+        Ok(at_till) => at_till,
+        Err(response) => return *response,
+    };
+    match db::view_approval_at_till(&pool, &at_till, id).await {
+        Ok(approval) => (StatusCode::OK, Json(approval)).into_response(),
+        Err(CommandError::Refused(code)) => {
+            info!(command_key = COMMAND, refusal = code);
+            refusal(&headers, code)
+        }
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, COMMAND),
         Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
             unauthenticated(&headers)
         }
@@ -682,6 +735,7 @@ mod tests {
         let manager = member(org, 21, "manager").await;
         with_pin(&pool, &manager, 21, "2580").await;
         let cashier = member(org, 22, "cashier").await;
+        let without_pin = member(org, 23, "cashier").await;
         let at_till = till_with(org, &cashier, 20).await;
         let session = Uuid::now_v7();
         let approval = pending_for(&pool, org, cashier.user_id, session).await;
@@ -708,6 +762,59 @@ mod tests {
             "a till names the subject it's looking for"
         );
 
+        // The cashier's list leaves the amount out; the manager's PIN shows it
+        // before they decide (review of pull request 34).
+        assert_eq!(found["approvals"][0]["amount_minor"], Value::Null);
+        let view = format!("/v1/approvals/{approval}/view");
+        let viewer =
+            |user: Uuid, pin: &str| Some(json!({ "approver": { "user_id": user, "pin": pin } }));
+        let seen = send(
+            &router,
+            "POST",
+            &view,
+            &at_till,
+            None,
+            viewer(manager.user_id, "2580"),
+        )
+        .await;
+        assert_eq!(seen.status(), StatusCode::OK);
+        let seen = json_body(seen).await;
+        assert_eq!(seen["approval_id"], approval.to_string());
+        assert_eq!(seen["amount_minor"], 300);
+        with_pin(&pool, &cashier, 24, "1470").await;
+        let as_manager = bound(&manager, org).await;
+        for (bearer, body, status, expected) in [
+            (&at_till, None, StatusCode::BAD_REQUEST, "invalid_request"),
+            (
+                &at_till,
+                viewer(manager.user_id, "25"),
+                StatusCode::BAD_REQUEST,
+                "invalid_pin",
+            ),
+            (
+                &at_till,
+                viewer(manager.user_id, "1357"),
+                StatusCode::UNAUTHORIZED,
+                "pin_invalid",
+            ),
+            (
+                &at_till,
+                viewer(cashier.user_id, "1470"),
+                StatusCode::FORBIDDEN,
+                "not_permitted",
+            ),
+            // A member's own token never carries a PIN: it lists the amount.
+            (
+                &as_manager,
+                viewer(manager.user_id, "2580"),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            let answer = send(&router, "POST", &view, bearer, None, body).await;
+            assert_eq!(code(answer, status).await, expected);
+        }
+
         let approve = format!("/v1/approvals/{approval}/approve");
         let by = |pin: &str| json!({ "reason": "counted again", "approver": { "user_id": manager.user_id, "pin": pin } });
         for (body, status, expected) in [
@@ -719,7 +826,7 @@ mod tests {
             (by("25"), StatusCode::BAD_REQUEST, "invalid_pin"),
             (by("1357"), StatusCode::UNAUTHORIZED, "pin_invalid"),
             (
-                json!({ "reason": "counted again", "approver": { "user_id": cashier.user_id, "pin": "2580" } }),
+                json!({ "reason": "counted again", "approver": { "user_id": without_pin.user_id, "pin": "2580" } }),
                 StatusCode::FORBIDDEN,
                 "pin_not_set",
             ),
@@ -835,6 +942,13 @@ mod tests {
         )
         .await;
         assert_eq!(found["approvals"], json!([]));
+        let pin = json!({ "approver": { "user_id": manager.user_id, "pin": "2580" } });
+        let view = format!("/v1/approvals/{approval}/view");
+        let seen = send(&router, "POST", &view, &their_till, None, Some(pin)).await;
+        assert_eq!(
+            code(seen, StatusCode::NOT_FOUND).await,
+            "approval_not_found"
+        );
         assert_eq!(
             code(
                 send(

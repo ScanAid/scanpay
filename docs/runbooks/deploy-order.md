@@ -2,6 +2,10 @@
 
 **Status: a requirement, not a rehearsed procedure.** Rehearsing it on staging is G1 evidence still to be collected (06 §4). Until then treat the steps as the rule and the rehearsal as owed.
 
+## Hold: the Android app first (Mwapsam, 1 Jan 2027)
+
+`expected_cash_minor` and `variance_minor` are `null` for a cashier until the till session closes. An app that requires the expected cash can't let a cashier into an open till. **Merge pull request 34 only when the Android app accepts `null` there, checked against this backend:** every staging deploy after the merge includes it, whatever else it carries. Before that deploy, tell every business with more than one branch, closed ones included, that their stock numbers are blank until each branch counts again (`20270102000000`, below).
+
 ## Why
 
 The API and the worker refuse to start on a schema that is *behind* their build, but a binary built *before* a migration keeps running against a schema that is *ahead* of it (the database is "newer than the build", which is only warned about). Most migrations are harmless for an old binary. A migration that adds a rule the old code does not know about is not.
@@ -63,13 +67,23 @@ It replaces one function and changes no table or row. Without it, changing the q
 
 ## `20270101000000` and `20270101000001` (Restaurant bill shares) need no stop
 
-Run both before the API that makes shares. `20270101000001` refuses to run once an equal share exists without its split, and that API needs its columns.
+Run both before the API that makes shares. `20270101000001` refuses to run once an equal share exists without its split, and that API needs its columns. `20270101000002` replaces one function and can run with them or later.
 
 It adds two tables and an empty column on Restaurant's payments. **Run it before the API that makes shares:** that API reads the new tables whenever it shows a bill. An API and worker from before it work on it unchanged, and bills already split or part paid are finished as before. It briefly holds writes to Restaurant's bills and payments. That API also stops taking cash for part of a bill (decided 31 Dec 2026), so a bill part paid by card before the change is finished by card or mobile money; finish such bills first if the rest will be cash. Once an API that makes shares has run, an older API can't take a payment on a bill that has one (`500`, nothing wrong is stored): finish those bills before going back.
 
+## `20270102000000` (stock per branch) needs the API stopped
+
+**Stop the API as well as the workers.** An older API can't sell a tracked product on these tables: it answers `500`, and nothing wrong is stored. So for this one: stop the workers and the API, migrate, start the new workers, then the new API. The staging script does this by itself whenever a migration is waiting.
+
+Before it, tell every business with more than one branch (closed ones count): its stock numbers go blank, and each branch counts its products again. A business that has only ever had one branch notices nothing. To find them:
+
+```sql
+SELECT organization_id, count(*) FROM shared.branches GROUP BY 1 HAVING count(*) > 1;
+```
+
 ## Order
 
-1. Stop every worker (all of them, not one). The outbox keeps what is undelivered.
+1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).
 2. Run `migrate`.
 3. Start the new workers. They deliver what waited.
 4. Start the new API.

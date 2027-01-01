@@ -427,6 +427,9 @@ pub struct Approval {
     pub amount_minor: Option<i64>,
     pub requested_by_user_id: Uuid,
     pub created_at: String,
+    /// `pending`, in every list and view: not part of the answer.
+    #[serde(skip)]
+    pub status: String,
 }
 
 /// The organization's pending requests, newest first, at most 500.
@@ -443,7 +446,7 @@ pub async fn list_approvals(
             "SELECT id AS approval_id, kind, subject_id, subject_ref, currency::text AS currency, \
                     amount_minor, requested_by_user_id, \
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-                        AS created_at \
+                        AS created_at, status \
              FROM workflow.approval_requests WHERE status = 'pending' \
                AND (kind <> 'member_role_change' OR EXISTS ( \
                    SELECT 1 FROM organization.member_permissions_v1 \
@@ -461,7 +464,10 @@ pub async fn list_approvals(
 /// The pending request for `subject_id` (a till session's variance, a cash
 /// refund), read at a till by its signed-in cashier (`till.operate`), so a
 /// manager's PIN can decide it there. Knowing the subject is what lets the
-/// till find it; nothing else is listed there. At most one per kind.
+/// till find it; nothing else is listed there. At most one per kind. A cash
+/// difference has no amount here unless the signed-in member holds
+/// `cash.approve`: a cashier who knew it could count again to match (Mwapsam,
+/// 1 Jan 2027).
 pub async fn list_approvals_at_till(
     pool: &PgPool,
     cashier: &Cashier,
@@ -472,19 +478,60 @@ pub async fn list_approvals_at_till(
         .fetch_all(
             sqlx::query_as(
                 "SELECT id AS approval_id, kind, subject_id, subject_ref, currency::text AS currency, \
-                        amount_minor, requested_by_user_id, \
+                        CASE WHEN kind <> 'till_variance' OR EXISTS ( \
+                            SELECT 1 FROM organization.member_permissions_v1 \
+                            WHERE user_id = $2 AND permission_code = 'cash.approve' \
+                              AND membership_status = 'active') THEN amount_minor END \
+                            AS amount_minor, \
+                        requested_by_user_id, \
                         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-                            AS created_at \
+                            AS created_at, status \
                  FROM workflow.approval_requests \
                  WHERE status = 'pending' AND subject_id = $1 \
                    AND kind IN ('till_variance', 'cash_refund') \
                  ORDER BY created_at DESC, id",
             )
-            .bind(subject_id),
+            .bind(subject_id)
+            .bind(cashier.user_id()),
         )
         .await?;
     tx.finish().await?;
     Ok(pending)
+}
+
+/// What the member whose PIN was checked at a till would decide there: one
+/// pending request a till can find ([`list_approvals_at_till`]), with the
+/// amount that list leaves out, so nobody approves a cash difference unseen
+/// (Mwapsam, review of 1 Jan 2027). Permission `cash.approve`. Refused
+/// `approval_not_found` (also another organization's, and a request a till
+/// never lists) or `approval_not_pending`.
+pub async fn view_approval_at_till(
+    pool: &PgPool,
+    at_till: &Terminal,
+    approval_id: Uuid,
+) -> Result<Approval, CommandError> {
+    let mut tx = ReadTx::<Workflow>::begin_terminal(pool, at_till, APPROVE).await?;
+    let found: Option<Approval> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id AS approval_id, kind, subject_id, subject_ref, \
+                        currency::text AS currency, amount_minor, requested_by_user_id, \
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS created_at, status \
+                 FROM workflow.approval_requests \
+                 WHERE id = $1 AND kind IN ('till_variance', 'cash_refund')",
+            )
+            .bind(approval_id),
+        )
+        .await?;
+    tx.finish().await?;
+    match found {
+        None => Err(CommandError::Refused("approval_not_found")),
+        Some(found) if found.status != "pending" => {
+            Err(CommandError::Refused("approval_not_pending"))
+        }
+        Some(found) => Ok(found),
+    }
 }
 
 /// A request as `decide_approval` locks it: status, kind, subject id and

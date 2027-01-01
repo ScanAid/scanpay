@@ -191,7 +191,7 @@ async fn hold(depot: &Depot, sale: &OfflineTicketSale) -> Value {
 }
 
 async fn accept(who: &SignedIn, sale: Uuid) -> Result<Completed, CommandError> {
-    db::accept_held_ticket_sale(&pool().await, who, key(), "req-review", sale).await
+    db::accept_held_ticket_sale(&pool().await, who, key(), "req-review", sale, None).await
 }
 
 async fn reject(who: &SignedIn, sale: Uuid, reason: &str) -> Result<Completed, CommandError> {
@@ -706,5 +706,107 @@ async fn v2_offline_ticket_sales_are_refused_outside_transit() {
     assert_eq!(
         refused(db::sync_ticket_sale(&pool, &cashier, "req", &sale).await),
         "product_not_enabled"
+    );
+}
+
+/// Mwapsam, 1 Jan 2027: one cashier's cash never lands on another's.
+#[tokio::test]
+async fn accountability_an_accepted_ticket_sale_waits_for_its_makers_own_session() {
+    let depot = depot(900).await;
+    let pool = pool().await;
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let one = || vec![ticket(15_000, false, None)];
+    let sale = made(&depot, trip, 73 * HOUR_MS, 1, one()).await;
+    hold(&depot, &sale).await;
+    let unsent = made(&depot, trip, HOUR_MS, 2, one()).await;
+    let session = db::current_till_session(&pool, &depot.conductor).await;
+    let session = session.unwrap().unwrap().till_session_id;
+    let till = depot.conductor.till_id();
+    let closed =
+        db::close_till_session(&pool, &depot.conductor, key(), "req", session, k(10_000)).await;
+    assert_eq!(succeeded(closed)["state"], "closed");
+
+    let next = at_till(
+        &pool,
+        &member(depot.org, 909, "cashier").await,
+        depot.org,
+        till,
+    )
+    .await;
+    succeeded(db::open_till_session(&pool, &next, key(), "req", till, k(1_000)).await);
+    assert_eq!(
+        refused(accept(&depot.manager, sale.sale_id).await),
+        "session_not_makers"
+    );
+    // One the last conductor made, uploaded by the next.
+    let held = succeeded(db::sync_ticket_sale(&pool, &next, "req", &unsent).await);
+    assert_eq!(held["status"], "held_for_review", "{held}");
+    assert_eq!(
+        refused(accept(&depot.manager, unsent.sale_id).await),
+        "maker_unclear"
+    );
+    let named = |maker| {
+        let (pool, who) = (pool.clone(), &depot.manager);
+        async move {
+            db::accept_held_ticket_sale(&pool, who, key(), "req", unsent.sale_id, Some(maker)).await
+        }
+    };
+    let last = depot.conductor.user_id();
+    assert_eq!(refused(named(last).await), "session_not_makers");
+    assert_eq!(refused(named(Uuid::now_v7()).await), "not_a_possible_maker");
+    let page = db::list_held_ticket_sales(&pool, &depot.manager, None, None, 50).await;
+    let held = page.unwrap().held;
+    let row = held
+        .iter()
+        .find(|h| h["sale_id"] == unsent.sale_id.to_string());
+    let makers = row.unwrap()["possible_maker_user_ids"].as_array().unwrap();
+    assert!(makers.contains(&json!(last)) && makers.contains(&json!(next.user_id())));
+}
+
+/// As for a Retail sale: one who may have made it drops it only when nobody
+/// else could review it, and the audit says so.
+#[tokio::test]
+async fn accountability_one_who_may_have_made_a_ticket_sale_rejects_it_only_when_nobody_else_can() {
+    let depot = depot(910).await;
+    let pool = pool().await;
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let sale = made(&depot, trip, 0, 1, vec![ticket(14_000, false, None)]).await;
+    let session = db::current_till_session(&pool, &depot.conductor).await;
+    let session = session.unwrap().unwrap().till_session_id;
+    let counted = k(10_000);
+    succeeded(
+        db::close_till_session(&pool, &depot.conductor, key(), "req", session, counted).await,
+    );
+    let till = depot.conductor.till_id();
+    let manager = at_till(&pool, &depot.manager_user, depot.org, till).await;
+    succeeded(db::open_till_session(&pool, &manager, key(), "req", till, k(1_000)).await);
+    hold(&depot, &sale).await;
+    assert_eq!(
+        refused(reject(&depot.manager, sale.sale_id, "never sold").await),
+        "self_review",
+        "the Owner could review it"
+    );
+    sqlx::query(
+        "UPDATE organization.memberships SET status = 'suspended' \
+         WHERE organization_id = $1 AND user_id = $2",
+    )
+    .bind(depot.org.as_uuid())
+    .bind(depot.owner.user_id())
+    .execute(&mut no_triggers().await)
+    .await
+    .unwrap();
+    succeeded(reject(&depot.manager, sale.sale_id, "never sold").await);
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM shared.audit_records \
+         WHERE action = 'reject_held_ticket_sale' AND target_id = $1 \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(sale.sale_id)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        reason.as_deref(),
+        Some("the reviewer may have made this sale; nobody else here could review it")
     );
 }

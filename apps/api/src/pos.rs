@@ -487,7 +487,8 @@ async fn close(
         // The count is recorded and the session held for approval (DEC-37).
         let mut body = result;
         body["code"] = json!("variance_needs_approval");
-        body["message"] = json!("the count doesn't match; a supervisor must approve the variance");
+        body["message"] =
+            json!("the count doesn't match; count again, or a supervisor approves it");
         body["request_id"] = json!(request_id(&headers));
         (StatusCode::CONFLICT, Json(body)).into_response()
     })
@@ -732,6 +733,37 @@ mod tests {
         .await
     }
 
+    /// Mwapsam, 1 Jan 2027: a cashier counts without being told what to find,
+    /// or by how much they are out.
+    #[tokio::test]
+    async fn accountability_a_cashier_counts_without_the_expected_cash() {
+        let router = router().await;
+        let owner = user(980).await;
+        let shop = shop(&owner, 98).await;
+        let cashier = member(shop.org, 981, "cashier").await;
+        let cashier = at_till(&router, &cashier, &shop, 981).await;
+        let float = json!({ "currency": "ZMW", "float_minor": 50_000 });
+        let opened = json_body(open(&router, &cashier, 982, shop.till, float).await).await;
+        let session = opened["till_session_id"].as_str().unwrap().to_owned();
+
+        let uri = "/v1/till-sessions/current";
+        let current = json_body(send(&router, "GET", uri, Some(&cashier), None, None).await).await;
+        assert_eq!(current["state"], "open");
+        assert!(current["expected_cash_minor"].is_null(), "{current}");
+
+        let response = close(&router, &cashier, 983, &session, 49_500).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let held = json_body(response).await;
+        assert_eq!(held["code"], "variance_needs_approval");
+        assert_eq!(held["counted_cash_minor"], 49_500);
+        assert!(held["expected_cash_minor"].is_null(), "{held}");
+        assert!(held["variance_minor"].is_null(), "{held}");
+
+        let response = close(&router, &cashier, 984, &session, 50_000).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["variance_minor"], 0);
+    }
+
     #[tokio::test]
     async fn pos01_sign_in_open_count_close_and_sign_out() {
         let router = router().await;
@@ -772,7 +804,7 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let current = json_body(response).await;
-        assert_eq!(current["expected_cash_minor"], 50_000);
+        assert_eq!(current["expected_cash_minor"], 50_000, "the Owner sees it");
         // U6: the session carries its till's branch, the same in both answers.
         assert!(opened["branch_id"].is_string());
         assert_eq!(current["branch_id"], opened["branch_id"]);

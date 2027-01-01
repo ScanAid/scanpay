@@ -109,7 +109,9 @@ async fn pos_26_retail_lifecycle_commands_are_refused_outside_retail() {
     );
     let held = Uuid::now_v7();
     assert_eq!(
-        refused(db::accept_held_sale(&pool, &shop.manager_in, key(), "req", held, None).await),
+        refused(
+            db::accept_held_sale(&pool, &shop.manager_in, key(), "req", held, None, None).await
+        ),
         NOT_ENABLED,
         "accept a held sale"
     );
@@ -122,6 +124,7 @@ async fn pos_26_retail_lifecycle_commands_are_refused_outside_retail() {
         resolution: Resolution::Duplicate,
         reason: "same sale",
         stock: None,
+        made_by: None,
     };
     assert_eq!(
         refused(db::resolve_held_sale(&pool, &shop.manager_in, key(), "req", held, resolve).await),
