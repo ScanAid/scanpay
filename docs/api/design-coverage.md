@@ -19,7 +19,7 @@ Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW g
 | Wrong code, too many tries, paused | as above | Gap | 2b |
 | Who is selling? and PIN sign-in, wrong PIN, PIN locked | `POST /v1/devices/{id}/challenges` (no token), `POST /v1/devices/{id}/sign-in-list`, `POST /v1/cashier-sessions/pin` (built 27 Dec 2026, slice 1) | Ready | A paused till answers `429 pin_rate_limited` with `Retry-After`; a locked PIN is set again on the person's phone (a manager's unlock is slice 2 part 3) |
 | Manager PIN (approve, unlock a PIN) | `approver: {user_id, pin}` with the till's cashier token on `POST /v1/approvals/{id}/approve`, `/reject` and `POST /v1/returns`; `GET /v1/approvals?subject_id=` at a till (built 27 Dec 2026, slice 2); `POST /v1/devices/{id}/pin-unlock` (no token: the till's signed challenge and the approver's PIN; built 27 Dec 2026, slice 2 part 3) | Ready | Unlock works with nobody signed in. A Manager unlocking an Owner, or anyone their own PIN, is refused: the screen points a sole Owner to their own phone (`POST /v1/me/pin`) |
-| Cashier dashboard: my sales this shift, recent transactions | `GET /v1/sales?mine=true` | Gap | 2c (`sale.read_own` on a shared drawer) |
+| Cashier dashboard: my sales this shift, recent transactions | `GET /v1/sales?till_session_id=` | Ready | None: a till session's sales are its one cashier's (decided 1 Jan 2027) |
 | Catalogue and cart, sold out ("Sell anyway") | `GET /v1/products` (`?barcode=`, `?q=`, `?changed_since=`), `POST /v1/sales` | Partly ready | the till copy is in the app (31 Dec 2026); 4 (count flag, categories; show "All" only until then) |
 | Products at the till (add, change, stop selling, opening stock) | `POST /v1/products`, `PATCH /v1/products/{id}`, `/stock/tracking`, `/stock/movements` | Ready | Add, change, stop selling and opening stock take the till's cashier token when a Manager or Owner is signed in (built 31 Dec 2026). Receiving goods and adjusting stock stay with a member's own token |
 | Stock levels with their own update time | `GET /v1/stock` (new) | Gap | 2e, 3 |
@@ -38,14 +38,15 @@ Canvas as of 27 Dec 2026: 288 screens (207 NOW, 30 LATER, 51 HIDDEN), each NOW g
 | Shop details (branch phone and address; name and TPIN read-only) | `GET`/`PATCH /v1/branches/{id}` | Gap | 2d |
 | More, cashier (printer, scanner, offline sales, change my PIN) | `POST /v1/me/pin` (built 27 Dec 2026, slice 1) | Ready | Changing the PIN is done on the person's own phone, within 15 minutes of an SMS sign-in, never at the till. Device status stays in the app |
 
-## RESTAURANT (phone, first version; screens drawn and approved 31 Dec 2026; tables, order, extras and kitchen built in the app, the rest not yet)
+## RESTAURANT (phone, first version; screens drawn and approved 31 Dec 2026; tables, order, extras, kitchen, cancelling an order, one bill, its cash and receipt built in the app; splitting, a dish's questions and setting up not yet)
 
 | Screen group | Endpoints | Status | Gap |
 | --- | --- | --- | --- |
 | Which product's screens to show | `GET /v1/tills/current` (built 31 Dec 2026) | Ready | None |
 | Tables, takeaways | `GET /v1/restaurant/tables` (a till's cashier token since 31 Dec 2026: its own branch's), `GET /v1/restaurant/orders`, `GET /v1/restaurant/bills` (built 31 Dec 2026: billed, unpaid) | Ready | None |
 | Order, extras, send to the kitchen | `POST /v1/restaurant/orders`, `/lines`, `/tickets`, `GET /v1/restaurant/modifiers`, `GET /v1/restaurant/menu`, `GET /v1/products` | Ready | Extras are one list for every dish; a dish's questions are answered with `option_ids` |
-| Bill, split, cash, receipt | `/bill`, `/split-bill`, `/v1/restaurant/bills/{id}/tenders`, `/void`, `/v1/restaurant/receipts/{number}` | Ready | Only the cashier who opened the till session takes the cash |
+| Bill, split, cash, receipt | `/bill`, `/split-bill`, `/v1/restaurant/bills/{id}/tenders`, `/void`, `/v1/restaurant/receipts/{number}` | Ready | Only the cashier who opened the till session takes the cash. The app makes, pays and cancels one bill for the whole order; splitting waits for the migration that lets parts be paid by card or mobile money |
+| Cancel an order | `POST /v1/restaurant/orders/{id}/cancel` | Ready | Not in the drawings; asks for a reason. Its opener, or a Manager or Owner |
 | Set up tables and extras | `/v1/restaurant/tables`, `/v1/restaurant/modifiers` | Ready | A member's own token only |
 | Menu: groups, made in kitchen or bar, choices the waiter must ask, off today | `GET /v1/restaurant/menu`, `/v1/restaurant/menu/groups`, `/v1/restaurant/menu/dishes/{id}` (`/off-today`, `/back-on`), `/v1/restaurant/choices`, `/v1/products` (name, price, on or off sale, stock) | Ready | Built 31 Dec 2026 (V33). A member's own token, or a Manager or Owner signed in at the till |
 | Guests' web app: table QR code, menu, order, split, pay | None | Gap | V32, decided, migration design approved, not built; a client repo of its own. Paying in it waits for G5 |

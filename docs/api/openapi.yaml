@@ -3512,7 +3512,7 @@ paths:
               additionalProperties: false
               required: [name, options]
               properties:
-                name: { type: string, minLength: 1, maxLength: 60, example: How cooked? }
+                name: { type: string, minLength: 1, maxLength: 60, example: "How cooked?" }
                 options:
                   type: array
                   minItems: 1
@@ -9365,7 +9365,7 @@ components:
                   required: [choice_id, name, option_id, option_name, price_change_minor]
                   properties:
                     choice_id: { type: string, format: uuid }
-                    name: { type: string, example: How cooked? }
+                    name: { type: string, example: "How cooked?" }
                     option_id: { type: string, format: uuid }
                     option_name: { type: string, example: Medium }
                     price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, as it was when put on the line." }
@@ -9394,13 +9394,15 @@ components:
         paid_minor: { type: integer, format: int64, minimum: 0 }
         remaining_minor: { type: integer, format: int64, minimum: 0, description: "0 once paid or voided." }
         tax:
-          type: [object, "null"]
           description: "The rate in force when the bill was produced and the tax part of its total (V23); `null` when no rate was set."
-          required: [rate_percent, tax_minor, net_minor]
-          properties:
-            rate_percent: { type: string, example: "16.00" }
-            tax_minor: { type: integer, format: int64, minimum: 0 }
-            net_minor: { type: integer, format: int64, minimum: 0 }
+          anyOf:
+            - type: object
+              required: [rate_percent, tax_minor, net_minor]
+              properties:
+                rate_percent: { type: string, example: "16.00" }
+                tax_minor: { type: integer, format: int64, minimum: 0 }
+                net_minor: { type: integer, format: int64, minimum: 0 }
+            - type: "null"
         receipt_number: { type: [string, "null"], example: B01-T01-000042, description: "Issued when the bill is paid, from the till's series shared with sales." }
         lines:
           type: array
@@ -9435,7 +9437,7 @@ components:
                   required: [choice_id, name, option_id, option_name, price_change_minor]
                   properties:
                     choice_id: { type: string, format: uuid }
-                    name: { type: string, example: How cooked? }
+                    name: { type: string, example: "How cooked?" }
                     option_id: { type: string, format: uuid }
                     option_name: { type: string, example: Medium }
                     price_change_minor: { type: integer, format: int64, minimum: 0, description: "Per unit, frozen when the bill was produced." }
@@ -9454,14 +9456,16 @@ components:
               reference: { type: [string, "null"] }
               recorded_at: { type: string, format: date-time }
         split:
-          type: [object, "null"]
           description: "The split this bill is a part of (V5); `null` for a bill of the whole order. An equal part has no lines."
-          required: [split_id, kind, part_no, parts]
-          properties:
-            split_id: { type: string, format: uuid }
-            kind: { type: string, enum: [equal, lines] }
-            part_no: { type: integer, minimum: 1, maximum: 20 }
-            parts: { type: integer, minimum: 2, maximum: 20 }
+          anyOf:
+            - type: object
+              required: [split_id, kind, part_no, parts]
+              properties:
+                split_id: { type: string, format: uuid }
+                kind: { type: string, enum: [equal, lines] }
+                part_no: { type: integer, minimum: 1, maximum: 20 }
+                parts: { type: integer, minimum: 2, maximum: 20 }
+            - type: "null"
         void_reason: { type: [string, "null"] }
         version: { type: integer, minimum: 1 }
         produced_at: { type: string, format: date-time }
@@ -9484,21 +9488,25 @@ components:
                 name: { type: string }
             call_number: { type: integer, minimum: 1, maximum: 99999 }
             table:
-              type: [object, "null"]
               description: "The order's table, by its name now; `null` for a takeaway."
-              required: [table_id, name]
-              properties:
-                table_id: { type: string, format: uuid }
-                name: { type: string }
+              anyOf:
+                - type: object
+                  required: [table_id, name]
+                  properties:
+                    table_id: { type: string, format: uuid }
+                    name: { type: string }
+                - type: "null"
             reprint_count: { type: integer, minimum: 0 }
             reprint:
-              type: [object, "null"]
               description: "Filled in by a reprint; `null` when read."
-              required: [reprint_no, printed_at, till_code]
-              properties:
-                reprint_no: { type: integer, minimum: 1 }
-                printed_at: { type: string, format: date-time }
-                till_code: { type: string }
+              anyOf:
+                - type: object
+                  required: [reprint_no, printed_at, till_code]
+                  properties:
+                    reprint_no: { type: integer, minimum: 1 }
+                    printed_at: { type: string, format: date-time }
+                    till_code: { type: string }
+                - type: "null"
     RestaurantKitchenTicket:
       type: object
       required: [ticket_id, order_id, ticket_no, kind, cancel_reason, feed_no, call_number, table_id, table_name, sent_at, lines]
@@ -9607,7 +9615,7 @@ components:
       required: [choice_id, name, status, version, options]
       properties:
         choice_id: { type: string, format: uuid }
-        name: { type: string, example: How cooked? }
+        name: { type: string, example: "How cooked?" }
         status: { type: string, enum: [active, retired], description: "Retired is final." }
         version: { type: integer, minimum: 1, description: "Send it back when retiring the question; adding or retiring an option doesn't change it." }
         options:
@@ -9738,13 +9746,15 @@ components:
                 name: { type: string }
             reprint_count: { type: integer, minimum: 0 }
             reprint:
-              type: [object, "null"]
               description: "Filled in by a reprint; `null` when read."
-              required: [reprint_no, printed_at, till_code]
-              properties:
-                reprint_no: { type: integer, minimum: 1 }
-                printed_at: { type: string, format: date-time }
-                till_code: { type: string }
+              anyOf:
+                - type: object
+                  required: [reprint_no, printed_at, till_code]
+                  properties:
+                    reprint_no: { type: integer, minimum: 1 }
+                    printed_at: { type: string, format: date-time }
+                    till_code: { type: string }
+                - type: "null"
     TransitHoldReason:
       type: string
       enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, sale_exists]
@@ -9802,13 +9812,15 @@ components:
         paid_minor: { type: integer, format: int64, minimum: 0 }
         remaining_minor: { type: integer, format: int64, minimum: 0 }
         tax:
-          type: [object, "null"]
           description: The tax part at the rate in force when the sale was created (prices include tax); null when no rate was set.
-          required: [rate_percent, tax_minor, net_minor]
-          properties:
-            rate_percent: { type: string, example: "16.00" }
-            tax_minor: { type: integer, format: int64 }
-            net_minor: { type: integer, format: int64 }
+          anyOf:
+            - type: object
+              required: [rate_percent, tax_minor, net_minor]
+              properties:
+                rate_percent: { type: string, example: "16.00" }
+                tax_minor: { type: integer, format: int64 }
+                net_minor: { type: integer, format: int64 }
+            - type: "null"
         receipt_number: { type: [string, "null"], description: "Issued when the sale is paid, from the till's series." }
         tickets:
           type: array

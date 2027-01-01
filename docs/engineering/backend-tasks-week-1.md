@@ -5,16 +5,16 @@
 - **Status:** Proposed, 31 Dec 2026. Checked against the code at commit `e6e976a`.
 - **Length:** seven working days. The day counts are estimates. If time runs short, keep the order and drop from the end.
 
-By the end of the week the menu work is reviewed and can be merged, a cashier can see their own sales on a shared till, and the database part of split payments is ready for approval.
+By the end of the week the menu work is reviewed and can be merged, there is a first measurement of the Restaurant flow, and the database part of split payments is ready for approval.
 
 | # | Task | Days | Finished when |
 | --- | --- | --- | --- |
 | 1 | Get it running, and fix the README | 1 | All tests pass on your machine; README merged |
-| 2 | Review the two menu migrations | 1–2 | Your review is on the pull request |
-| 3 | A cashier sees their own sales on a shared till | 1 | Merged with green CI |
+| 2 | Review the two menu migrations | 1–2 | **Done:** merged 31 Dec 2026 in pull request #32, and on staging |
+| 3 | Measure the Restaurant flow | 1 | Merged with green CI, with the figures recorded |
 | 4 | Database tables for split payments (M2) | 3 | Pull request open, tests green, waiting for approval |
 
-**Task 2 matters most:** those migrations can't be merged, or reach staging, until you have approved them.
+**Changed 1 Jan 2027:** task 3 was "a cashier sees their own sales on a shared till". Mwapsam decided that only the cashier who opened a till sells on it, as the code already works, so that task is withdrawn.
 
 ## Before you start
 
@@ -83,32 +83,20 @@ Every migration needs an approving review from an engineer who didn't write it (
 
 Say so plainly if part of this is outside your experience. A partial review that names its limits is more use than a full approval that doesn't.
 
-## Task 3: a cashier sees their own sales on a shared till
+## Task 3: measure the Restaurant flow
 
-Several cashiers may sell on one till session (one drawer). Today a Cashier at a till sees only the sales of sessions **they opened**, so someone selling on a colleague's drawer can't find the sale they just made. The [27 Dec decisions](../decisions/2026-12-27-android-design-alignment.md) (slice 2c) say they should. No migration should be needed: a sale already stores who made it.
+The load tool ([apps/loadgen](../../apps/loadgen)) covers Retail sales only, so nothing supports a claim about Restaurant's speed.
 
 **Do**
 
-1. Widen `sale.read_own` for `GET /v1/sales` and `GET /v1/sales/{id}`: sales from sessions the cashier opened, as now, **plus** sales they made on someone else's.
-2. Add `?mine=true` to `GET /v1/sales`: only the sales the caller made.
-3. Apply the same rule to `GET /v1/receipts/{number}`, which is read "as a sale is" (05 §2).
-4. Ask Mwapsam before widening **reprints**. The decision doesn't mention them.
-
-Start in [sale.rs](../../crates/domains/retail/src/db/sale.rs) (`read_sale`, `list_sales`), [receipt.rs](../../crates/domains/retail/src/db/receipt.rs) and [the sales handlers](../../apps/api/src/sales.rs).
-
-**Tests to write first**
-
-- Cashier B sells on A's drawer: B sees that sale and its receipt, but not A's other sales.
-- A, who opened the drawer, still sees every sale on it.
-- `mine=true` gives only the caller's sales, across pages and together with the other filters.
-- Someone with `sale.read` still sees everything without `mine`.
-- Another organization's sale is never found.
+1. Add a Restaurant run: open an order at a table, add lines (one with an extra, one with an answered question), send the kitchen ticket, make the bill and pay it in cash.
+2. Keep the tool's check on the money: each till session's expected cash equals its float plus exactly the cash the run took.
+3. Run it locally against a release build.
 
 **Finished when**
 
-- The tests, clippy and fmt pass.
-- [openapi.yaml](../api/openapi.yaml), 05 §2, [design-coverage.md](../api/design-coverage.md) and [build-status.md](build-status.md) match the code.
-- Restaurant and Transit are unchanged, with their suites passing.
+- The tool's settings, percentiles and report keep their unit tests, and the Retail run still works as before.
+- The figures are in the [performance baseline](performance-baseline.md), named as a laptop run. They say nothing about staging or capacity.
 
 ## Task 4: database tables for split payments (M2)
 
@@ -145,10 +133,7 @@ If you find the design is wrong or unclear, stop and raise it. That is a good re
 
 ## If you finish early, or are waiting
 
-Take these in order:
-
-1. **Measure the Restaurant flow.** The load tool ([apps/loadgen](../../apps/loadgen)) covers Retail sales only, so nothing supports a claim about Restaurant's speed. Add order, kitchen ticket, bill and payment, and run it locally. Add the result to the [performance baseline](performance-baseline.md), named as a laptop figure.
-2. **Propose `GET /v1/stock`** (slice 2e). Write the contract only, for Mwapsam's agreement. Stock is one level per business today and will become one per branch (slice 3), so the shape must allow for that.
+1. **Propose `GET /v1/stock`** (slice 2e). Write the contract only, for Mwapsam's agreement. Stock is one level per business today and will become one per branch (slice 3), so the shape must allow for that.
 
 ## Each day
 

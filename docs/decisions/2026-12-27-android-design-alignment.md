@@ -18,7 +18,7 @@ Where an item changes an earlier decision, the earlier one is named. Until its s
 ## 2. New decisions
 
 **Tills and cash**
-- **A till session is one drawer** (as built): several cashiers may sell on it; cash-up and shortages are per drawer; reports total per cashier. `sale.read_own` is widened so a cashier sees their own sales on a shared drawer (slice 2c).
+- **A till session is one drawer and one cashier's** (changed by Mwapsam, 1 Jan 2027): only the person who opened it sells on it and answers for its cash, as built since 18 Dec 2026. To change cashier, the till is counted and closed, and the next person opens it; a Manager or Owner may close it for them. This replaces "several cashiers may sell on it", which was recorded here as built but never was, and `sale.read_own` needs no widening. In a Restaurant, any waiter at the till still takes orders; only the opener takes the cash (V5).
 - **Selling with no stock left** is allowed and flags the product's count for a manager to check, online or offline (slice 4).
 - **A till may sell with no printer**, after a warning; the receipt can be reprinted later. Revisit once ZRA (V26) is decided.
 - **Phones are tills in the pilot:** device kind `phone` alongside `countertop` and `handheld` (slice 2b).
