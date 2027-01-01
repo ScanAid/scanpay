@@ -99,7 +99,8 @@ fn parse(text: &str) -> Result<Value, sqlx::Error> {
 /// The receipt numbered `number` in the session organization, or `None` if
 /// there is none the reader may see. A member needs `sale.read`
 /// (`not_permitted`); a terminal sees any receipt with `sale.read` and, with
-/// `sale.read_own`, those of till sessions its cashier opened.
+/// `sale.read_own`, those of the sales its cashier may read: the ones they
+/// made, and every one of till sessions they opened (slice 2c).
 pub async fn read_receipt(
     pool: &PgPool,
     reader: SaleReader<'_>,
@@ -124,9 +125,10 @@ pub async fn read_receipt(
                            WHERE m.user_id = $2 AND m.membership_status = 'active' \
                              AND (m.permission_code = 'sale.read' \
                                   OR (m.permission_code = 'sale.read_own' \
-                                      AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
-                                                  WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $2))))"
+                                      AND (s.created_by_user_id = $2 \
+                                           OR EXISTS (SELECT 1 FROM retail.till_sessions ts \
+                                                      WHERE ts.id = s.till_session_id \
+                                                        AND ts.opened_by_user_id = $2)))))"
                     ))
                     .bind(number)
                     .bind(cashier.user_id()),

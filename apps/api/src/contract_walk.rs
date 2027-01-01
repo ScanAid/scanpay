@@ -1801,6 +1801,60 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+    // V32, M2: a fourth order's bill is paid by shares: half by card, a dish
+    // held and released, then all that is left by mobile money.
+    let order = Uuid::now_v7();
+    walk.expect(
+        201,
+        "POST",
+        "/v1/restaurant/orders",
+        Some(&cafe_pos),
+        Some(json!({ "order_id": order })),
+    )
+    .await;
+    walk.expect(
+        201,
+        "POST",
+        &format!("/v1/restaurant/orders/{order}/lines"),
+        Some(&cafe_pos),
+        Some(json!({ "product_id": dish, "quantity": 2 })),
+    )
+    .await;
+    let bill = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/bill"),
+            Some(&cafe_pos),
+            None,
+        )
+        .await;
+    let shares = format!("/v1/restaurant/bills/{}/shares", text(&bill, "bill_id"));
+    for (body, method) in [
+        (json!({ "kind": "equal", "people": 2 }), Some("card")),
+        (json!({ "kind": "all" }), None),
+        (json!({ "kind": "all" }), Some("mobile_money")),
+    ] {
+        let made = walk
+            .expect(201, "POST", &shares, Some(&cafe_pos), Some(body))
+            .await;
+        let share = text(&made["share"], "share_id");
+        let (uri, body) = match method {
+            Some(method) => (
+                format!("{shares}/{share}/tenders"),
+                Some(json!({ "currency": "ZMW", "payable_minor": 4500,
+                             "origin": "recorded_external", "method": method })),
+            ),
+            None => (format!("{shares}/{share}/release"), None),
+        };
+        let done = walk.expect(200, "POST", &uri, Some(&cafe_pos), body).await;
+        if method.is_some() {
+            let number = text(&done["share"], "receipt_number");
+            let receipt = format!("/v1/restaurant/receipts/{number}");
+            walk.expect(200, "GET", &receipt, Some(cafe_bearer), None)
+                .await;
+        }
+    }
     // The paid bills as CSV (V5, POS-18), for the Restaurant only.
     let bills_uri = format!("/v1/exports/restaurant-bills?{}", recent_days(&pool).await);
     walk.expect(200, "GET", &bills_uri, Some(cafe_bearer), None)

@@ -1041,7 +1041,8 @@ pub async fn void_sale(
 /// A sale of the session organization, as [`create_sale`] returns it, or
 /// `None` if there is none the reader may see. A member needs `sale.read`
 /// (`not_permitted`); a terminal sees any sale with `sale.read` and, with
-/// `sale.read_own`, the sales of till sessions its cashier opened.
+/// `sale.read_own`, the sales its cashier made, on anyone's drawer, and every
+/// sale of till sessions they opened (slice 2c, decided 27 Dec 2026).
 pub async fn read_sale(
     pool: &PgPool,
     reader: SaleReader<'_>,
@@ -1070,9 +1071,10 @@ pub async fn read_sale(
                            WHERE p.user_id = $2 AND p.membership_status = 'active' \
                              AND (p.permission_code = 'sale.read' \
                                   OR (p.permission_code = 'sale.read_own' \
-                                      AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
-                                                  WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $2))))"
+                                      AND (s.created_by_user_id = $2 \
+                                           OR EXISTS (SELECT 1 FROM retail.till_sessions ts \
+                                                      WHERE ts.id = s.till_session_id \
+                                                        AND ts.opened_by_user_id = $2)))))"
                     ))
                     .bind(sale_id)
                     .bind(cashier.user_id()),
@@ -1101,6 +1103,8 @@ pub struct SaleQuery {
     /// reference (V28). A reference is unique per device, not per
     /// organization, so more than one sale can match.
     pub provisional_reference: Option<String>,
+    /// Only the sales the reader made themselves (slice 2c).
+    pub mine: bool,
 }
 
 /// One page of sale summaries.
@@ -1113,7 +1117,7 @@ pub struct SalePage {
 
 /// Sale summaries, newest first (created time, then id), after the sale
 /// `$1` if given; `$2` a till session, `$3` a state, `$4` the row limit, `$5` a
-/// customer, `$6` a provisional reference.
+/// customer, `$6` a provisional reference, `$7` who made them.
 /// An unknown cursor matches nothing. RLS keeps it to the session
 /// organization.
 macro_rules! sale_summaries {
@@ -1147,7 +1151,8 @@ macro_rules! sale_summaries {
            AND ($5::uuid IS NULL OR s.customer_ref = $5) \
            AND ($6::text IS NULL OR EXISTS (SELECT 1 FROM retail.offline_sales o \
                                             WHERE o.organization_id = s.organization_id \
-                                              AND o.sale_id = s.id AND o.provisional_ref = $6))"
+                                              AND o.sale_id = s.id AND o.provisional_ref = $6)) \
+           AND ($7::uuid IS NULL OR s.created_by_user_id = $7)"
         )
     };
 }
@@ -1155,7 +1160,8 @@ macro_rules! sale_summaries {
 /// `list_sales` (05 §2): one page of sale summaries, newest first; lines
 /// come from [`read_sale`]. A member needs `sale.read` (`not_permitted`); a
 /// terminal lists every sale with `sale.read` and, with `sale.read_own`, the
-/// sales of till sessions its cashier opened. The caller bounds `limit`.
+/// sales its cashier made and every sale of till sessions they opened. The
+/// caller bounds `limit`.
 pub async fn list_sales(
     pool: &PgPool,
     reader: SaleReader<'_>,
@@ -1163,6 +1169,11 @@ pub async fn list_sales(
 ) -> Result<SalePage, CommandError> {
     let fetch = i64::from(query.limit) + 1;
     let state = query.state.map(SaleState::as_str);
+    let user = match reader {
+        SaleReader::Member(signed_in) => signed_in.user_id(),
+        SaleReader::Terminal(cashier) => cashier.user_id(),
+    };
+    let made_by = query.mine.then_some(user);
     let rows: Vec<(Uuid, String)> = match reader {
         SaleReader::Member(signed_in) => {
             let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(READ)).await?;
@@ -1177,7 +1188,8 @@ pub async fn list_sales(
                     .bind(state)
                     .bind(fetch)
                     .bind(query.customer_id)
-                    .bind(query.provisional_reference.as_deref()),
+                    .bind(query.provisional_reference.as_deref())
+                    .bind(made_by),
                 )
                 .await?;
             tx.finish().await?;
@@ -1190,12 +1202,13 @@ pub async fn list_sales(
                     sqlx::query_as(concat!(
                         sale_summaries!(),
                         " AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 p \
-                           WHERE p.user_id = $7 AND p.membership_status = 'active' \
+                           WHERE p.user_id = $8 AND p.membership_status = 'active' \
                              AND (p.permission_code = 'sale.read' \
                                   OR (p.permission_code = 'sale.read_own' \
-                                      AND EXISTS (SELECT 1 FROM retail.till_sessions ts \
-                                                  WHERE ts.id = s.till_session_id \
-                                                    AND ts.opened_by_user_id = $7)))) \
+                                      AND (s.created_by_user_id = $8 \
+                                           OR EXISTS (SELECT 1 FROM retail.till_sessions ts \
+                                                      WHERE ts.id = s.till_session_id \
+                                                        AND ts.opened_by_user_id = $8))))) \
                          ORDER BY s.created_at DESC, s.id DESC LIMIT $4"
                     ))
                     .bind(query.after)
@@ -1204,7 +1217,8 @@ pub async fn list_sales(
                     .bind(fetch)
                     .bind(query.customer_id)
                     .bind(query.provisional_reference.as_deref())
-                    .bind(cashier.user_id()),
+                    .bind(made_by)
+                    .bind(user),
                 )
                 .await?;
             tx.finish().await?;

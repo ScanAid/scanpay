@@ -24,11 +24,30 @@ use super::sale::SaleReader;
 const REPRINT: &str = "receipt.reprint";
 const READ: &str = "sale.read";
 
-/// The paid bill numbered `$1` and its till session's opener.
-const BY_NUMBER: &str = "SELECT b.id, ts.opened_by_user_id FROM retail.restaurant_bills b \
+/// What a receipt number names.
+#[derive(sqlx::FromRow)]
+struct Numbered {
+    bill: Uuid,
+    /// Who opened the bill's till session.
+    opener: Uuid,
+    /// The share it is the receipt of (V32), if the bill was paid by shares.
+    share: Option<Uuid>,
+    paid: bool,
+}
+
+/// The bill whose receipt, or one of whose shares' receipts, is numbered
+/// `$1`. A bill paid by shares carries its last share's number, so that
+/// number names both.
+const BY_NUMBER: &str = "SELECT b.id AS bill, ts.opened_by_user_id AS opener, s.id AS share, \
+       b.status = 'paid' AS paid \
+     FROM retail.restaurant_bills b \
      JOIN retail.till_sessions ts \
        ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
-     WHERE b.receipt_number = $1 AND b.status = 'paid'";
+     LEFT JOIN retail.restaurant_bill_shares s \
+       ON s.organization_id = b.organization_id AND s.bill_id = b.id AND s.receipt_number = $1 \
+     WHERE b.id = COALESCE( \
+       (SELECT id FROM retail.restaurant_bills WHERE receipt_number = $1), \
+       (SELECT bill_id FROM retail.restaurant_bill_shares WHERE receipt_number = $1))";
 
 /// What a receipt adds to the bill (`$1`): when it was issued, the
 /// organization's trading name (else its legal name), the till, the order's
@@ -56,12 +75,29 @@ fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
 
-/// The bill as the API shows it, with the receipt's parts and `reprint`.
-fn receipt(bill: &str, parts: &str, reprint: Value) -> Result<Value, sqlx::Error> {
+/// The bill as the API shows it, with the receipt's parts, `reprint`, and
+/// the share it is for, if any; a share's receipt is issued when it is paid.
+fn receipt(
+    bill: &str,
+    parts: &str,
+    share: Option<Uuid>,
+    reprint: Value,
+) -> Result<Value, sqlx::Error> {
     let mut shown = parse(bill)?;
     let parts = parse(parts)?;
+    let share = share.map(|id| id.to_string()).and_then(|id| {
+        let shares = shown["shares"].as_array()?;
+        shares
+            .iter()
+            .find(|s| s["share_id"] == id.as_str())
+            .cloned()
+    });
     if let (Some(shown), Some(parts)) = (shown.as_object_mut(), parts.as_object()) {
         shown.extend(parts.clone());
+        if let Some(share) = &share {
+            shown.insert("issued_at".into(), share["paid_at"].clone());
+        }
+        shown.insert("share".into(), share.unwrap_or(Value::Null));
         shown.insert("reprint".into(), reprint);
     }
     Ok(shown)
@@ -74,7 +110,8 @@ const MAY_READ: &str = "SELECT EXISTS (SELECT 1 FROM organization.member_permiss
        AND (permission_code = 'sale.read' \
             OR (permission_code = 'sale.read_own' AND $1 = $2)))";
 
-/// The receipt of the paid bill numbered `number`, or `None` if there is none
+/// The receipt numbered `number`, of a paid bill or of one paid share of a
+/// bill (V32; the bill may still be open), or `None` if there is none
 /// the reader may see. A member needs `sale.read` (`not_permitted`). Refused
 /// `product_not_enabled` outside Restaurant.
 pub async fn read_bill_receipt(
@@ -93,10 +130,16 @@ pub async fn read_bill_receipt(
         ),
     };
     require_product_for_read(&mut tx, Product::Restaurant).await?;
-    let found: Option<(Uuid, Uuid)> = tx
+    let found: Option<Numbered> = tx
         .fetch_optional(sqlx::query_as(BY_NUMBER).bind(number))
         .await?;
-    let Some((bill, opener)) = found else {
+    let Some(Numbered {
+        bill,
+        opener,
+        share,
+        ..
+    }) = found
+    else {
         tx.finish().await?;
         return Ok(None);
     };
@@ -116,7 +159,7 @@ pub async fn read_bill_receipt(
         .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill))
         .await?;
     tx.finish().await?;
-    receipt(&bill_text, &parts, Value::Null)
+    receipt(&bill_text, &parts, share, Value::Null)
         .map(Some)
         .map_err(CommandError::Database)
 }
@@ -125,7 +168,8 @@ pub async fn read_bill_receipt(
 /// till terminal, by a member who may read the receipt (`sale.read`, or
 /// `sale.read_own` for a bill of a till session they opened; `not_permitted`).
 /// `receipt_not_found` (no paid bill has the number, also another
-/// organization's) and `product_not_enabled`, stored. The till needs no open
+/// organization's), `bill_not_paid` (V32: a share's receipt, while others
+/// still have to pay) and `product_not_enabled`, stored. The till needs no open
 /// session. Records who, when, which till and device, with the bill's next
 /// reprint number, and returns the receipt with `reprint` filled in.
 /// Audited, and a refusal is audited too.
@@ -161,10 +205,16 @@ pub async fn reprint_bill_receipt(
                 if let Some(refused) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refused);
                 }
-                let found: Option<(Uuid, Uuid)> = tx
+                let found: Option<Numbered> = tx
                     .fetch_optional(sqlx::query_as(BY_NUMBER).bind(&number))
                     .await?;
-                let Some((bill, opener)) = found else {
+                let Some(Numbered {
+                    bill,
+                    opener,
+                    share,
+                    paid,
+                }) = found
+                else {
                     return Ok(Decision::Refuse {
                         code: "receipt_not_found",
                     });
@@ -175,6 +225,13 @@ pub async fn reprint_bill_receipt(
                 if !may {
                     return Ok(Decision::Refuse {
                         code: "not_permitted",
+                    });
+                }
+                // Reprints are numbered per bill and the schema takes them
+                // only once it is paid.
+                if !paid {
+                    return Ok(Decision::Refuse {
+                        code: "bill_not_paid",
                     });
                 }
                 // The bill's row lock orders reprints of one bill, so two at
@@ -228,6 +285,7 @@ pub async fn reprint_bill_receipt(
                 let shown = receipt(
                     &bill_text,
                     &parts,
+                    share,
                     json!({
                         "reprint_no": reprint_no,
                         "printed_at": printed_at,

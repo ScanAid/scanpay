@@ -4411,7 +4411,10 @@ paths:
         at most 10 tenders, and anything but one cash tender for the whole
         bill only when the deployment enables it (`POS_RECORDED_TENDERS`).
         A cash tender puts what the till keeps (received less change) on the
-        till session as one `bill_in` movement. The tender that covers the
+        till session as one `bill_in` movement. Part of a bill is paid by
+        `card` or `mobile_money` only (decided 31 Dec 2026), except a part of
+        a `/split-bill` split, which also takes cash. A bill with shares held
+        or paid (V32) is paid through them. The tender that covers the
         bill pays it, issues its receipt number from the till's series
         (shared with sales, `B01-<till code>-<6+ digit sequence>`), closes
         the order and frees its table, takes tracked products out of stock,
@@ -4465,10 +4468,209 @@ paths:
           description: "`bill_not_found`, also another till's or another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`total_mismatch` or `change_mismatch` (stored; nothing recorded). `bill_not_open`: paid or voided (stored). `too_many_tenders` (stored). `session_closed` (stored). `idempotency_conflict`."
+          description: "`bill_has_shares`: pay or release its shares (stored). `total_mismatch` or `change_mismatch` (stored; nothing recorded). `bill_not_open`: paid or voided (stored). `too_many_tenders` (stored). `session_closed` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
-          description: "`underpaid` (stored; nothing recorded). `amount_exceeds_remaining` (stored). `tender_kind_disabled`: not enabled here (stored)."
+          description: "`split_tender_not_allowed`: part of a bill, and not by card or mobile money (stored). `underpaid` (stored; nothing recorded). `amount_exceeds_remaining` (stored). `tender_kind_disabled`: not enabled here (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bills/{id}/shares:
+    post:
+      tags: [restaurant]
+      summary: Make a share of a Restaurant bill, what one person will pay
+      description: |
+        V32, M2. Permission `sale.create`, by any cashier at the bill's till.
+        One bill takes several payments; each pays one share. The server works
+        out the amount, to the ngwee; the body names no money. `items`: units
+        of dishes ("2 x bream" is units 1 and 2 of its line), each whole (what
+        is left of it) or a part `shared_by` several people. `equal`: with
+        `people`, a new split of what is owed now; with `join_share_id`,
+        another share of the split that share began. `all`: everything owed.
+        A part is rounded down and the last one takes what is left, so the
+        shares add up to the bill exactly. Once an equal share is paid, no
+        more shares by `items`.
+
+        A share is held for 10 minutes (`held_until`). After that it can still
+        be paid, until another share, a void or a payment of the whole bill
+        releases it. Needs `POS_RECORDED_TENDERS` on: part of a bill is paid
+        by card or mobile money, outside ScanPay, and recorded by staff. A
+        bill takes at most 50 shares not released. A bill split by
+        `/split-bill`, or with a payment made without a share, takes none.
+        Audited as `make_bill_share`.
+      operationId: makeRestaurantBillShare
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each share. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [items, equal, all] }
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  description: "With `items` only, and required for it; each unit once."
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [line_no, unit_no]
+                    properties:
+                      line_no: { type: integer, minimum: 1, maximum: 1000 }
+                      unit_no: { type: integer, minimum: 1, maximum: 9999 }
+                      shared_by: { type: integer, minimum: 1, maximum: 50, default: 1, description: "How many people share this unit; 1 is all that is left of it." }
+                people: { type: integer, minimum: 2, maximum: 50, description: "With `equal`: between how many to split what is owed now. Either this or `join_share_id`." }
+                join_share_id: { type: string, format: uuid, description: "With `equal`: any share of the equal split to take another part of." }
+      responses:
+        "201":
+          description: The share, `held`, and the bill.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillShareAnswer" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `share_people_invalid` or `share_items_invalid` (not stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`bill_not_found`, also another till's or another organization's; `item_not_found`; `share_not_found`: the bill has no such equal share to join (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`bill_not_open`; `session_closed`; `bill_has_tender`: a payment without a share is on it; `bill_already_split`; `nothing_to_share`: everything owed is in a share; `item_taken`; `split_by_items_closed`; `split_changed`: more is owed now than when that split was made, so start a new one; `split_too_small`: a part would be under 1 ngwee; `too_many_shares`: the 50th must take all that is left (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`amount_exceeds_remaining`: those dishes cost more than is owed. `tender_kind_disabled`: not enabled here (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bills/{id}/shares/{share_id}/release:
+    post:
+      tags: [restaurant]
+      summary: Release a held share, so what it held is owed again
+      description: |
+        V32, M2. Permission `sale.create`, by any cashier at the bill's till.
+        Final: who still wants to pay makes a new share. Audited as
+        `release_bill_share`.
+      operationId: releaseRestaurantBillShare
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: share_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each release. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The share, `released`, and the bill, which no longer lists it.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillShareAnswer" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`bill_not_found`, also another till's or another organization's, or `share_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`share_not_held`: paid or already released; `bill_not_open` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bills/{id}/shares/{share_id}/tenders:
+    post:
+      tags: [restaurant]
+      summary: Record the payment of a share, with its own receipt number
+      description: |
+        V32, M2; V25. Permission `sale.create`, only by the till session's
+        opener. Records one payment, made outside ScanPay, of exactly the
+        share: `payable_minor` is the share's amount. Part of a bill is paid
+        by `card` or `mobile_money`; a share that is the whole bill also takes
+        cash or another method, by a tender's rules. The share gets its own
+        receipt number from the till's series, and its part of the tax; the
+        parts add up to the bill's tax. The bill stays `open` until its last
+        payment, which pays it under that payment's receipt number, closes the
+        order, takes tracked products out of stock and publishes
+        `restaurant_bill.completed`. Starts no payment. Audited as
+        `pay_bill_share`, or `record_external_share_tender`.
+      operationId: payRestaurantBillShare
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: share_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each payment. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currency, payable_minor]
+              properties:
+                currency: { type: string, enum: [ZMW] }
+                payable_minor: { type: integer, format: int64, minimum: 0, description: The share's amount. }
+                origin: { type: string, enum: [cash, recorded_external], default: cash }
+                amount_minor: { type: integer, format: int64, description: "Leave out, or the share's amount: a share is paid whole." }
+                cash_received_minor: { type: integer, format: int64, minimum: 0, description: Cash tenders only; required for them. }
+                change_minor: { type: integer, format: int64, minimum: 0, description: Cash tenders only; required for them. }
+                method: { type: string, enum: [mobile_money, card, bank_transfer, other], description: Recorded tenders only; required for them. }
+                reference: { type: string, minLength: 1, maxLength: 64, description: Recorded tenders only; optional. }
+      responses:
+        "200":
+          description: The share, `paid`, and the bill, `open` or, if this was the last payment, `paid`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillShareAnswer" } } }
+        "400":
+          description: "`invalid_request` (including fields of the other origin), `invalid_idempotency_key`, `amount_negative`, `amount_out_of_range`, `unsupported_currency`, `tender_amount_invalid`, `method_invalid` or `reference_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`; `not_permitted` (stored when the caller isn't the till session's opener); `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`bill_not_found`, also another till's or another organization's, or `share_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`share_not_held`: paid already, or released; `total_mismatch` or `change_mismatch`; `bill_not_open`; `session_closed` (stored; nothing recorded). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`split_tender_not_allowed`: part of a bill, and not by card or mobile money. `underpaid`. `tender_kind_disabled`: not enabled here (stored; nothing recorded)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/bills/{id}/void:
@@ -4482,7 +4684,7 @@ paths:
         reason of 1 to 200 characters. The bill stays on record as `voided`
         and its order is `open` again, to take more lines and be billed
         anew. A part of a split voids every part of it, with the same reason,
-        and only while no part has a tender (`bill_has_tender`). The reason
+        and only while no part has a tender (`bill_has_tender`). A share someone holds (V32) is released first, unless its time ran out. The reason
         is never logged. Audited as `void_bill`.
       operationId: voidRestaurantBill
       security: [{ cashier: [] }]
@@ -4523,7 +4725,7 @@ paths:
           description: "`bill_not_found` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`bill_not_open` (stored). `bill_has_tender`: a tender is on it (stored). `idempotency_conflict`."
+          description: "`bill_not_open` (stored). `bill_has_shares`: someone holds a share (V32); release it first. `bill_has_tender`: a tender is on it (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
@@ -4932,7 +5134,8 @@ paths:
         A member's token bound to the organization needs `sale.read` (Owner,
         Manager, Finance, Viewer). A till terminal's cashier token lists
         every sale with `sale.read`, and with `sale.read_own` (Cashier) only
-        the sales of till sessions its cashier opened. Newest first, by
+        the sales its cashier made, at any till of the organization, and
+        every sale of till sessions they opened. Newest first, by
         created time then id; pass `next_cursor` back as `cursor` until it is
         `null`. An unknown cursor returns an empty page. Each row is a
         summary; read the lines and tender with `GET /v1/sales/{id}`.
@@ -4968,6 +5171,11 @@ paths:
           required: false
           description: "Only the sales an offline device made under this provisional reference (POS-23; V28), found from the number printed on its provisional receipt. Each row carries the final `receipt_number`. A reference is unique per device, not per organization, so more than one sale can match, and a sale still held for review is not a sale: look for it in `GET /v1/sync/held`. A value that is not shaped `P-<till code>-<counter>` is `invalid_request`."
           schema: { type: string, pattern: '^P-[A-Z0-9]{1,8}-[0-9]{1,9}$' }
+        - name: mine
+          in: query
+          required: false
+          description: "`true` keeps only the sales the caller made, with the cashier token or a member's own, together with every other filter. It never shows a sale the caller couldn't read without it. `false` is the same as leaving it out; any other value is `invalid_request`."
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: One page.
@@ -4985,7 +5193,7 @@ paths:
                     format: uuid
                     description: "`null` on the last page."
         "400":
-          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id`, `state` or `customer_id`, or an unknown parameter."
+          description: "`invalid_request`: a bad `cursor`, `limit`, `till_session_id`, `state`, `customer_id` or `mine`, or an unknown parameter."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated` or `session_not_active`. Checked first."
@@ -5421,8 +5629,8 @@ paths:
         A member's token bound to the organization needs `sale.read` (Owner,
         Manager, Finance, Viewer). A till terminal's cashier token reads any
         sale with `sale.read`, and with `sale.read_own` (Cashier) the sales
-        of the till sessions its cashier opened. A sale the reader may not
-        see, or another organization's, is `sale_not_found`.
+        its cashier made, at any till of the organization, and every sale of
+        till sessions they opened. A sale the reader may not see, or another organization's, is `sale_not_found`.
       operationId: readSale
       security: [{ bearer: [] }, { cashier: [] }]
       parameters:
@@ -5601,8 +5809,9 @@ paths:
       description: |
         Read as its sale is: a member's token with `sale.read` (Owner,
         Manager, Finance, Viewer), or a till terminal's cashier token with
-        `sale.read`, or `sale.read_own` (Cashier) for receipts of till
-        sessions its cashier opened. A receipt the reader may not see, or
+        `sale.read`, or `sale.read_own` (Cashier) for receipts of the sales
+        its cashier made and of till sessions they opened. A receipt the
+        reader may not see, or
         another organization's, is `receipt_not_found`. `reprint` is null:
         this is not a reprint, and records nothing.
       operationId: readReceipt
@@ -5632,10 +5841,11 @@ paths:
       summary: Record a reprint and get the receipt marked as one
       description: |
         Permission `receipt.reprint` (Owner, Manager, Cashier), with the
-        cashier token: a reprint records the device's till. The caller must
-        also be able to read the receipt: any of the organization's with
-        `sale.read` (Owner, Manager), or with `sale.read_own` (Cashier) one
-        from a till session they opened; otherwise `not_permitted`. The till
+        cashier token: a reprint records the device's till. The caller may
+        reprint any of the organization's with `sale.read` (Owner, Manager),
+        or with `sale.read_own` (Cashier) one from a till session they
+        opened; otherwise `not_permitted`. That is narrower than reading:
+        one's own sale on a colleague's drawer is read, not reprinted. The till
         needs no open session. Each reprint of a receipt takes its next
         number (1, 2, 3...), returned in `reprint.reprint_no` so the printout
         can say "REPRINT 2". It never creates a sale or a new receipt number.
@@ -5687,7 +5897,9 @@ paths:
         not see, another organization's, or a number no paid bill has is
         `receipt_not_found`. Retail sales' receipts stay at `/v1/receipts`;
         the two share a till's number series, so a number is one or the
-        other. `reprint` is null: this records nothing. Only for an
+        other. Each payment of a bill paid by shares (V32) has its own
+        receipt: its number finds the bill with `share` filled in, also while
+        others still have to pay. `reprint` is null: this records nothing. Only for an
         organization that runs Restaurant.
       operationId: readRestaurantReceipt
       security: [{ bearer: [] }, { cashier: [] }]
@@ -5722,7 +5934,8 @@ paths:
         of a till session they opened; otherwise `not_permitted`. The till
         needs no open session. Each reprint of a bill takes its next number
         (1, 2, 3...), in `reprint.reprint_no`. It never creates a bill or a
-        new receipt number. No body. Same Idempotency-Key and number returns
+        new receipt number. A share's receipt (V32) is reprinted once its
+        whole bill is paid, and counts as a reprint of the bill. No body. Same Idempotency-Key and number returns
         the same reprint. Audited, refusals included. Only for an
         organization that runs Restaurant.
       operationId: reprintRestaurantReceipt
@@ -5754,7 +5967,7 @@ paths:
           description: "`receipt_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`idempotency_conflict`."
+          description: "`bill_not_paid`: a share's receipt, while others still have to pay (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/device-enrollment-codes:
@@ -9384,7 +9597,7 @@ components:
           items: { $ref: "#/components/schemas/RestaurantBill" }
     RestaurantBill:
       type: object
-      required: [bill_id, order_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, lines, tenders, split, void_reason, version, produced_at, completed_at]
+      required: [bill_id, order_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, lines, tenders, shares, split, void_reason, version, produced_at, completed_at]
       properties:
         bill_id: { type: string, format: uuid }
         order_id: { type: string, format: uuid }
@@ -9401,7 +9614,7 @@ components:
             rate_percent: { type: string, example: "16.00" }
             tax_minor: { type: integer, format: int64, minimum: 0 }
             net_minor: { type: integer, format: int64, minimum: 0 }
-        receipt_number: { type: [string, "null"], example: B01-T01-000042, description: "Issued when the bill is paid, from the till's series shared with sales." }
+        receipt_number: { type: [string, "null"], example: B01-T01-000042, description: "Issued when the bill is paid, from the till's series shared with sales. Paid by shares, it is the last one's." }
         lines:
           type: array
           items:
@@ -9443,9 +9656,10 @@ components:
           type: array
           items:
             type: object
-            required: [tender_id, origin, amount_minor, cash_received_minor, change_minor, method, reference, recorded_at]
+            required: [tender_id, share_id, origin, amount_minor, cash_received_minor, change_minor, method, reference, recorded_at]
             properties:
               tender_id: { type: string, format: uuid }
+              share_id: { type: [string, "null"], format: uuid, description: "The share it pays; `null` for a payment of the bill itself." }
               origin: { type: string, enum: [cash, recorded_external] }
               amount_minor: { type: integer, format: int64, minimum: 1 }
               cash_received_minor: { type: integer, format: int64, minimum: 0 }
@@ -9453,6 +9667,11 @@ components:
               method: { type: [string, "null"], enum: [mobile_money, card, bank_transfer, other, null] }
               reference: { type: [string, "null"] }
               recorded_at: { type: string, format: date-time }
+        shares:
+          type: array
+          maxItems: 50
+          description: "What people are paying (V32), oldest first: held and paid, not released. What is free to share is the total less these."
+          items: { $ref: "#/components/schemas/RestaurantBillShare" }
         split:
           type: [object, "null"]
           description: "The split this bill is a part of (V5); `null` for a bill of the whole order. An equal part has no lines."
@@ -9466,14 +9685,51 @@ components:
         version: { type: integer, minimum: 1 }
         produced_at: { type: string, format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
+    RestaurantBillShare:
+      type: object
+      required: [share_id, kind, state, amount_minor, equal, items, tax_minor, receipt_number, created_at, held_until, paid_at]
+      properties:
+        share_id: { type: string, format: uuid }
+        kind: { type: string, enum: [items, equal, all] }
+        state: { type: string, enum: [held, paid, released] }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        equal:
+          type: [object, "null"]
+          description: "An equal share's split: what was owed when it was made, and between how many; `null` for another kind."
+          required: [of_minor, people]
+          properties:
+            of_minor: { type: integer, format: int64, minimum: 1 }
+            people: { type: integer, minimum: 2, maximum: 50 }
+        items:
+          type: array
+          maxItems: 50
+          description: The dishes of a share by `items`; empty for another kind.
+          items:
+            type: object
+            required: [line_no, unit_no, amount_minor]
+            properties:
+              line_no: { type: integer, minimum: 1, maximum: 1000 }
+              unit_no: { type: integer, minimum: 1, maximum: 9999 }
+              amount_minor: { type: integer, format: int64, minimum: 1 }
+        tax_minor: { type: [integer, "null"], format: int64, minimum: 0, description: "Its part of the bill's tax, fixed when it is paid; `null` before, or when the bill has no rate." }
+        receipt_number: { type: [string, "null"], example: B01-T01-000042, description: "Its own number, once paid." }
+        created_at: { type: string, format: date-time }
+        held_until: { type: string, format: date-time }
+        paid_at: { type: [string, "null"], format: date-time }
+    RestaurantBillShareAnswer:
+      type: object
+      required: [share, bill]
+      properties:
+        share: { $ref: "#/components/schemas/RestaurantBillShare" }
+        bill: { $ref: "#/components/schemas/RestaurantBill" }
     RestaurantBillReceipt:
-      description: A paid bill (`RestaurantBill`) with what its receipt shows.
+      description: "A bill (`RestaurantBill`) with what its receipt shows. It is paid, unless the number is that of a share (V32) whose bill others still have to pay."
       allOf:
         - $ref: "#/components/schemas/RestaurantBill"
         - type: object
-          required: [issued_at, organization_name, till, call_number, table, reprint_count, reprint]
+          required: [issued_at, organization_name, till, call_number, table, reprint_count, reprint, share]
           properties:
-            issued_at: { type: string, format: date-time, description: When the bill was paid. }
+            issued_at: { type: string, format: date-time, description: "When the bill, or the share the receipt is for, was paid." }
             organization_name: { type: string, description: "The trading name, else the legal name." }
             till:
               type: object
@@ -9490,7 +9746,12 @@ components:
               properties:
                 table_id: { type: string, format: uuid }
                 name: { type: string }
-            reprint_count: { type: integer, minimum: 0 }
+            reprint_count: { type: integer, minimum: 0, description: "The bill's reprints, whichever share they were for." }
+            share:
+              description: "The share this number is the receipt of (V32); `null` for a bill paid without shares."
+              anyOf:
+                - $ref: "#/components/schemas/RestaurantBillShare"
+                - type: "null"
             reprint:
               type: [object, "null"]
               description: "Filled in by a reprint; `null` when read."

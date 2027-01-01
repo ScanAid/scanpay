@@ -197,6 +197,7 @@ async fn v24_the_sales_list_filters_by_customer() {
             state: None,
             customer_id: Some(a),
             provisional_reference: None,
+            mine: false,
         },
     )
     .await
@@ -221,6 +222,7 @@ async fn v24_the_sales_list_filters_by_customer() {
             state: None,
             customer_id: Some(Uuid::now_v7()),
             provisional_reference: None,
+            mine: false,
         },
     )
     .await

@@ -17,6 +17,9 @@
 //! part is paid; voiding any part voids every part, only while no part has a
 //! tender, and reopens the order.
 //!
+//! Since M2 (V32) a bill is split by its payments instead:
+//! `restaurant_bill_share.rs`, with the payment and completion steps here.
+//!
 //! A bill's cash enters the till session as one `bill_in` movement a cash
 //! tender: what the till keeps (received less change).
 //!
@@ -37,19 +40,44 @@ use super::restaurant_order::OrderPage;
 use super::sale::{canonical_tender, currency};
 use super::stock::{take_out_billed, take_out_split};
 use crate::domain::restaurant_bill::{
-    BillBalance, BillSplit, BillStatus, bill_total, check_line_parts, check_may_void, equal_parts,
-    settle_bill_tender, void_reason,
+    BillBalance, BillRefusal, BillSplit, BillStatus, bill_total, check_line_parts, check_may_void,
+    check_part_tender, equal_parts, settle_bill_tender, void_reason,
 };
 use crate::domain::restaurant_order::{OrderStatus, check_open};
-use crate::domain::sale::{SaleLine, TenderIntent, TenderKind, receipt_number};
+use crate::domain::sale::{SaleLine, Settlement, TenderIntent, TenderKind, receipt_number};
 use crate::domain::tax::{self, TaxRate};
 
-const CREATE: &str = "sale.create";
+pub(super) const CREATE: &str = "sale.create";
+
+/// One share of a bill as the API shows it, from the row `s` (V32, M2).
+macro_rules! share_json {
+    () => {
+        "json_build_object( \
+           'share_id', s.id, \
+           'kind', s.kind, \
+           'state', s.state, \
+           'amount_minor', s.amount_minor, \
+           'equal', CASE WHEN s.kind = 'equal' THEN json_build_object( \
+                      'of_minor', s.equal_of_minor, 'people', s.equal_count) END, \
+           'items', COALESCE((SELECT json_agg(json_build_object( \
+                       'line_no', i.line_no, \
+                       'unit_no', i.unit_no, \
+                       'amount_minor', i.amount_minor) ORDER BY i.line_no, i.unit_no) \
+                     FROM retail.restaurant_bill_share_items i \
+                     WHERE i.organization_id = s.organization_id AND i.share_id = s.id), '[]'::json), \
+           'tax_minor', s.tax_minor, \
+           'receipt_number', s.receipt_number, \
+           'created_at', to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+           'held_until', to_char(s.held_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+           'paid_at', to_char(s.paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))"
+    };
+}
+pub(super) use share_json;
 
 /// One bill as the API shows it; `$1` is the bill id.
 macro_rules! bill_json {
     () => {
-        "SELECT json_build_object( \
+        concat!("SELECT json_build_object( \
            'bill_id', b.id, \
            'order_id', b.order_id, \
            'status', b.status, \
@@ -90,6 +118,7 @@ macro_rules! bill_json {
                      WHERE l.organization_id = b.organization_id AND l.bill_id = b.id), '[]'::json), \
            'tenders', COALESCE((SELECT json_agg(json_build_object( \
                        'tender_id', t.id, \
+                       'share_id', t.share_id, \
                        'origin', t.origin, \
                        'amount_minor', t.amount_minor, \
                        'cash_received_minor', t.cash_received_minor, \
@@ -100,6 +129,10 @@ macro_rules! bill_json {
                        ORDER BY t.recorded_at, t.id) \
                      FROM retail.restaurant_bill_tenders t \
                      WHERE t.organization_id = b.organization_id AND t.bill_id = b.id), '[]'::json), \
+           'shares', COALESCE((SELECT json_agg(", share_json!(), " ORDER BY s.created_at, s.id) \
+                     FROM retail.restaurant_bill_shares s \
+                     WHERE s.organization_id = b.organization_id AND s.bill_id = b.id \
+                       AND s.state <> 'released'), '[]'::json), \
            'split', CASE WHEN b.split_id IS NULL THEN NULL ELSE json_build_object( \
                       'split_id', b.split_id, \
                       'kind', b.split_kind, \
@@ -114,7 +147,7 @@ macro_rules! bill_json {
          CROSS JOIN LATERAL (SELECT COALESCE(sum(amount_minor), 0)::bigint AS paid \
                              FROM retail.restaurant_bill_tenders \
                              WHERE organization_id = b.organization_id AND bill_id = b.id) p \
-         WHERE b.id = $1"
+         WHERE b.id = $1")
     };
 }
 
@@ -123,15 +156,15 @@ pub(super) const fn bill_json_text() -> &'static str {
     bill_json!()
 }
 
-fn parse(text: &str) -> Result<Value, sqlx::Error> {
+pub(super) fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
 
-fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
+pub(super) fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
     Ok(Decision::Refuse { code })
 }
 
-async fn shown(tx: &mut CommandTx<Retail>, bill: Uuid) -> Result<Value, sqlx::Error> {
+pub(super) async fn shown(tx: &mut CommandTx<Retail>, bill: Uuid) -> Result<Value, sqlx::Error> {
     let text: String = tx
         .fetch_scalar(sqlx::query_scalar(bill_json!()).bind(bill))
         .await?;
@@ -598,23 +631,23 @@ pub async fn produce_split_bill(
 }
 
 /// A bill locked at this till with what its tenders already hold.
-struct LockedBill {
-    order_id: Uuid,
-    status: BillStatus,
-    total: Money,
-    applied: Money,
-    tenders: i64,
-    session_id: Uuid,
-    session_open: bool,
-    session_opener: Uuid,
-    producer: Uuid,
+pub(super) struct LockedBill {
+    pub(super) order_id: Uuid,
+    pub(super) status: BillStatus,
+    pub(super) total: Money,
+    pub(super) applied: Money,
+    pub(super) tenders: i64,
+    pub(super) session_id: Uuid,
+    pub(super) session_open: bool,
+    pub(super) session_opener: Uuid,
+    pub(super) producer: Uuid,
     /// The split this bill is a part of, if any.
-    split_id: Option<Uuid>,
+    pub(super) split_id: Option<Uuid>,
 }
 
 /// Locks the bill's session, its order and the bill, in that order; `None`
 /// for another till's or another organization's bill.
-async fn lock_bill(
+pub(super) async fn lock_bill(
     tx: &mut CommandTx<Retail>,
     till: Uuid,
     bill: Uuid,
@@ -689,6 +722,200 @@ async fn lock_bill(
     }))
 }
 
+/// Releases the bill's holds that have run out (V32), under the bill's lock,
+/// and returns how many shares are still live (held or paid).
+pub(super) async fn live_shares(
+    tx: &mut CommandTx<Retail>,
+    bill: Uuid,
+) -> Result<i64, sqlx::Error> {
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_bill_shares \
+             SET state = 'released', released_at = clock_timestamp(), version = version + 1 \
+             WHERE bill_id = $1 AND state = 'held' \
+               AND held_until <= (SELECT clock_timestamp())",
+        )
+        .bind(bill),
+    )
+    .await?;
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM retail.restaurant_bill_shares \
+             WHERE bill_id = $1 AND state <> 'released'",
+        )
+        .bind(bill),
+    )
+    .await
+}
+
+/// Writes one payment of a locked bill, for `share` if it pays one, and, for
+/// cash, what the till keeps.
+pub(super) async fn insert_tender(
+    tx: &mut CommandTx<Retail>,
+    bill_id: Uuid,
+    bill: &LockedBill,
+    intent: &TenderIntent,
+    settlement: Settlement,
+    share: Option<Uuid>,
+    user: Uuid,
+) -> Result<(), sqlx::Error> {
+    let organization = tx.organization_id().as_uuid();
+    let (origin, method, reference) = match &intent.kind {
+        TenderKind::Cash { .. } => ("cash", None, None),
+        TenderKind::Recorded { method, reference } => (
+            "recorded_external",
+            Some(method.as_str()),
+            reference.as_deref(),
+        ),
+    };
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.restaurant_bill_tenders \
+               (id, organization_id, bill_id, origin, currency, amount_minor, \
+                cash_received_minor, change_minor, method, reference, \
+                recorded_by_user_id, recorded_at, share_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), $12)",
+        )
+        .bind(new_id())
+        .bind(organization)
+        .bind(bill_id)
+        .bind(origin)
+        .bind(settlement.applied.currency().as_str())
+        .bind(settlement.applied.amount_minor())
+        .bind(settlement.received.amount_minor())
+        .bind(settlement.change.amount_minor())
+        .bind(method)
+        .bind(reference)
+        .bind(user)
+        .bind(share),
+    )
+    .await?;
+    if origin == "cash" {
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.cash_movements \
+                   (id, organization_id, till_session_id, kind, amount_minor, \
+                    source_ref, occurred_at) \
+                 VALUES ($1, $2, $3, 'bill_in', $4, $5, clock_timestamp())",
+            )
+            .bind(new_id())
+            .bind(organization)
+            .bind(bill.session_id)
+            .bind(settlement.applied.amount_minor())
+            .bind(bill_id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The next number of the till's receipt series (shared with sales), under
+/// the till's lock.
+pub(super) async fn issue_receipt_number(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+) -> Result<String, sqlx::Error> {
+    let (till_code, seq): (String, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT code, next_receipt_seq FROM retail.tills WHERE id = $1 FOR UPDATE",
+            )
+            .bind(till),
+        )
+        .await?
+        .ok_or_else(|| sqlx::Error::Protocol("a bill's till is missing".into()))?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 WHERE id = $1",
+        )
+        .bind(till),
+    )
+    .await?;
+    Ok(receipt_number(&till_code, seq))
+}
+
+/// Marks a bill whose payments now cover it paid, under `number`. If it is
+/// the order's last, closes the order and takes its products out of stock.
+/// Returns the event to publish.
+pub(super) async fn complete_bill(
+    tx: &mut CommandTx<Retail>,
+    bill_id: Uuid,
+    bill: &LockedBill,
+    number: &str,
+    user: Uuid,
+) -> Result<Event, sqlx::Error> {
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_bills \
+             SET status = 'paid', receipt_number = $2, \
+                 completed_at = clock_timestamp(), version = version + 1 \
+             WHERE id = $1",
+        )
+        .bind(bill_id)
+        .bind(number),
+    )
+    .await?;
+    // The order lock serializes every bill of the order, so the other parts'
+    // statuses can't change under this read.
+    let last_part: bool = match bill.split_id {
+        None => true,
+        Some(split) => {
+            tx.fetch_scalar(
+                sqlx::query_scalar(
+                    "SELECT NOT EXISTS (SELECT 1 FROM retail.restaurant_bills \
+                     WHERE split_id = $1 AND status <> 'paid')",
+                )
+                .bind(split),
+            )
+            .await?
+        }
+    };
+    if last_part {
+        tx.execute(
+            sqlx::query(
+                "UPDATE retail.restaurant_orders \
+                 SET status = 'closed', version = version + 1 WHERE id = $1",
+            )
+            .bind(bill.order_id),
+        )
+        .await?;
+        match bill.split_id {
+            None => take_out_billed(tx, bill_id, user).await?,
+            Some(_) => take_out_split(tx, bill.order_id, bill_id, user).await?,
+        }
+    }
+    let (cash_minor, recorded_minor): (i64, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT COALESCE(sum(amount_minor) FILTER (WHERE origin = 'cash'), 0)::bigint, \
+                        COALESCE(sum(amount_minor) FILTER \
+                                 (WHERE origin = 'recorded_external'), 0)::bigint \
+                 FROM retail.restaurant_bill_tenders WHERE bill_id = $1",
+            )
+            .bind(bill_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    // An open bill is version 1; paying it is its only other version,
+    // however many tenders it took.
+    Ok(Event::new(
+        "restaurant_bill.completed",
+        1,
+        "restaurant_bill",
+        bill_id,
+        2,
+        json!({
+            "bill_id": bill_id,
+            "order_id": bill.order_id,
+            "split_id": bill.split_id,
+            "currency": bill.total.currency().as_str(),
+            "amount_minor": bill.total.amount_minor(),
+            "cash_minor": cash_minor,
+            "recorded_external_minor": recorded_minor,
+        }),
+    ))
+}
+
 /// `tender_bill` (V5; V25): permission `sale.create`, only by the till
 /// session's opener at the bill's till (`not_permitted`), by a sale's rules:
 /// the client's figures are compared, never trusted (`total_mismatch`,
@@ -702,7 +929,10 @@ async fn lock_bill(
 /// stock, and publishes `restaurant_bill.completed`. Also refused, stored:
 /// `product_not_enabled`, `bill_not_found` (also another till's or another
 /// organization's), `bill_not_open`, `session_closed`, `too_many_tenders`,
-/// `tender_amount_invalid`. Audited as `tender_bill`, or, for a recorded
+/// `tender_amount_invalid`; `bill_has_shares` while a share is held or paid
+/// (V32: a bill never mixes payments with and without one); and, for part of
+/// a bill not split the old way, `split_tender_not_allowed` unless it is paid
+/// by card or mobile money (Mwapsam, 31 Dec 2026). Audited as `tender_bill`, or, for a recorded
 /// tender, `record_external_bill_tender`.
 pub async fn tender_bill(
     pool: &PgPool,
@@ -748,6 +978,9 @@ pub async fn tender_bill(
                 if bill.session_opener != user {
                     return refuse("not_permitted");
                 }
+                if bill.status == BillStatus::Open && live_shares(tx, bill_id).await? > 0 {
+                    return refuse(BillRefusal::BillHasShares.code());
+                }
                 let balance = BillBalance {
                     status: bill.status,
                     total: bill.total,
@@ -758,158 +991,26 @@ pub async fn tender_bill(
                     Ok(settlement) => settlement,
                     Err(refusal) => return refuse(refusal.code()),
                 };
+                if bill.split_id.is_none()
+                    && let Err(refusal) =
+                        check_part_tender(settlement.applied, bill.total, &intent.kind)
+                {
+                    return refuse(refusal.code());
+                }
                 if !bill.session_open {
                     return refuse("session_closed");
                 }
-
-                let organization = tx.organization_id().as_uuid();
-                let (origin, method, reference) = match &intent.kind {
-                    TenderKind::Cash { .. } => ("cash", None, None),
-                    TenderKind::Recorded { method, reference } => (
-                        "recorded_external",
-                        Some(method.as_str()),
-                        reference.as_deref(),
-                    ),
-                };
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.restaurant_bill_tenders \
-                           (id, organization_id, bill_id, origin, currency, amount_minor, \
-                            cash_received_minor, change_minor, method, reference, \
-                            recorded_by_user_id, recorded_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
-                                 clock_timestamp())",
-                    )
-                    .bind(new_id())
-                    .bind(organization)
-                    .bind(bill_id)
-                    .bind(origin)
-                    .bind(settlement.applied.currency().as_str())
-                    .bind(settlement.applied.amount_minor())
-                    .bind(settlement.received.amount_minor())
-                    .bind(settlement.change.amount_minor())
-                    .bind(method)
-                    .bind(reference)
-                    .bind(user),
-                )
-                .await?;
-                if origin == "cash" {
-                    tx.execute(
-                        sqlx::query(
-                            "INSERT INTO retail.cash_movements \
-                               (id, organization_id, till_session_id, kind, amount_minor, \
-                                source_ref, occurred_at) \
-                             VALUES ($1, $2, $3, 'bill_in', $4, $5, clock_timestamp())",
-                        )
-                        .bind(new_id())
-                        .bind(organization)
-                        .bind(bill.session_id)
-                        .bind(settlement.applied.amount_minor())
-                        .bind(bill_id),
-                    )
-                    .await?;
-                }
+                insert_tender(tx, bill_id, &bill, &intent, settlement, None, user).await?;
                 let audit = Audit::new(action, "restaurant_bill", bill_id);
-                if !settlement.completes {
-                    return Ok(Decision::Commit {
-                        result: shown(tx, bill_id).await?,
-                        audit,
-                        events: vec![],
-                    });
+                let mut events = vec![];
+                if settlement.completes {
+                    let number = issue_receipt_number(tx, till).await?;
+                    events.push(complete_bill(tx, bill_id, &bill, &number, user).await?);
                 }
-
-                let (till_code, seq): (String, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT code, next_receipt_seq FROM retail.tills \
-                             WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(till),
-                    )
-                    .await?
-                    .ok_or_else(|| sqlx::Error::Protocol("a bill's till is missing".into()))?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(till),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.restaurant_bills \
-                         SET status = 'paid', receipt_number = $2, \
-                             completed_at = clock_timestamp(), version = version + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(bill_id)
-                    .bind(receipt_number(&till_code, seq)),
-                )
-                .await?;
-                // The order lock serializes every bill of the order, so the
-                // other parts' statuses can't change under this read.
-                let last_part: bool = match bill.split_id {
-                    None => true,
-                    Some(split) => {
-                        tx.fetch_scalar(
-                            sqlx::query_scalar(
-                                "SELECT NOT EXISTS (SELECT 1 FROM retail.restaurant_bills \
-                                 WHERE split_id = $1 AND status <> 'paid')",
-                            )
-                            .bind(split),
-                        )
-                        .await?
-                    }
-                };
-                if last_part {
-                    tx.execute(
-                        sqlx::query(
-                            "UPDATE retail.restaurant_orders \
-                             SET status = 'closed', version = version + 1 WHERE id = $1",
-                        )
-                        .bind(bill.order_id),
-                    )
-                    .await?;
-                    match bill.split_id {
-                        None => take_out_billed(tx, bill_id, user).await?,
-                        Some(_) => take_out_split(tx, bill.order_id, bill_id, user).await?,
-                    }
-                }
-                let (cash_minor, recorded_minor): (i64, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT COALESCE(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
-                                             0)::bigint, \
-                                    COALESCE(sum(amount_minor) FILTER \
-                                             (WHERE origin = 'recorded_external'), 0)::bigint \
-                             FROM retail.restaurant_bill_tenders WHERE bill_id = $1",
-                        )
-                        .bind(bill_id),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(Decision::Commit {
                     result: shown(tx, bill_id).await?,
                     audit,
-                    // An open bill is version 1; paying it is its only other
-                    // version, however many tenders it took.
-                    events: vec![Event::new(
-                        "restaurant_bill.completed",
-                        1,
-                        "restaurant_bill",
-                        bill_id,
-                        2,
-                        json!({
-                            "bill_id": bill_id,
-                            "order_id": bill.order_id,
-                            "split_id": bill.split_id,
-                            "currency": bill.total.currency().as_str(),
-                            "amount_minor": bill.total.amount_minor(),
-                            "cash_minor": cash_minor,
-                            "recorded_external_minor": recorded_minor,
-                        }),
-                    )],
+                    events,
                 })
             })
         },
@@ -924,7 +1025,8 @@ pub async fn tender_bill(
 /// voided bill stays on record and its order is open again, to take more
 /// lines and be billed anew. Refusals stored: `product_not_enabled`,
 /// `bill_not_found` (also another till's or another organization's),
-/// `bill_not_open`, `bill_has_tender`, `void_not_allowed`. Audited, and the
+/// `bill_not_open`, `bill_has_tender`, `bill_has_shares` (V32: someone holds
+/// a share to pay; release it first), `void_not_allowed`. Audited, and the
 /// bill records who voided it.
 pub async fn void_bill(
     pool: &PgPool,
@@ -985,6 +1087,9 @@ pub async fn void_bill(
                 };
                 if let Err(refusal) = check_may_void(bill.status, tenders, producer, manages) {
                     return refuse(refusal.code());
+                }
+                if live_shares(tx, bill_id).await? > 0 {
+                    return refuse(BillRefusal::BillHasShares.code());
                 }
                 tx.execute(
                     sqlx::query(

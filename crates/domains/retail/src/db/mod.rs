@@ -10,6 +10,7 @@ mod refund;
 mod report;
 mod restaurant_bill;
 mod restaurant_bill_receipt;
+mod restaurant_bill_share;
 mod restaurant_kitchen;
 mod restaurant_menu;
 mod restaurant_modifier;
@@ -51,6 +52,7 @@ pub use restaurant_bill::{
     get_bill, list_unpaid_bills, produce_bill, produce_split_bill, tender_bill, void_bill,
 };
 pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
+pub use restaurant_bill_share::{make_bill_share, pay_bill_share, release_bill_share};
 pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
 pub use restaurant_menu::{
     add_choice_option, create_choice, create_menu_group, put_dish_back, read_menu, retire_choice,
