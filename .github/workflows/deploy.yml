@@ -110,13 +110,23 @@ jobs:
       - name: Deploy on the host
         env:
           SHA: ${{ steps.verify.outputs.sha }}
+        # The script is copied to the host and run from that file, with no
+        # standard input. Fed to `bash -s` on standard input instead, its first
+        # `docker compose exec` read the rest of the script, so it stopped after
+        # the database dump and still exited 0 (every run until 31 Dec 2026).
         run: |
           set -o pipefail
-          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" \
-            -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes \
-            -o ServerAliveInterval=30 \
-            "$SSH_USER@$SSH_HOST" bash -s -- "$SHA" "$DEPLOY_DIR" \
-            < ops/deploy/staging.sh 2>&1 | tee deploy-log.txt
+          ssh_opts=(-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+                    -o BatchMode=yes -o ServerAliveInterval=30)
+          remote="/tmp/scanpay-deploy-$SHA.sh"
+          scp "${ssh_opts[@]}" -P "$SSH_PORT" ops/deploy/staging.sh "$SSH_USER@$SSH_HOST:$remote"
+          ssh -n "${ssh_opts[@]}" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
+            "bash $remote $SHA $(printf '%q' "$DEPLOY_DIR"); status=\$?; rm -f $remote; exit \$status" \
+            2>&1 | tee deploy-log.txt
+          # The record is the script's last output: without it, the script
+          # stopped early, whatever its exit status says.
+          grep -q '^## Deploy record' deploy-log.txt \
+            || { echo "::error::the deploy script stopped before writing its deploy record"; exit 1; }
           sed -n '/^## Deploy record/,$p' deploy-log.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Smoke suite
