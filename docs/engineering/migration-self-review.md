@@ -1784,3 +1784,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 6. **A hold past `held_until` still counts** until a command releases it, and can still be paid until then. How long a hold lasts (10 minutes, Proposed) is the command's.
 7. **The bill's own receipt number.** A paid bill must have one, and each share has its own. **Recommended:** the command gives the bill the last share's number, so no number is issued without a payment. The schema allows either.
 8. **Who made a share** is a staff member here; a guest is added by M3, as the design does for order lines.
+
+### `20270101000001`: equal splits and share reprints
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** a review of the bill-share commands found two gaps `20270101000000` leaves (it is approved, so it isn't edited). An equal split could be joined by more people than it was made for once another share of the bill was released; and a reprint didn't say which of a bill's receipts it was, and took its number from the bill's.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270101000001_retail_restaurant_equal_splits_and_share_reprints.sql`, in the `retail` schema only. Both new keys carry `organization_id` and point at a share of the same bill |
+| 2 | Opens with the guard. No new table; one new trigger function (`restaurant_bill_shares_split_fit`) |
+| 3 | No role and no grant. The producer's INSERT already covers the new columns; it still can't update either one |
+| 4 | RLS unchanged: both tables already force it. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** An equal share names its split's first share (the first names itself); a new split is of exactly what is owed; none is joined when more is owed than it has left. A reprint is of an issued receipt: a paid share's, or a bill's paid without shares; each receipt counts 1, 2, 3 ... by itself |
+| 6 | **Changes to existing objects**, all Restaurant's own: two nullable columns; the reprints' unique key replaced by one that includes the share (`NULLS NOT DISTINCT`, so a bill without shares is as before); `restaurant_bill_reprints_continue` replaced. A paid share's receipt can now be reprinted while others still have to pay. No table a shop uses changes |
+| 7 | Tests: `v32_an_equal_split_gives_out_no_more_than_it_was_made_for` and `pos09_a_bill_paid_by_shares_is_reprinted_by_the_share_once_it_is_paid`; the earlier reprint and share tests still hold (the share tests' inserts now name the split). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** `split_fit` runs after `fit`, which holds the bill's lock. The reprint command locks the bill first, as before |
+| 9 | A new migration; no earlier one is edited. No backfill. It refuses to run if an equal share already exists, which needs the new API to have run before it: deploy both migrations first (`docs/runbooks/deploy-order.md`). 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |

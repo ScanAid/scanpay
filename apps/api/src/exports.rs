@@ -484,7 +484,10 @@ mod tests {
             "attachment; filename=\"scanpay-restaurant-bills-2026-03-01-to-2026-03-31.csv\""
         );
         assert!(csv.starts_with("bill_id,receipt_number,"), "{csv}");
-        assert!(csv.trim_end().ends_with("branch_id"), "{csv}");
+        assert!(
+            csv.trim_end().ends_with("branch_id,share_receipts"),
+            "{csv}"
+        );
 
         let (_, _, retail) = shop(61, 0).await;
         assert_eq!(

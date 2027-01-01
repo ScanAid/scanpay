@@ -51,12 +51,21 @@ async fn answer(tx: &mut CommandTx<Retail>, bill: Uuid, share: Uuid) -> Result<V
     Ok(json!({ "share": parse(&text)?, "bill": shown(tx, bill).await? }))
 }
 
-/// What a new share is: its kind, amount, equal split (of, people) and
-/// dishes (line, unit, amount).
+/// The equal split a share belongs to: what was owed when it was made,
+/// between how many, and its first share (none: this one begins it).
+#[derive(Clone, Copy)]
+struct EqualSplit {
+    of: Money,
+    people: i16,
+    first: Option<Uuid>,
+}
+
+/// What a new share is: its kind, amount, equal split and dishes (line, unit,
+/// amount).
 struct NewShare {
     kind: &'static str,
     amount: Money,
-    equal: Option<(i64, i16)>,
+    equal: Option<EqualSplit>,
     items: Vec<(i16, i32, i64)>,
 }
 
@@ -128,7 +137,7 @@ async fn work_out(
     owed: Money,
 ) -> Result<Result<NewShare, BillRefusal>, sqlx::Error> {
     let currency = owed.currency();
-    let (of, people) = match what {
+    let split = match what {
         ShareRequest::All => {
             return Ok(Ok(NewShare {
                 kind: "all",
@@ -152,34 +161,57 @@ async fn work_out(
             }
             return price_items(tx, bill, items, currency).await;
         }
-        ShareRequest::Equal(people) => (owed, *people),
+        ShareRequest::Equal(people) => EqualSplit {
+            of: owed,
+            people: *people,
+            first: None,
+        },
         ShareRequest::Join(share) => {
-            let split: Option<(i64, i16)> = tx
+            let found: Option<(i64, i16, Uuid, i64)> = tx
                 .fetch_optional(
                     sqlx::query_as(
-                        "SELECT equal_of_minor, equal_count FROM retail.restaurant_bill_shares \
-                         WHERE id = $1 AND bill_id = $2 AND kind = 'equal'",
+                        "SELECT j.equal_of_minor, j.equal_count, j.equal_first_share_id, \
+                                (SELECT COALESCE(sum(s.amount_minor), 0)::bigint \
+                                 FROM retail.restaurant_bill_shares s \
+                                 WHERE s.bill_id = j.bill_id AND s.state <> 'released' \
+                                   AND s.equal_first_share_id = j.equal_first_share_id) \
+                         FROM retail.restaurant_bill_shares j \
+                         WHERE j.id = $1 AND j.bill_id = $2 AND j.kind = 'equal'",
                     )
                     .bind(share)
                     .bind(bill),
                 )
                 .await?;
-            let Some((of, people)) = split else {
+            let Some((of, people, first, given)) = found else {
                 return Ok(Err(BillRefusal::ShareNotFound));
             };
-            // A hold released since: the split no longer covers the bill.
-            if owed.amount_minor() > of {
+            // Another share was released since, so this split no longer
+            // covers the bill, and joining it would seat one too many.
+            if owed.amount_minor() > of - given {
                 return Ok(Err(BillRefusal::SplitChanged));
             }
-            (Money::new(of, currency), people)
+            EqualSplit {
+                of: Money::new(of, currency),
+                people,
+                first: Some(first),
+            }
         }
     };
-    Ok(one_part(of, people, owed).map(|amount| NewShare {
-        kind: "equal",
-        amount,
-        equal: Some((of.amount_minor(), people)),
-        items: vec![],
-    }))
+    Ok(
+        one_part(split.of, split.people, owed).map(|amount| NewShare {
+            kind: "equal",
+            amount,
+            equal: Some(split),
+            items: vec![],
+        }),
+    )
+}
+
+/// Whether payments other than cash for the whole bill are taken: when the
+/// deployment says so (`POS_RECORDED_TENDERS`), and always on a bill that
+/// already has one, or turning the setting off would leave it unfinishable.
+pub(super) fn takes_split_payments(split_enabled: bool, bill: &LockedBill) -> bool {
+    split_enabled || bill.tenders > 0
 }
 
 /// `make_bill_share` (V32, M2): permission `sale.create`, by any cashier at
@@ -188,7 +220,8 @@ async fn work_out(
 /// the transaction: `share_people_invalid`, `share_items_invalid`. Stored:
 /// `product_not_enabled`, `bill_not_found` (also another till's or another
 /// organization's), `bill_not_open`, `session_closed`,
-/// `tender_kind_disabled` (with `split_enabled` off no part could be paid),
+/// `tender_kind_disabled` (with `split_enabled` off, unless the bill already
+/// has a payment: no part could be paid),
 /// `bill_already_split`, `bill_has_tender` (a payment without a share),
 /// `nothing_to_share`, `split_by_items_closed`, `item_not_found`,
 /// `item_taken`, `share_not_found` (the split to join), `split_changed`,
@@ -229,7 +262,7 @@ pub async fn make_bill_share(
                 if let Some(code) = not_payable(&bill) {
                     return refuse(code);
                 }
-                if !split_enabled {
+                if !takes_split_payments(split_enabled, &bill) {
                     return refuse(BillRefusal::RecordedTendersDisabled.code());
                 }
                 if bill.split_id.is_some() {
@@ -299,9 +332,10 @@ async fn insert_share(
         sqlx::query(
             "INSERT INTO retail.restaurant_bill_shares \
                (id, organization_id, bill_id, kind, currency, amount_minor, equal_of_minor, \
-                equal_count, state, held_until, created_by_user_id, created_at, version) \
+                equal_count, state, held_until, created_by_user_id, created_at, version, \
+                equal_first_share_id) \
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'held', \
-                    at.now + make_interval(mins => $9), $10, at.now, 1 \
+                    at.now + make_interval(mins => $9), $10, at.now, 1, $11 \
              FROM (SELECT clock_timestamp() AS now OFFSET 0) at",
         )
         .bind(id)
@@ -310,10 +344,11 @@ async fn insert_share(
         .bind(share.kind)
         .bind(share.amount.currency().as_str())
         .bind(share.amount.amount_minor())
-        .bind(share.equal.map(|(of, _)| of))
-        .bind(share.equal.map(|(_, people)| people))
+        .bind(share.equal.map(|split| split.of.amount_minor()))
+        .bind(share.equal.map(|split| split.people))
         .bind(HOLD_MINUTES)
-        .bind(user),
+        .bind(user)
+        .bind(share.equal.map(|split| split.first.unwrap_or(id))),
     )
     .await?;
     if share.items.is_empty() {
@@ -496,11 +531,12 @@ pub async fn pay_bill_share(
                     }
                     Some((_, amount)) => Money::new(amount, bill.total.currency()),
                 };
-                let settlement =
-                    match settle_share(bill.total, amount, intent.clone(), split_enabled) {
-                        Ok(settlement) => settlement,
-                        Err(refusal) => return refuse(refusal.code()),
-                    };
+                let takes_split = takes_split_payments(split_enabled, &bill);
+                let settlement = match settle_share(bill.total, amount, intent.clone(), takes_split)
+                {
+                    Ok(settlement) => settlement,
+                    Err(refusal) => return refuse(refusal.code()),
+                };
                 insert_tender(
                     tx,
                     bill_id,

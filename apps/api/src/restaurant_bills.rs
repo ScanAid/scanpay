@@ -227,10 +227,6 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "this bill is a part of a split; pay it as it is",
         ),
-        "bill_not_paid" => (
-            StatusCode::CONFLICT,
-            "this receipt can be printed again once the whole bill is paid",
-        ),
         "share_people_invalid" => (
             StatusCode::BAD_REQUEST,
             "an equal split is between 2 and 50 people",
@@ -248,7 +244,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "split_changed" => (
             StatusCode::CONFLICT,
-            "more is owed now than when that split was made; split again",
+            "more is owed now than that split has left; split again",
         ),
         "nothing_to_share" => (
             StatusCode::CONFLICT,
@@ -2034,21 +2030,10 @@ mod tests {
         let read = send(&router, "GET", &receipt, Some(&cafe.host), None, None).await;
         assert_eq!(read.status(), StatusCode::OK);
         assert_eq!(json_body(read).await["share"]["share_id"], one.as_str());
-        assert_eq!(
-            refusal(
-                post(
-                    &router,
-                    &cafe.host,
-                    &format!("{receipt}/reprints"),
-                    &key(),
-                    None
-                )
-                .await,
-                StatusCode::CONFLICT
-            )
-            .await,
-            "bill_not_paid"
-        );
+        let again = format!("{receipt}/reprints");
+        let again = post(&router, &cafe.host, &again, &key(), None).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await["reprint"]["reprint_no"], 1);
         let last = post(&router, &cafe.host, &pay(&dish), &key(), Some(card(1_500))).await;
         assert_eq!(json_body(last).await["bill"]["status"], "paid");
     }

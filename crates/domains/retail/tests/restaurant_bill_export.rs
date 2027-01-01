@@ -17,7 +17,9 @@ use scanpay_retail::{
         report::ReportPeriod,
         restaurant::TableName,
         restaurant_bill::BillSplit,
-        sale::{TenderIntent, TenderKind},
+        restaurant_bill_share::ShareRequest,
+        sale::{RecordedMethod, TenderIntent, TenderKind},
+        tax::TaxRate,
     },
 };
 use scanpay_tx::{Cashier, CommandError, SignedIn, testing};
@@ -235,6 +237,48 @@ async fn pos18_the_bills_export_has_each_paid_bill_and_no_others() {
     .await
     .unwrap();
     assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+async fn v32_the_bills_export_lists_every_receipt_of_a_bill_paid_by_shares() {
+    let cafe = cafe(1200).await;
+    let pool = pool().await;
+    let rate = TaxRate::parse_percent("16").unwrap();
+    succeeded(db::create_tax_rate(&pool, &cafe.owner, key(), "req", rate, None).await);
+    let order = new_order(&cafe, None).await;
+    let bill = succeeded(db::produce_bill(&pool, &cafe.waiter, key(), "req", order).await);
+    let bill = uuid(&bill, "bill_id");
+    let mut listed = vec![];
+    for what in [ShareRequest::Equal(2), ShareRequest::All] {
+        let made = db::make_bill_share(&pool, &cafe.waiter, key(), "req", bill, what, true).await;
+        let share = uuid(&succeeded(made)["share"], "share_id");
+        let card = TenderIntent {
+            payable: k(2_750),
+            amount: None,
+            kind: TenderKind::Recorded {
+                method: RecordedMethod::Card,
+                reference: None,
+            },
+        };
+        let paid =
+            db::pay_bill_share(&pool, &cafe.host, key(), "req", bill, share, card, true).await;
+        let paid = succeeded(paid);
+        listed.push(format!(
+            "{}:2750:{}",
+            paid["share"]["receipt_number"].as_str().unwrap(),
+            paid["share"]["tax_minor"]
+        ));
+    }
+    let whole = new_order(&cafe, None).await;
+    let whole = succeeded(db::produce_bill(&pool, &cafe.waiter, key(), "req", whole).await);
+    pay(&cafe, uuid(&whole, "bill_id"), 5_500).await;
+
+    let rows = records(&export(&cafe.owner, 50).await.unwrap());
+    assert_eq!(rows.len(), 2, "still one row a bill, so totals add up");
+    assert_eq!(rows[0]["share_receipts"], listed.join("; "));
+    assert!(listed[1].starts_with(&rows[0]["receipt_number"]));
+    assert_eq!(rows[0]["total_minor"], "5500");
+    assert_eq!(rows[1]["share_receipts"], "");
 }
 
 #[tokio::test]

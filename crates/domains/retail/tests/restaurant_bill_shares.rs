@@ -714,7 +714,11 @@ async fn v32_each_payments_receipt_is_found_by_its_own_number() {
     let reprint = async |number: &str| {
         db::reprint_bill_receipt(&pool, &cafe.owner_at_till, key(), "req", number).await
     };
-    assert_eq!(refused(reprint(&one).await), "bill_not_paid");
+    // POS-09: a reprint is of one receipt, numbered by itself, also while
+    // others still have to pay.
+    let again = succeeded(reprint(&one).await);
+    assert_eq!(uuid(&again["share"], "share_id"), first);
+    assert_eq!(again["reprint"]["reprint_no"], 1);
 
     let two = succeeded(pay(&cafe.host, bill, second, card(5_000)).await);
     let two = two["share"]["receipt_number"].as_str().unwrap().to_owned();
@@ -723,7 +727,107 @@ async fn v32_each_payments_receipt_is_found_by_its_own_number() {
         second,
         "the bill's number is the last payment's"
     );
+    let other = succeeded(reprint(&two).await);
+    assert_eq!(other["reprint"]["reprint_no"], 1, "its own first reprint");
+    assert_eq!(other["reprint_count"], 1);
     let again = succeeded(reprint(&one).await);
-    assert_eq!(uuid(&again["share"], "share_id"), first);
-    assert_eq!(again["reprint"]["reprint_no"], 1);
+    assert_eq!(again["reprint"]["reprint_no"], 2);
+    assert_eq!(receipt(&two).await["reprint_count"], 1);
+    let printed: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT share_id, reprint_no FROM retail.restaurant_bill_reprints \
+         WHERE bill_id = $1 ORDER BY printed_at",
+    )
+    .bind(bill)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(printed, [(first, 1), (second, 1), (first, 2)]);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM shared.audit_records \
+         WHERE action = 'reprint_bill_receipt' AND target_id = $1",
+    )
+    .bind(first)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2, "the audit says whose receipt it was");
+}
+
+#[tokio::test]
+async fn v32_a_bill_part_paid_is_finished_after_recorded_tenders_are_turned_off() {
+    let cafe = cafe(190).await;
+    let pool = pool().await;
+    let tender = async |bill, intent, on| {
+        db::tender_bill(&pool, &cafe.host, key(), "req", bill, intent, on).await
+    };
+    // Part paid by card, without a share.
+    let (_, bill) = billed(&cafe, &[(cafe.bream, 2)]).await;
+    let part = TenderIntent {
+        amount: Some(k(4_000)),
+        ..card(10_000)
+    };
+    assert_eq!(
+        refused(tender(bill, part.clone(), false).await),
+        "tender_kind_disabled",
+        "no bill is started this way while it is off"
+    );
+    succeeded(tender(bill, part, true).await);
+    assert_eq!(
+        refused(tender(bill, cash(10_000, 6_000, 0), false).await),
+        "split_tender_not_allowed"
+    );
+    let rest = recorded(10_000, RecordedMethod::MobileMoney);
+    let paid = succeeded(tender(bill, rest, false).await);
+    assert_eq!(paid["status"], "paid");
+
+    // Part paid by a share: the others can still make and pay theirs.
+    let (_, bill) = billed(&cafe, &[(cafe.bream, 2)]).await;
+    let (half, _) = made(&cafe.waiter, bill, ShareRequest::Equal(2)).await;
+    succeeded(pay(&cafe.host, bill, half, card(5_000)).await);
+    let all = ShareRequest::All;
+    let rest = db::make_bill_share(&pool, &cafe.waiter, key(), "req", bill, all, false).await;
+    let rest = uuid(&succeeded(rest)["share"], "share_id");
+    let last = card(5_000);
+    let paid = db::pay_bill_share(&pool, &cafe.host, key(), "req", bill, rest, last, false).await;
+    assert_eq!(succeeded(paid)["bill"]["status"], "paid");
+}
+
+#[tokio::test]
+async fn v32_no_more_join_an_equal_split_than_it_was_made_for() {
+    let cafe = cafe(200).await;
+    let (_, bill) = billed(&cafe, &[(cafe.bream, 3)]).await;
+    let (dish_share, _) = made(&cafe.waiter, bill, items(&[dish(1, 1, 1)])).await;
+    let (first, amount) = made(&cafe.waiter, bill, ShareRequest::Equal(2)).await;
+    assert_eq!(amount, 5_000);
+    succeeded(release(&cafe.waiter, bill, dish_share).await);
+    // K 100 is owed, but this split has only K 50 left to give.
+    assert_eq!(
+        refused(make(&cafe.waiter, bill, ShareRequest::Join(first)).await),
+        "split_changed"
+    );
+    // A new split of the same sum between as many is another split.
+    let (again, amount) = made(&cafe.waiter, bill, ShareRequest::Equal(2)).await;
+    assert_eq!(amount, 5_000);
+    let (_, amount) = made(&cafe.waiter, bill, ShareRequest::Join(again)).await;
+    assert_eq!(amount, 5_000, "its second person joins it");
+    assert_eq!(
+        refused(make(&cafe.waiter, bill, ShareRequest::Join(again)).await),
+        "nothing_to_share"
+    );
+}
+
+#[tokio::test]
+async fn v32_one_who_leaves_an_equal_split_is_replaced() {
+    let cafe = cafe(210).await;
+    let (_, bill) = billed(&cafe, &[(cafe.bream, 2)]).await;
+    let (first, _) = made(&cafe.waiter, bill, ShareRequest::Equal(3)).await;
+    let (second, _) = made(&cafe.waiter, bill, ShareRequest::Join(first)).await;
+    succeeded(release(&cafe.waiter, bill, first).await);
+    let mut amounts = vec![];
+    for _ in 0..2 {
+        // Through the one who left, or anyone else of the split.
+        let join = if amounts.is_empty() { first } else { second };
+        amounts.push(made(&cafe.waiter, bill, ShareRequest::Join(join)).await.1);
+    }
+    assert_eq!(amounts, [3_333, 3_334]);
 }

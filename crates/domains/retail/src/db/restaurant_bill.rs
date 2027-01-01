@@ -36,6 +36,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::restaurant_bill_share::takes_split_payments;
 use super::restaurant_order::OrderPage;
 use super::sale::{canonical_tender, currency};
 use super::stock::{take_out_billed, take_out_split};
@@ -921,7 +922,8 @@ pub(super) async fn complete_bill(
 /// the client's figures are compared, never trusted (`total_mismatch`,
 /// `change_mismatch`, `underpaid`), an amount over what is left is refused
 /// (`amount_exceeds_remaining`), and with `split_enabled` off only one cash
-/// tender for the whole bill is accepted (`tender_kind_disabled`). A cash
+/// tender for the whole bill is accepted (`tender_kind_disabled`), except on
+/// a bill that already has a payment, which can always be finished. A cash
 /// tender puts what the till keeps on the session as one `bill_in`
 /// movement; a recorded one moves no cash. The tender that covers the bill
 /// pays it, issues its receipt number from the till's series, closes the
@@ -987,7 +989,8 @@ pub async fn tender_bill(
                     applied: bill.applied,
                     tenders: bill.tenders,
                 };
-                let settlement = match settle_bill_tender(balance, intent.clone(), split_enabled) {
+                let takes_split = takes_split_payments(split_enabled, &bill);
+                let settlement = match settle_bill_tender(balance, intent.clone(), takes_split) {
                     Ok(settlement) => settlement,
                     Err(refusal) => return refuse(refusal.code()),
                 };

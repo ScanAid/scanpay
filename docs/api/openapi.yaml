@@ -4409,7 +4409,8 @@ paths:
         verified, never till cash), `amount_minor` for a part or left out
         for everything left, the till's figures compared and never trusted,
         at most 10 tenders, and anything but one cash tender for the whole
-        bill only when the deployment enables it (`POS_RECORDED_TENDERS`).
+        bill only when the deployment enables it (`POS_RECORDED_TENDERS`), or the
+        bill already has a payment, so that it can always be finished.
         A cash tender puts what the till keeps (received less change) on the
         till session as one `bill_in` movement. Part of a bill is paid by
         `card` or `mobile_money` only (decided 31 Dec 2026), except a part of
@@ -4492,7 +4493,8 @@ paths:
 
         A share is held for 10 minutes (`held_until`). After that it can still
         be paid, until another share, a void or a payment of the whole bill
-        releases it. Needs `POS_RECORDED_TENDERS` on: part of a bill is paid
+        releases it. Needs `POS_RECORDED_TENDERS` on, except on a bill that
+        already has a payment, which can always be finished: part of a bill is paid
         by card or mobile money, outside ScanPay, and recorded by staff. A
         bill takes at most 50 shares not released. A bill split by
         `/split-bill`, or with a payment made without a share, takes none.
@@ -4551,7 +4553,7 @@ paths:
           description: "`bill_not_found`, also another till's or another organization's; `item_not_found`; `share_not_found`: the bill has no such equal share to join (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`bill_not_open`; `session_closed`; `bill_has_tender`: a payment without a share is on it; `bill_already_split`; `nothing_to_share`: everything owed is in a share; `item_taken`; `split_by_items_closed`; `split_changed`: more is owed now than when that split was made, so start a new one; `split_too_small`: a part would be under 1 ngwee; `too_many_shares`: the 50th must take all that is left (stored). `idempotency_conflict`."
+          description: "`bill_not_open`; `session_closed`; `bill_has_tender`: a payment without a share is on it; `bill_already_split`; `nothing_to_share`: everything owed is in a share; `item_taken`; `split_by_items_closed`; `split_changed`: more is owed now than that split has left, so start a new one; `split_too_small`: a part would be under 1 ngwee; `too_many_shares`: the 50th must take all that is left (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
           description: "`amount_exceeds_remaining`: those dishes cost more than is owed. `tender_kind_disabled`: not enabled here (stored)."
@@ -5932,10 +5934,11 @@ paths:
         the cashier token, and the caller must be able to read the receipt:
         `sale.read` (Owner, Manager), or `sale.read_own` (Cashier) for a bill
         of a till session they opened; otherwise `not_permitted`. The till
-        needs no open session. Each reprint of a bill takes its next number
+        needs no open session. Each reprint of a receipt takes its next number
         (1, 2, 3...), in `reprint.reprint_no`. It never creates a bill or a
-        new receipt number. A share's receipt (V32) is reprinted once its
-        whole bill is paid, and counts as a reprint of the bill. No body. Same Idempotency-Key and number returns
+        new receipt number. Each payment of a bill paid by shares (V32)
+        has its own receipt, numbered by itself, and reprinted also while
+        others still have to pay. No body. Same Idempotency-Key and number returns
         the same reprint. Audited, refusals included. Only for an
         organization that runs Restaurant.
       operationId: reprintRestaurantReceipt
@@ -5967,7 +5970,7 @@ paths:
           description: "`receipt_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`bill_not_paid`: a share's receipt, while others still have to pay (stored). `idempotency_conflict`."
+          description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/device-enrollment-codes:
@@ -7100,8 +7103,12 @@ paths:
         opener, who took the payment; `produced_by_user_id` produced the bill.
         `table_name` is the table's name now. `tax_rate_percent` and
         `tax_minor` are empty when no rate was in force when the bill was
-        produced. Only for an organization that runs Restaurant
-        (`product_not_enabled` otherwise).
+        produced. A bill paid by shares (V32) is still one row, in the period
+        its last payment falls in, with that payment's `receipt_number`;
+        `share_receipts` lists every payment's receipt as
+        `number:amount_minor:tax_minor`, in the order paid, separated by `; `
+        (the tax is empty without a rate). Only for an organization that runs
+        Restaurant (`product_not_enabled` otherwise).
         Needs `data.export` (Owner, Manager, Finance), with a member's token.
         The `exports` tag describes the file.
       operationId: exportRestaurantBills
@@ -7128,7 +7135,8 @@ paths:
             The file, streamed. Columns: `bill_id`, `receipt_number`, `paid_at`, `paid_by_user_id`,
             `produced_by_user_id`, `order_id`, `call_number`, `table_id`, `table_name`, `split_kind`,
             `part_no`, `part_count`, `till_code`, `till_session_id`, `total_minor`, `currency`,
-            `cash_minor`, `recorded_external_minor`, `tax_rate_percent`, `tax_minor`, `branch_id`.
+            `cash_minor`, `recorded_external_minor`, `tax_rate_percent`, `tax_minor`, `branch_id`,
+            `share_receipts`.
           headers:
             Content-Disposition:
               required: true
@@ -9746,7 +9754,7 @@ components:
               properties:
                 table_id: { type: string, format: uuid }
                 name: { type: string }
-            reprint_count: { type: integer, minimum: 0, description: "The bill's reprints, whichever share they were for." }
+            reprint_count: { type: integer, minimum: 0, description: "This receipt's reprints." }
             share:
               description: "The share this number is the receipt of (V32); `null` for a bill paid without shares."
               anyOf:

@@ -221,11 +221,17 @@ async fn insert_share(
         For::All => ("all", None),
     };
     sqlx::query(
+        // An equal share joins the bill's latest split of the same sum
+        // between as many, or begins one.
         "INSERT INTO retail.restaurant_bill_shares (id, organization_id, bill_id, kind, \
            currency, amount_minor, equal_of_minor, equal_count, state, held_until, \
-           created_by_user_id, created_at, version) \
+           created_by_user_id, created_at, version, equal_first_share_id) \
          VALUES ($2::uuid, $1::uuid, $3::uuid, $4, 'ZMW', $5, $6, $7, 'held', \
-           clock_timestamp() + interval '10 minutes', $2::uuid, clock_timestamp(), 1)",
+           clock_timestamp() + interval '10 minutes', $2::uuid, clock_timestamp(), 1, \
+           CASE WHEN $4 = 'equal' THEN coalesce( \
+             (SELECT s.equal_first_share_id FROM retail.restaurant_bill_shares s \
+              WHERE s.bill_id = $3::uuid AND s.equal_of_minor = $6 AND s.equal_count = $7 \
+              ORDER BY s.created_at DESC LIMIT 1), $2::uuid) END)",
     )
     .bind(id(o, 0))
     .bind(id(o, share))
@@ -447,21 +453,28 @@ async fn v32_every_equal_split_of_awkward_totals_adds_up_and_ends_with_the_last_
         seed_order(&mut admin, o, n, &[(total, 1)]).await;
         bill_order(&mut admin, o, n, n + 1, &[(total, 1)]).await;
         let (each, mut owed) = (total / i64::from(people), total);
+        let first = uuid::Uuid::now_v7();
         for person in 1..=people {
             let amount = if person == people { owed } else { each };
             sqlx::query(
                 "INSERT INTO retail.restaurant_bill_shares (id, organization_id, bill_id, kind, \
                    currency, amount_minor, equal_of_minor, equal_count, state, held_until, \
-                   created_by_user_id, created_at, version) \
-                 VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'equal', 'ZMW', $3, $4, $5, \
+                   created_by_user_id, created_at, version, equal_first_share_id) \
+                 VALUES ($6, $1::uuid, $2::uuid, 'equal', 'ZMW', $3, $4, $5, \
                    'held', clock_timestamp() + interval '10 minutes', $1::uuid, \
-                   clock_timestamp(), 1)",
+                   clock_timestamp(), 1, $7)",
             )
             .bind(id(o, 0))
             .bind(id(o, n + 1))
             .bind(amount)
             .bind(total)
             .bind(people)
+            .bind(if person == 1 {
+                first
+            } else {
+                uuid::Uuid::now_v7()
+            })
+            .bind(first)
             .execute(&mut conn)
             .await
             .unwrap_or_else(|e| panic!("{total} by {people}, person {person}: {e}"));
@@ -557,6 +570,64 @@ async fn v32_only_a_share_by_items_names_dishes_and_only_as_it_is_made() {
         insert_item(&mut conn, 6, 31, SODAS, 1, 500).await,
         "its dishes are written when it is made",
     );
+}
+
+/// An equal share of 50.00 naming `first` as its split's first share.
+async fn join(
+    conn: &mut PgConnection,
+    o: u32,
+    share: u32,
+    first: u32,
+    of: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.restaurant_bill_shares (id, organization_id, bill_id, kind, \
+           currency, amount_minor, equal_of_minor, equal_count, state, held_until, \
+           created_by_user_id, created_at, version, equal_first_share_id) \
+         VALUES ($2::uuid, $1::uuid, $3::uuid, 'equal', 'ZMW', $5 / 2, $5, 2, 'held', \
+           clock_timestamp() + interval '10 minutes', $2::uuid, clock_timestamp(), 1, $4::uuid)",
+    )
+    .bind(id(o, 0))
+    .bind(id(o, share))
+    .bind(id(o, BILL))
+    .bind(id(o, first))
+    .bind(of)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn v32_an_equal_split_gives_out_no_more_than_it_was_made_for() {
+    let o = 30;
+    let mut conn = seed(o).await;
+    // 16.67 held for a soda, then the other 83.34 split by two.
+    let soda = For::Items(&[(SODAS, 1, 1_667)]);
+    hold(&mut conn, o, 31, 1_667, soda).await.unwrap();
+    refused(
+        join(&mut conn, o, 32, 32, 8_336).await,
+        "a new equal split is of what is owed",
+    );
+    join(&mut conn, o, 32, 32, 8_334).await.unwrap();
+    refused(
+        join(&mut conn, o, 33, 31, 8_334).await,
+        "an equal share names its split's first share",
+    );
+    sqlx::query(
+        "UPDATE retail.restaurant_bill_shares SET state = 'released', \
+           released_at = clock_timestamp(), version = version + 1 WHERE id = $1::uuid",
+    )
+    .bind(id(o, 31))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // 58.34 is owed, and the split has 41.67 left to give.
+    refused(
+        join(&mut conn, o, 33, 32, 8_334).await,
+        "more is owed than this equal split has left",
+    );
+    hold(&mut conn, o, 34, 1_667, soda).await.unwrap();
+    join(&mut conn, o, 33, 32, 8_334).await.unwrap();
 }
 
 #[tokio::test]
