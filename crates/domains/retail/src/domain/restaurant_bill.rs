@@ -11,7 +11,9 @@
 
 use scanpay_types::{Money, ValidationError};
 
-use super::sale::{self, MAX_TENDERS, SaleLine, SaleRefusal, Settlement, TenderIntent, TenderKind};
+use super::sale::{
+    self, MAX_TENDERS, RecordedMethod, SaleLine, SaleRefusal, Settlement, TenderIntent, TenderKind,
+};
 
 /// Why a bill command is refused. The codes are part of the API contract;
 /// never change one.
@@ -55,6 +57,32 @@ pub enum BillRefusal {
     SplitTooSmall,
     #[error("a split by lines places each live line of the order whole in exactly one part")]
     SplitLinesMismatch,
+    #[error("part of a bill is paid by card or mobile money only")]
+    SplitTenderNotAllowed,
+    #[error("the bill is paid by its shares")]
+    BillHasShares,
+    #[error("a part of a split takes no shares")]
+    BillAlreadySplit,
+    #[error("an equal split is between 2 and 50 people")]
+    SharePeopleInvalid,
+    #[error("a share by dishes names 1 to 50 units, each once")]
+    ShareItemsInvalid,
+    #[error("the bill has no such unit of a dish")]
+    ItemNotFound,
+    #[error("someone is paying that dish already")]
+    ItemTaken,
+    #[error("no share by dishes once an equal share is paid")]
+    SplitByItemsClosed,
+    #[error("more is owed now than when the equal split was made")]
+    SplitChanged,
+    #[error("everything owed is already in a share")]
+    NothingToShare,
+    #[error("the bill's last share must take all that is left")]
+    TooManyShares,
+    #[error("the bill has no such share")]
+    ShareNotFound,
+    #[error("the share is paid or released")]
+    ShareNotHeld,
     #[error("a stored bill status is not one this build knows")]
     StatusInvalid,
 }
@@ -83,6 +111,19 @@ impl BillRefusal {
             Self::SplitPartsInvalid => "split_parts_invalid",
             Self::SplitTooSmall => "split_too_small",
             Self::SplitLinesMismatch => "split_lines_mismatch",
+            Self::SplitTenderNotAllowed => "split_tender_not_allowed",
+            Self::BillHasShares => "bill_has_shares",
+            Self::BillAlreadySplit => "bill_already_split",
+            Self::SharePeopleInvalid => "share_people_invalid",
+            Self::ShareItemsInvalid => "share_items_invalid",
+            Self::ItemNotFound => "item_not_found",
+            Self::ItemTaken => "item_taken",
+            Self::SplitByItemsClosed => "split_by_items_closed",
+            Self::SplitChanged => "split_changed",
+            Self::NothingToShare => "nothing_to_share",
+            Self::TooManyShares => "too_many_shares",
+            Self::ShareNotFound => "share_not_found",
+            Self::ShareNotHeld => "share_not_held",
             Self::StatusInvalid => "internal_error",
         }
     }
@@ -205,6 +246,28 @@ pub fn settle_bill_tender(
     })
 }
 
+/// Part of a bill is paid by card or mobile money, which pay any amount to
+/// the ngwee; cash, and any other method, pays a whole bill in one payment
+/// (Mwapsam, 31 Dec 2026). A bill split the old way is finished by its own
+/// rules, so this isn't asked of its parts.
+pub fn check_part_tender(
+    amount: Money,
+    bill_total: Money,
+    kind: &TenderKind,
+) -> Result<(), BillRefusal> {
+    let pays_any_amount = matches!(
+        kind,
+        TenderKind::Recorded {
+            method: RecordedMethod::Card | RecordedMethod::MobileMoney,
+            ..
+        }
+    );
+    if amount != bill_total && !pays_any_amount {
+        return Err(BillRefusal::SplitTenderNotAllowed);
+    }
+    Ok(())
+}
+
 /// A void reason, trimmed: not blank, at most 200 characters, no control
 /// characters.
 pub fn void_reason(raw: &str) -> Result<String, BillRefusal> {
@@ -311,7 +374,6 @@ pub fn check_line_parts(live: &[i16], parts: &[Vec<i16>]) -> Result<(), BillRefu
 mod tests {
     use scanpay_types::Currency;
 
-    use super::sale::RecordedMethod;
     use super::*;
 
     fn k(minor: i64) -> Money {

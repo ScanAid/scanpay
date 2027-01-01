@@ -8,6 +8,10 @@
 //! holding `till.manage`, voids it before any tender. An organization that
 //! doesn't run Restaurant is refused `product_not_enabled` (POS-26).
 //! Any till lists its branch's unpaid bills, order by order.
+//! Since M2 (V32, decided by Mwapsam 31 Dec 2026) one bill takes several
+//! payments: a cashier at the till makes a share of it (dishes, an equal part,
+//! or all that is owed) or releases one, and the session's opener records its
+//! payment. Nothing here starts a payment.
 //! A paid bill's receipt is read by its number (`/v1/restaurant/receipts`)
 //! and reprinted at a till, by the same rule as a sale's receipt (POS-08,
 //! POS-09; decided by Mwapsam 27 Dec 2026); receipt numbers are never logged. The
@@ -26,7 +30,10 @@ use axum::{
 };
 use scanpay_retail::{
     db::{self, SaleReader},
-    domain::restaurant_bill::BillSplit,
+    domain::{
+        restaurant_bill::BillSplit,
+        restaurant_bill_share::{ShareItem, ShareRequest},
+    },
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
@@ -63,6 +70,9 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/restaurant/bills/{id}", get(read))
         .route("/v1/restaurant/bills/{id}/tenders", post(tender))
         .route("/v1/restaurant/bills/{id}/void", post(void))
+        .route("/v1/restaurant/bills/{id}/shares", post(make_share))
+        .route("/v1/restaurant/bills/{id}/shares/{share_id}/release", post(release_share))
+        .route("/v1/restaurant/bills/{id}/shares/{share_id}/tenders", post(pay_share))
         .route("/v1/restaurant/receipts/{number}", get(receipt))
         .route("/v1/restaurant/receipts/{number}/reprints", post(reprint))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -89,6 +99,53 @@ impl SplitBody {
         match (self.equal_parts, self.line_parts) {
             (Some(parts), None) => usize::try_from(parts).ok().map(BillSplit::Equal),
             (None, Some(parts)) => Some(BillSplit::Lines(parts)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareItemBody {
+    line_no: i16,
+    unit_no: i32,
+    /// How many people share the unit; left out, all that is left of it.
+    shared_by: Option<i16>,
+}
+
+/// `items` with its dishes; `equal` with either the people of a new split or
+/// a share of the split to join; or `all`. Anything else is
+/// `invalid_request`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareBody {
+    kind: String,
+    items: Option<Vec<ShareItemBody>>,
+    people: Option<i16>,
+    join_share_id: Option<Uuid>,
+}
+
+impl ShareBody {
+    fn request(self) -> Option<ShareRequest> {
+        match (
+            self.kind.as_str(),
+            self.items,
+            self.people,
+            self.join_share_id,
+        ) {
+            ("items", Some(items), None, None) => Some(ShareRequest::Items(
+                items
+                    .into_iter()
+                    .map(|item| ShareItem {
+                        line_no: item.line_no,
+                        unit_no: item.unit_no,
+                        shared_by: item.shared_by.unwrap_or(1),
+                    })
+                    .collect(),
+            )),
+            ("equal", None, Some(people), None) => Some(ShareRequest::Equal(people)),
+            ("equal", None, None, Some(share)) => Some(ShareRequest::Join(share)),
+            ("all", None, None, None) => Some(ShareRequest::All),
             _ => None,
         }
     }
@@ -161,9 +218,46 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "order_empty" => (StatusCode::CONFLICT, "this order has no line to bill"),
         "session_closed" => (StatusCode::CONFLICT, "this till has no open session"),
         "bill_not_open" => (StatusCode::CONFLICT, "this bill is paid or voided"),
-        "bill_has_tender" => (
+        "bill_has_tender" => (StatusCode::CONFLICT, "a payment is already on this bill"),
+        "bill_has_shares" => (
             StatusCode::CONFLICT,
-            "a tender is on this bill, so it can't be voided",
+            "people are paying this bill by shares; pay or release those",
+        ),
+        "bill_already_split" => (
+            StatusCode::CONFLICT,
+            "this bill is a part of a split; pay it as it is",
+        ),
+        "share_people_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "an equal split is between 2 and 50 people",
+        ),
+        "share_items_invalid" => (
+            StatusCode::BAD_REQUEST,
+            "name 1 to 50 units, each once, shared by 1 to 50 people",
+        ),
+        "item_not_found" => (StatusCode::NOT_FOUND, "this bill has no such dish"),
+        "share_not_found" => (StatusCode::NOT_FOUND, "this bill has no such share"),
+        "item_taken" => (StatusCode::CONFLICT, "someone is already paying that dish"),
+        "split_by_items_closed" => (
+            StatusCode::CONFLICT,
+            "an equal share is paid, so the rest is split equally or paid by one person",
+        ),
+        "split_changed" => (
+            StatusCode::CONFLICT,
+            "more is owed now than that split has left; split again",
+        ),
+        "nothing_to_share" => (
+            StatusCode::CONFLICT,
+            "everything still owed is already being paid",
+        ),
+        "too_many_shares" => (
+            StatusCode::CONFLICT,
+            "a bill takes 50 shares, and the last must pay all that is left",
+        ),
+        "share_not_held" => (StatusCode::CONFLICT, "this share is paid or released"),
+        "split_tender_not_allowed" => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "part of a bill is paid by card or mobile money; cash pays a whole bill",
         ),
         "total_mismatch" => (
             StatusCode::CONFLICT,
@@ -387,6 +481,116 @@ async fn tender(
     )
     .await;
     command_response(&headers, "tender_bill", bill_id, tendered, StatusCode::OK)
+}
+
+async fn make_share(
+    State(Api { pool, limits }): State<Api>,
+    Extension(RecordedTenders(recorded_tenders)): Extension<RecordedTenders>,
+    headers: HeaderMap,
+    path: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<ShareBody>, JsonRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(bill_id)) = path else {
+        return refusal(&headers, "bill_not_found");
+    };
+    let Some(what) = body.ok().and_then(|Json(body)| body.request()) else {
+        return invalid_request(&headers);
+    };
+    let made = db::make_bill_share(
+        &pool,
+        &cashier,
+        key,
+        request_id(&headers),
+        bill_id,
+        what,
+        recorded_tenders,
+    )
+    .await;
+    command_response(
+        &headers,
+        "make_bill_share",
+        bill_id,
+        made,
+        StatusCode::CREATED,
+    )
+}
+
+async fn release_share(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path((bill_id, share_id))) = path else {
+        return refusal(&headers, "share_not_found");
+    };
+    let released = db::release_bill_share(
+        &pool,
+        &cashier,
+        key,
+        request_id(&headers),
+        bill_id,
+        share_id,
+    )
+    .await;
+    command_response(
+        &headers,
+        "release_bill_share",
+        share_id,
+        released,
+        StatusCode::OK,
+    )
+}
+
+async fn pay_share(
+    State(Api { pool, limits }): State<Api>,
+    Extension(RecordedTenders(recorded_tenders)): Extension<RecordedTenders>,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    body: Result<Json<TenderBody>, JsonRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path((bill_id, share_id))) = path else {
+        return refusal(&headers, "share_not_found");
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let intent = match tender_intent_with(&headers, &body, refusal) {
+        Ok(intent) => intent,
+        Err(response) => return response,
+    };
+    let paid = db::pay_bill_share(
+        &pool,
+        &cashier,
+        key,
+        request_id(&headers),
+        bill_id,
+        share_id,
+        intent,
+        recorded_tenders,
+    )
+    .await;
+    command_response(&headers, "pay_bill_share", share_id, paid, StatusCode::OK)
 }
 
 async fn void(
@@ -971,7 +1175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v5_with_split_tenders_on_a_recorded_part_and_cash_pay_a_bill() {
+    async fn v32_with_split_tenders_on_card_and_mobile_money_pay_a_bill_in_parts() {
         let router = router_with(true).await;
         let cafe = restaurant(640).await;
         let bill = billed(&router, &cafe, 2).await;
@@ -990,7 +1194,20 @@ mod tests {
             .await,
             "bill_has_tender"
         );
-        let rest = tender(&router, &cafe.host, bill, cash(3_000, 2_000, 0)).await;
+        assert_eq!(
+            refusal(
+                tender(&router, &cafe.host, bill, cash(3_000, 2_000, 0)).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            )
+            .await,
+            "split_tender_not_allowed",
+            "cash pays a whole bill, never part of one (31 Dec 2026)"
+        );
+        let mobile = json!({
+            "currency": "ZMW", "payable_minor": 3_000,
+            "origin": "recorded_external", "method": "mobile_money",
+        });
+        let rest = tender(&router, &cafe.host, bill, mobile).await;
         assert_eq!(rest.status(), StatusCode::OK);
         assert_eq!(json_body(rest).await["status"], "paid");
     }
@@ -1709,5 +1926,288 @@ mod tests {
             .await,
             "product_not_enabled"
         );
+    }
+
+    async fn post(
+        router: &Router,
+        bearer: &str,
+        uri: &str,
+        key: &str,
+        body: Option<Value>,
+    ) -> Response<Body> {
+        send(router, "POST", uri, Some(bearer), Some(key), body).await
+    }
+
+    /// Makes a share and returns its id and amount.
+    async fn share(router: &Router, bearer: &str, bill: Uuid, body: Value) -> (String, i64) {
+        let uri = format!("/v1/restaurant/bills/{bill}/shares");
+        let made = post(router, bearer, &uri, &key(), Some(body)).await;
+        assert_eq!(made.status(), StatusCode::CREATED);
+        let made = json_body(made).await;
+        (
+            made["share"]["share_id"].as_str().unwrap().to_owned(),
+            made["share"]["amount_minor"].as_i64().unwrap(),
+        )
+    }
+
+    fn card(amount: i64) -> Value {
+        json!({ "currency": "ZMW", "payable_minor": amount,
+                "origin": "recorded_external", "method": "card" })
+    }
+
+    #[tokio::test]
+    async fn v32_shares_are_made_released_and_paid_until_the_bill_is() {
+        let router = router_with(true).await;
+        let cafe = restaurant(900).await;
+        let bill = billed(&router, &cafe, 2).await;
+        let shares = format!("/v1/restaurant/bills/{bill}/shares");
+        let same = key();
+        let body = json!({ "kind": "equal", "people": 2 });
+        let first = post(&router, &cafe.waiter, &shares, &same, Some(body.clone())).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = json_body(first).await;
+        assert_eq!(first["share"]["amount_minor"], 1_500);
+        let again = post(&router, &cafe.waiter, &shares, &same, Some(body)).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await, first, "a retry makes no second one");
+        let other = Some(json!({ "kind": "all" }));
+        assert_eq!(
+            refusal(
+                post(&router, &cafe.waiter, &shares, &same, other).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "idempotency_conflict"
+        );
+        let one = first["share"]["share_id"].as_str().unwrap().to_owned();
+        let (joined, _) = share(
+            &router,
+            &cafe.waiter,
+            bill,
+            json!({ "kind": "equal", "join_share_id": one }),
+        )
+        .await;
+        let gone = format!("{shares}/{joined}/release");
+        let same = key();
+        let released = post(&router, &cafe.waiter, &gone, &same, None).await;
+        assert_eq!(released.status(), StatusCode::OK);
+        let released = json_body(released).await;
+        assert_eq!(released["share"]["state"], "released");
+        let again = post(&router, &cafe.waiter, &gone, &same, None).await;
+        assert_eq!(json_body(again).await, released);
+        assert_eq!(
+            refusal(
+                post(&router, &cafe.waiter, &gone, &key(), None).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "share_not_held"
+        );
+        let (dish, amount) = share(
+            &router,
+            &cafe.waiter,
+            bill,
+            json!({ "kind": "items", "items": [{ "line_no": 1, "unit_no": 1 }] }),
+        )
+        .await;
+        assert_eq!(amount, 1_500);
+
+        let pay = |id: &str| format!("{shares}/{id}/tenders");
+        let same = key();
+        let paid = post(&router, &cafe.host, &pay(&one), &same, Some(card(1_500))).await;
+        assert_eq!(paid.status(), StatusCode::OK);
+        let paid = json_body(paid).await;
+        assert_eq!(paid["bill"]["status"], "open");
+        let again = post(&router, &cafe.host, &pay(&one), &same, Some(card(1_500))).await;
+        assert_eq!(json_body(again).await, paid, "a retry pays once");
+        let changed = post(&router, &cafe.host, &pay(&one), &same, Some(card(1_400))).await;
+        assert_eq!(
+            refusal(changed, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        let number = paid["share"]["receipt_number"].as_str().unwrap();
+        let receipt = format!("/v1/restaurant/receipts/{number}");
+        let read = send(&router, "GET", &receipt, Some(&cafe.host), None, None).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        assert_eq!(json_body(read).await["share"]["share_id"], one.as_str());
+        let again = format!("{receipt}/reprints");
+        let again = post(&router, &cafe.host, &again, &key(), None).await;
+        assert_eq!(again.status(), StatusCode::CREATED);
+        assert_eq!(json_body(again).await["reprint"]["reprint_no"], 1);
+        let last = post(&router, &cafe.host, &pay(&dish), &key(), Some(card(1_500))).await;
+        assert_eq!(json_body(last).await["bill"]["status"], "paid");
+    }
+
+    #[tokio::test]
+    async fn v32_share_refusals() {
+        let router = router_with(true).await;
+        let cafe = restaurant(910).await;
+        let bill = billed(&router, &cafe, 2).await;
+        let shares = format!("/v1/restaurant/bills/{bill}/shares");
+        let unit =
+            |unit: i32| json!({ "kind": "items", "items": [{ "line_no": 1, "unit_no": unit }] });
+        for body in [
+            json!({}),
+            json!({ "kind": "some" }),
+            json!({ "kind": "equal" }),
+            json!({ "kind": "equal", "people": 2, "join_share_id": Uuid::now_v7() }),
+            json!({ "kind": "all", "people": 2 }),
+            json!({ "kind": "items" }),
+            json!({ "kind": "items", "items": [], "people": 2 }),
+            json!({ "kind": "all", "amount_minor": 5 }),
+        ] {
+            let refused = post(&router, &cafe.waiter, &shares, &key(), Some(body.clone())).await;
+            assert_eq!(
+                refusal(refused, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{body}"
+            );
+        }
+        for (body, status, code) in [
+            (
+                json!({ "kind": "equal", "people": 51 }),
+                StatusCode::BAD_REQUEST,
+                "share_people_invalid",
+            ),
+            (
+                json!({ "kind": "items", "items": [] }),
+                StatusCode::BAD_REQUEST,
+                "share_items_invalid",
+            ),
+            (unit(3), StatusCode::NOT_FOUND, "item_not_found"),
+            (
+                json!({ "kind": "equal", "join_share_id": Uuid::now_v7() }),
+                StatusCode::NOT_FOUND,
+                "share_not_found",
+            ),
+        ] {
+            let refused = post(&router, &cafe.waiter, &shares, &key(), Some(body)).await;
+            assert_eq!(refusal(refused, status).await, code);
+        }
+        let missing = send(
+            &router,
+            "POST",
+            &shares,
+            Some(&cafe.waiter),
+            None,
+            Some(unit(1)),
+        )
+        .await;
+        assert_eq!(
+            refusal(missing, StatusCode::BAD_REQUEST).await,
+            "invalid_idempotency_key"
+        );
+        let (one, _) = share(&router, &cafe.waiter, bill, unit(1)).await;
+        assert_eq!(
+            refusal(
+                post(&router, &cafe.waiter, &shares, &key(), Some(unit(1))).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "item_taken"
+        );
+        assert_eq!(
+            refusal(
+                void(&router, &cafe.waiter, bill, "no").await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "bill_has_shares"
+        );
+        assert_eq!(
+            refusal(
+                tender(&router, &cafe.host, bill, cash(3_000, 3_000, 0)).await,
+                StatusCode::CONFLICT
+            )
+            .await,
+            "bill_has_shares"
+        );
+        let pay = format!("{shares}/{one}/tenders");
+        let waiter = post(&router, &cafe.waiter, &pay, &key(), Some(card(1_500))).await;
+        assert_eq!(
+            refusal(waiter, StatusCode::FORBIDDEN).await,
+            "not_permitted",
+            "only the till session's opener takes payments"
+        );
+        for (body, status, code) in [
+            (
+                cash(1_500, 1_500, 0),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "split_tender_not_allowed",
+            ),
+            (card(1_400), StatusCode::CONFLICT, "total_mismatch"),
+            (
+                json!({ "currency": "ZMW", "payable_minor": 1_500 }),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            let refused = post(&router, &cafe.host, &pay, &key(), Some(body)).await;
+            assert_eq!(refusal(refused, status).await, code);
+        }
+        for uri in [
+            format!("{shares}/{}/tenders", Uuid::now_v7()),
+            format!("{shares}/nope/tenders"),
+        ] {
+            let refused = post(&router, &cafe.host, &uri, &key(), Some(card(1_500))).await;
+            assert_eq!(
+                refusal(refused, StatusCode::NOT_FOUND).await,
+                "share_not_found"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r8_v32_shares_need_their_own_till_a_cashier_token_and_the_setting() {
+        let on = router_with(true).await;
+        let cafe = restaurant(920).await;
+        let theirs = restaurant(930).await;
+        let bill = billed(&on, &cafe, 2).await;
+        let shares = format!("/v1/restaurant/bills/{bill}/shares");
+        let all = json!({ "kind": "all" });
+        let (one, _) = share(
+            &on,
+            &cafe.waiter,
+            bill,
+            json!({ "kind": "equal", "people": 2 }),
+        )
+        .await;
+        for (uri, body) in [
+            (shares.clone(), Some(all.clone())),
+            (format!("{shares}/{one}/tenders"), Some(card(1_500))),
+            (format!("{shares}/{one}/release"), None),
+        ] {
+            let other = post(&on, &theirs.host, &uri, &key(), body.clone()).await;
+            assert_eq!(
+                refusal(other, StatusCode::NOT_FOUND).await,
+                "bill_not_found"
+            );
+            let member = post(&on, &cafe.owner, &uri, &key(), body).await;
+            assert_eq!(member.status(), StatusCode::UNAUTHORIZED);
+        }
+        let off = router().await;
+        let bill = billed(&off, &cafe, 1).await;
+        let uri = format!("/v1/restaurant/bills/{bill}/shares");
+        assert_eq!(
+            refusal(
+                post(&off, &cafe.waiter, &uri, &key(), Some(all.clone())).await,
+                StatusCode::UNPROCESSABLE_ENTITY
+            )
+            .await,
+            "tender_kind_disabled",
+            "off by default (POS_RECORDED_TENDERS)"
+        );
+        let shop = super::tests::cafe(940, Product::Retail).await;
+        for (uri, body) in [
+            (shares.clone(), Some(all)),
+            (format!("{shares}/{one}/tenders"), Some(card(1_500))),
+            (format!("{shares}/{one}/release"), None),
+        ] {
+            let refused = post(&on, &shop.host, &uri, &key(), body).await;
+            assert_eq!(
+                refusal(refused, StatusCode::FORBIDDEN).await,
+                "product_not_enabled"
+            );
+        }
     }
 }

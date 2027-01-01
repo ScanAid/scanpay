@@ -455,6 +455,7 @@ fn by_reference(reference: &str) -> db::SaleQuery {
         state: None,
         customer_id: None,
         provisional_reference: Some(reference.to_owned()),
+        mine: false,
     }
 }
 

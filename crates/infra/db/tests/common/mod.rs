@@ -113,3 +113,41 @@ pub async fn migrate_rest(options: &PgConnectOptions) -> Result<(), sqlx::migrat
     conn.close().await.unwrap();
     result
 }
+
+/// Every table a shop uses (all of retail's but Restaurant's and Transit's):
+/// its columns, constraints, own triggers, policies, grants and rows.
+#[allow(dead_code)]
+pub async fn shop_tables(conn: &mut PgConnection) -> Vec<(String, String)> {
+    let mut tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, concat_ws(E'\\n', c.relacl::text, \
+           (SELECT string_agg(concat_ws(' ', a.attname, format_type(a.atttypid, a.atttypmod), \
+                     a.attnotnull, a.attacl::text, pg_get_expr(d.adbin, d.adrelid)), E'\\n' \
+                     ORDER BY a.attnum) \
+              FROM pg_attribute a LEFT JOIN pg_attrdef d \
+                ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = c.oid AND a.attnum > 0), \
+           (SELECT string_agg(k.conname || ' ' || pg_get_constraintdef(k.oid), E'\\n' \
+                     ORDER BY k.conname) FROM pg_constraint k WHERE k.conrelid = c.oid), \
+           (SELECT string_agg(pg_get_triggerdef(t.oid) || md5(p.prosrc), E'\\n' ORDER BY t.tgname) \
+              FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid \
+             WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), \
+           (SELECT string_agg(l.polname || pg_get_expr(l.polqual, l.polrelid), E'\\n' \
+                     ORDER BY l.polname) FROM pg_policy l WHERE l.polrelid = c.oid)) \
+         FROM pg_class c \
+         WHERE c.relnamespace = 'retail'::regnamespace AND c.relkind = 'r' \
+           AND c.relname !~ '^(restaurant|transit)_' ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    for (name, shape) in &mut tables {
+        let rows: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT string_agg(t::text, E'\\n' ORDER BY t::text) FROM retail.{name} t"
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        shape.push_str(&rows.unwrap_or_default());
+    }
+    tables
+}

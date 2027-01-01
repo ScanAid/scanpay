@@ -1491,6 +1491,49 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &d_pos,
         )
         .await;
+    // V32: nor make, release or pay a share of it.
+    let c_shares = format!("/v1/restaurant/bills/{c_bill}/shares");
+    let none = format!("/v1/restaurant/bills/{}/shares", nobody());
+    let all = json!({"kind": "all"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/shares",
+            (&c_shares, Some(all.clone())),
+            (&none, Some(all.clone())),
+            &d_pos,
+        )
+        .await;
+    let held = client.own("POST", &c_shares, &c_pos, Some(all)).await;
+    let c_share = held["share"]["share_id"].as_str().unwrap().to_owned();
+    let card = json!({"currency": "ZMW", "payable_minor": total,
+                      "origin": "recorded_external", "method": "card"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/shares/{share_id}/tenders",
+            (&format!("{c_shares}/{c_share}/tenders"), Some(card.clone())),
+            (&format!("{none}/{}/tenders", nobody()), Some(card)),
+            &d_pos,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/shares/{share_id}/release",
+            (&format!("{c_shares}/{c_share}/release"), None),
+            (&format!("{none}/{}/release", nobody()), None),
+            &d_pos,
+        )
+        .await;
+    client
+        .own(
+            "POST",
+            &format!("{c_shares}/{c_share}/release"),
+            &c_pos,
+            None,
+        )
+        .await;
     // C pays its bill: C's bills export holds it, and D's holds no bill of
     // anyone's.
     let paid = client

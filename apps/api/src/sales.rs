@@ -20,7 +20,8 @@
 //! `/resolve` settles one held as `sale_exists`.
 //!
 //! With the cashier token or a member's own token:
-//! - `GET /v1/sales`: sale summaries, newest first, paged by cursor.
+//! - `GET /v1/sales`: sale summaries, newest first, paged by cursor;
+//!   `mine=true` keeps only the caller's own.
 //! - `GET /v1/sales/{id}`: the sale, its lines, tender and receipt number.
 //!
 //! Every check runs inside the transaction; the organization comes from the
@@ -159,6 +160,7 @@ struct ListQuery {
     state: Option<String>,
     customer_id: Option<Uuid>,
     provisional_reference: Option<String>,
+    mine: Option<bool>,
 }
 
 /// Every refusal of these endpoints, with its status and message.
@@ -819,6 +821,7 @@ async fn list(
         state,
         customer_id: query.customer_id,
         provisional_reference: query.provisional_reference,
+        mine: query.mine.unwrap_or(false),
     };
     let page = match &reader {
         Reader::Member(signed_in) => {
@@ -1577,6 +1580,269 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
     }
+
+    /// The sales and receipt routes together, for who reads what.
+    async fn reading_router() -> Router {
+        let api = || async { crate::caller::Api::for_tests(pool().await) };
+        crate::app(routes(api().await, false).merge(crate::receipts::routes(api().await)))
+    }
+
+    /// A page of `GET /v1/sales` as its sale ids, newest first, and cursor.
+    async fn listed(router: &Router, bearer: &str, query: &str) -> (Vec<Uuid>, Option<Uuid>) {
+        let uri = format!("/v1/sales{query}");
+        let response = send(router, "GET", &uri, Some(bearer), None, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        let page = json_body(response).await;
+        let uuid = |v: &Value| v.as_str().map(|s| s.parse().unwrap());
+        let sales = page["sales"].as_array().unwrap();
+        let ids = sales.iter().map(|s| uuid(&s["sale_id"]).unwrap());
+        (ids.collect(), uuid(&page["next_cursor"]))
+    }
+
+    /// A drawer two cashiers sold on.
+    struct SharedDrawer {
+        shop: Shop,
+        owner: SeededUser,
+        /// Opened the drawer, and made the sale `ann_sale`.
+        ann: String,
+        ann_session: Uuid,
+        ann_sale: Uuid,
+        /// Made `ben_sales` (oldest first) on Ann's drawer.
+        ben_user: SeededUser,
+        ben: String,
+        ben_sales: [Uuid; 2],
+    }
+
+    /// Ann opens a till and sells. Ben's two offline sales at that till are
+    /// held (it isn't his session) and the owner accepts them, which puts them
+    /// on Ann's drawer as sales Ben made.
+    async fn shared_drawer(router: &Router, n: u32) -> SharedDrawer {
+        let owner = user(n).await;
+        let shop = shop(&owner).await;
+        let ann_user = member(shop.org, n + 1, "cashier").await;
+        let ben_user = member(shop.org, n + 2, "cashier").await;
+        let ann = at_till(&ann_user, shop.org, shop.till).await;
+        let ann_session = open_till(&ann).await;
+        let ann_sale = Uuid::now_v7();
+        succeeded_sale(router, &ann, one_soda(&shop, ann_sale, 1)).await;
+        let paid = tender_sale(router, &ann, &key(), ann_sale, (1_500, 1_500, 0)).await;
+        assert_eq!(paid.status(), StatusCode::OK);
+
+        let ben = at_till(&ben_user, shop.org, shop.till).await;
+        let owner_bearer = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let code = till_code(shop.till).await;
+        let mut ben_sales = [Uuid::nil(); 2];
+        for (counter, slot) in (1..).zip(&mut ben_sales) {
+            let made = now_ms();
+            let sale = id_at(made);
+            let mut body = offline_body(sale, made, &format!("P-{code}-{counter:06}"), 1_500);
+            body["lines"][0]["product_id"] = json!(shop.soda);
+            let held = sync_sale(router, Some(&ben), body).await;
+            assert_eq!(held.status(), StatusCode::ACCEPTED);
+            let accepted = accept_held(router, Some(&owner_bearer), Some(&key()), sale).await;
+            assert_eq!(accepted.status(), StatusCode::OK);
+            let accepted = json_body(accepted).await;
+            assert_eq!(accepted["till_session_id"], ann_session.to_string());
+            assert_eq!(
+                accepted["created_by_user_id"],
+                ben_user.user_id.to_string(),
+                "Ben made it, on Ann's drawer"
+            );
+            *slot = sale;
+        }
+        SharedDrawer {
+            shop,
+            owner,
+            ann,
+            ann_session,
+            ann_sale,
+            ben_user,
+            ben,
+            ben_sales,
+        }
+    }
+
+    #[tokio::test]
+    async fn slice_2c_a_cashier_sees_their_own_sales_on_a_colleagues_drawer() {
+        let router = reading_router().await;
+        let drawer = shared_drawer(&router, 700).await;
+        let [first, second] = drawer.ben_sales;
+        let receipt_of = |bearer: String, sale: Uuid| {
+            let (router, owner) = (router.clone(), &drawer.owner);
+            let org = drawer.shop.org;
+            async move {
+                let owner = testing::seed_bound_bearer(&options().await, owner, org).await;
+                let uri = format!("/v1/sales/{sale}");
+                let sale = json_body(send(&router, "GET", &uri, Some(&owner), None, None).await);
+                let number = sale.await["receipt_number"].as_str().unwrap().to_owned();
+                let uri = format!("/v1/receipts/{number}");
+                let read = send(&router, "GET", &uri, Some(&bearer), None, None).await;
+                let uri = format!("/v1/receipts/{number}/reprints");
+                let reprint = send(&router, "POST", &uri, Some(&bearer), Some(&key()), None).await;
+                (read, reprint)
+            }
+        };
+        let read = async |bearer: &str, sale: Uuid| {
+            let uri = format!("/v1/sales/{sale}");
+            send(&router, "GET", &uri, Some(bearer), None, None).await
+        };
+
+        // Ben: his own two, not Ann's.
+        assert_eq!(
+            listed(&router, &drawer.ben, "").await,
+            (vec![second, first], None)
+        );
+        assert_eq!(read(&drawer.ben, first).await.status(), StatusCode::OK);
+        assert_eq!(
+            refusal(
+                read(&drawer.ben, drawer.ann_sale).await,
+                StatusCode::NOT_FOUND
+            )
+            .await,
+            "sale_not_found"
+        );
+        let (own, reprint) = receipt_of(drawer.ben.clone(), first).await;
+        assert_eq!(own.status(), StatusCode::OK);
+        assert_eq!(
+            refusal(reprint, StatusCode::FORBIDDEN).await,
+            "not_permitted",
+            "reprints still need one's own drawer (not decided for 2c)"
+        );
+        let (anns, _) = receipt_of(drawer.ben.clone(), drawer.ann_sale).await;
+        assert_eq!(
+            refusal(anns, StatusCode::NOT_FOUND).await,
+            "receipt_not_found"
+        );
+
+        // Ann opened the drawer: every sale on it, as before.
+        assert_eq!(
+            listed(&router, &drawer.ann, "").await.0,
+            [second, first, drawer.ann_sale]
+        );
+        assert_eq!(read(&drawer.ann, first).await.status(), StatusCode::OK);
+        let (bens, _) = receipt_of(drawer.ann.clone(), first).await;
+        assert_eq!(bens.status(), StatusCode::OK);
+
+        // A third cashier, who made none and opened nothing, sees nothing.
+        let cat_user = member(drawer.shop.org, 703, "cashier").await;
+        let cat = at_till(&cat_user, drawer.shop.org, drawer.shop.till).await;
+        assert_eq!(listed(&router, &cat, "").await, (vec![], None));
+        assert_eq!(
+            refusal(read(&cat, first).await, StatusCode::NOT_FOUND).await,
+            "sale_not_found"
+        );
+
+        // Ben's own sales follow him to another till of the organization.
+        let options = options().await;
+        let other_till = testing::seed_till(&options, drawer.shop.org).await;
+        let ben_elsewhere = at_till(&drawer.ben_user, drawer.shop.org, other_till).await;
+        open_till(&ben_elsewhere).await;
+        let there = Uuid::now_v7();
+        succeeded_sale(&router, &ben_elsewhere, one_soda(&drawer.shop, there, 1)).await;
+        assert_eq!(
+            listed(&router, &ben_elsewhere, "").await.0,
+            [there, second, first]
+        );
+
+        // His own phone is no till: that still needs `sale.read`.
+        let phone = testing::seed_bound_bearer(&options, &drawer.ben_user, drawer.shop.org).await;
+        assert_eq!(
+            refusal(read(&phone, first).await, StatusCode::FORBIDDEN).await,
+            "not_permitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2c_mine_lists_only_the_callers_sales_with_every_other_filter() {
+        let router = reading_router().await;
+        let drawer = shared_drawer(&router, 710).await;
+        let [first, second] = drawer.ben_sales;
+        let (ann, ben) = (&drawer.ann, &drawer.ben);
+
+        assert_eq!(
+            listed(&router, ann, "?mine=true").await.0,
+            [drawer.ann_sale]
+        );
+        assert_eq!(listed(&router, ben, "?mine=true").await.0, [second, first]);
+        assert_eq!(
+            listed(&router, ann, "?mine=false").await.0,
+            [second, first, drawer.ann_sale],
+            "false is the same as leaving it out"
+        );
+
+        // Across pages, and with the other filters.
+        let (page, cursor) = listed(&router, ben, "?mine=true&limit=1").await;
+        assert_eq!((page, cursor), (vec![second], Some(second)));
+        let next = format!("?mine=true&limit=1&cursor={second}");
+        assert_eq!(listed(&router, ben, &next).await, (vec![first], None));
+        let session = drawer.ann_session;
+        let on_the_drawer = format!("?mine=true&state=completed&till_session_id={session}");
+        assert_eq!(
+            listed(&router, ben, &on_the_drawer).await.0,
+            [second, first]
+        );
+        assert!(
+            listed(&router, ben, "?mine=true&state=open")
+                .await
+                .0
+                .is_empty()
+        );
+        let code = till_code(drawer.shop.till).await;
+        let by_reference = format!("?mine=true&provisional_reference=P-{code}-000001");
+        assert_eq!(listed(&router, ben, &by_reference).await.0, [first]);
+        assert!(listed(&router, ann, &by_reference).await.0.is_empty());
+
+        // `sale.read` sees every sale without it, and its own with it, at a
+        // till and on a phone.
+        let owner = &drawer.owner;
+        let phone = testing::seed_bound_bearer(&options().await, owner, drawer.shop.org).await;
+        let till = at_till(owner, drawer.shop.org, drawer.shop.till).await;
+        for bearer in [&phone, &till] {
+            assert_eq!(
+                listed(&router, bearer, "").await.0,
+                [second, first, drawer.ann_sale]
+            );
+            assert!(listed(&router, bearer, "?mine=true").await.0.is_empty());
+        }
+
+        for query in ["?mine=yes", "?mine=", "?mine=1"] {
+            let uri = format!("/v1/sales{query}");
+            let response = send(&router, "GET", &uri, Some(ben), None, None).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                "invalid_request",
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r8_slice_2c_own_sales_stay_inside_the_organization() {
+        let router = reading_router().await;
+        let drawer = shared_drawer(&router, 720).await;
+        // Ben also works as a cashier for another business.
+        let other_owner = user(723).await;
+        let other = shop(&other_owner).await;
+        testing::seed_member(
+            &options().await,
+            other.org,
+            drawer.ben_user.user_id,
+            "cashier",
+            "active",
+        )
+        .await;
+        let ben_there = at_till(&drawer.ben_user, other.org, other.till).await;
+        for query in ["", "?mine=true"] {
+            assert!(listed(&router, &ben_there, query).await.0.is_empty());
+        }
+        let uri = format!("/v1/sales/{}", drawer.ben_sales[0]);
+        let response = send(&router, "GET", &uri, Some(&ben_there), None, None).await;
+        assert_eq!(
+            refusal(response, StatusCode::NOT_FOUND).await,
+            "sale_not_found"
+        );
+    }
+
     /// A tender body for the V25 tests: only the fields given are sent.
     async fn tender_body(
         router: &Router,

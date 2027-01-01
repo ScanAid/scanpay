@@ -13,7 +13,7 @@ Each run:
 
 1. It checks that the commit is on `main` and that CI passed for it on a push.
 2. It waits for approval in the `staging` environment. That approval is the per-deploy approval the checklist asks for.
-3. It connects to the host over SSH and runs `ops/deploy/staging.sh` from the commit being deployed. The script takes these steps on the host:
+3. It copies `ops/deploy/staging.sh` from the commit being deployed to the host and runs it there over SSH. If the output lacks the deploy record, the job fails, so a script that stops early can't pass. Until 31 Dec 2026 the script went over SSH's standard input, and every run stopped silently after the database dump while reporting success. The script takes these steps on the host:
    1. **Preflight checks.** The host's `.env` exists and sets `SCANPAY_ENV=staging`, `LOG_FORMAT=json` and a non-empty `API_TRUSTED_PROXIES`. No values are printed. The tracked checkout on the host has no local changes.
    2. **Checkout.** It checks out the commit, detached, and confirms the commit is on `origin/main`.
    3. **Build.** It builds the image as `scanpay:<first 12 characters of the SHA>`. The previous image keeps its own tag, so a rollback image exists.
@@ -51,7 +51,7 @@ On GitHub (Settings → Environments → **New environment** `staging`):
 
 On the host:
 
-- A deploy user in the `docker` group whose `~/.ssh/authorized_keys` holds the deploy key's public half. The script arrives on standard input, so a `command=` restriction would have to allow `bash -s`. Restricting the key further is a follow-up.
+- A deploy user in the `docker` group whose `~/.ssh/authorized_keys` holds the deploy key's public half. The workflow copies the script to `/tmp` with `scp`, then runs it with `bash`, so a `command=` restriction would have to allow both. Restricting the key further is a follow-up.
 - `git fetch origin main` works for that user in `STAGING_DEPLOY_DIR`. The repository is read with the host's own credential, never with the GitHub secret.
 - `curl` is installed.
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Deploys one reviewed commit of main to the staging host. Run ON the host, in
-# the compose directory's parent shell, by .github/workflows/deploy.yml:
-#   ssh <host> bash -s -- <commit> <deploy dir> < ops/deploy/staging.sh
-# so the script that runs is the one in the commit being deployed.
+# Deploys one reviewed commit of main to the staging host. Run ON the host by
+# .github/workflows/deploy.yml, which copies this file there from the commit
+# being deployed and runs it with no standard input:
+#   bash /tmp/scanpay-deploy-<commit>.sh <commit> <deploy dir>
+# Never feed it to `bash -s` on standard input: `docker compose exec` reads
+# standard input, swallows the rest of the script, and bash exits 0.
 #
 # It scripts the safe manual deploy (docs/engineering/staging-verification-checklist.md
 # §A, docs/runbooks/staging-deploy.md) and always takes the order
@@ -105,9 +107,26 @@ fi
 after="$(applied_migrations)"
 applied="$(comm -13 <(printf '%s\n' "$before" | sed '/^$/d') <(printf '%s\n' "$after" | sed '/^$/d'))"
 
+# The service's running container must be one created from the image this
+# deploy built: the same image id, not only the same name. A worker that is
+# merely running, or an API that answers /health, could still be the old one.
+built_image_id="$(docker image inspect --format '{{.Id}}' "scanpay:$SCANPAY_IMAGE_TAG")" \
+  || fail "the built image scanpay:$SCANPAY_IMAGE_TAG is missing"
+check_replaced() {
+  local service="$1" container running_image running_name
+  container="$(container_of "$service")"
+  [ -n "$container" ] || fail "no $service container is running"
+  running_image="$(docker inspect --format '{{.Image}}' "$container")"
+  running_name="$(docker inspect --format '{{.Config.Image}} (created {{.Created}})' "$container")"
+  [ "$running_image" = "$built_image_id" ] \
+    || fail "$service was not replaced: it runs $running_name, not scanpay:$SCANPAY_IMAGE_TAG"
+  log "$service runs scanpay:$SCANPAY_IMAGE_TAG"
+}
+
 # ---------------------------------------------------------------- 6. new workers
 log "starting the new worker"
-compose up -d --no-deps worker
+compose up -d --no-deps --force-recreate worker
+check_replaced worker
 worker_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 sleep 10
 state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(container_of worker)")"
@@ -115,7 +134,8 @@ state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$(conta
 
 # ---------------------------------------------------------------- 7. new API
 log "starting the new API"
-compose up -d --no-deps api
+compose up -d --no-deps --force-recreate api
+check_replaced api
 api_addr="$(compose port api 3000)"
 healthy=no
 for _ in $(seq 1 30); do

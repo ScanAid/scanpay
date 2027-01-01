@@ -184,6 +184,7 @@ fn query(limit: u16) -> SaleQuery {
         state: None,
         customer_id: None,
         provisional_reference: None,
+        mine: false,
     }
 }
 

@@ -146,6 +146,7 @@ impl Export {
                 "tax_rate_percent",
                 "tax_minor",
                 "branch_id",
+                "share_receipts",
             ],
             Self::TransitTickets(_) => &[
                 "ticket_id",

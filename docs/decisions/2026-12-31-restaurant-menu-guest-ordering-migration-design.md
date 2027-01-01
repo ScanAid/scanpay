@@ -85,7 +85,7 @@ Changes to what exists: order lines and kitchen tickets must name the staff memb
 
 **Security:** the code gives the organization, the way a till's connect code does; nothing from the guest names one. A guest can reach only their own sitting. A new transaction runner in `crates/tx` sets the guest and organization, with no staff permission. Limits per code, phone and address; at most 20 lines an order and one waiting order a phone (Proposed). Codes and tokens are never logged.
 
-**Payment:** no table, state or call here starts a payment. A guest's share only tells staff who is paying what; money is recorded by staff, as cash or a recorded tender. A test will prove that no guest call can record a payment. Paying online would be a Phase 5 migration after G5.
+**Payment:** no table, state or call here starts a payment. A guest's share only tells staff who is paying what; money is recorded by staff, as a recorded tender, or as cash for a whole bill. A test will prove that no guest call can record a payment. Paying online would be a Phase 5 migration after G5.
 
 ## What this changes in earlier decisions
 
@@ -158,7 +158,7 @@ Whole ngwee only. A bill of K 100.01:
 - Each share is rounded down; the last takes what is left, at most one ngwee less than the number of people. The last share is worked out from what is owed when it is made, never from the first split.
 - If a hold runs out, what it held is owed again and the next share counts it.
 - **New:** tax is shared by running total: each share gets the tax on everything up to and including it, less what earlier shares got. The parts always add up to the bill's tax, and none is negative.
-- **To decide before M2 (DEC-37 is Open):** amounts like K 33.33 can't be paid exactly in coins. The default stays no rounding. **Recommended:** the app offers equal shares in whole kwacha, with the rest on the last one. Nobody's total changes.
+- **Decided by Mwapsam, 31 Dec 2026, after the approval:** a split is paid by card or mobile money only, which can pay any amount exactly. So shares are exact to the ngwee, with no whole-kwacha rounding, and M2 no longer waits for DEC-37 (still Open for cash). Cash pays a whole bill in one payment, never part of one; M2's database check refuses it. Before G5 these are payments made outside ScanPay and recorded by staff (`recorded_external`), so paying a split needs `POS_RECORDED_TENDERS` on. Bills already split the old way are finished the old way, cash included.
 
 ### 4. The database refuses overpayment
 
@@ -166,7 +166,7 @@ Today, the bill's row is locked, and a payment that would pass the total is refu
 
 - making a share locks the same row, then refuses if held plus paid passes the total;
 - **New:** the same check for each unit of each dish, so two phones can't both take the last part of one;
-- a payment names a held share of the same bill and equals its amount (cash received may be more; the change is recorded);
+- a payment names a held share of the same bill and equals its amount. It is cash only when that share is the whole bill (cash received may be more; the change is recorded);
 - one share is paid at most once: a unique index;
 - at commit, a paid bill's paid shares equal its total, and none is still held.
 

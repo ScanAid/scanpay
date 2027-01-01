@@ -1,7 +1,7 @@
 //! Restaurant bill reprints (04 §8.4; V5; POS-09, decided by Mwapsam 27 Dec
 //! 2026), against real PostgreSQL with the real roles:
-//! `restaurant_bill_reprints`, append-only, numbered per bill 1, 2, 3 ..., only
-//! for a paid bill. Their commands are tested in the retail crate.
+//! `restaurant_bill_reprints`, append-only, numbered per receipt 1, 2, 3 ...: a
+//! paid bill's, or each paid share's of a bill paid by shares (V32). Their commands are tested in the retail crate.
 //!
 //! Needs `SCANPAY_TEST_ADMIN_URL` (see `common`). Uses the database
 //! `scanpay_restaurant_bill_reprints_test`. Each test uses its own organization.
@@ -250,4 +250,61 @@ async fn pos09_a_voided_bill_is_never_reprinted() {
         failed(reprint(&mut conn, 5, 1).await),
         "a voided bill has no receipt to reprint"
     );
+}
+
+const SHARE: &str = "INSERT INTO retail.restaurant_bill_shares (id, organization_id, bill_id, \
+       kind, currency, amount_minor, state, held_until, created_by_user_id, created_at, version) \
+     VALUES ($4::uuid, $1::uuid, $7::uuid, 'all', 'ZMW', 3000, 'held', \
+       clock_timestamp() + interval '10 minutes', $2::uuid, clock_timestamp(), 1)";
+const SHARE_CASH: &str = "INSERT INTO retail.restaurant_bill_tenders (id, organization_id, \
+       bill_id, origin, currency, amount_minor, cash_received_minor, change_minor, \
+       recorded_by_user_id, recorded_at, share_id) \
+     VALUES (gen_random_uuid(), $1::uuid, $7::uuid, 'cash', 'ZMW', 3000, 3000, 0, $2::uuid, \
+       clock_timestamp(), $4::uuid)";
+const SHARE_PAID: &str = "UPDATE retail.restaurant_bill_shares SET state = 'paid', \
+       paid_at = clock_timestamp(), receipt_number = 'B01-T03-000001', version = version + 1 \
+     WHERE organization_id = $1::uuid AND id = $4::uuid";
+
+/// Reprint `n` of the receipt of the share, which has the product's id here.
+async fn reprint_share(conn: &mut PgConnection, o: u32, n: i32) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO retail.restaurant_bill_reprints (id, organization_id, bill_id, share_id, \
+           reprint_no, till_id, printed_by_user_id, device_ref, cashier_session_ref, printed_at) \
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $5::uuid, \
+           $5::uuid, $5::uuid, clock_timestamp())",
+    )
+    .bind(org(o))
+    .bind(id(o, BILL))
+    .bind(id(o, PRODUCT))
+    .bind(n)
+    .bind(id(o, TILL))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn pos09_a_bill_paid_by_shares_is_reprinted_by_the_share_once_it_is_paid() {
+    seed(6).await;
+    let mut conn = producer(&org(6)).await;
+    run(&mut conn, 6, &[PRODUCE, LINE, BILLED, SHARE])
+        .await
+        .unwrap();
+    assert!(
+        failed(reprint_share(&mut conn, 6, 1).await),
+        "a held share has no receipt"
+    );
+    run(&mut conn, 6, &[SHARE_CASH, SHARE_PAID, PAID, CLOSED])
+        .await
+        .unwrap();
+    assert!(
+        failed(reprint(&mut conn, 6, 1).await),
+        "the reprint must say whose receipt it is"
+    );
+    assert!(
+        failed(reprint_share(&mut conn, 6, 2).await),
+        "the first is 1"
+    );
+    reprint_share(&mut conn, 6, 1).await.unwrap();
+    reprint_share(&mut conn, 6, 2).await.unwrap();
 }

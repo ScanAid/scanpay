@@ -1751,7 +1751,54 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 4 | RLS untouched. The function is not SECURITY DEFINER and its reads name the organization |
 | 5 | **Rule changed.** A `set_quantity` or `set_choices` record may carry a modifier the list no longer has, if the same line's record just before carried it by the same name at the same price. An `add` or `set_modifiers` record still takes only active modifiers. The latest-live-record and K1,000,000 rules are as they were |
 | 6 | **Change to an existing object:** `restaurant_order_line_modifiers_fit`, Restaurant's own, otherwise word for word as in `20261231000000`. Nothing a shop uses |
-| 7 | Tests, both seen failing without the migration, then passing: `v5_a_line_keeps_a_modifier_retired_since_when_something_else_changes` (also refuses another price, name or line, a new line, modifiers chosen again, and one already taken off) and `v5_a_line_with_a_modifier_retired_since_keeps_it_when_its_quantity_changes`. Full suites: RESULTS |
+| 7 | Tests, both seen failing without the migration, then passing: `v5_a_line_keeps_a_modifier_retired_since_when_something_else_changes` (also refuses another price, name or line, a new line, modifiers chosen again, and one already taken off) and `v5_a_line_with_a_modifier_retired_since_keeps_it_when_its_quantity_changes`. Full suites with the migration (`scanpay-db`, `scanpay-retail`, `api`): 1270 tests, 0 failed; clippy and fmt clean |
 | 8 | **Concurrency.** Order commands hold the order's row, so a line's previous record can't change under the check |
 | 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). An older API works on it. 02 and 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |
+
+### `20270101000000`: Restaurant bill shares
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** M2 of the [menu and guest-ordering design](../decisions/2026-12-31-restaurant-menu-guest-ordering-migration-design.md), approved by Mwapsam 31 Dec 2026: one bill takes several payments, so guests can share a dish and split again after someone has paid. Tables only: no command, no endpoint, nothing that starts a payment.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270101000000_retail_restaurant_bill_shares.sql`, in the `retail` schema only. Every key carries `organization_id`; items and payments point at a share of the same bill |
+| 2 | Opens with the guard; both tables owned by `scanpay_owner` (`retail_tables.rs`) |
+| 3 | No role. `retail_producer` gets SELECT and INSERT, UPDATE on a share's state, tax, receipt number, times and version only, and EXECUTE on the tax function its own trigger calls |
+| 4 | RLS enabled and forced on both, with `own_organization` through `nullif`. No function is SECURITY DEFINER. Test: `r8_shares_are_reached_only_in_their_own_organization` |
+| 5 | **Rules held by the schema.** Held plus paid shares never pass the bill's total, nor one unit of a dish its price; at most 50 live shares a bill. An equal share is what was owed divided by the people, rounded down, and the last takes what is left; `all` is exactly what is owed. A payment names a held share and is exactly its amount, once. Part of a bill is paid by `card` or `mobile_money` only; a share that is the whole bill takes any tender, cash included. A share's tax is the tax on all paid so far less what earlier shares took, fixed when it is paid. No share by items once an equal share is paid. Paid and released are final. No share is held once its bill is paid or voided. Shares are never deleted, and what they are for never changes (`r3_…`) |
+| 6 | **Changes to existing objects**, all Restaurant's own: `restaurant_bill_tenders.share_id` (nullable); `restaurant_bill_tenders_fit` replaced, the same for a payment with no share except that a bill with live shares refuses one; one deferred trigger each on `restaurant_bills` and `restaurant_bill_tenders`. **No table a shop uses changes:** `v32_the_shares_migration_leaves_running_bills_and_retail_as_they_were` compares them before and after, and finishes, in cash, a bill split the old way and a part-paid whole bill |
+| 7 | Tests: 19 in `crates/infra/db/tests/restaurant_bill_share_tables.rs`, written first and all seen failing without the migration, then passing. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Making, paying and releasing a share each lock the bill's row. Tested with two connections: the last of a bill, the same dish, and two payments of one share; one wins each time. Commands must lock the bill before the share, or a payment and a release can deadlock (one is rolled back and retried) |
+| 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |
+
+**Points raised for the approval** (the design doesn't say, or says it less exactly). Mwapsam approved the migration as written, so what the schema does in each is approved with it. What points 1, 6 and 7 leave to the commands (refusing part cash with a code, how long a hold lasts, the bill's receipt number) was not answered separately and stayed Proposed until the commands were built (1 Jan 2027, same day): part cash is refused `split_tender_not_allowed`, under Mwapsam's 31 Dec decision; a hold of 10 minutes and the last share's number on the bill are built as recommended and still Proposed:
+
+1. **Cash for part of a bill, when the payment names no share.** The design says cash never pays part of a bill. Today's API can still take a recorded part and then cash on an unsplit bill, with a test that proves it (`v5_with_split_tenders_on_a_recorded_part_and_cash_pay_a_bill`). Refusing that here would make that API answer `500`, so this migration refuses it only for shares. **Recommended:** the M2 commands refuse it with a proper code.
+2. **The last person in a split can't pay cash**, even when they pay all that is still owed: it is part of the bill.
+3. **Only `card` and `mobile_money`** pay part of a bill; `bank_transfer` and `other` are refused.
+4. **Two columns the design doesn't list**, `equal_of_minor` and `equal_count`: what was owed when the people agreed to split, and how many they were. Without them the database can't check the rounding.
+5. **Tax is fixed when a share is paid**, not when it is held, so a released share leaves no gap.
+6. **A hold past `held_until` still counts** until a command releases it, and can still be paid until then. How long a hold lasts (10 minutes, Proposed) is the command's.
+7. **The bill's own receipt number.** A paid bill must have one, and each share has its own. **Recommended:** the command gives the bill the last share's number, so no number is issued without a payment. The schema allows either.
+8. **Who made a share** is a staff member here; a guest is added by M3, as the design does for order lines.
+
+### `20270101000001`: equal splits and share reprints
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** a review of the bill-share commands found two gaps `20270101000000` leaves (it is approved, so it isn't edited). An equal split could be joined by more people than it was made for once another share of the bill was released; and a reprint didn't say which of a bill's receipts it was, and took its number from the bill's.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270101000001_retail_restaurant_equal_splits_and_share_reprints.sql`, in the `retail` schema only. Both new keys carry `organization_id` and point at a share of the same bill |
+| 2 | Opens with the guard. No new table; one new trigger function (`restaurant_bill_shares_split_fit`) |
+| 3 | No role and no grant. The producer's INSERT already covers the new columns; it still can't update either one |
+| 4 | RLS unchanged: both tables already force it. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** An equal share names its split's first share (the first names itself); a new split is of exactly what is owed; none is joined when more is owed than it has left. A reprint is of an issued receipt: a paid share's, or a bill's paid without shares; each receipt counts 1, 2, 3 ... by itself |
+| 6 | **Changes to existing objects**, all Restaurant's own: two nullable columns; the reprints' unique key replaced by one that includes the share (`NULLS NOT DISTINCT`, so a bill without shares is as before); `restaurant_bill_reprints_continue` replaced. A paid share's receipt can now be reprinted while others still have to pay. No table a shop uses changes |
+| 7 | Tests: `v32_an_equal_split_gives_out_no_more_than_it_was_made_for` and `pos09_a_bill_paid_by_shares_is_reprinted_by_the_share_once_it_is_paid`; the earlier reprint and share tests still hold (the share tests' inserts now name the split). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** `split_fit` runs after `fit`, which holds the bill's lock. The reprint command locks the bill first, as before |
+| 9 | A new migration; no earlier one is edited. No backfill. It refuses to run if an equal share already exists, which needs the new API to have run before it: deploy both migrations first (`docs/runbooks/deploy-order.md`). 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |

@@ -150,7 +150,8 @@ const TILL_SESSIONS: &str = concat!(
 );
 
 /// Paid Restaurant bills (V5), one row a bill. Who took the payment is the
-/// till session's opener, who alone tenders a bill.
+/// till session's opener, who alone tenders a bill. A bill paid by shares
+/// (V32) lists every share's receipt, as number:amount:tax.
 const RESTAURANT_BILLS: &str = concat!(
     "SELECT b.completed_at::text, b.id, 0::smallint, ARRAY[ \
        b.id::text, b.receipt_number, ",
@@ -159,7 +160,12 @@ const RESTAURANT_BILLS: &str = concat!(
        o.call_number::text, o.table_id::text, t.name, b.split_kind, b.part_no::text, \
        b.part_count::text, k.code, b.till_session_id::text, b.total_minor::text, b.currency, \
        p.cash::text, p.recorded::text, to_char(b.tax_rate_bp / 100.0, 'FM990.00'), \
-       b.tax_minor::text, s.branch_ref::text] \
+       b.tax_minor::text, s.branch_ref::text, \
+       (SELECT string_agg(concat(h.receipt_number, ':', h.amount_minor, ':', h.tax_minor), '; ' \
+                          ORDER BY h.paid_at, h.id) \
+        FROM retail.restaurant_bill_shares h \
+        WHERE h.organization_id = b.organization_id AND h.bill_id = b.id \
+          AND h.state = 'paid')] \
      FROM retail.restaurant_bills b \
      JOIN retail.restaurant_orders o ON o.organization_id = b.organization_id AND o.id = b.order_id \
      LEFT JOIN retail.restaurant_tables t \

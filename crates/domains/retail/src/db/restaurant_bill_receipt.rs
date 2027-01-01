@@ -3,7 +3,7 @@
 //! till terminal by the same rule as a sale's receipt. A member reads it with
 //! `sale.read`; at a till, `sale.read`, or `sale.read_own` for a bill of a till
 //! session the cashier opened. A reprint also needs `receipt.reprint`, is
-//! numbered per bill under the bill's row lock, and never makes a bill or a
+//! numbered per receipt under the bill's row lock, and never makes a bill or a
 //! number. Retail's `/v1/receipts` is left as it is: these are Restaurant's
 //! own commands, refused `product_not_enabled` for any other product.
 
@@ -24,13 +24,30 @@ use super::sale::SaleReader;
 const REPRINT: &str = "receipt.reprint";
 const READ: &str = "sale.read";
 
-/// The paid bill numbered `$1` and its till session's opener.
-const BY_NUMBER: &str = "SELECT b.id, ts.opened_by_user_id FROM retail.restaurant_bills b \
+/// What a receipt number names.
+#[derive(sqlx::FromRow)]
+struct Numbered {
+    bill: Uuid,
+    /// Who opened the bill's till session.
+    opener: Uuid,
+    /// The share it is the receipt of (V32), if the bill was paid by shares.
+    share: Option<Uuid>,
+}
+
+/// The bill whose receipt, or one of whose shares' receipts, is numbered
+/// `$1`. A bill paid by shares carries its last share's number, so that
+/// number names both.
+const BY_NUMBER: &str = "SELECT b.id AS bill, ts.opened_by_user_id AS opener, s.id AS share \
+     FROM retail.restaurant_bills b \
      JOIN retail.till_sessions ts \
        ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
-     WHERE b.receipt_number = $1 AND b.status = 'paid'";
+     LEFT JOIN retail.restaurant_bill_shares s \
+       ON s.organization_id = b.organization_id AND s.bill_id = b.id AND s.receipt_number = $1 \
+     WHERE b.id = COALESCE( \
+       (SELECT id FROM retail.restaurant_bills WHERE receipt_number = $1), \
+       (SELECT bill_id FROM retail.restaurant_bill_shares WHERE receipt_number = $1))";
 
-/// What a receipt adds to the bill (`$1`): when it was issued, the
+/// What a receipt adds to the bill (`$1`), for its share `$2` if it is one's: when it was issued, the
 /// organization's trading name (else its legal name), the till, the order's
 /// call number and table, and how often it has been reprinted.
 const RECEIPT_PARTS: &str = "SELECT json_build_object( \
@@ -42,7 +59,8 @@ const RECEIPT_PARTS: &str = "SELECT json_build_object( \
        'table', CASE WHEN tb.id IS NULL THEN NULL \
                      ELSE json_build_object('table_id', tb.id, 'name', tb.name) END, \
        'reprint_count', (SELECT count(*) FROM retail.restaurant_bill_reprints p \
-                         WHERE p.organization_id = b.organization_id AND p.bill_id = b.id) \
+                         WHERE p.organization_id = b.organization_id AND p.bill_id = b.id \
+                           AND p.share_id IS NOT DISTINCT FROM $2) \
      )::text \
      FROM retail.restaurant_bills b \
      JOIN retail.tills t ON t.organization_id = b.organization_id AND t.id = b.till_id \
@@ -56,12 +74,29 @@ fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
 }
 
-/// The bill as the API shows it, with the receipt's parts and `reprint`.
-fn receipt(bill: &str, parts: &str, reprint: Value) -> Result<Value, sqlx::Error> {
+/// The bill as the API shows it, with the receipt's parts, `reprint`, and
+/// the share it is for, if any; a share's receipt is issued when it is paid.
+fn receipt(
+    bill: &str,
+    parts: &str,
+    share: Option<Uuid>,
+    reprint: Value,
+) -> Result<Value, sqlx::Error> {
     let mut shown = parse(bill)?;
     let parts = parse(parts)?;
+    let share = share.map(|id| id.to_string()).and_then(|id| {
+        let shares = shown["shares"].as_array()?;
+        shares
+            .iter()
+            .find(|s| s["share_id"] == id.as_str())
+            .cloned()
+    });
     if let (Some(shown), Some(parts)) = (shown.as_object_mut(), parts.as_object()) {
         shown.extend(parts.clone());
+        if let Some(share) = &share {
+            shown.insert("issued_at".into(), share["paid_at"].clone());
+        }
+        shown.insert("share".into(), share.unwrap_or(Value::Null));
         shown.insert("reprint".into(), reprint);
     }
     Ok(shown)
@@ -74,7 +109,8 @@ const MAY_READ: &str = "SELECT EXISTS (SELECT 1 FROM organization.member_permiss
        AND (permission_code = 'sale.read' \
             OR (permission_code = 'sale.read_own' AND $1 = $2)))";
 
-/// The receipt of the paid bill numbered `number`, or `None` if there is none
+/// The receipt numbered `number`, of a paid bill or of one paid share of a
+/// bill (V32; the bill may still be open), or `None` if there is none
 /// the reader may see. A member needs `sale.read` (`not_permitted`). Refused
 /// `product_not_enabled` outside Restaurant.
 pub async fn read_bill_receipt(
@@ -93,10 +129,16 @@ pub async fn read_bill_receipt(
         ),
     };
     require_product_for_read(&mut tx, Product::Restaurant).await?;
-    let found: Option<(Uuid, Uuid)> = tx
+    let found: Option<Numbered> = tx
         .fetch_optional(sqlx::query_as(BY_NUMBER).bind(number))
         .await?;
-    let Some((bill, opener)) = found else {
+    let Some(Numbered {
+        bill,
+        opener,
+        share,
+        ..
+    }) = found
+    else {
         tx.finish().await?;
         return Ok(None);
     };
@@ -113,10 +155,10 @@ pub async fn read_bill_receipt(
         .fetch_scalar(sqlx::query_scalar(bill_json_text()).bind(bill))
         .await?;
     let parts: String = tx
-        .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill))
+        .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill).bind(share))
         .await?;
     tx.finish().await?;
-    receipt(&bill_text, &parts, Value::Null)
+    receipt(&bill_text, &parts, share, Value::Null)
         .map(Some)
         .map_err(CommandError::Database)
 }
@@ -125,9 +167,9 @@ pub async fn read_bill_receipt(
 /// till terminal, by a member who may read the receipt (`sale.read`, or
 /// `sale.read_own` for a bill of a till session they opened; `not_permitted`).
 /// `receipt_not_found` (no paid bill has the number, also another
-/// organization's) and `product_not_enabled`, stored. The till needs no open
-/// session. Records who, when, which till and device, with the bill's next
-/// reprint number, and returns the receipt with `reprint` filled in.
+/// organization's), and `product_not_enabled`, stored. The till needs no open
+/// session. Records who, when, which till and device, with the receipt's
+/// next reprint number, and returns the receipt with `reprint` filled in.
 /// Audited, and a refusal is audited too.
 pub async fn reprint_bill_receipt(
     pool: &PgPool,
@@ -161,10 +203,15 @@ pub async fn reprint_bill_receipt(
                 if let Some(refused) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refused);
                 }
-                let found: Option<(Uuid, Uuid)> = tx
+                let found: Option<Numbered> = tx
                     .fetch_optional(sqlx::query_as(BY_NUMBER).bind(&number))
                     .await?;
-                let Some((bill, opener)) = found else {
+                let Some(Numbered {
+                    bill,
+                    opener,
+                    share,
+                }) = found
+                else {
                     return Ok(Decision::Refuse {
                         code: "receipt_not_found",
                     });
@@ -188,9 +235,11 @@ pub async fn reprint_bill_receipt(
                     .fetch_scalar(
                         sqlx::query_scalar(
                             "SELECT coalesce(max(reprint_no), 0) + 1 \
-                             FROM retail.restaurant_bill_reprints WHERE bill_id = $1",
+                             FROM retail.restaurant_bill_reprints \
+                             WHERE bill_id = $1 AND share_id IS NOT DISTINCT FROM $2",
                         )
-                        .bind(bill),
+                        .bind(bill)
+                        .bind(share),
                     )
                     .await?;
                 let printed_at: String = tx
@@ -198,8 +247,9 @@ pub async fn reprint_bill_receipt(
                         sqlx::query_scalar(
                             "INSERT INTO retail.restaurant_bill_reprints \
                              (id, organization_id, bill_id, reprint_no, till_id, \
-                              printed_by_user_id, device_ref, cashier_session_ref, printed_at) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp()) \
+                              printed_by_user_id, device_ref, cashier_session_ref, printed_at, \
+                              share_id) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp(), $9) \
                              RETURNING to_char(printed_at AT TIME ZONE 'UTC', \
                                                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
                         )
@@ -210,7 +260,8 @@ pub async fn reprint_bill_receipt(
                         .bind(device_till)
                         .bind(user_id)
                         .bind(device_id)
-                        .bind(cashier_session),
+                        .bind(cashier_session)
+                        .bind(share),
                     )
                     .await?;
                 let till_code: String = tx
@@ -223,20 +274,28 @@ pub async fn reprint_bill_receipt(
                     .fetch_scalar(sqlx::query_scalar(bill_json_text()).bind(bill))
                     .await?;
                 let parts: String = tx
-                    .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill))
+                    .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill).bind(share))
                     .await?;
                 let shown = receipt(
                     &bill_text,
                     &parts,
+                    share,
                     json!({
                         "reprint_no": reprint_no,
                         "printed_at": printed_at,
                         "till_code": till_code,
                     }),
                 )?;
+                // The audit says whose receipt it was.
+                let audit = match share {
+                    Some(share) => {
+                        Audit::new("reprint_bill_receipt", "restaurant_bill_share", share)
+                    }
+                    None => Audit::new("reprint_bill_receipt", "restaurant_bill", bill),
+                };
                 Ok(Decision::Commit {
                     result: shown,
-                    audit: Audit::new("reprint_bill_receipt", "restaurant_bill", bill),
+                    audit,
                     events: vec![],
                 })
             })

@@ -105,6 +105,8 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
             "restaurant_bill_line_modifiers",
             "restaurant_bill_lines",
             "restaurant_bill_reprints",
+            "restaurant_bill_share_items",
+            "restaurant_bill_shares",
             "restaurant_bill_tenders",
             "restaurant_bills",
             "restaurant_choice_options",

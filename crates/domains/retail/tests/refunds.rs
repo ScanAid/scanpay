@@ -680,6 +680,7 @@ async fn shown(pool: &PgPool, shop: &Shop) -> (i64, i64, Vec<i64>) {
             state: None,
             customer_id: None,
             provisional_reference: None,
+            mine: false,
         },
     )
     .await

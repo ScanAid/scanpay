@@ -380,22 +380,41 @@ async fn v5_tender_refusals_are_stored_and_the_bill_stays_open() {
 }
 
 #[tokio::test]
-async fn v5_with_split_tenders_on_a_recorded_part_and_cash_pay_the_bill() {
+async fn v32_cash_pays_a_whole_bill_never_what_a_card_left() {
     let cafe = cafe(680).await;
     let order = new_order(&cafe, None).await;
     let bill = uuid(&succeeded(produce(&cafe.waiter, order).await), "bill_id");
-    let card = TenderIntent {
+    let recorded = |method, amount| TenderIntent {
         payable: k(5_500),
-        amount: Some(k(2_000)),
+        amount,
         kind: TenderKind::Recorded {
-            method: RecordedMethod::Card,
+            method,
             reference: Some("AUTH-7".into()),
         },
     };
+    let some_cash = TenderIntent {
+        amount: Some(k(2_000)),
+        ..cash(5_500, 2_000, 0)
+    };
+    assert_eq!(
+        refused(tender(&cafe.host, bill, some_cash, true).await),
+        "split_tender_not_allowed"
+    );
+    let card = recorded(RecordedMethod::Card, Some(k(2_000)));
     let part = succeeded(tender(&cafe.host, bill, card, true).await);
     assert_eq!(part["status"], "open");
     assert_eq!(part["remaining_minor"], 3_500);
-    let paid = succeeded(tender(&cafe.host, bill, cash(5_500, 4_000, 500), true).await);
+    for rest in [
+        cash(5_500, 4_000, 500),
+        recorded(RecordedMethod::BankTransfer, None),
+    ] {
+        assert_eq!(
+            refused(tender(&cafe.host, bill, rest, true).await),
+            "split_tender_not_allowed"
+        );
+    }
+    let rest = recorded(RecordedMethod::MobileMoney, None);
+    let paid = succeeded(tender(&cafe.host, bill, rest, true).await);
     assert_eq!(paid["status"], "paid");
     let kept: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_movements \
@@ -405,7 +424,7 @@ async fn v5_with_split_tenders_on_a_recorded_part_and_cash_pay_the_bill() {
     .fetch_one(&mut superuser().await)
     .await
     .unwrap();
-    assert_eq!(kept, 3_500, "only the cash part enters the till");
+    assert_eq!(kept, 0, "a recorded tender moves no cash");
 }
 
 #[tokio::test]
@@ -474,9 +493,9 @@ async fn v5_only_the_producer_or_a_manager_at_the_till_voids_and_never_after_a_t
     let part = TenderIntent {
         payable: k(3_000),
         amount: Some(k(1_000)),
-        kind: TenderKind::Cash {
-            received: k(1_000),
-            change: k(0),
+        kind: TenderKind::Recorded {
+            method: RecordedMethod::Card,
+            reference: None,
         },
     };
     succeeded(tender(&cafe.host, bill2, part, true).await);
