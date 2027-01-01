@@ -631,6 +631,31 @@ async fn v32_an_equal_split_gives_out_no_more_than_it_was_made_for() {
 }
 
 #[tokio::test]
+async fn v32_an_equal_split_seats_no_more_people_than_it_was_made_for() {
+    let o = 31;
+    let mut conn = seed(o).await;
+    let split = For::Equal(TOTAL, 2);
+    hold(&mut conn, o, 31, 5_000, split).await.unwrap();
+    let soda = For::Items(&[(SODAS, 1, 1_667)]);
+    hold(&mut conn, o, 32, 1_667, soda).await.unwrap();
+    // The soda is someone else's, so the second person pays less than half.
+    hold(&mut conn, o, 33, 3_334, split).await.unwrap();
+    sqlx::query(
+        "UPDATE retail.restaurant_bill_shares SET state = 'released', \
+           released_at = clock_timestamp(), version = version + 1 WHERE id = $1::uuid",
+    )
+    .bind(id(o, 32))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    refused(
+        hold(&mut conn, o, 34, 1_667, split).await,
+        "everyone this equal split was made for has a share",
+    );
+    hold(&mut conn, o, 34, 1_667, For::All).await.unwrap();
+}
+
+#[tokio::test]
 async fn v32_no_share_by_items_once_an_equal_share_is_paid() {
     let mut conn = seed(7).await;
     hold(&mut conn, 7, 31, 5_000, For::Equal(TOTAL, 2))

@@ -85,6 +85,8 @@ Say so plainly if part of this is outside your experience. A partial review that
 
 ## Task 3: a cashier sees their own sales on a shared till
 
+> **Changed by Mwapsam, 1 Jan 2027:** only the cashier who opened a till session sells on it, and reprints are not widened. Reading one's own sales was built as below; such a sale now comes only from an accepted offline sale.
+
 Several cashiers may sell on one till session (one drawer). Today a Cashier at a till sees only the sales of sessions **they opened**, so someone selling on a colleague's drawer can't find the sale they just made. The [27 Dec decisions](../decisions/2026-12-27-android-design-alignment.md) (slice 2c) say they should. No migration should be needed: a sale already stores who made it.
 
 **Do**

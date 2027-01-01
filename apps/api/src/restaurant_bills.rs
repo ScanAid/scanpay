@@ -244,7 +244,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "split_changed" => (
             StatusCode::CONFLICT,
-            "more is owed now than that split has left; split again",
+            "that split no longer fits what is owed; split again",
         ),
         "nothing_to_share" => (
             StatusCode::CONFLICT,
@@ -252,7 +252,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "too_many_shares" => (
             StatusCode::CONFLICT,
-            "a bill takes 50 shares, and the last must pay all that is left",
+            "a bill takes 50 shares: fewer people, or one who pays all that is left",
         ),
         "share_not_held" => (StatusCode::CONFLICT, "this share is paid or released"),
         "split_tender_not_allowed" => (

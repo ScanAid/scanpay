@@ -3,10 +3,11 @@
 //! share (what one person pays: some dishes, an equal part, or all that is
 //! owed) or releases it; only the till session's opener records its payment,
 //! once and whole. Each payment has its own receipt number and tax part. The
-//! last one pays the bill, which carries that payment's number (Proposed),
+//! last one pays the bill, which carries that payment's number,
 //! closes the order and takes its products out of stock.
 //!
-//! A share is held for 10 minutes (Proposed). One that has run out can still
+//! Both that number and the 10 minutes a share is held were decided by
+//! Mwapsam on 1 Jan 2027. One that has run out can still
 //! be paid until another share, a void or a payment of the whole bill needs
 //! what it holds; that command releases it. Nothing here starts a payment:
 //! staff record what was paid outside Scanpay (V25), so splitting needs
@@ -32,7 +33,7 @@ use super::restaurant_bill::{
 use super::sale::canonical_tender;
 use crate::domain::restaurant_bill::{BillRefusal, BillStatus};
 use crate::domain::restaurant_bill_share::{
-    HOLD_MINUTES, ShareItem, ShareRequest, check_room, one_part, settle_share,
+    HOLD_MINUTES, ShareItem, ShareRequest, check_room, check_seats, one_part, settle_share,
 };
 use crate::domain::sale::{TenderIntent, TenderKind};
 
@@ -129,12 +130,13 @@ async fn price_items(
 }
 
 /// Works out the share asked for from what the bill owes (`owed`, more than
-/// nothing).
+/// nothing) and how many live shares it has.
 async fn work_out(
     tx: &mut CommandTx<Retail>,
     bill: Uuid,
     what: &ShareRequest,
     owed: Money,
+    live: i64,
 ) -> Result<Result<NewShare, BillRefusal>, sqlx::Error> {
     let currency = owed.currency();
     let split = match what {
@@ -161,33 +163,41 @@ async fn work_out(
             }
             return price_items(tx, bill, items, currency).await;
         }
-        ShareRequest::Equal(people) => EqualSplit {
-            of: owed,
-            people: *people,
-            first: None,
-        },
+        ShareRequest::Equal(people) => {
+            if let Err(refusal) = check_seats(*people, live) {
+                return Ok(Err(refusal));
+            }
+            EqualSplit {
+                of: owed,
+                people: *people,
+                first: None,
+            }
+        }
         ShareRequest::Join(share) => {
-            let found: Option<(i64, i16, Uuid, i64)> = tx
+            let found: Option<(i64, i16, Uuid, i64, i64)> = tx
                 .fetch_optional(
                     sqlx::query_as(
                         "SELECT j.equal_of_minor, j.equal_count, j.equal_first_share_id, \
-                                (SELECT COALESCE(sum(s.amount_minor), 0)::bigint \
-                                 FROM retail.restaurant_bill_shares s \
-                                 WHERE s.bill_id = j.bill_id AND s.state <> 'released' \
-                                   AND s.equal_first_share_id = j.equal_first_share_id) \
+                                g.given, g.seated \
                          FROM retail.restaurant_bill_shares j \
+                         CROSS JOIN LATERAL ( \
+                           SELECT COALESCE(sum(s.amount_minor), 0)::bigint AS given, \
+                                  count(*) AS seated \
+                           FROM retail.restaurant_bill_shares s \
+                           WHERE s.bill_id = j.bill_id AND s.state <> 'released' \
+                             AND s.equal_first_share_id = j.equal_first_share_id) g \
                          WHERE j.id = $1 AND j.bill_id = $2 AND j.kind = 'equal'",
                     )
                     .bind(share)
                     .bind(bill),
                 )
                 .await?;
-            let Some((of, people, first, given)) = found else {
+            let Some((of, people, first, given, seated)) = found else {
                 return Ok(Err(BillRefusal::ShareNotFound));
             };
-            // Another share was released since, so this split no longer
-            // covers the bill, and joining it would seat one too many.
-            if owed.amount_minor() > of - given {
+            // Another share was released since: this split no longer covers
+            // the bill, or everyone it was made for has a share already.
+            if owed.amount_minor() > of - given || seated >= i64::from(people) {
                 return Ok(Err(BillRefusal::SplitChanged));
             }
             EqualSplit {
@@ -289,7 +299,7 @@ pub async fn make_bill_share(
                 if owed.amount_minor() <= 0 {
                     return refuse(BillRefusal::NothingToShare.code());
                 }
-                let share = match work_out(tx, bill_id, &what, owed).await? {
+                let share = match work_out(tx, bill_id, &what, owed, live).await? {
                     Ok(share) => share,
                     Err(refusal) => return refuse(refusal.code()),
                 };

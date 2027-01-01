@@ -1774,7 +1774,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 9 | A new migration; no earlier one is edited. No backfill, no event, no stop (`docs/runbooks/deploy-order.md`). 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |
 
-**Points raised for the approval** (the design doesn't say, or says it less exactly). Mwapsam approved the migration as written, so what the schema does in each is approved with it. What points 1, 6 and 7 leave to the commands (refusing part cash with a code, how long a hold lasts, the bill's receipt number) was not answered separately and stayed Proposed until the commands were built (1 Jan 2027, same day): part cash is refused `split_tender_not_allowed`, under Mwapsam's 31 Dec decision; a hold of 10 minutes and the last share's number on the bill are built as recommended and still Proposed:
+**Points raised for the approval** (the design doesn't say, or says it less exactly). Mwapsam approved the migration as written, so what the schema does in each is approved with it. What points 1, 6 and 7 leave to the commands (refusing part cash with a code, how long a hold lasts, the bill's receipt number) was not answered separately and stayed Proposed until the commands were built (1 Jan 2027, same day): part cash is refused `split_tender_not_allowed`, under Mwapsam's 31 Dec decision; a hold of 10 minutes and the last share's number on the bill are built as recommended, both decided by Mwapsam 1 Jan 2027:
 
 1. **Cash for part of a bill, when the payment names no share.** The design says cash never pays part of a bill. Today's API can still take a recorded part and then cash on an unsplit bill, with a test that proves it (`v5_with_split_tenders_on_a_recorded_part_and_cash_pay_a_bill`). Refusing that here would make that API answer `500`, so this migration refuses it only for shares. **Recommended:** the M2 commands refuse it with a proper code.
 2. **The last person in a split can't pay cash**, even when they pay all that is still owed: it is part of the bill.
@@ -1801,4 +1801,22 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `v32_an_equal_split_gives_out_no_more_than_it_was_made_for` and `pos09_a_bill_paid_by_shares_is_reprinted_by_the_share_once_it_is_paid`; the earlier reprint and share tests still hold (the share tests' inserts now name the split). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** `split_fit` runs after `fit`, which holds the bill's lock. The reprint command locks the bill first, as before |
 | 9 | A new migration; no earlier one is edited. No backfill. It refuses to run if an equal share already exists, which needs the new API to have run before it: deploy both migrations first (`docs/runbooks/deploy-order.md`). 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |
+
+### `20270101000002`: equal split seats
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** a second review found that `20270101000001`, which is approved and so isn't edited, compares only money. When another share made a split's last person pay less and was then released, what came back matched what the split had left, and one person too many could join.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270101000002_retail_restaurant_equal_split_seats.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No table, column, constraint or trigger; one function replaced in place, `restaurant_bill_shares_split_fit` |
+| 3 | No role and no grant; replacing a function keeps its owner and its revoked PUBLIC access |
+| 4 | RLS unchanged. Not SECURITY DEFINER |
+| 5 | **Rule added:** an equal split's held and paid shares never outnumber the people it was made for. Released ones don't count, so someone who leaves can be replaced. Every earlier rule of the function is unchanged |
+| 6 | Changes to existing objects: that function only. No table a shop uses changes |
+| 7 | Test: `v32_an_equal_split_seats_no_more_people_than_it_was_made_for`, seen failing without the migration, then passing. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** As before: `fit` runs first and holds the bill's lock |
+| 9 | A new migration; no earlier one is edited. No backfill and no stop; safe with the API before or after it, which refuses the same case itself (`split_changed`). 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |

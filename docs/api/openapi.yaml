@@ -4553,7 +4553,7 @@ paths:
           description: "`bill_not_found`, also another till's or another organization's; `item_not_found`; `share_not_found`: the bill has no such equal share to join (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`bill_not_open`; `session_closed`; `bill_has_tender`: a payment without a share is on it; `bill_already_split`; `nothing_to_share`: everything owed is in a share; `item_taken`; `split_by_items_closed`; `split_changed`: more is owed now than that split has left, so start a new one; `split_too_small`: a part would be under 1 ngwee; `too_many_shares`: the 50th must take all that is left (stored). `idempotency_conflict`."
+          description: "`bill_not_open`; `session_closed`; `bill_has_tender`: a payment without a share is on it; `bill_already_split`; `nothing_to_share`: everything owed is in a share; `item_taken`; `split_by_items_closed`; `split_changed`: more is owed now than that split has left, or everyone it was made for has a share, so start a new one; `split_too_small`: a part would be under 1 ngwee; `too_many_shares`: the 50th must take all that is left, and an equal split starts only with room for all its people (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "422":
           description: "`amount_exceeds_remaining`: those dishes cost more than is owed. `tender_kind_disabled`: not enabled here (stored)."

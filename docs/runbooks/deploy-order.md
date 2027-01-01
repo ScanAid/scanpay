@@ -63,7 +63,7 @@ It replaces one function and changes no table or row. Without it, changing the q
 
 ## `20270101000000` and `20270101000001` (Restaurant bill shares) need no stop
 
-Run both before the API that makes shares. `20270101000001` refuses to run once an equal share exists without its split, and that API needs its columns.
+Run both before the API that makes shares. `20270101000001` refuses to run once an equal share exists without its split, and that API needs its columns. `20270101000002` replaces one function and can run with them or later.
 
 It adds two tables and an empty column on Restaurant's payments. **Run it before the API that makes shares:** that API reads the new tables whenever it shows a bill. An API and worker from before it work on it unchanged, and bills already split or part paid are finished as before. It briefly holds writes to Restaurant's bills and payments. That API also stops taking cash for part of a bill (decided 31 Dec 2026), so a bill part paid by card before the change is finished by card or mobile money; finish such bills first if the rest will be cash. Once an API that makes shares has run, an older API can't take a payment on a bill that has one (`500`, nothing wrong is stored): finish those bills before going back.
 

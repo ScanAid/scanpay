@@ -114,14 +114,18 @@ jobs:
         # standard input. Fed to `bash -s` on standard input instead, its first
         # `docker compose exec` read the rest of the script, so it stopped after
         # the database dump and still exited 0 (every run until 31 Dec 2026).
+        # It goes in a new directory only the deploy user can open: that user
+        # can run Docker, so no other account may choose or change what it runs.
         run: |
           set -o pipefail
           ssh_opts=(-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
                     -o BatchMode=yes -o ServerAliveInterval=30)
-          remote="/tmp/scanpay-deploy-$SHA.sh"
-          scp "${ssh_opts[@]}" -P "$SSH_PORT" ops/deploy/staging.sh "$SSH_USER@$SSH_HOST:$remote"
+          remote="$(ssh -n "${ssh_opts[@]}" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'umask 077; mktemp -d')"
+          [[ "$remote" =~ ^/[A-Za-z0-9._/-]+$ ]] \
+            || { echo "::error::the host gave no private directory for the deploy script"; exit 1; }
+          scp "${ssh_opts[@]}" -P "$SSH_PORT" ops/deploy/staging.sh "$SSH_USER@$SSH_HOST:$remote/staging.sh"
           ssh -n "${ssh_opts[@]}" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
-            "bash $remote $SHA $(printf '%q' "$DEPLOY_DIR"); status=\$?; rm -f $remote; exit \$status" \
+            "bash $remote/staging.sh $SHA $(printf '%q' "$DEPLOY_DIR"); status=\$?; rm -rf $remote; exit \$status" \
             2>&1 | tee deploy-log.txt
           # The record is the script's last output: without it, the script
           # stopped early, whatever its exit status says.

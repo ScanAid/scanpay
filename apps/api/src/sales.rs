@@ -1706,13 +1706,26 @@ mod tests {
         assert_eq!(
             refusal(reprint, StatusCode::FORBIDDEN).await,
             "not_permitted",
-            "reprints still need one's own drawer (not decided for 2c)"
+            "read, not reprinted (Mwapsam, 1 Jan 2027)"
         );
         let (anns, _) = receipt_of(drawer.ben.clone(), drawer.ann_sale).await;
         assert_eq!(
             refusal(anns, StatusCode::NOT_FOUND).await,
             "receipt_not_found"
         );
+
+        // Nor does he sell on it: only its opener does (Mwapsam, 1 Jan 2027).
+        let body = one_soda(&drawer.shop, Uuid::now_v7(), 1);
+        let sold = send(
+            &router,
+            "POST",
+            "/v1/sales",
+            Some(&drawer.ben),
+            None,
+            Some(body),
+        )
+        .await;
+        assert_eq!(refusal(sold, StatusCode::FORBIDDEN).await, "not_permitted");
 
         // Ann opened the drawer: every sale on it, as before.
         assert_eq!(

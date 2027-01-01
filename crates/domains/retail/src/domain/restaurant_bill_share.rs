@@ -20,7 +20,7 @@ pub const MAX_SHARES: i64 = 50;
 /// The most units one share names, so a request stays small.
 const MAX_ITEMS: usize = 50;
 /// How long a share is held before another may take what it is for
-/// (Proposed, 31 Dec 2026).
+/// (Mwapsam, 1 Jan 2027).
 pub const HOLD_MINUTES: i32 = 10;
 
 /// One unit of a line (`2 x bream` is units 1 and 2), and how many people
@@ -115,6 +115,16 @@ pub fn check_room(amount: Money, owed: Money, live: i64) -> Result<(), BillRefus
     Ok(())
 }
 
+/// Whether an equal split between `people` can start on a bill with `live`
+/// shares: everyone in it needs a share, or the last ones would be refused
+/// after others had paid.
+pub fn check_seats(people: i16, live: i64) -> Result<(), BillRefusal> {
+    if live + i64::from(people) > MAX_SHARES {
+        return Err(BillRefusal::TooManyShares);
+    }
+    Ok(())
+}
+
 /// Settles the one payment of a held share of an open bill, by a tender's
 /// rules with the share as the whole: exactly its amount (`total_mismatch`),
 /// and by card or mobile money unless it is the whole bill
@@ -201,6 +211,13 @@ mod tests {
             check_room(k(101), k(100), 0),
             Err(BillRefusal::AmountExceedsRemaining)
         );
+    }
+
+    #[test]
+    fn an_equal_split_needs_room_for_everyone_in_it() {
+        assert_eq!(check_seats(50, 0), Ok(()));
+        assert_eq!(check_seats(49, 1), Ok(()));
+        assert_eq!(check_seats(50, 1), Err(BillRefusal::TooManyShares));
     }
 
     #[test]

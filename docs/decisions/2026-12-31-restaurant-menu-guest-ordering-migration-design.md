@@ -55,7 +55,7 @@ How your rules are kept, by the database as well as the code:
 2. **No money lost or made by rounding.** A share is rounded down to the ngwee and the last payer takes what is left. K 100.00 by three is 33.33, 33.33 and 33.34. A shared dish works the same way. The tax parts add up to the bill's tax in the same way.
 3. **Several partial payments.** Any number up to 50 shares a bill. "Equally" divides what is still owed at that moment.
 4. **The bill stays open until fully paid.** Only then does the order close, the table free and stock move, as today.
-5. **Two people can't pay the same thing.** A share is held for 10 minutes (Proposed), then released.
+5. **Two people can't pay the same thing.** A share is held for 10 minutes (decided by Mwapsam 1 Jan 2027), then released.
 6. **Items, then equally, but not back.** Once someone has paid an equal share, nobody can say which dishes are left, so the rest is paid equally or all by one.
 
 Each payment gets its own receipt number, as each part does now. A bill with a payment still can't be voided. Bills already split the old way are finished the old way: `split_id` and its rules stay. The old split call is retired only when no app uses it.

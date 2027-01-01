@@ -817,6 +817,40 @@ async fn v32_no_more_join_an_equal_split_than_it_was_made_for() {
 }
 
 #[tokio::test]
+async fn v32_an_equal_split_counts_its_people_not_only_its_money() {
+    let cafe = cafe(220).await;
+    let platter = product(cafe.org, "Platter", 3_000).await;
+    let (_, bill) = billed(&cafe, &[(platter, 3)]).await;
+    let (first, a) = made(&cafe.waiter, bill, ShareRequest::Equal(3)).await;
+    let (dish_share, d) = made(&cafe.waiter, bill, items(&[dish(1, 1, 3)])).await;
+    let (_, b) = made(&cafe.waiter, bill, ShareRequest::Join(first)).await;
+    let (_, c) = made(&cafe.waiter, bill, ShareRequest::Join(first)).await;
+    assert_eq!([a, d, b, c], [3_000, 1_000, 3_000, 2_000]);
+    succeeded(release(&cafe.waiter, bill, dish_share).await);
+    // K 10 is owed again, which is what the split has left, but all three sit.
+    assert_eq!(
+        refused(make(&cafe.waiter, bill, ShareRequest::Join(first)).await),
+        "split_changed"
+    );
+    let (_, rest) = made(&cafe.waiter, bill, ShareRequest::All).await;
+    assert_eq!(rest, 1_000);
+}
+
+#[tokio::test]
+async fn v32_an_equal_split_starts_only_with_room_for_all_its_people() {
+    let cafe = cafe(230).await;
+    let (_, bill) = billed(&cafe, &[(cafe.soda, 60)]).await;
+    made(&cafe.waiter, bill, items(&[dish(1, 1, 1)])).await;
+    assert_eq!(
+        refused(make(&cafe.waiter, bill, ShareRequest::Equal(50)).await),
+        "too_many_shares",
+        "one share is there already, and a bill takes 50"
+    );
+    let (_, amount) = made(&cafe.waiter, bill, ShareRequest::Equal(49)).await;
+    assert_eq!(amount, 59 * 1_500 / 49);
+}
+
+#[tokio::test]
 async fn v32_one_who_leaves_an_equal_split_is_replaced() {
     let cafe = cafe(210).await;
     let (_, bill) = billed(&cafe, &[(cafe.bream, 2)]).await;

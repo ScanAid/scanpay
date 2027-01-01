@@ -2,7 +2,7 @@
 # Deploys one reviewed commit of main to the staging host. Run ON the host by
 # .github/workflows/deploy.yml, which copies this file there from the commit
 # being deployed and runs it with no standard input:
-#   bash /tmp/scanpay-deploy-<commit>.sh <commit> <deploy dir>
+#   bash <private directory>/staging.sh <commit> <deploy dir>
 # Never feed it to `bash -s` on standard input: `docker compose exec` reads
 # standard input, swallows the rest of the script, and bash exits 0.
 #
