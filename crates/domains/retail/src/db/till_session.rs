@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use super::decider::{Decider, disconnected_till};
 use super::offline::{own_sales_wait, rejected_in};
+use super::restaurant_guest::close_idle;
 use crate::domain::till_session::TillSessionState;
 
 /// DEC-31: Owner, Manager and Cashier operate tills.
@@ -371,6 +372,7 @@ async fn count_and_close(
             code: "guest_orders_waiting",
         });
     }
+    close_idle(tx, till_session_id, closer.user).await?;
     let open_bills: bool = tx
         .fetch_scalar(
             sqlx::query_scalar(

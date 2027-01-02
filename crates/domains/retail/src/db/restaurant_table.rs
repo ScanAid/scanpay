@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
 use super::product::ProductReader;
+use super::restaurant_guest::close_idle;
 use crate::domain::restaurant::TableName;
 
 const MANAGE: &str = "table.manage";
@@ -307,6 +308,7 @@ pub async fn close_restaurant_table(
         Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     );
+    let user = signed_in.user_id();
     CommandTx::run_member(
         pool,
         signed_in,
@@ -339,7 +341,8 @@ pub async fn close_restaurant_table(
                     });
                 }
                 // Guests' orders lock this row too. Here it has no open order,
-                // so a live sitting has one still waiting for staff.
+                // so a sitting still live has one waiting for staff.
+                close_idle(tx, table_id, user).await?;
                 let guests_wait: bool = tx
                     .fetch_scalar(
                         sqlx::query_scalar(

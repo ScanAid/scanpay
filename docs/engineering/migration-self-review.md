@@ -1855,7 +1855,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: 5 in `offline_sale_session_tables.rs`, seen failing without the migration, then passing; one of them upgrades a database that already holds waiting sales. The full run of 2 Jan 2027, with the commands built on it: 1,791 tests passed, 0 failed, on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** It briefly locks `till_sessions`, the two held tables and the two offline tables while it checks the rows and builds three indexes; all are small. Run it when shops are quiet |
 | 9 | A new migration; no earlier one is edited. **No backfill:** sales already waiting name no session and are decided as today. Forward-only. Run it before the API that names sessions: `docs/runbooks/deploy-order.md`. 04 §8.4 updated |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000000`: branch phone and address
 
@@ -1873,7 +1873,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `branch_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** `ADD COLUMN` without a default, so each lock is momentary |
 | 9 | A new migration; no earlier one is edited. No backfill: existing branches and claims have neither. Run it before the new API, which reads the columns |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000001`: a receipt keeps the shop's details
 
@@ -1891,7 +1891,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `receipt_shop_tables.rs`, `receipts.rs`, `restaurant_bill_receipts.rs`, `restaurant_bill_shares.rs`, `transit_ticket_receipts.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Inserted in the transaction that issues the number, under the till's lock |
 | 9 | A new migration; no earlier one is edited. No backfill: receipts issued before have no row and show the details empty (decided by Mwapsam 2 Jan 2027). Run it before the new API, which can't issue a receipt without it |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000002`: a step-up for a held offline sale
 
@@ -1909,7 +1909,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `step_up_tables.rs`, `held_sales_at_till.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Re-checking the constraint reads `step_up_results`, which is small |
 | 9 | A new migration; no earlier one is edited. No backfill. **The API that follows refuses a decision sent without a step-up or a PIN**: see `docs/runbooks/deploy-order.md` |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000003`: whom to text when a till can't close
 
@@ -1927,7 +1927,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `review_alert_tables.rs`, and `slice_2f_managers_are_texted_once_when_held_sales_stop_a_close`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Reads only |
 | 9 | A new migration; no earlier one is edited. No backfill |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000004`: which tills are still connected
 
@@ -1945,7 +1945,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `disconnected_tills.rs`, `step_up_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** The view is read once in the command. A device enrolled on that till at that very moment doesn't stop the close; the session's own lock still lets only one close or sale win |
 | 9 | A new migration; no earlier one is edited. No backfill. Run it before the new API |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000005`: a count made elsewhere
 
@@ -1963,7 +1963,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `disconnected_tills.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Momentary lock |
 | 9 | A new migration; no earlier one is edited. No backfill. Forward-only: once a null exists, the constraint can't return |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000006`: an approval that needs a step-up
 
@@ -1981,7 +1981,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `slice_2c_a_disconnected_tills_difference_is_approved_with_a_step_up` in `variance_approval.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** A default that isn't volatile, so the table isn't rewritten |
 | 9 | A new migration; no earlier one is edited. No backfill: no earlier request is about a lost till. **Stop old workers first:** one would open the request without the flag, so it could be approved with no second check |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000007`: guests order from their phones
 
@@ -1999,7 +1999,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `restaurant_guest_tables.rs` (tables, roles, isolation, and an upgrade over a running order), `restaurant_guests.rs` (the commands). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Partial unique indexes settle two phones starting a table, two orders waiting and two codes. Order lines, tickets and shares are locked while their checks are validated: run it when restaurants are closed |
 | 9 | A new migration; no earlier one is edited. No backfill: every existing row was made by staff. Forward-only |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000008`: ScanPay staff actions on Owners
 
@@ -2017,7 +2017,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `owner_action_tables.rs`, `owner_actions.rs` in shared and in organization, `sign_in.rs` (the old number can't sign in), and the worker's `dispatch.rs` end to end. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Commands lock the business; organization rechecks the two Owners under its own lock. A sign-in, refresh or business selection under way when a number moves ends before it and is revoked with the rest, or is refused after it |
 | 9 | A new migration; no earlier one is edited. No backfill. Update the worker with the API: an older worker has no consumer for an approved action |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000009`: which users own which businesses
 
@@ -2035,7 +2035,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `business_lookup_tables.rs`, seen failing without the migration. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | Read only; no locking or ordering concern |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
 
 ### `20270104000010`: finding a business by an Owner's number
 
@@ -2053,4 +2053,4 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `business_lookup_tables.rs` (roles), `business_lookup.rs` in shared (audit, retries, a revoked grant), `owner_actions.rs` in the API. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | Replacing the constraint locks `shared.command_keys` while it checks every row; run it when shops are quiet, with the rest of `20270104…` |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
-| 10 | Pending: complete on the pull request |
+| 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |

@@ -18,7 +18,10 @@ use std::net::SocketAddr;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Path, State,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -59,6 +62,7 @@ pub fn routes(state: GuestState) -> Router {
     Router::new()
         .route("/v1/guest/menu", get(menu))
         .route("/v1/guest/orders", post(order))
+        .route("/v1/guest/orders/{id}/withdraw", post(withdraw))
         .route("/v1/guest/sitting", get(sitting))
         .route("/v1/guest/bill-shares", post(hold_share))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -139,6 +143,11 @@ fn guest_refusal(headers: &HeaderMap, code: &str) -> Option<Response> {
         "other_table_code" => (
             StatusCode::CONFLICT,
             "this code is another table's; start again there, or scan your own table's",
+        ),
+        "guest_order_not_found" => (StatusCode::NOT_FOUND, "this phone sent no such order"),
+        "guest_order_decided" => (
+            StatusCode::CONFLICT,
+            "staff already answered this order; ask them to change it",
         ),
         "order_has_bill" => (
             StatusCode::CONFLICT,
@@ -242,6 +251,7 @@ async fn seated(state: &GuestState, headers: &HeaderMap) -> Result<Guest, Box<Re
 fn respond(
     headers: &HeaderMap,
     command_key: &'static str,
+    success: StatusCode,
     result: Result<Completed, CommandError>,
     refusal: fn(&HeaderMap, &str) -> Response,
 ) -> Response {
@@ -251,7 +261,7 @@ fn respond(
             replayed,
         }) => {
             info!(command_key, outcome = "succeeded", replayed);
-            no_store((StatusCode::CREATED, Json(result)).into_response())
+            no_store((success, Json(result)).into_response())
         }
         Ok(Completed {
             outcome: Outcome::Refused(code),
@@ -378,7 +388,42 @@ async fn order(
         body.lines.into_iter().map(GuestLine::from).collect(),
     )
     .await;
-    respond(&headers, "send_guest_order", sent, order_refusal)
+    respond(
+        &headers,
+        "send_guest_order",
+        StatusCode::CREATED,
+        sent,
+        order_refusal,
+    )
+}
+
+async fn withdraw(
+    State(state): State<GuestState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    if let Err(response) = admit(&state, &headers, peer) {
+        return *response;
+    }
+    let guest = match seated(&state, &headers).await {
+        Ok(guest) => guest,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return restaurant_bills::missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return order_refusal(&headers, "guest_order_not_found");
+    };
+    let back = db::withdraw_guest_order(&state.pool, guest, key, request_id(&headers), id).await;
+    respond(
+        &headers,
+        "withdraw_guest_order",
+        StatusCode::OK,
+        back,
+        order_refusal,
+    )
 }
 
 async fn hold_share(
@@ -409,5 +454,11 @@ async fn hold_share(
         state.recorded_tenders,
     )
     .await;
-    respond(&headers, "hold_guest_share", held, share_refusal)
+    respond(
+        &headers,
+        "hold_guest_share",
+        StatusCode::CREATED,
+        held,
+        share_refusal,
+    )
 }

@@ -675,6 +675,46 @@ async fn authorized_refund(pool: &PgPool, shop: &Shop, ret: Uuid, amount: i64) -
     refund
 }
 
+/// Task 24: a refund paid today on
+/// yesterday's sale is today's drawer's, and yesterday's count stays as it was.
+#[tokio::test]
+async fn pos15_a_refund_on_yesterdays_sale_counts_in_todays_session_only() {
+    let pool = pool().await;
+    let shop = shop(110).await;
+    let today = new_session(&pool, &shop, 5_000).await;
+    let mut admin = superuser().await;
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE retail.till_sessions SET opened_at = opened_at - interval '1 day', \
+           closed_at = closed_at - interval '1 day' WHERE id = $1",
+    )
+    .bind(shop.session)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let paid_back = async || {
+        let current = db::current_till_session(&pool, &shop.cashier).await;
+        let current = current.unwrap().unwrap();
+        (current.till_session_id, current.cash_refunds_paid_minor)
+    };
+    assert_eq!(paid_back().await, (today, 0));
+
+    let ret = record(&pool, &shop.manager_in, key(), shop.sale, &[line(1, 2)]).await;
+    let ret = uuid(&succeeded(ret), "return_id");
+    let refund = authorized_refund(&pool, &shop, ret, 3_000).await;
+    let paid = db::execute_cash_refund(&pool, &shop.cashier, key(), "req", refund).await;
+    assert_eq!(succeeded(paid)["till_session_id"], today.to_string());
+
+    assert_eq!(paid_back().await, (today, 3_000));
+    assert_eq!(refund_outs(today).await, (1, 3_000));
+    assert_eq!(refund_outs(shop.session).await, (0, 0), "not yesterday's");
+    assert_eq!(expected_cash_of(shop.session).await, 15_500);
+    assert_eq!(expected_cash_of(today).await, 2_000);
+}
+
 /// What the sales list and the receipt say came back of the shop's sale:
 /// the cash given back in each, then each line's returned quantity.
 async fn shown(pool: &PgPool, shop: &Shop) -> (i64, i64, Vec<i64>) {
