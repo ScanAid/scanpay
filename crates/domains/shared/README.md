@@ -47,3 +47,5 @@
 - `src/domain/` holds pure logic (types, state machines, policy); no I/O.
 - `src/db/` reads and writes only the `shared` schema, as this domain's producer role.
 - Other domains are used only through their commands, outbox events and read-only contract views. No cross-schema foreign keys.
+
+**Staff actions on Owners (slice S; 2 Jan 2027):** migration `20270104000008` (awaiting approval); `src/domain/owner_action.rs` (what may be asked, and with which identity check), `src/db/owner_action.rs` (ask, approve, reject, withdraw, list; the number move), `consumers::owner_action_ended`. Organization carries out a suspension or removal: `db::team::apply_owner_action`.

@@ -1982,3 +1982,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** A default that isn't volatile, so the table isn't rewritten |
 | 9 | A new migration; no earlier one is edited. No backfill: no earlier request is about a lost till. **Stop old workers first:** one would open the request without the flag, so it could be approved with no second check |
 | 10 | Pending: complete on the pull request |
+
+### `20270104000007`: guests order from their phones
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** V32, M3. Its design was approved by Mwapsam on 31 Dec 2026 (`docs/decisions/2026-12-31-restaurant-menu-guest-ordering-migration-design.md`); this is the migration that design allows to be drafted.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000007_retail_restaurant_guest_ordering.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. Six tables: `restaurant_guest_settings`, `restaurant_table_codes`, `restaurant_sittings`, `restaurant_guest_phones`, `restaurant_guest_orders`, `restaurant_guest_order_lines` |
+| 3 | `retail_producer` selects and inserts, and updates only the columns a decision changes; no delete. Guest order lines are never updated |
+| 4 | RLS forced on all six, by organization. **Two more read policies, for review:** `presented_code` shows the one table code a request presents, and `presented_token` the one phone whose token's hash it presents, before the organization is known. Each is tied to a setting only `crates/tx` sets |
+| 5 | **Rules held by the schema.** One setting a branch, whose till is active and in it. One working code a table. One live sitting a table, on its branch's guest-order till. A phone joins one sitting, is confirmed once and blocked once, and has one order waiting. A guest order is decided once, and accepted whole: each of its lines once on the table's own order, with one kitchen ticket, in the same transaction. A sitting closes only with its order paid or cancelled and nothing waiting. No name, number or location of a guest is stored, and the token only as a hash |
+| 6 | **Changes to existing objects (Restaurant only):** who recorded an order line, sent a ticket or made a bill share may be empty when a guest did, and exactly one of the two is always named. **A new trigger refuses an order at a table of another branch than its till's**, for staff too; the command already did. No table a shop or a Transit operator uses changes |
+| 7 | Tests: `restaurant_guest_tables.rs` (tables, roles, isolation, and an upgrade over a running order), `restaurant_guests.rs` (the commands). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Partial unique indexes settle two phones starting a table, two orders waiting and two codes. Order lines, tickets and shares are locked while their checks are validated: run it when restaurants are closed |
+| 9 | A new migration; no earlier one is edited. No backfill: every existing row was made by staff. Forward-only |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000008`: ScanPay staff actions on Owners
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open. **Read this one closely: it lets ScanPay staff change who can sign in to a business.**
+- **Why:** slice S, decided by Mwapsam on 27 Dec 2026 (`docs/decisions/2026-12-27-android-design-alignment.md`).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000008_shared_owner_actions.sql`, in the `shared` schema only. Organization needed no migration: its transitions already carry an approval's id |
+| 2 | Opens with the guard. One table, `owner_actions`; two functions owned by `shared_auth`, `organization_owners` and `move_owner_number` |
+| 3 | `shared_producer` selects, inserts, and updates only the decision and the ending; no delete. **New rights for `shared_auth`, for review:** insert and delete `user_identifiers`, revoke `user_credentials` and `user_sessions`, delete `member_pins`, and lock `users`. Nobody can act as `shared_auth` but through its functions |
+| 4 | RLS forced. Staff holding `manage_owners` read every action, and write only in their own name in the business the action is for. The worker, with no user, ends an approved one. The same staff may now read `organizations` when no business is in context, to find one by its id |
+| 5 | **Rules held by the schema.** The one who decides is never the one who asked, nor the Owner concerned (CHECK, and again inside `move_owner_number`). One open action a business. A lost number is checked in person. An action is decided once and ended once (trigger). Only how identity was checked is stored, never a document or its number |
+| 6 | **Changes to existing objects:** new grants and policies only, listed in 3 and 4. **Moving a number deletes the old `user_identifiers` row**, so nothing that looks up a verified number can find it; the old number is kept on the action |
+| 7 | Tests: `owner_action_tables.rs`, `owner_actions.rs` in shared and in organization, `sign_in.rs` (the old number can't sign in), and the worker's `dispatch.rs` end to end. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Commands lock the business; organization rechecks the two Owners under its own lock. A sign-in, refresh or business selection under way when a number moves ends before it and is revoked with the rest, or is refused after it |
+| 9 | A new migration; no earlier one is edited. No backfill. Update the worker with the API: an older worker has no consumer for an approved action |
+| 10 | Pending: complete on the pull request |

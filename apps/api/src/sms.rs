@@ -6,7 +6,7 @@ use scanpay_sms::AfricasTalking;
 use scanpay_types::PhoneE164;
 use tracing::warn;
 
-use crate::sign_in::{CodeNotSent, CodeSender, SendFuture};
+use crate::sign_in::{CodeNotSent, CodeSender, MovedNumber, SendFuture};
 
 pub struct SmsCodeSender(pub AfricasTalking);
 
@@ -24,6 +24,13 @@ fn message(code: &OtpCode) -> String {
 const REVIEW_ALERT: &str = "Scanpay: a till can't close until an offline sale is checked. \
      Open Scanpay, or go to the till, to accept or reject it.";
 
+/// What a moved account's two numbers are texted (slice S; wording Proposed;
+/// owned by 03). Neither names the other number, the person or the business.
+const MOVED_FROM: &str = "Scanpay: this number no longer signs in to its Scanpay account. \
+     If you didn't ask for this, contact Scanpay now.";
+const MOVED_TO: &str = "Scanpay: your account now uses this number. Sign in with it, then set \
+     your PIN again. If you didn't ask for this, contact Scanpay now.";
+
 impl CodeSender for SmsCodeSender {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a> {
         Box::pin(async move {
@@ -39,6 +46,19 @@ impl CodeSender for SmsCodeSender {
         Box::pin(async move {
             self.0.send(phone, REVIEW_ALERT).await.map_err(|err| {
                 warn!(provider = "africas_talking", error = %err, "review alert not sent");
+                CodeNotSent
+            })
+        })
+    }
+
+    fn number_moved<'a>(&'a self, phone: &'a PhoneE164, which: MovedNumber) -> SendFuture<'a> {
+        let text = match which {
+            MovedNumber::Old => MOVED_FROM,
+            MovedNumber::New => MOVED_TO,
+        };
+        Box::pin(async move {
+            self.0.send(phone, text).await.map_err(|err| {
+                warn!(provider = "africas_talking", error = %err, "moved number not told");
                 CodeNotSent
             })
         })
@@ -92,6 +112,14 @@ mod tests {
     fn the_review_alert_is_one_plain_message() {
         assert!(REVIEW_ALERT.is_ascii() && REVIEW_ALERT.len() <= 160);
         assert!(!REVIEW_ALERT.contains(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn slice_s_the_moved_number_texts_are_one_plain_message_each() {
+        for text in [MOVED_FROM, MOVED_TO] {
+            assert!(text.is_ascii() && text.len() <= 160, "{}", text.len());
+            assert!(!text.contains(|c: char| c.is_ascii_digit()));
+        }
     }
 
     #[tokio::test]

@@ -511,3 +511,65 @@ async fn an_expired_or_unknown_refresh_token_is_refused() {
             .is_none()
     );
 }
+
+/// Slice S: once ScanPay staff move a sole Owner to a new number, the old one
+/// signs nobody in, and the new one signs in to the same account.
+#[tokio::test]
+async fn slice_s_the_old_number_cant_sign_in_after_a_move() {
+    use scanpay_shared::{
+        db,
+        domain::{owner_action::OwnerActionRequest, registration::EndReason},
+    };
+    use scanpay_tx::{Outcome, testing};
+
+    let options = options().await;
+    let pool = pool().await;
+    let (old, new) = (testing::seeded_phone(9_001), testing::seeded_phone(9_002));
+    let (old, new) = (old.parse().unwrap(), new.parse().unwrap());
+    let owner = testing::seed_user(&options, 9_001).await;
+    let org = testing::seed_organization(&options, owner.user_id, "active").await;
+    let mut staff = Vec::new();
+    for n in [9_003, 9_004] {
+        let seeded = testing::seed_user(&options, n).await;
+        testing::seed_staff_grant(&options, seeded.user_id, "manage_owners").await;
+        staff.push(authenticate(&pool, &seeded.token).await.unwrap().unwrap());
+    }
+    let reason = EndReason::parse("lost phone").unwrap();
+    let request = OwnerActionRequest::new(
+        owner.user_id,
+        "move_number",
+        Some(PhoneE164::clone(&new)),
+        "document_in_person",
+        &reason,
+    )
+    .unwrap();
+    let idempotency = || uuid::Uuid::now_v7().to_string().parse().unwrap();
+    let asked = db::request_owner_action(
+        &pool,
+        &staff[0],
+        idempotency(),
+        "req",
+        org.as_uuid(),
+        &request,
+    );
+    let Outcome::Succeeded(asked) = asked.await.unwrap().outcome else {
+        panic!("refused")
+    };
+    let action = asked["owner_action_id"].as_str().unwrap().parse().unwrap();
+    // A code sent to the old number before the move is no use after it.
+    let before = issued(&pool, &old, &code("901901")).await;
+    let moved = db::approve_owner_action(&pool, &staff[1], idempotency(), "req", action);
+    assert!(matches!(
+        moved.await.unwrap().outcome,
+        Outcome::Succeeded(_)
+    ));
+    let refused = enroll(&pool, before, &old, &code("901901"), &Device::new(91)).await;
+    assert_eq!(refused.err(), Some(SignInRefusal::OtpInvalid));
+
+    let sent = issued(&pool, &new, &code("902902")).await;
+    let session = enroll(&pool, sent, &new, &code("902902"), &Device::new(92))
+        .await
+        .unwrap();
+    assert_eq!(session.user_id, owner.user_id);
+    assert!(!session.new_user);
+}

@@ -119,6 +119,36 @@ async fn pos_10_one_bad_row_stops_the_file_and_every_bad_row_is_named() {
     added(import(&other.owner, key(), "name,price,barcode\nMilk,18,6001\n").await);
 }
 
+/// The shop frees the SKU a file clashed with: the key was refused for it, and
+/// says so rather than naming no row; a new key adds the file.
+#[tokio::test]
+async fn pos_10_a_key_refused_for_rows_now_free_asks_for_a_new_one() {
+    let shop = shop(140).await;
+    let old = added(import(&shop.owner, key(), "name,price,sku\nMilk,18,A1\n").await);
+    assert_eq!(old["products_added"], 1);
+    let (file, same) = ("name,price,sku\nMilk 2,19,A1\n", key());
+    assert_eq!(
+        bad(import(&shop.owner, same, file).await),
+        [(2, "sku_taken")]
+    );
+    sqlx::query(
+        "UPDATE retail.products SET sku = 'A2', version = version + 1 \
+         WHERE organization_id = $1 AND sku = 'A1'",
+    )
+    .bind(shop.org.as_uuid())
+    .execute(&mut superuser().await)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let again = import(&shop.owner, same, file).await;
+        assert!(matches!(again, Ok(Imported::KeyRefused)), "{again:?}");
+    }
+    assert_eq!(
+        added(import(&shop.owner, key(), file).await)["products_added"],
+        1
+    );
+}
+
 #[tokio::test]
 async fn pos_10_only_an_owner_or_manager_imports() {
     let shop = shop(120).await;
@@ -176,10 +206,8 @@ async fn pos_10_5000_products_are_added_or_none_when_the_connection_is_lost() {
     sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
     assert_eq!(count("products", shop.org).await, before);
 
-    let started = std::time::Instant::now();
     let done = added(import(&shop.owner, same, &file).await);
     assert_eq!(done["products_added"], 5_000);
-    println!("5,000 products in {:?}", started.elapsed());
     assert_eq!(count("products", shop.org).await, before + 5_000);
     assert_eq!(added(import(&shop.owner, same, &file).await), done);
     let named = bad(import(&shop.owner, key(), &file).await);

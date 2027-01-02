@@ -131,6 +131,8 @@ Every migration merged under the temporary solo-development rule (06 §2A condit
 | `20270104000004` | The contract view `shared.connected_tills_v1`; a step-up can be for closing a lost till and voiding what it left open | [Drafted](migration-self-review.md#20270104000004-which-tills-are-still-connected) | **Pending** | Not merged | Pending (due before G1) |
 | `20270104000005` | `till_session_counts.cashier_session_ref` may be null, for a count made from elsewhere | [Drafted](migration-self-review.md#20270104000005-a-count-made-elsewhere) | **Pending** | Not merged | Pending (due before G1) |
 | `20270104000006` | `approval_requests.needs_step_up`, for a lost till's difference | [Drafted](migration-self-review.md#20270104000006-an-approval-that-needs-a-step-up) | **Pending** | Not merged | Pending (due before G1) |
+| `20270104000007` | Guests' ordering (V32, M3): the branch setting, table codes, sittings, phones, orders and their lines; a guest may be who added a line, sent a ticket or holds a share | [Drafted](migration-self-review.md#20270104000007-guests-order-from-their-phones) | **Pending** | Not merged | Pending (due before G1) |
+| `20270104000008` | Staff actions on Owners (slice S): `shared.owner_actions`, asked by one staff member and decided by another; a sole Owner's number moved by a `shared_auth` function | [Drafted](migration-self-review.md#20270104000008-scanpay-staff-actions-on-owners) | **Pending** | Not merged | Pending (due before G1) |
 
 ## Also in scope for the independent review
 

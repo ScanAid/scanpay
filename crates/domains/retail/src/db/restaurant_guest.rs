@@ -292,6 +292,23 @@ async fn sit_down(
     let Some(sitting) = lock_sitting(tx, sitting).await? else {
         return Ok(Err("sitting_closed"));
     };
+    // Its first two orders at once: the second waited for the table's lock and
+    // finds the phone the first made.
+    let joined: Option<(Uuid, Uuid)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id, sitting_id FROM retail.restaurant_guest_phones WHERE token_hash = $1",
+            )
+            .bind(token_hash.as_slice()),
+        )
+        .await?;
+    if let Some((phone, at)) = joined {
+        return Ok(if at == sitting.id {
+            Ok((sitting, phone))
+        } else {
+            Err("sitting_closed")
+        });
+    }
     let phone = new_id();
     tx.execute(
         sqlx::query(
@@ -667,7 +684,7 @@ pub async fn hold_guest_share(
                              LEFT JOIN retail.restaurant_bills b \
                                ON b.organization_id = s.organization_id \
                               AND b.order_id = s.order_id AND b.status <> 'voided' \
-                             WHERE s.id = $1 ORDER BY b.part_no LIMIT 1",
+                             WHERE s.id = $1 ORDER BY b.status = 'open' DESC, b.part_no LIMIT 1",
                         )
                         .bind(guest.sitting_id()),
                     )
@@ -815,8 +832,9 @@ pub async fn read_guest_menu(pool: &PgPool, code: &GuestCode) -> Result<Value, C
 }
 
 /// What a guest's phone shows of its own sitting: whether staff confirmed it,
-/// this phone's orders, and the table's bill once there is one, with what is
-/// still owed and which shares are this phone's. Nothing of who paid or how.
+/// this phone's orders, and the table's bills once there are any (one, or each
+/// part staff split it into), with what is still owed on each and which shares
+/// are this phone's. Nothing of who paid or how.
 /// A closed sitting is still readable, so the guest sees it ended.
 /// Refused `product_not_enabled`.
 pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, CommandError> {
@@ -836,7 +854,7 @@ pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, Co
                 " ORDER BY g.sent_at, g.id)",
                 guest_orders_from!(),
                 "WHERE g.guest_phone_id = p.id), '[]'::json), \
-                   'bill', (SELECT json_build_object( \
+                   'bills', COALESCE((SELECT json_agg(json_build_object( \
                         'bill_id', b.id, \
                         'status', b.status, \
                         'currency', b.currency::text, \
@@ -863,10 +881,10 @@ pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, Co
                              ORDER BY bs.created_at, bs.id) \
                            FROM retail.restaurant_bill_shares bs \
                            WHERE bs.bill_id = b.id AND bs.state <> 'released'), '[]'::json)) \
+                        ORDER BY b.part_no) \
                       FROM retail.restaurant_bills b \
                       WHERE b.organization_id = s.organization_id AND b.order_id = s.order_id \
-                        AND b.status <> 'voided' \
-                      ORDER BY b.part_no LIMIT 1))::text \
+                        AND b.status <> 'voided'), '[]'::json))::text \
                  FROM retail.restaurant_guest_phones p \
                  JOIN retail.restaurant_sittings s \
                    ON s.organization_id = p.organization_id AND s.id = p.sitting_id \

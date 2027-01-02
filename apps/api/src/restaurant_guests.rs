@@ -7,13 +7,15 @@
 //! (`/v1/restaurant/guest-codes`). With a cashier token, holding
 //! `sale.create`, at any till of the branch: the orders that wait
 //! (`/v1/restaurant/guest-orders`), confirming or refusing one, and ending a
-//! sitting no one confirmed. An organization that doesn't run Restaurant is
+//! sitting no one confirmed. An Owner or Manager (`till.manage`) also refuses
+//! one with their own token, or at another till with their PIN when its till is
+//! disconnected (slice 2c), so that till can close. An organization that doesn't run Restaurant is
 //! refused `product_not_enabled` on every route (POS-26); the organization
 //! comes from the session, never the body (R-01). A code is never logged, and
 //! no cache keeps one.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
@@ -26,6 +28,7 @@ use scanpay_retail::{
     db::{self, CodeFor},
     domain::restaurant_guest::GuestSetting,
 };
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,22 +37,24 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, cashier, signed_in},
+    caller::{Api, Reader, cashier, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    pin::{ApproverBody, Pepper, approver_at_till},
     restaurant_orders::{self, missing_key},
 };
 
 const BODY_LIMIT: usize = 4 * 1024;
 
-pub fn routes(api: Api) -> Router {
+pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/restaurant/guest-settings", get(settings).put(set))
         .route("/v1/restaurant/guest-codes", get(codes).post(replace_code))
         .route("/v1/restaurant/guest-orders", get(waiting))
         .route("/v1/restaurant/guest-orders/{id}/confirm", post(confirm))
-        .route("/v1/restaurant/guest-orders/{id}/refuse", post(refuse_order))
+        .route("/v1/restaurant/guest-orders/{id}/refuse", post(deny))
         .route("/v1/restaurant/sittings/{id}/close", post(close))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(Extension(Pepper(pepper)))
         .with_state(api)
 }
 
@@ -83,6 +88,8 @@ struct RefuseBody {
     reason: String,
     #[serde(default)]
     block_phone: bool,
+    /// At another till only (slice 2c): who decides for a disconnected one.
+    approver: Option<ApproverBody>,
 }
 
 #[derive(Deserialize)]
@@ -310,14 +317,15 @@ async fn confirm(
     respond(&headers, "confirm_guest_order", StatusCode::OK, result)
 }
 
-async fn refuse_order(
+async fn deny(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<RefuseBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &limits, &headers).await {
-        Ok(cashier) => cashier,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -329,16 +337,42 @@ async fn refuse_order(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let result = db::refuse_guest_order(
-        &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        id,
-        &body.reason,
-        body.block_phone,
-    )
-    .await;
+    let (correlation, reason, block) = (request_id(&headers), &body.reason, body.block_phone);
+    let result = match (&caller, &body.approver) {
+        (Reader::Terminal(cashier), None) => {
+            db::refuse_guest_order(&pool, cashier, key, correlation, id, reason, block).await
+        }
+        (Reader::Member(signed_in), None) => {
+            db::refuse_guest_order_as_member(&pool, signed_in, key, correlation, id, reason, block)
+                .await
+        }
+        (Reader::Member(_), Some(_)) => return invalid_request(&headers),
+        (Reader::Terminal(cashier), Some(approver)) => {
+            let at_till = approver_at_till(
+                &pool,
+                &pepper,
+                cashier,
+                approver,
+                &headers,
+                "refuse_disconnected_guest_order",
+                refusal,
+            );
+            let at_till = match at_till.await {
+                Ok(at_till) => at_till,
+                Err(response) => return *response,
+            };
+            db::refuse_disconnected_guest_order(
+                &pool,
+                &at_till,
+                key,
+                correlation,
+                id,
+                reason,
+                block,
+            )
+            .await
+        }
+    };
     respond(&headers, "refuse_guest_order", StatusCode::OK, result)
 }
 
@@ -361,14 +395,7 @@ async fn close(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let result = db::close_sitting(
-        &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        id,
-        &body.reason,
-    )
-    .await;
+    let result =
+        db::close_sitting(&pool, &cashier, key, request_id(&headers), id, &body.reason).await;
     respond(&headers, "close_sitting", StatusCode::OK, result)
 }

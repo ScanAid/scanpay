@@ -81,6 +81,16 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "no token: the organization is the signing device's; pin::tests refuses another organization's member pin_invalid",
     ),
     (
+        "get",
+        "/v1/guest/sitting",
+        "no sign-in: the phone's token names its own sitting, and the request names nothing else",
+    ),
+    (
+        "post",
+        "/v1/guest/bill-shares",
+        "no sign-in: the phone's token names its own sitting, whose bill alone it reaches; guest_ordering tests",
+    ),
+    (
         "post",
         "/v1/organizations",
         "ScanPay staff create a new organization; it names no existing one",
@@ -192,6 +202,9 @@ fn every_exemption_names_a_documented_operation() {
 struct Client {
     router: Router,
     exercised: BTreeSet<(String, String)>,
+    /// The table's code and the phone's token a restaurant's guest presents,
+    /// while set.
+    guest: Option<(String, String)>,
 }
 
 struct Answer {
@@ -233,6 +246,11 @@ impl Client {
             .uri(uri)
             .header("authorization", bearer)
             .header("idempotency-key", Uuid::now_v7().to_string());
+        if let Some((code, token)) = &self.guest {
+            request = request
+                .header("guest-code", code)
+                .header("guest-token", token);
+        }
         let body = match body {
             // A string is a file, sent as it is.
             Some(Value::String(file)) => {
@@ -260,10 +278,11 @@ impl Client {
 
     /// A's own request, which must succeed: the response body.
     async fn own(&mut self, method: &str, uri: &str, bearer: &str, body: Option<Value>) -> Value {
+        let sent = body.clone().unwrap_or_default();
         let answer = self.send(None, method, uri, bearer, body).await;
         assert!(
             answer.status.is_success(),
-            "{method} {uri}: {} {}",
+            "{method} {uri} with {sent}: {} {}",
             answer.status,
             answer.text()
         );
@@ -403,6 +422,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     let mut client = Client {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),
         exercised: BTreeSet::new(),
+        guest: None,
     };
 
     // Organization A, with one of everything, made through the API.
@@ -590,6 +610,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
          VALUES (gen_random_uuid(), $1, '+260970000124', 'Test Organization Ltd', '1002003004', \
                  'retail', 'pending', $2, clock_timestamp(), \
                  clock_timestamp() + interval '30 days', 1) \
+         RETURNING id",
+        a.as_uuid(),
+        Some(a_owner.user_id),
+    )
+    .await
+    .to_string();
+    // A staff request on A's Owner, as `manage_owners` staff leave one.
+    let owner_action = superuser_scalar(
+        "INSERT INTO shared.owner_actions \
+         (id, organization_id, kind, owner_user_id, identity_check, reason, \
+          requested_by_user_id, status, created_at, version) \
+         VALUES (gen_random_uuid(), $1, 'suspend', $2, 'document_in_person', 'test', \
+                 (SELECT id FROM shared.users WHERE id <> $2 LIMIT 1), 'pending', \
+                 clock_timestamp(), 1) \
          RETURNING id",
         a.as_uuid(),
         Some(a_owner.user_id),
@@ -1561,6 +1595,153 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             None,
         )
         .await;
+    // V32, M3: guests' ordering. D sets its own branch, sees no code or order
+    // of C's, and answers none.
+    let guests = client
+        .own(
+            "POST",
+            "/v1/restaurant/tables",
+            &c_bearer,
+            Some(json!({"name": "Guests"})),
+        )
+        .await;
+    let c_table = guests["table_id"].clone();
+    let at = client.own("GET", "/v1/tills/current", &c_pos, None).await;
+    let (c_branch, c_till) = (at["branch_id"].clone(), at["till_id"].clone());
+    let settings = "/v1/restaurant/guest-settings";
+    let setting = |branch: Value, till: Value| {
+        Some(json!({"branch_id": branch, "mode": "order", "till_id": till, "version": 0}))
+    };
+    let body = setting(c_branch.clone(), c_till);
+    client.own("PUT", settings, &c_bearer, body).await;
+    let c_branch_id = c_branch.as_str().unwrap();
+    client
+        .lists_none(settings, settings, &d_bearer, &[c_branch_id])
+        .await;
+    client
+        .as_unknown(
+            "PUT",
+            settings,
+            (settings, setting(c_branch.clone(), json!(nobody()))),
+            (settings, setting(json!(nobody()), json!(nobody()))),
+            &d_bearer,
+        )
+        .await;
+    let codes = "/v1/restaurant/guest-codes";
+    let code = client
+        .own("POST", codes, &c_bearer, Some(json!({"table_id": c_table})))
+        .await["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let of_c = format!("{codes}?branch_id={c_branch_id}");
+    client.lists_none(codes, &of_c, &d_bearer, &[&code]).await;
+    client
+        .as_unknown(
+            "POST",
+            codes,
+            (codes, Some(json!({"table_id": c_table}))),
+            (codes, Some(json!({"table_id": nobody()}))),
+            &d_bearer,
+        )
+        .await;
+    client.guest = Some((code, "c".repeat(43)));
+    let sent = client
+        .own(
+            "POST",
+            "/v1/guest/orders",
+            "",
+            Some(json!({"guest_order_id": nobody(),
+                        "lines": [{"product_id": c_product, "quantity": 1}]})),
+        )
+        .await;
+    client.guest = None;
+    let (c_order, c_sitting) = (
+        sent["guest_order_id"].as_str().unwrap().to_owned(),
+        sent["sitting_id"].as_str().unwrap().to_owned(),
+    );
+    let waiting = "/v1/restaurant/guest-orders";
+    client
+        .lists_none(waiting, waiting, &d_pos, &[&c_order])
+        .await;
+    for answer in ["confirm", "refuse"] {
+        let body = (answer == "refuse").then(|| json!({"reason": "not mine"}));
+        for bearer in [&d_pos, &d_bearer] {
+            if answer == "confirm" && bearer == &d_bearer {
+                continue;
+            }
+            client
+                .as_unknown(
+                    "POST",
+                    &format!("{waiting}/{{id}}/{answer}"),
+                    (&format!("{waiting}/{c_order}/{answer}"), body.clone()),
+                    (&format!("{waiting}/{}/{answer}", nobody()), body.clone()),
+                    bearer,
+                )
+                .await;
+        }
+    }
+    let reason = Some(json!({"reason": "not mine"}));
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/sittings/{id}/close",
+            (
+                &format!("/v1/restaurant/sittings/{c_sitting}/close"),
+                reason.clone(),
+            ),
+            (
+                &format!("/v1/restaurant/sittings/{}/close", nobody()),
+                reason.clone(),
+            ),
+            &d_pos,
+        )
+        .await;
+    // A guest at C's table orders none of D's dishes, as one nobody sells.
+    let d_table = client
+        .own(
+            "POST",
+            "/v1/restaurant/tables",
+            &d_bearer,
+            Some(json!({"name": "D guests"})),
+        )
+        .await["table_id"]
+        .clone();
+    let at = client.own("GET", "/v1/tills/current", &d_pos, None).await;
+    let body = setting(at["branch_id"].clone(), at["till_id"].clone());
+    client.own("PUT", settings, &d_bearer, body).await;
+    let d_code = client
+        .own("POST", codes, &d_bearer, Some(json!({"table_id": d_table})))
+        .await["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.guest = Some((d_code, "d".repeat(43)));
+    let dish = |product: &str| {
+        Some(json!({"guest_order_id": nobody(),
+                    "lines": [{"product_id": product, "quantity": 1}]}))
+    };
+    client
+        .as_unknown(
+            "POST",
+            "/v1/guest/orders",
+            ("/v1/guest/orders", dish(&c_product)),
+            ("/v1/guest/orders", dish(&nobody())),
+            "",
+        )
+        .await;
+    client
+        .lists_none("/v1/guest/menu", "/v1/guest/menu", "", &[&c_product])
+        .await;
+    client.guest = None;
+    client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/sittings/{c_sitting}/close"),
+            &c_pos,
+            reason,
+        )
+        .await;
     // C pays its bill: C's bills export holds it, and D's holds no bill of
     // anyone's.
     let paid = client
@@ -1806,6 +1987,14 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 .await;
         }
     }
+    // B's import already took A's codes; free them, so one created does too.
+    superuser_scalar(
+        "UPDATE retail.products SET sku = NULL, barcode = NULL, version = version + 1 \
+         WHERE organization_id = $1 AND lower(sku) = 'soda-500' RETURNING id",
+        b.as_uuid(),
+        None,
+    )
+    .await;
     let sku_reused = client
         .send(
             Some("/v1/products"),
@@ -2275,6 +2464,12 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .as_str()
         .unwrap()
         .to_owned();
+    // B has a sale of its own under `open_sale`'s id, so this is one only A has.
+    let lost_sale = nobody();
+    let lines = json!({"sale_id": lost_sale, "lines": [{"product_id": product, "quantity": 1}]});
+    client
+        .own("POST", "/v1/sales", &lost_pos, Some(lines))
+        .await;
     let uri = format!("/v1/devices/{lost_device}");
     client.own("DELETE", &uri, &a_bearer, None).await;
     let elsewhere = "/v1/till-sessions/disconnected";
@@ -2301,7 +2496,7 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             ),
             (
                 "/v1/sales/{id}/void",
-                open_sale.as_str(),
+                lost_sale.as_str(),
                 &json!({"reason": "lost"}),
             ),
         ] {
@@ -2424,6 +2619,72 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             )
             .await;
     }
+    // Staff actions on Owners (slice S): B's Owner holds no grant, so A's
+    // Owners and the request on one answer as unknown ones do.
+    let asks = json!({
+        "owner_user_id": a_owner.user_id,
+        "kind": "suspend",
+        "identity_check": "document_in_person",
+        "reason": "not theirs",
+    });
+    for (method, path, theirs, unknown, body) in [
+        (
+            "GET",
+            "/v1/organizations/{id}/owners",
+            a.as_uuid().to_string(),
+            nobody(),
+            None,
+        ),
+        (
+            "POST",
+            "/v1/organizations/{id}/owner-actions",
+            a.as_uuid().to_string(),
+            nobody(),
+            Some(asks),
+        ),
+        (
+            "POST",
+            "/v1/owner-actions/{id}/approve",
+            owner_action.clone(),
+            nobody(),
+            None,
+        ),
+        (
+            "POST",
+            "/v1/owner-actions/{id}/reject",
+            owner_action.clone(),
+            nobody(),
+            Some(json!({ "reason": "not theirs" })),
+        ),
+        (
+            "POST",
+            "/v1/owner-actions/{id}/withdraw",
+            owner_action.clone(),
+            nobody(),
+            None,
+        ),
+    ] {
+        client
+            .as_unknown(
+                method,
+                path,
+                (&path.replace("{id}", &theirs), body.clone()),
+                (&path.replace("{id}", &unknown), body),
+                &b_bearer,
+            )
+            .await;
+    }
+    let listed = client
+        .send(
+            Some("/v1/owner-actions"),
+            "GET",
+            "/v1/owner-actions",
+            &b_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text());
+    assert!(!listed.text().contains(&owner_action));
     // Staff reads of registrations (slice R3): B's Owner holds no grant, so
     // A's business answers as an unknown one does, and the list is refused
     // without naming any business.

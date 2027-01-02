@@ -147,12 +147,12 @@ CREATE FUNCTION retail.restaurant_orders_table_in_branch() RETURNS trigger
     SET search_path = pg_catalog
 AS $function$
 BEGIN
-    IF NEW.table_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM retail.restaurant_tables t
-                         JOIN retail.till_sessions s ON s.organization_id = t.organization_id
-                                                    AND s.branch_ref = t.branch_ref
-                        WHERE t.organization_id = NEW.organization_id AND t.id = NEW.table_id
-                          AND s.id = NEW.till_session_id) THEN
+    -- A table or session that doesn't exist is for the foreign keys to refuse.
+    IF EXISTS (SELECT 1 FROM retail.restaurant_tables t
+                 JOIN retail.till_sessions s ON s.organization_id = t.organization_id
+                                            AND s.branch_ref IS DISTINCT FROM t.branch_ref
+                WHERE t.organization_id = NEW.organization_id AND t.id = NEW.table_id
+                  AND s.id = NEW.till_session_id) THEN
         RAISE EXCEPTION 'an order''s table is in its till''s branch' USING ERRCODE = 'integrity_constraint_violation';
     END IF;
     RETURN NEW;

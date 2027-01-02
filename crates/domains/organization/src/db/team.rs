@@ -1223,6 +1223,99 @@ pub async fn apply_role_change(
     .await
 }
 
+/// What ScanPay staff approved for an Owner (slice S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerActionApproved {
+    pub owner_action_id: Uuid,
+    pub owner_user_id: Uuid,
+    /// Removed, or else suspended.
+    pub remove: bool,
+    /// The action's version when it was approved.
+    pub version: i64,
+}
+
+/// `apply_owner_action`: carries out ScanPay staff's approved suspension or
+/// removal of an Owner (shared's `owner_action.approved`; slice S, decided by
+/// Mwapsam 27 Dec 2026), keyed by that event. Rechecked under the head's
+/// lock: only with exactly two active Owners, so never the last one;
+/// otherwise nothing changes and the action lapses (`owner_changed`,
+/// `not_two_owners`). Publishes `membership.status_changed` when it does, and
+/// always `owner_action.ended`, on which shared closes the action.
+pub async fn apply_owner_action(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    approved: OwnerActionApproved,
+) -> Result<Completed, CommandError> {
+    let mut canonical = approved.owner_action_id.as_bytes().to_vec();
+    canonical.extend_from_slice(approved.owner_user_id.as_bytes());
+    canonical.push(u8::from(approved.remove));
+    let command = SystemCommand::new(
+        "apply_owner_action",
+        event_id,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    CommandTx::run_system(
+        pool,
+        organization_id,
+        command,
+        move |tx: &mut CommandTx<Organization>| {
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                let action = approved.owner_action_id;
+                lock_head(tx).await?;
+                let owner: Option<(Uuid, String)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT id, role_code FROM organization.memberships \
+                             WHERE user_id = $1 AND status = 'active' AND role_code = 'owner' \
+                             FOR UPDATE",
+                        )
+                        .bind(approved.owner_user_id),
+                    )
+                    .await?;
+                let mut events = vec![];
+                let lapse_reason = match owner {
+                    None => Some("owner_changed"),
+                    Some(_) if active_owners(tx).await? != 2 => Some("not_two_owners"),
+                    Some((membership, role)) => {
+                        let (to, why) = if approved.remove {
+                            ("revoked", "removed")
+                        } else {
+                            ("suspended", "suspended")
+                        };
+                        let (user, actor) = (
+                            approved.owner_user_id,
+                            RoleActor::Approved { approval: action },
+                        );
+                        let (payload, head) =
+                            set_status(tx, membership, user, &role, "active", to, why, actor)
+                                .await?;
+                        events.push(status_changed(org, head, payload));
+                        None
+                    }
+                };
+                events.push(Event::new(
+                    "owner_action.ended",
+                    1,
+                    "owner_action",
+                    action,
+                    approved.version + 1,
+                    json!({ "owner_action_id": action, "lapse_reason": lapse_reason }),
+                ));
+                Ok(Decision::Commit {
+                    result: json!({ "owner_action_id": action, "lapse_reason": lapse_reason }),
+                    audit: Audit::new("apply_owner_action", "owner_action", action),
+                    events,
+                })
+            })
+        },
+    )
+    .await
+}
+
 /// `withdraw_role_change`: its requester withdraws a pending role-change
 /// request (permission `team.manage`); sensitive. Stored refusals:
 /// `request_not_found` (also another organization's), `not_permitted` (not

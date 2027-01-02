@@ -64,7 +64,8 @@ pub use restaurant_guest::{
 };
 pub use restaurant_guest_staff::{
     CodeFor, close_sitting, confirm_guest_order, list_guest_settings, list_table_codes,
-    list_waiting_guest_orders, refuse_guest_order, replace_table_code, set_guest_settings,
+    list_waiting_guest_orders, refuse_disconnected_guest_order, refuse_guest_order,
+    refuse_guest_order_as_member, replace_table_code, set_guest_settings,
 };
 pub use restaurant_kitchen::{kitchen_feed, list_order_tickets, send_order};
 pub use restaurant_menu::{

@@ -345,6 +345,91 @@ impl SignInLimits {
     }
 }
 
+/// What a guest's request counts against (V32, M3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GuestKey {
+    Address(IpAddr),
+    Code(Uuid),
+    Phone(Uuid),
+}
+
+/// Guests' requests allowed per key in each window. A venue's guests may all
+/// share its Wi-Fi's one address, and a table's its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestQuotas {
+    pub per_address: u32,
+    pub per_code: u32,
+    pub per_phone: u32,
+    pub window: Duration,
+}
+
+impl GuestQuotas {
+    /// Proposed (M3, 2 Jan 2027).
+    pub const PROPOSED: GuestQuotas = GuestQuotas {
+        per_address: 600,
+        per_code: 120,
+        per_phone: 30,
+        window: Duration::from_secs(60),
+    };
+}
+
+/// Guests' limits; cloning shares the counts.
+#[derive(Debug, Clone)]
+pub struct GuestLimits(Arc<GuestInner>);
+
+#[derive(Debug)]
+struct GuestInner {
+    quotas: GuestQuotas,
+    counts: Counts<GuestKey>,
+}
+
+impl Default for GuestLimits {
+    fn default() -> Self {
+        GuestLimits::new(GuestQuotas::PROPOSED)
+    }
+}
+
+impl GuestLimits {
+    pub fn new(quotas: GuestQuotas) -> Self {
+        GuestLimits(Arc::new(GuestInner {
+            quotas,
+            counts: Counts::new(),
+        }))
+    }
+
+    /// Any request, before its code or token is looked up.
+    pub fn address(&self, headers: &HeaderMap, address: IpAddr) -> Result<(), Box<Response>> {
+        self.admit(headers, GuestKey::Address(counted_as(address)))
+    }
+
+    /// One that presented a working code.
+    pub fn code(&self, headers: &HeaderMap, code: Uuid) -> Result<(), Box<Response>> {
+        self.admit(headers, GuestKey::Code(code))
+    }
+
+    /// One from a phone that has ordered.
+    pub fn phone(&self, headers: &HeaderMap, phone: Uuid) -> Result<(), Box<Response>> {
+        self.admit(headers, GuestKey::Phone(phone))
+    }
+
+    fn admit(&self, headers: &HeaderMap, key: GuestKey) -> Result<(), Box<Response>> {
+        let quotas = &self.0.quotas;
+        let (limit, kind) = match key {
+            GuestKey::Address(_) => (quotas.per_address, "guest_address"),
+            GuestKey::Code(_) => (quotas.per_code, "guest_code"),
+            GuestKey::Phone(_) => (quotas.per_phone, "guest_phone"),
+        };
+        let rule = Rule {
+            limit,
+            window: quotas.window,
+        };
+        self.0
+            .counts
+            .admit(&[(key, rule)], Instant::now())
+            .map_err(|(_, retry_after)| Box::new(too_many(headers, Refused { kind, retry_after })))
+    }
+}
+
 /// The address a client is counted as: IPv4 as it is, IPv6 by its /64.
 fn counted_as(address: IpAddr) -> IpAddr {
     match address.to_canonical() {

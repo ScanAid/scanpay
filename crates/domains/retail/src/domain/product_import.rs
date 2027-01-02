@@ -134,6 +134,7 @@ impl ProductFile {
             bad: Vec::new(),
         };
         let mut seen = Seen::default();
+        let mut line = Line { at: 0, number: 1 };
         for record in reader.records() {
             let record = record.map_err(|_| ImportError::Unreadable)?;
             if record.iter().all(|field| field.trim().is_empty()) {
@@ -142,7 +143,8 @@ impl ProductFile {
             if parsed.rows.len() + parsed.bad.len() >= ROWS_MAX {
                 return Err(ImportError::TooManyRows);
             }
-            let row = record.position().map_or(0, csv::Position::line);
+            let start = record.position().map_or(0, csv::Position::byte);
+            let row = line.of_record(text, usize::try_from(start).unwrap_or(usize::MAX));
             match product(&record, &columns, header.len()) {
                 Ok(product) => match seen.repeats(&product) {
                     None => parsed.rows.push(ImportRow { row, product }),
@@ -155,6 +157,34 @@ impl ProductFile {
             return Err(ImportError::Empty);
         }
         Ok(parsed)
+    }
+}
+
+/// How far the file is read, in bytes and lines. The reader's own position is
+/// where the record before ended: before the line feed of a CRLF and any blank
+/// lines, so a record's line is counted from here.
+struct Line {
+    at: usize,
+    number: u64,
+}
+
+impl Line {
+    /// The line of the record that begins at or after `start`, past any line
+    /// breaks there.
+    fn of_record(&mut self, text: &str, start: usize) -> u64 {
+        let bytes = text.as_bytes();
+        while let Some(&byte) = bytes.get(self.at) {
+            let breaks = matches!(byte, b'\r' | b'\n');
+            if self.at >= start && !breaks {
+                break;
+            }
+            // A CRLF is one break, counted at its line feed.
+            if byte == b'\n' || (byte == b'\r' && bytes.get(self.at + 1) != Some(&b'\n')) {
+                self.number += 1;
+            }
+            self.at += 1;
+        }
+        self.number
     }
 }
 
@@ -276,6 +306,25 @@ mod tests {
             (2, 5),
             "as a spreadsheet numbers them"
         );
+    }
+
+    #[test]
+    fn pos_10_a_bad_row_keeps_its_line_whatever_ends_the_lines() {
+        for end in ["\n", "\r\n", "\r"] {
+            let file = [
+                "name,price",
+                "Soda,x",
+                "",
+                "Bread,2",
+                "\"Two",
+                "lines\",3",
+                "Tea,x",
+            ];
+            let file = parse(&file.join(end)).unwrap();
+            let bad: Vec<_> = file.bad.iter().map(|b| b.row).collect();
+            assert_eq!(bad, [2, 5, 7], "{end:?}");
+            assert_eq!(file.rows[0].row, 4, "{end:?}");
+        }
     }
 
     #[test]

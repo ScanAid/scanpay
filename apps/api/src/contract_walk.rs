@@ -79,6 +79,8 @@ async fn lock_pin(user_id: Uuid) {
 struct Walk {
     router: Router,
     covered: BTreeSet<Covered>,
+    /// What a restaurant's guest presents, on every request while set.
+    guest: Vec<(&'static str, String)>,
 }
 
 impl Walk {
@@ -112,6 +114,9 @@ impl Walk {
             .header("idempotency-key", key.to_string());
         if let Some(bearer) = bearer {
             request = request.header("authorization", bearer);
+        }
+        for (name, value) in &self.guest {
+            request = request.header(*name, value);
         }
         let body = match body {
             // A string is a file, sent as it is.
@@ -334,6 +339,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     let mut walk = Walk {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 7, 0, 1], 4000)))),
         covered: BTreeSet::new(),
+        guest: vec![],
     };
 
     walk.expect(200, "GET", "/health", None, None).await;
@@ -542,6 +548,46 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+
+    // Slice S: staff who manage Owners ask, and a second one decides.
+    let mut owner_staff = Vec::new();
+    for n in [9_101, 9_102] {
+        let seeded = testing::seed_user(&options, n).await;
+        testing::seed_staff_grant(&options, seeded.user_id, "manage_owners").await;
+        owner_staff.push(seeded.bearer);
+    }
+    let sole = testing::seed_user(&options, 9_103).await;
+    let sole_org = testing::seed_organization(&options, sole.user_id, "active").await;
+    let sole_uri = format!("/v1/organizations/{}", sole_org.as_uuid());
+    let (one, two) = (Some(&*owner_staff[0]), Some(&*owner_staff[1]));
+    walk.expect(200, "GET", &format!("{sole_uri}/owners"), one, None)
+        .await;
+    for how in ["withdraw", "reject", "approve"] {
+        let asked = walk
+            .expect(
+                201,
+                "POST",
+                &format!("{sole_uri}/owner-actions"),
+                one,
+                Some(json!({
+                    "owner_user_id": sole.user_id,
+                    "kind": "move_number",
+                    "new_phone": testing::seeded_phone(9_104),
+                    "identity_check": "document_in_person",
+                    "reason": "lost the phone",
+                })),
+            )
+            .await;
+        let uri = format!(
+            "/v1/owner-actions/{}/{how}",
+            text(&asked, "owner_action_id")
+        );
+        let by = if how == "withdraw" { one } else { two };
+        let body = (how == "reject").then(|| json!({ "reason": "not checked" }));
+        walk.expect(200, "POST", &uri, by, body).await;
+    }
+    walk.expect(200, "GET", "/v1/owner-actions", two, None)
+        .await;
 
     // The shop: an owner and a cashier (seeded), working through the API.
     let owner = testing::seed_user(&options, 1).await;
@@ -1910,6 +1956,139 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
                 .await;
         }
     }
+    // V32, M3: guests order from their phones, staff confirm, and a guest
+    // holds a share of the bill.
+    let guests = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/tables",
+            Some(cafe_bearer),
+            Some(json!({ "name": "Guests 1" })),
+        )
+        .await;
+    let (guest_table, venue) = (text(&guests, "table_id"), text(&guests, "branch_id"));
+    let settings = "/v1/restaurant/guest-settings";
+    walk.expect(
+        200,
+        "PUT",
+        settings,
+        Some(cafe_bearer),
+        Some(json!({ "branch_id": venue, "mode": "order", "till_id": cafe_till, "version": 0 })),
+    )
+    .await;
+    walk.expect(200, "GET", settings, Some(cafe_bearer), None)
+        .await;
+    let codes = "/v1/restaurant/guest-codes";
+    let code = walk
+        .expect(
+            201,
+            "POST",
+            codes,
+            Some(cafe_bearer),
+            Some(json!({ "table_id": guest_table })),
+        )
+        .await;
+    let of_branch = format!("{codes}?branch_id={venue}");
+    walk.expect(200, "GET", &of_branch, Some(cafe_bearer), None)
+        .await;
+    walk.guest = vec![
+        ("guest-code", text(&code, "code")),
+        ("guest-token", "g".repeat(43)),
+    ];
+    walk.expect(200, "GET", "/v1/guest/menu", None, None).await;
+    let order_dish = json!([{ "product_id": dish, "quantity": 1, "note": "No salt" }]);
+    let waiting = "/v1/restaurant/guest-orders";
+    for (answer, body) in [
+        ("refuse", Some(json!({ "reason": "Table not ready" }))),
+        ("confirm", None),
+    ] {
+        // A refused first order ends the visit; the next takes a new token.
+        walk.guest[1].1 = answer.chars().cycle().take(43).collect();
+        let sent = walk
+            .expect(
+                201,
+                "POST",
+                "/v1/guest/orders",
+                None,
+                Some(json!({ "guest_order_id": Uuid::now_v7(), "lines": order_dish })),
+            )
+            .await;
+        walk.expect(200, "GET", waiting, Some(&cafe_pos), None)
+            .await;
+        let uri = format!("{waiting}/{}/{answer}", text(&sent, "guest_order_id"));
+        walk.expect(200, "POST", &uri, Some(&cafe_pos), body).await;
+    }
+    walk.expect(200, "GET", "/v1/guest/sitting", None, None)
+        .await;
+    let tickets = walk
+        .expect(200, "GET", "/v1/restaurant/tickets", Some(&cafe_pos), None)
+        .await;
+    let ticket = tickets["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ticket| ticket["table_id"] == guest_table.as_str())
+        .expect("the kitchen has it");
+    assert_eq!(ticket["lines"][0]["note"], "No salt");
+    let bill_uri = format!("/v1/restaurant/orders/{}/bill", text(ticket, "order_id"));
+    walk.expect(201, "POST", &bill_uri, Some(&cafe_pos), None)
+        .await;
+    walk.expect(
+        201,
+        "POST",
+        "/v1/guest/bill-shares",
+        None,
+        Some(json!({ "kind": "all" })),
+    )
+    .await;
+    walk.expect(200, "GET", "/v1/guest/sitting", None, None)
+        .await;
+    walk.guest.clear();
+    // A sitting no one confirmed is ended by staff.
+    let other = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/restaurant/tables",
+            Some(cafe_bearer),
+            Some(json!({ "name": "Guests 2" })),
+        )
+        .await;
+    let code = walk
+        .expect(
+            201,
+            "POST",
+            codes,
+            Some(cafe_bearer),
+            Some(json!({ "table_id": text(&other, "table_id") })),
+        )
+        .await;
+    walk.guest = vec![
+        ("guest-code", text(&code, "code")),
+        ("guest-token", "h".repeat(43)),
+    ];
+    let sent = walk
+        .expect(
+            201,
+            "POST",
+            "/v1/guest/orders",
+            None,
+            Some(json!({ "guest_order_id": Uuid::now_v7(), "lines": order_dish })),
+        )
+        .await;
+    walk.guest.clear();
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/restaurant/sittings/{}/close",
+            text(&sent, "sitting_id")
+        ),
+        Some(&cafe_pos),
+        Some(json!({ "reason": "No one there" })),
+    )
+    .await;
     // The paid bills as CSV (V5, POS-18), for the Restaurant only.
     let bills_uri = format!("/v1/exports/restaurant-bills?{}", recent_days(&pool).await);
     walk.expect(200, "GET", &bills_uri, Some(cafe_bearer), None)

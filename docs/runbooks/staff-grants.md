@@ -7,7 +7,7 @@ A staff grant (`shared.staff_grants`) lets one ScanPay person do one kind of thi
 | Scope | What it allows | Built |
 | --- | --- | --- |
 | `register_business` | `POST /v1/organizations`: create a business for its owner's phone, with its TPIN. The owner then accepts the founding claim and becomes Owner | Yes (slice R) |
-| `manage_owners` | Staff actions on Owners (switch off one of exactly two Owners, move a lost number), each approved by a second staff member | No (slice S) |
+| `manage_owners` | Staff actions on Owners (switch off one of exactly two Owners, move a lost number), each approved by a second staff member (`GET /v1/organizations/{id}/owners`, `/v1/owner-actions`). Finding a business by name or TPIN needs `register_business`; with this scope alone, its id must be known | Yes (slice S, 2 Jan 2027; migration `20270104000008` awaiting approval) |
 
 One scope never implies another. A grant ends once, by revocation, and is never edited.
 
@@ -63,5 +63,5 @@ The revocation takes effect at once: the next `POST /v1/organizations` is refuse
 ## Rules
 
 - Revoke when the person leaves ScanPay or changes role, the same day.
-- Before the pilot, at least two people hold `manage_owners` once slice S exists, so one never acts alone on an Owner.
+- Before the pilot, at least two people hold `manage_owners` so one never acts alone on an Owner.
 - Never put the user id, phone or grant in a chat or ticket title. Phones are personal data.

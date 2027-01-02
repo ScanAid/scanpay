@@ -652,3 +652,67 @@ async fn v32_a_blocked_phone_orders_nothing_more() {
         "takes no orders",
     );
 }
+
+/// The guest-ordering migration, on a database that already has an order at
+/// the kitchen: nothing a shop uses changes, staff's records pass the new
+/// checks, and the order goes on.
+#[tokio::test]
+async fn v32_the_guest_migration_leaves_running_orders_as_they_were() {
+    let options =
+        common::database_before("scanpay_restaurant_guests_upgrade_test", 20_270_104_000_007).await;
+    let mut conn = PgConnection::connect_with(&options).await.unwrap();
+    let o = 90;
+    for sql in [
+        "INSERT INTO retail.tills (id, organization_id, branch_ref, code, name, status, \
+           next_receipt_seq, created_by_user_id, created_at, version) \
+         VALUES ({till}, {org}, {branch}, 'T01', 'Till', 'active', 1, {user}, \
+           clock_timestamp(), 1)",
+        "INSERT INTO retail.till_sessions (id, organization_id, till_id, device_ref, \
+           cashier_session_ref, opened_by_user_id, currency, float_minor, state, opened_at, version) \
+         VALUES ({session}, {org}, {till}, {till}, {till}, {user}, 'ZMW', 0, 'open', \
+           clock_timestamp(), 1)",
+        "INSERT INTO retail.products (id, organization_id, name, active, unit_price_minor, \
+           currency, created_by_user_id, created_at, updated_at, version) \
+         VALUES ({dish}, {org}, 'Steak', true, 10000, 'ZMW', {user}, clock_timestamp(), \
+           clock_timestamp(), 1)",
+        "INSERT INTO retail.restaurant_orders (id, organization_id, till_session_id, table_id, \
+           call_number, created_by_user_id, status, created_at, version) \
+         VALUES ({order}, {org}, {session}, NULL, 1, {user}, 'open', clock_timestamp(), 1)",
+        "INSERT INTO retail.restaurant_order_lines (organization_id, order_id, seq, line_no, \
+           action, product_ref, product_name, unit_price_minor, quantity, recorded_by_user_id, \
+           recorded_at) \
+         VALUES ({org}, {order}, 1, 1, 'add', {dish}, 'Steak', 10000, 2, {user}, \
+           clock_timestamp())",
+    ] {
+        run(&mut conn, o, sql).await.unwrap();
+    }
+    let before = common::shop_tables(&mut conn).await;
+    conn.close().await.unwrap();
+    common::migrate_to(&options, 20_270_104_000_007).await;
+
+    let mut conn = PgConnection::connect_with(&options).await.unwrap();
+    assert_eq!(
+        common::shop_tables(&mut conn).await,
+        before,
+        "no table a shop uses changed in shape or in rows"
+    );
+    run(
+        &mut conn,
+        o,
+        "INSERT INTO retail.restaurant_order_lines (organization_id, order_id, seq, line_no, \
+           action, product_ref, product_name, unit_price_minor, quantity, recorded_by_user_id, \
+           recorded_at) \
+         VALUES ({org}, {order}, 2, 1, 'set_quantity', {dish}, 'Steak', 10000, 3, {user}, \
+           clock_timestamp())",
+    )
+    .await
+    .unwrap();
+    let by_staff: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retail.restaurant_order_lines \
+         WHERE recorded_by_user_id IS NOT NULL AND guest_order_id IS NULL",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(by_staff, 2);
+}

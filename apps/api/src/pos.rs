@@ -189,6 +189,10 @@ pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "this till session has open restaurant orders; cancel each one first",
         ),
+        "guest_orders_waiting" => (
+            StatusCode::CONFLICT,
+            "a guest's order waits to be confirmed; confirm or refuse each one first",
+        ),
         "open_bills_remain" => (
             StatusCode::CONFLICT,
             "this till session has unpaid restaurant bills; pay or void each one first",

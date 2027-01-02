@@ -102,7 +102,8 @@ async fn seed(o: u32) {
                clock_timestamp(), clock_timestamp(), 1)",
             "INSERT INTO retail.restaurant_tables (id, organization_id, branch_ref, name, status, \
                version, created_by_user_id, created_at) \
-             VALUES ($5::uuid, $1::uuid, gen_random_uuid(), 'T1', 'active', 1, $2::uuid, \
+             VALUES ($5::uuid, $1::uuid, \
+               (SELECT branch_ref FROM retail.tills WHERE id = $2::uuid), 'T1', 'active', 1, $2::uuid, \
                clock_timestamp())",
             "INSERT INTO retail.restaurant_orders (id, organization_id, till_session_id, \
                table_id, call_number, created_by_user_id, status, created_at, version) \

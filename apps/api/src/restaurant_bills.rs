@@ -123,7 +123,7 @@ struct ShareItemBody {
 /// `invalid_request`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ShareBody {
+pub(crate) struct ShareBody {
     kind: String,
     items: Option<Vec<ShareItemBody>>,
     people: Option<i16>,
@@ -131,7 +131,7 @@ struct ShareBody {
 }
 
 impl ShareBody {
-    fn request(self) -> Option<ShareRequest> {
+    pub(crate) fn request(self) -> Option<ShareRequest> {
         match (
             self.kind.as_str(),
             self.items,
@@ -156,7 +156,7 @@ impl ShareBody {
     }
 }
 
-fn refusal(headers: &HeaderMap, code: &str) -> Response {
+pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
     let (status, message) = match code {
         "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
@@ -312,7 +312,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
     refuse(headers, status, code, message)
 }
 
-fn missing_key(headers: &HeaderMap) -> Response {
+pub(crate) fn missing_key(headers: &HeaderMap) -> Response {
     refuse(
         headers,
         StatusCode::BAD_REQUEST,

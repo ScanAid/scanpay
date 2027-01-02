@@ -446,6 +446,7 @@ pub async fn sync(shop: &Shop, sale: &OfflineSale) -> Result<scanpay_tx::Complet
 pub async fn count(table: &str, org: OrganizationId) -> i64 {
     let sql = match table {
         "pos_sales" => "SELECT count(*) FROM retail.pos_sales WHERE organization_id = $1",
+        "products" => "SELECT count(*) FROM retail.products WHERE organization_id = $1",
         "receipts" => "SELECT count(*) FROM retail.receipts WHERE organization_id = $1",
         "tenders" => "SELECT count(*) FROM retail.tenders WHERE organization_id = $1",
         "offline_sales" => "SELECT count(*) FROM retail.offline_sales WHERE organization_id = $1",

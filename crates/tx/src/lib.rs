@@ -223,6 +223,23 @@ impl<D: Domain> ReadTx<D> {
         })
     }
 
+    /// Opens a read for ScanPay staff in an organization they don't belong to
+    /// (slice S): the signed-in user and `organization_id` as context, and no
+    /// membership check. Only shared's staff reads open it, after checking
+    /// the caller's staff scope, and what they read checks that scope again
+    /// (`shared.organization_owners`).
+    pub async fn begin_staff(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        organization_id: OrganizationId,
+    ) -> Result<Self, sqlx::Error> {
+        let auth = Authenticated {
+            organization_id,
+            user_id: signed_in.user_id(),
+        };
+        Self::begin(pool, &auth).await
+    }
+
     /// Opens a read in an organization with no user (slice 1): what a shared
     /// till reads before anyone has given a PIN, in the organization its
     /// device is enrolled in, such as who may sign in there. Only shared's

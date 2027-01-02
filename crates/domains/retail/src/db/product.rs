@@ -227,6 +227,10 @@ pub enum Imported {
     Done(Completed),
     /// Nothing was added: every bad row of the file, by row.
     BadRows(Vec<BadRow>),
+    /// Nothing was added: this key was refused for rows the shop had, and it
+    /// has none of them any more. The refusal stays with the key, so the file
+    /// needs a new one.
+    KeyRefused,
 }
 
 /// The stored refusal of an import whose products the shop already has.
@@ -257,6 +261,9 @@ pub async fn import_products(
         }
     }
     bad.extend(taken(pool, editor, &rows).await?);
+    if bad.is_empty() {
+        return Ok(Imported::KeyRefused);
+    }
     bad.sort_unstable();
     Ok(Imported::BadRows(bad))
 }

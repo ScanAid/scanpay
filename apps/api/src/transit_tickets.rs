@@ -130,6 +130,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "that till is still connected; finish there, or revoke its device first",
         ),
+        "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
         "product_not_enabled" => (
             StatusCode::FORBIDDEN,
             "this organization doesn't run Transit",
@@ -2253,6 +2254,51 @@ mod tests {
         );
     }
 
+    /// Slice 2c: a lost till's open ticket sale is voided from a manager's own
+    /// phone, and only once they've confirmed it's them.
+    #[tokio::test]
+    async fn slice_2c_voiding_a_disconnected_tills_ticket_sale_needs_a_step_up() {
+        let router = router().await;
+        let depot = transit(30_700).await;
+        let sale = Uuid::now_v7();
+        let made = sell(&router, &depot.host, sale, depot.trip, &[(1, 2)]).await;
+        assert_eq!(made.status(), StatusCode::CREATED);
+        let uri = format!("/v1/transit/ticket-sales/{sale}/void");
+        let void = async |key: &str| {
+            let body = json!({ "reason": "till lost" });
+            send(
+                &router,
+                "POST",
+                &uri,
+                Some(&depot.owner),
+                Some(key),
+                Some(body),
+            )
+            .await
+        };
+        sqlx::query(
+            "UPDATE shared.devices SET status = 'revoked', revoked_at = clock_timestamp(), \
+             revoked_by_user_id = id, version = version + 1 WHERE organization_id = $1",
+        )
+        .bind(depot.org.as_uuid())
+        .execute(&mut PgConnection::connect_with(&options().await).await.unwrap())
+        .await
+        .unwrap();
+
+        assert_eq!(
+            refusal(void(&key()).await, StatusCode::FORBIDDEN).await,
+            "step_up_required"
+        );
+        let confirmed = key();
+        let action = "void_disconnected_ticket_sale";
+        stepped_up(&options().await, &depot.owner, action, &confirmed).await;
+        let voided = void(&confirmed).await;
+        assert_eq!(voided.status(), StatusCode::OK);
+        let voided = json_body(voided).await;
+        assert_eq!(voided["status"], "voided", "{voided}");
+        assert_eq!(json_body(void(&confirmed).await).await, voided);
+    }
+
     /// The depot's till code and the database's clock, in Unix milliseconds.
     async fn till_and_clock(org: OrganizationId) -> (String, i64) {
         sqlx::query_as(
@@ -2341,6 +2387,19 @@ mod tests {
         );
         let body = json!({ "reason": "not ours" });
         let owner = Some(depot.owner.as_str());
+        let unconfirmed = send(
+            &router,
+            "POST",
+            &reject,
+            owner,
+            Some(&key()),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(
+            refusal(unconfirmed, StatusCode::FORBIDDEN).await,
+            "step_up_required"
+        );
         let reject_key = key();
         stepped_up(
             &options().await,
@@ -2478,6 +2537,15 @@ mod tests {
             .await,
             "invalid_idempotency_key"
         );
+        let (owner, unconfirmed) = (Some(depot.owner.as_str()), key());
+        // The refusal is stored, so a retry with the key answers the same.
+        for _ in 0..2 {
+            let answer = send(&router, "POST", &accept, owner, Some(&unconfirmed), None).await;
+            assert_eq!(
+                refusal(answer, StatusCode::FORBIDDEN).await,
+                "step_up_required"
+            );
+        }
         let accept_key = key();
         stepped_up(
             &options().await,

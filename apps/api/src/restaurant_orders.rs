@@ -134,7 +134,7 @@ fn quantity_of(quantity: i64) -> u32 {
     u32::try_from(quantity).unwrap_or(0)
 }
 
-fn refusal(headers: &HeaderMap, code: &str) -> Response {
+pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
     let (status, message) = match code {
         "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
@@ -241,7 +241,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
     refuse(headers, status, code, message)
 }
 
-fn missing_key(headers: &HeaderMap) -> Response {
+pub(crate) fn missing_key(headers: &HeaderMap) -> Response {
     refuse(
         headers,
         StatusCode::BAD_REQUEST,

@@ -11,14 +11,15 @@ use scanpay_retail::{
     domain::{
         product::ProductChange,
         restaurant::TableName,
+        restaurant_bill::BillSplit,
         restaurant_bill_share::{ShareItem, ShareRequest},
         restaurant_guest::{GuestLine, GuestSetting},
         sale::{RecordedMethod, TenderIntent, TenderKind},
     },
 };
 use scanpay_tx::{
-    Cashier, CommandError, Completed, GuestCaller, GuestToken, SignedIn, authenticate_guest,
-    find_table_code, testing,
+    Cashier, CommandError, Completed, GuestCaller, GuestToken, SignedIn, Terminal,
+    authenticate_guest, find_table_code, testing,
 };
 use scanpay_types::{OrganizationId, Product};
 use serde_json::Value;
@@ -26,8 +27,8 @@ use uuid::Uuid;
 
 mod common;
 use common::{
-    at_till, k, key, member, options, pool, product, refused, signed_in, succeeded, superuser,
-    user, uuid,
+    at_till, confirmed, k, key, member, options, pool, product, refused, signed_in, succeeded,
+    superuser, user, uuid,
 };
 
 struct Cafe {
@@ -247,7 +248,7 @@ async fn v32_a_first_order_waits_for_staff_and_the_next_goes_straight_to_the_kit
     let mine = sitting(&token).await;
     assert_eq!(mine["confirmed"], true);
     assert_eq!(mine["orders"].as_array().unwrap().len(), 2);
-    assert_eq!(mine["bill"], Value::Null);
+    assert_eq!(mine["bills"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -447,9 +448,8 @@ async fn v32_confirmed_and_refused_at_once_only_one_answer_stands() {
                 succeeded(yes);
                 assert_eq!(refused(no), "guest_order_decided");
                 let order = on_table.expect("its order is open");
-                let left =
-                    db::cancel_order(&pool().await, &cafe.host, key(), "req", order, "next round");
-                succeeded(left.await);
+                let (pool, why) = (pool().await, "next round");
+                succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", order, why).await);
             }
             "refused" => {
                 succeeded(no);
@@ -479,7 +479,8 @@ async fn v32_two_phones_at_once_share_one_sitting_and_one_phone_joins_once() {
     let token = phone();
     let scanned = caller(&other, &token).await.unwrap();
     let pool = pool().await;
-    let order = || db::send_guest_order(&pool, &scanned, &token, "req", Uuid::now_v7(), soda());
+    let order =
+        async || db::send_guest_order(&pool, &scanned, &token, "req", Uuid::now_v7(), soda()).await;
     let (one, two) = tokio::join!(order(), order());
     let (stored, second) = match one.as_ref().map(|c| &c.outcome) {
         Ok(scanpay_tx::Outcome::Succeeded(_)) => (one, two),
@@ -544,9 +545,12 @@ async fn v32_a_guest_holds_a_share_and_only_staff_record_its_payment() {
         "share_already_held"
     );
     let mine = sitting(&token).await;
-    assert_eq!(mine["bill"]["remaining_minor"], 5_000);
-    assert_eq!(mine["bill"]["shares"][0]["mine"], true);
-    assert_eq!(sitting(&friend).await["bill"]["shares"][0]["mine"], false);
+    assert_eq!(mine["bills"][0]["remaining_minor"], 5_000);
+    assert_eq!(mine["bills"][0]["shares"][0]["mine"], true);
+    assert_eq!(
+        sitting(&friend).await["bills"][0]["shares"][0]["mine"],
+        false
+    );
     let tenders = "SELECT count(*) FROM retail.restaurant_bill_tenders WHERE organization_id = $1";
     assert_eq!(count(&cafe, tenders).await, 0, "a hold pays nothing");
 
@@ -565,7 +569,7 @@ async fn v32_a_guest_holds_a_share_and_only_staff_record_its_payment() {
         mine["state"], "closed",
         "paid in full, so the table is free"
     );
-    assert_eq!(mine["bill"]["remaining_minor"], 0);
+    assert_eq!(mine["bills"][0]["remaining_minor"], 0);
     assert_eq!(
         sitting(&friend).await["orders"][0]["state"],
         "refused",
@@ -591,6 +595,90 @@ async fn v32_a_waiting_order_holds_the_till_and_the_table_until_it_is_answered()
 }
 
 #[tokio::test]
+async fn v32_a_bill_split_by_staff_shows_every_part() {
+    let cafe = cafe(113).await;
+    let pool = pool().await;
+    let (token, order) = seated(&cafe).await;
+    let split = BillSplit::Equal(2);
+    let split = db::produce_split_bill(&pool, &cafe.waiter, key(), "req", order, split).await;
+    let first = uuid(&succeeded(split)["bills"][0], "bill_id");
+    let cash = TenderIntent {
+        payable: k(2_500),
+        amount: None,
+        kind: TenderKind::Cash {
+            received: k(2_500),
+            change: k(0),
+        },
+    };
+    succeeded(db::tender_bill(&pool, &cafe.host, key(), "req", first, cash, false).await);
+    let mine = sitting(&token).await;
+    assert_eq!(mine["state"], "open", "a part is still owed");
+    let parts: Vec<_> = mine["bills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["status"].as_str().unwrap(), b["remaining_minor"].as_i64()))
+        .collect();
+    assert_eq!(parts, [("paid", Some(0)), ("open", Some(2_500))]);
+    let guest = authenticate_guest(&pool, &token).await.unwrap().unwrap();
+    let held = db::hold_guest_share(&pool, guest, key(), "req", ShareRequest::All, true).await;
+    assert_eq!(refused(held), "bill_already_split");
+}
+
+/// Slice 2c: the till that takes guests' orders is lost with one waiting.
+#[tokio::test]
+async fn v32_a_manager_clears_a_lost_tills_waiting_order_from_anywhere() {
+    for (n, by_pin) in [(180, false), (185, true)] {
+        let cafe = cafe(n).await;
+        let pool = pool().await;
+        let order = sent(&cafe, &phone(), vec![dish(cafe.soda, 1)]).await;
+        let at_waiters = Terminal::at_till(&cafe.waiter, cafe.owner.user_id());
+        let with_pin = async || {
+            let reason = "Till lost";
+            db::refuse_disconnected_guest_order(
+                &pool,
+                &at_waiters,
+                key(),
+                "req",
+                order,
+                reason,
+                false,
+            )
+            .await
+        };
+        assert_eq!(refused(with_pin().await), "till_still_connected");
+        sqlx::query(
+            "UPDATE shared.devices SET status = 'revoked', revoked_at = clock_timestamp(), \
+             revoked_by_user_id = enrolled_by_user_id, version = version + 1 \
+             WHERE till_ref = $1 AND status = 'active'",
+        )
+        .bind(cafe.till)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        let close = async || {
+            let key = confirmed(&cafe.owner, "close_disconnected_till").await;
+            let (who, session) = (&cafe.owner, cafe.session);
+            db::close_disconnected_till(&pool, who, key, "req", session, k(10_000)).await
+        };
+        assert_eq!(refused(close().await), "guest_orders_waiting");
+        let cashier = signed_in(&pool, &member(cafe.org, n + 3, "cashier").await, cafe.org).await;
+        let as_member = async |who: &SignedIn| {
+            db::refuse_guest_order_as_member(&pool, who, key(), "req", order, "Till lost", false)
+                .await
+        };
+        assert!(as_member(&cashier).await.is_err(), "a cashier may not");
+        let answered = if by_pin {
+            with_pin().await
+        } else {
+            as_member(&cafe.owner).await
+        };
+        assert_eq!(succeeded(answered)["state"], "refused");
+        assert_eq!(succeeded(close().await)["state"], "closed");
+    }
+}
+
+#[tokio::test]
 async fn v32_a_confirmed_table_ends_with_its_order_not_by_hand() {
     let cafe = cafe(120).await;
     let pool = pool().await;
@@ -602,7 +690,12 @@ async fn v32_a_confirmed_table_ends_with_its_order_not_by_hand() {
     succeeded(db::add_order_line(&pool, &cafe.waiter, key(), "req", order, cafe.soda, 1).await);
     let elsewhere = db::cancel_order(&pool, &cafe.waiter, key(), "req", order, "left").await;
     assert_eq!(refused(elsewhere), "order_not_found");
-    succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", order, "left").await);
+    // The waiter who confirmed the phone opened the order, so at its till
+    // another cashier can't cancel it; the Owner can.
+    let by_host = db::cancel_order(&pool, &cafe.host, key(), "req", order, "left").await;
+    assert_eq!(refused(by_host), "cancel_not_allowed");
+    let (owner, why) = (&cafe.owner, "left");
+    succeeded(db::cancel_order_as_member(&pool, owner, key(), "req", order, why).await);
     assert_eq!(sitting(&token).await["state"], "closed");
 }
 

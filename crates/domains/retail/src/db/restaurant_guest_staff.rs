@@ -7,13 +7,14 @@
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    SignedIn, Terminal, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, Product, new_id};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decider::{Decider, disconnected_till};
 use super::organization_product::{require_product, require_product_for_read};
 use super::restaurant_guest::{
     Sitting, accept, close, guest_order_json, guest_order_shown, guest_orders_from, lock_sitting,
@@ -392,7 +393,7 @@ pub async fn list_waiting_guest_orders(
     rows(found)
 }
 
-/// A guest order of this till's branch, locked with its sitting.
+/// A guest order, locked with its sitting.
 struct Waiting {
     sitting: Sitting,
     phone: Uuid,
@@ -400,10 +401,11 @@ struct Waiting {
 }
 
 /// What staff find when they answer a guest order: it, still in a live
-/// sitting; or `Err` with how it ended, for the one who comes second.
+/// sitting; or `Err` with how it ended, for the one who comes second. At a
+/// till, only its branch's; `None` for a manager, who answers any branch's.
 async fn lock_guest_order(
     tx: &mut CommandTx<Retail>,
-    till: Uuid,
+    till: Option<Uuid>,
     guest_order: Uuid,
 ) -> Result<Option<Result<Waiting, String>>, sqlx::Error> {
     let found: Option<(Uuid, Uuid)> = tx
@@ -412,7 +414,8 @@ async fn lock_guest_order(
                 "SELECT g.sitting_id, g.guest_phone_id",
                 guest_orders_from!(),
                 "WHERE g.id = $1 \
-                   AND ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $2)"
+                   AND ($2::uuid IS NULL \
+                        OR ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $2))"
             ))
             .bind(guest_order)
             .bind(till),
@@ -475,7 +478,7 @@ pub async fn confirm_guest_order(
                 if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refusal);
                 }
-                let waiting = match lock_guest_order(tx, till, guest_order_id).await? {
+                let waiting = match lock_guest_order(tx, Some(till), guest_order_id).await? {
                     None => return refuse("guest_order_not_found"),
                     Some(Ok(waiting)) if waiting.state == "waiting" => Some(waiting),
                     Some(Ok(Waiting { state, .. }) | Err(state)) if state == "accepted" => None,
@@ -586,63 +589,166 @@ pub async fn refuse_guest_order(
         |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
-                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
-                    return Ok(refusal);
-                }
-                let waiting = match lock_guest_order(tx, till, guest_order_id).await? {
-                    None => return refuse("guest_order_not_found"),
-                    Some(Ok(waiting)) if waiting.state == "waiting" => waiting,
-                    Some(_) => return refuse("guest_order_decided"),
-                };
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.restaurant_guest_orders \
-                         SET state = 'refused', refuse_reason = $3, decided_by_user_id = $2, \
-                             decided_at = clock_timestamp(), version = version + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(guest_order_id)
-                    .bind(user)
-                    .bind(&reason),
-                )
-                .await?;
-                if block_phone {
-                    tx.execute(
-                        sqlx::query(
-                            "UPDATE retail.restaurant_guest_phones \
-                             SET blocked_by_user_id = $2, blocked_at = clock_timestamp() \
-                             WHERE id = $1 AND blocked_at IS NULL",
-                        )
-                        .bind(waiting.phone)
-                        .bind(user),
-                    )
-                    .await?;
-                }
-                let others_wait: bool = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(
-                            "SELECT EXISTS (SELECT 1 FROM retail.restaurant_guest_orders \
-                             WHERE sitting_id = $1 AND state = 'waiting')",
-                        )
-                        .bind(waiting.sitting.id),
-                    )
-                    .await?;
-                if waiting.sitting.order.is_none() && !others_wait {
-                    close(tx, waiting.sitting.id, user, &reason).await?;
-                }
-                Ok(Decision::Commit {
-                    result: guest_order_shown(tx, guest_order_id).await?,
-                    audit: Audit::new(
-                        "refuse_guest_order",
-                        "restaurant_guest_order",
-                        guest_order_id,
-                    ),
-                    events: vec![],
-                })
+                refuse_order(tx, Some(till), user, guest_order_id, &reason, block_phone).await
             })
         },
     )
     .await
+}
+
+/// `refuse_guest_order_as_member` (slice 2c): permission `till.manage`
+/// (Owner, Manager), with the member's own token: any branch's waiting order,
+/// so a lost till's session can close, as
+/// [`super::cancel_order_as_member`] does for an order. It moves no money, so
+/// it takes no step-up. Refusals as for [`refuse_guest_order`].
+pub async fn refuse_guest_order_as_member(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    guest_order_id: Uuid,
+    reason: &str,
+    block_phone: bool,
+) -> Result<Completed, CommandError> {
+    let reason = cancel_reason(reason).map_err(|refusal| CommandError::Refused(refusal.code()))?;
+    let canonical = format!("{guest_order_id}|{block_phone}|{reason}");
+    let command = Command::new(
+        "refuse_guest_order_as_member",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = signed_in.user_id();
+    CommandTx::run_member(
+        pool,
+        signed_in,
+        "till.manage",
+        command,
+        |tx: &mut CommandTx<Retail>| {
+            let reason = reason.clone();
+            Box::pin(async move {
+                refuse_order(tx, None, user, guest_order_id, &reason, block_phone).await
+            })
+        },
+    )
+    .await
+}
+
+/// `refuse_disconnected_guest_order` (slice 2c): permission `till.manage`, at
+/// another till, in any branch, with the Owner's or Manager's PIN: one waiting
+/// at a disconnected till. Refusals as for [`refuse_guest_order`], with
+/// `till_still_connected` while that till has an active device.
+pub async fn refuse_disconnected_guest_order(
+    pool: &PgPool,
+    at_till: &Terminal,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    guest_order_id: Uuid,
+    reason: &str,
+    block_phone: bool,
+) -> Result<Completed, CommandError> {
+    let reason = cancel_reason(reason).map_err(|refusal| CommandError::Refused(refusal.code()))?;
+    let decider = Decider::AtTill(at_till);
+    let canonical = format!(
+        "{guest_order_id}|{block_phone}|{reason}{}",
+        decider.fingerprint()
+    );
+    let command = Command::new(
+        "refuse_disconnected_guest_order",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = at_till.user_id();
+    decider
+        .run(
+            pool,
+            "till.manage",
+            command,
+            move |tx: &mut CommandTx<Retail>| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let till = disconnected_till(
+                        tx,
+                        concat!("SELECT ts.till_id", guest_orders_from!(), "WHERE g.id = $1"),
+                        guest_order_id,
+                        "guest_order_not_found",
+                    )
+                    .await?;
+                    match till {
+                        Ok(_) => {
+                            refuse_order(tx, None, user, guest_order_id, &reason, block_phone).await
+                        }
+                        Err(code) => refuse(code),
+                    }
+                })
+            },
+        )
+        .await
+}
+
+/// Refuses a waiting guest order; `till` as for [`lock_guest_order`].
+async fn refuse_order(
+    tx: &mut CommandTx<Retail>,
+    till: Option<Uuid>,
+    user: Uuid,
+    guest_order_id: Uuid,
+    reason: &str,
+    block_phone: bool,
+) -> Result<Decision, sqlx::Error> {
+    if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+        return Ok(refusal);
+    }
+    let waiting = match lock_guest_order(tx, till, guest_order_id).await? {
+        None => return refuse("guest_order_not_found"),
+        Some(Ok(waiting)) if waiting.state == "waiting" => waiting,
+        Some(_) => return refuse("guest_order_decided"),
+    };
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_guest_orders \
+             SET state = 'refused', refuse_reason = $3, decided_by_user_id = $2, \
+                 decided_at = clock_timestamp(), version = version + 1 \
+             WHERE id = $1",
+        )
+        .bind(guest_order_id)
+        .bind(user)
+        .bind(reason),
+    )
+    .await?;
+    if block_phone {
+        tx.execute(
+            sqlx::query(
+                "UPDATE retail.restaurant_guest_phones \
+                 SET blocked_by_user_id = $2, blocked_at = clock_timestamp() \
+                 WHERE id = $1 AND blocked_at IS NULL",
+            )
+            .bind(waiting.phone)
+            .bind(user),
+        )
+        .await?;
+    }
+    let others_wait: bool = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM retail.restaurant_guest_orders \
+                 WHERE sitting_id = $1 AND state = 'waiting')",
+            )
+            .bind(waiting.sitting.id),
+        )
+        .await?;
+    if waiting.sitting.order.is_none() && !others_wait {
+        close(tx, waiting.sitting.id, user, reason).await?;
+    }
+    Ok(Decision::Commit {
+        result: guest_order_shown(tx, guest_order_id).await?,
+        audit: Audit::new(
+            "refuse_guest_order",
+            "restaurant_guest_order",
+            guest_order_id,
+        ),
+        events: vec![],
+    })
 }
 
 /// `close_sitting` (V32, M3): permission `sale.create`, at any till of the

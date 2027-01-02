@@ -776,7 +776,7 @@ pub async fn disconnected_till_sessions(
     };
     let sessions = tx
         .fetch_all(
-            sqlx::query_as(concat!(
+            sqlx::query_as(
                 "SELECT s.id AS till_session_id, s.till_id, t.code AS till_code, \
                         t.name AS till_name, s.branch_ref AS branch_id, s.opened_by_user_id, \
                         to_char(s.opened_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
@@ -812,7 +812,7 @@ pub async fn disconnected_till_sessions(
                    AND ($1::uuid IS NULL OR s.branch_ref IS NOT DISTINCT FROM \
                         (SELECT branch_ref FROM retail.tills WHERE id = $1)) \
                  ORDER BY s.opened_at, s.id LIMIT 100"
-            ))
+            )
             .bind(at_till),
         )
         .await?;

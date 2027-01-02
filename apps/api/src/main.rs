@@ -9,8 +9,10 @@ mod devices;
 mod docs;
 mod error;
 mod exports;
+mod guest;
 mod limits;
 mod organizations;
+mod owner_actions;
 mod pin;
 mod pos;
 mod products;
@@ -18,6 +20,7 @@ mod receipts;
 mod refunds;
 mod reports;
 mod restaurant_bills;
+mod restaurant_guests;
 mod restaurant_menu;
 mod restaurant_modifiers;
 mod restaurant_orders;
@@ -223,6 +226,7 @@ fn api_routes(
     })
     .merge(organizations::routes(api.clone()))
     .merge(staff::routes(api.clone()))
+    .merge(owner_actions::routes(api.clone(), delivery.clone()))
     .merge(sessions::routes(api.clone()))
     .merge(branches::routes(api.clone()))
     .merge(customers::routes(api.clone()))
@@ -246,6 +250,13 @@ fn api_routes(
         recorded_tenders,
         pepper.clone(),
     ))
+    .merge(restaurant_guests::routes(api.clone(), pepper.clone()))
+    .merge(guest::routes(guest::GuestState {
+        pool: pool.clone(),
+        limits: limits::GuestLimits::default(),
+        trusted_proxies: trusted_proxies.clone(),
+        recorded_tenders,
+    }))
     .merge(restaurant_menu::routes(api.clone()))
     .merge(restaurant_modifiers::routes(api.clone()))
     .merge(restaurant_orders::routes(api.clone(), pepper.clone()))
@@ -761,6 +772,10 @@ mod tests {
         }
     }
 }
+
+/// Ordering by a restaurant's guests, through the router the server mounts.
+#[cfg(test)]
+mod guest_ordering;
 
 /// R8's cross-organization suite over the whole router.
 #[cfg(test)]

@@ -94,6 +94,16 @@ Two things clients notice at once:
 - **Deciding a held offline sale** (accept, reject, resolve; Retail and Transit) is refused `step_up_required` on a person's own phone until the app asks for a step-up first, and at a till needs the manager's PIN. Before this, a member's token was enough. A Manager's own sale now needs an Owner (`owner_required`).
 - **Receipts issued before** show no TPIN, phone or address, for good (decided by Mwapsam 2 Jan 2027). Ask each Owner to fill in their branches' phone and address once it is live, or new receipts lack them too.
 
+## `20270104000007` (guests order from their phones)
+
+Run it **before** the new API: every kitchen ticket it reads uses these tables. An older API works on it unchanged. It briefly locks the order, ticket and bill share tables; run it when restaurants are closed.
+
+Guests can order only once an Owner or Manager switches it on for a branch (`PUT /v1/restaurant/guest-settings`), so nothing changes for a venue until then. Don't go back to an older API while guests are ordering: it can't confirm their orders, and a till with one waiting can't close. Switch it off first and answer what waits.
+
+## `20270104000008` (staff actions on Owners)
+
+Run it before the new API and worker. Update the worker before any staff member uses it: an older worker has no consumer for `owner_action.approved`, so an approved suspension would stay `approved` and never be carried out. Give `manage_owners` to at least two people (`staff-grants.md`).
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

@@ -6,12 +6,18 @@ pub mod branch;
 pub mod cashier;
 pub mod device;
 pub mod outbox;
+pub mod owner_action;
 pub mod pin;
 pub mod registration;
 pub mod review_alert;
 pub mod staff;
 pub mod step_up;
 
+pub use owner_action::{
+    OrganizationOwner, OrganizationOwners, OwnerAction, approve_owner_action, moved_numbers,
+    organization_owners, owner_actions, reject_owner_action, request_owner_action,
+    withdraw_owner_action,
+};
 pub use registration::{
     ClaimRecord, FoundingClaim, MyOrganization, RegisteredBusiness, RegisteredBusinessDetail,
     RegisteredBusinessPage, SEARCH_MAX, accept_founding_claim, cancel_founding_claim,

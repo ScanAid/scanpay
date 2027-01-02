@@ -2842,6 +2842,14 @@ mod tests {
             };
             Box::pin(async move { sent })
         }
+
+        fn number_moved<'a>(
+            &'a self,
+            _: &'a scanpay_types::PhoneE164,
+            _: crate::sign_in::MovedNumber,
+        ) -> crate::sign_in::SendFuture<'a> {
+            unreachable!("no number moves here")
+        }
     }
 
     /// Slice 2f: the first close refused for a held sale texts each Owner and

@@ -18,10 +18,7 @@ use std::net::SocketAddr;
 
 use axum::{
     Json, Router,
-    extract::{
-        ConnectInfo, DefaultBodyLimit, State,
-        rejection::JsonRejection,
-    },
+    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -106,7 +103,10 @@ fn guest_refusal(headers: &HeaderMap, code: &str) -> Option<Response> {
             StatusCode::NOT_FOUND,
             "this code no longer works; ask staff for the table's new one",
         ),
-        "guest_menu_off" => (StatusCode::CONFLICT, "the menu isn't online here; ask staff"),
+        "guest_menu_off" => (
+            StatusCode::CONFLICT,
+            "the menu isn't online here; ask staff",
+        ),
         "table_code_required" => (
             StatusCode::CONFLICT,
             "this code shows the menu only; scan the one on your table to order",

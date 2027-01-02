@@ -314,6 +314,20 @@ async fn import(
             });
             return (StatusCode::BAD_REQUEST, Json(body)).into_response();
         }
+        Ok(Imported::KeyRefused) => {
+            info!(
+                command_key = "import_products",
+                organization_id,
+                refusal = "import_key_refused"
+            );
+            return refuse(
+                &headers,
+                StatusCode::CONFLICT,
+                "import_key_refused",
+                "nothing was added, and the rows this was refused for are free now; \
+                 send the file again with a new Idempotency-Key",
+            );
+        }
         Ok(Imported::Done(done)) => Ok(done),
         Err(err) => Err(err),
     };
@@ -551,6 +565,19 @@ mod tests {
                 { "row": 3, "code": "barcode_taken" }
             ])
         );
+        // What it clashed with is gone, so the key that was refused names no
+        // row and asks for another.
+        sqlx::query(
+            "UPDATE retail.products SET barcode = NULL, version = version + 1 \
+             WHERE organization_id = $1",
+        )
+        .bind(org.as_uuid())
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+        let stale = import(&router, Some(&bearer), Some(&key(73_002)), file).await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(stale).await["code"], "import_key_refused");
         let huge = "x".repeat(IMPORT_LIMIT + 1);
         let good = "name,price\nRice,10\n";
         let (by, k) = (Some(bearer.as_str()), key(73_003));
