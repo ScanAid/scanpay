@@ -39,6 +39,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: The deploy gate refuses direct pushes
+        run: bash ops/deploy/merged-only-test.sh
       # Condition 8, solo-development rule: every migration is in the register
       # for the independent review before G1. Remove this step when a second
       # engineer joins (docs/engineering/branch-protection.md).

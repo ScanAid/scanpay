@@ -2125,7 +2125,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests, seen failing without the migration: 6 in `restaurant_bill_refund_tables.rs`, `report_tables.rs`, `retail_tables.rs`; commands in `restaurant_bill_refunds.rs`. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
 | 8 | Concurrency: a refund locks its order's row before counting, in the command and again in the trigger, so two for the same dish take turns (tested at once). Widening the constraint locks `report_counted` while it checks every row |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API and worker work on it unchanged; the new worker starts before the new API (deploy-order) |
-| 10 | Pending: complete on the pull request |
+| 10 | Pending: **no pull request; commit `9a38d58` was pushed straight to `main`** on 2 Jan 2027, a departure from `branch-protection.md`. Mwapsam's approval came before the push. Mwapsam then reported that the recent direct pushes deployed without review. CI's result, the deploy record and a review after the fact are still to be recorded |
 
 ### `20270104000015`: the bill refund approval kind
 
@@ -2143,4 +2143,4 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests, seen failing without the migration: `v5_a_bill_refund_is_a_kind_of_approval_request` in `approval_tables.rs`; also `refund_approval.rs` and `till_approval.rs` in workflow. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
 | 8 | Replacing the check locks `approval_requests` while it reads every row; run it when shops are quiet |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API and worker work on it unchanged |
-| 10 | Pending: complete on the pull request |
+| 10 | Pending: **no pull request; commit `9a38d58` was pushed straight to `main`** on 2 Jan 2027, a departure from `branch-protection.md`. Mwapsam's approval came before the push. Mwapsam then reported that the recent direct pushes deployed without review. CI's result, the deploy record and a review after the fact are still to be recorded |

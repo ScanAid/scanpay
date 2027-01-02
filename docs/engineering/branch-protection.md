@@ -38,6 +38,8 @@ In GitHub: **Settings → Rules → Rulesets → New branch ruleset**. Name it `
 
 The G1 independent review covers everything merged during the solo period.
 
+**Until the ruleset is on, one thing catches a direct push:** the staging deploy refuses it (`docs/runbooks/staging-deploy.md`, 2 Jan 2027). It doesn't keep the commit off `main`.
+
 ## 2. Required status checks
 
 These are the job names in `.github/workflows/ci.yml`. A required check must have run at least once on a pull request before GitHub offers it in the list.

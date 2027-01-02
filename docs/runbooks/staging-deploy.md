@@ -11,8 +11,8 @@
 
 Each run:
 
-1. It checks that the commit is on `main` and that CI passed for it on a push.
-2. It waits for approval in the `staging` environment. That approval is the per-deploy approval the checklist asks for.
+1. It waits for approval in the `staging` environment. That approval is the per-deploy approval the checklist asks for.
+2. It checks that the commit is on `main`, that CI passed for it on a push, and that it came through a merged pull request (see "Direct pushes are refused" below).
 3. It copies `ops/deploy/staging.sh` from the commit being deployed to the host and runs it there over SSH. If the output lacks the deploy record, the job fails, so a script that stops early can't pass. Until 31 Dec 2026 the script went over SSH's standard input, and every run stopped silently after the database dump while reporting success. The script takes these steps on the host:
    1. **Preflight checks.** The host's `.env` exists and sets `SCANPAY_ENV=staging`, `LOG_FORMAT=json` and a non-empty `API_TRUSTED_PROXIES`. No values are printed. The tracked checkout on the host has no local changes.
    2. **Checkout.** It checks out the commit, detached, and confirms the commit is on `origin/main`.
@@ -27,12 +27,21 @@ Each run:
 4. It runs the smoke suite against `STAGING_BASE_URL`.
 5. It writes the deploy record to the run summary. The record holds the commit, the image, the previous commit and image, where the dump is, when the worker stopped and started, and the migrations applied. The log and smoke report are kept as the run's artifact.
 
+## Direct pushes are refused
+
+Added 2 Jan 2027, at Mwapsam's request, after commits pushed straight to `main` deployed without review. Before it touches the host, a run asks GitHub about the commit and every commit on `main` since `REVIEWED_UP_TO` in `deploy.yml` (`ops/deploy/merged-only.sh`). Each must be the merge or squash commit of a pull request merged into `main`. Otherwise the run fails and names the commits. If GitHub doesn't answer, it fails too.
+
+- **After a direct push, later merges are refused as well,** because deploying them would carry the unreviewed commit. Have the pushed commits reviewed, then move `REVIEWED_UP_TO` to the last of them in a pull request that links the review.
+- **Use "Create a merge commit" or "Squash and merge".** "Rebase and merge" with more than one commit is refused.
+- **It can't undo what is already out.** `REVIEWED_UP_TO` starts at `9a38d58`, the last direct push before the rule. That commit and the five before it still need a review after the fact.
+- **It isn't a substitute for the settings on GitHub.** It doesn't check that anyone reviewed the pull request, and someone who can push to `main` can change this check too. The ruleset (`docs/engineering/branch-protection.md`) and the `staging` reviewer are what stop that.
+
 ## What stays manual
 
 - Copying the dump off the host.
 - Any post-deploy step `deploy-order.md` names for the migrations applied, for example rebuilding report days or resetting an outbox event. Its "do not create an organization / ask for a ticket refund / rebuild until…" rules are met once the run has finished.
 - Old dumps and images are never deleted.
-- Rolling back. A manual run with an older commit deploys that code over the current schema. The API refuses a schema that is behind it but only warns about one that is ahead (`deploy-order.md`), so roll back only when no migration has been applied since that commit.
+- Rolling back. A manual run with an older merge commit deploys that code over the current schema. The API refuses a schema that is behind it but only warns about one that is ahead (`deploy-order.md`), so roll back only when no migration has been applied since that commit.
 
 ## One-time setup (a person with admin rights)
 
