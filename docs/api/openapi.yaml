@@ -1559,7 +1559,8 @@ paths:
       tags: [staff]
       summary: Turn down a staff action on an Owner
       description: |
-        A second staff member holding `manage_owners`, with a reason kept in
+        A second staff member holding `manage_owners`, never one who belongs to
+        the business, with a reason kept in
         the audit record.
       operationId: rejectOwnerAction
       security: [{ bearer: [] }]
@@ -1601,7 +1602,7 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`not_permitted`, `self_approval`, `user_held`."
+          description: "`not_permitted`, `self_approval`, `own_business`: the caller belongs to this business, `user_held`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`owner_action_not_found`."

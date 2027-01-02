@@ -683,10 +683,10 @@ mod tests {
         let asks = shop.ask(&member.bearer, &key(), shop.moves(69)).await;
         assert_eq!(refused(asks, forbidden).await, "own_business");
         let action = asked(shop.ask(&shop.one, &key(), shop.moves(69)).await).await;
-        let approves = shop
-            .decide(&member.bearer, &key(), &action, "approve")
-            .await;
-        assert_eq!(refused(approves, forbidden).await, "own_business");
+        for how in ["approve", "reject"] {
+            let decides = shop.decide(&member.bearer, &key(), &action, how).await;
+            assert_eq!(refused(decides, forbidden).await, "own_business", "{how}");
+        }
 
         let same = key();
         for _ in 0..2 {

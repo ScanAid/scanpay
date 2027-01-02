@@ -104,7 +104,7 @@ async fn lock_for_staff(tx: &mut CommandTx<Shared>) -> Result<bool, sqlx::Error>
 }
 
 /// Whether the staff member belongs to the organization, in any role and even
-/// while suspended: then they neither ask nor approve (decided by Mwapsam
+/// while suspended: then they neither ask nor decide (decided by Mwapsam
 /// 2 Jan 2027).
 async fn belongs_here(tx: &mut CommandTx<Shared>, staff: Uuid) -> Result<bool, sqlx::Error> {
     tx.fetch_scalar(
@@ -343,7 +343,8 @@ pub async fn approve_owner_action(
 }
 
 /// `reject_owner_action`: a second staff member turns it down, with a reason
-/// kept in the audit record.
+/// kept in the audit record. Refused as approving is: `self_approval`,
+/// `own_business`, `owner_action_not_pending`.
 pub async fn reject_owner_action(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -421,7 +422,7 @@ async fn decide(
                 if answer != Answer::Withdraw && (staff == requester || staff == owner) {
                     return refuse("self_approval");
                 }
-                if answer == Answer::Approve && belongs_here(tx, staff).await? {
+                if answer != Answer::Withdraw && belongs_here(tx, staff).await? {
                     return refuse("own_business");
                 }
                 if status != "pending" {

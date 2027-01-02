@@ -362,7 +362,7 @@ async fn slice_s_a_number_moves_only_for_a_sole_owner_and_to_a_free_number() {
 }
 
 #[tokio::test]
-async fn slice_s_staff_who_belong_to_the_business_neither_ask_nor_approve() {
+async fn slice_s_staff_who_belong_to_the_business_neither_ask_nor_decide() {
     let shop = shop(110, 2).await;
     let (options, pool) = (options().await, pool().await);
     let request = asks(shop.owners[0].user_id, "suspend", None);
@@ -382,6 +382,9 @@ async fn slice_s_staff_who_belong_to_the_business_neither_ask_nor_approve() {
             let answer = db::approve_owner_action(&pool, &member, same, "req", action).await;
             assert_eq!(refused(answer), "own_business", "{role}, and a retry");
         }
+        let turned_down =
+            db::reject_owner_action(&pool, &member, key(), "req", action, &why()).await;
+        assert_eq!(refused(turned_down), "own_business", "{role}");
     }
     // The other Owner, who is on ScanPay's staff too.
     let other = &shop.owners[1];
@@ -401,6 +404,14 @@ async fn slice_s_staff_who_belong_to_the_business_neither_ask_nor_approve() {
         succeeded(approve(&shop.two, action).await)["status"],
         "approved"
     );
+
+    // Who asked may still take it back after joining the business.
+    let other = self::shop(130, 2).await;
+    let request = asks(other.owners[0].user_id, "suspend", None);
+    let action = action_id(&succeeded(ask(&other, &other.one, &request).await));
+    testing::seed_member(&options, other.org, other.one.user_id(), "viewer", "active").await;
+    let withdrawn = db::withdraw_owner_action(&pool, &other.one, key(), "req", action).await;
+    assert_eq!(succeeded(withdrawn)["status"], "withdrawn");
 }
 
 #[tokio::test]

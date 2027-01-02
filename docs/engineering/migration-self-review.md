@@ -2057,7 +2057,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000011`: who belongs to which businesses
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: its policy lets the contract role read live memberships across businesses, which is wider than `20270104000009`.**
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 was completed on 2 Jan 2027. **For the independent reviewer, read this one closely: its policy lets the contract role read live memberships across businesses, which is wider than `20270104000009`.**
 - **Why:** when ScanPay staff move a number, the other active Owners of every business its person belongs to are told (decided by Mwapsam 2 Jan 2027). The person may be a Manager or a Cashier there, so `active_owners_v1` isn't enough.
 
 | # | Evidence |
@@ -2071,11 +2071,11 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `co_owner_phones_tables.rs`, seen failing without the migrations. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
 | 8 | Read only; no locking or ordering concern beyond a brief lock on `memberships` to add the policy |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
-| 10 | Pending: complete on the pull request |
+| 10 | **No pull request: commit `2af5025` was pushed straight to `main`**, a departure from `branch-protection.md`. CI ran on that push, so after the merge and not before it: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on `2af5025` (read from GitHub by Claude, 2 Jan 2027). Mwapsam's approval came before the push |
 
 ### `20270104000012`: the other Owners to text after a move
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 was completed on 2 Jan 2027.
 - **Why:** as `20270104000011`.
 
 | # | Evidence |
@@ -2089,4 +2089,4 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `co_owner_phones_tables.rs`, seen failing without the migrations, `owner_actions.rs` in shared and in the API (one text each, a retry sends none). Run locally on PostgreSQL **18**, not 17; CI runs 17 |
 | 8 | Read only; no locking or ordering concern |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
-| 10 | Pending: complete on the pull request |
+| 10 | **No pull request: commit `2af5025` was pushed straight to `main`**, a departure from `branch-protection.md`. CI ran on that push, so after the merge and not before it: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on `2af5025` (read from GitHub by Claude, 2 Jan 2027). Mwapsam's approval came before the push |
