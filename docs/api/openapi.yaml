@@ -5489,6 +5489,16 @@ paths:
         not. A provisional reference names one sale of one device, held or
         completed (`provisional_reference_taken`). Same sale id and body
         returns the same answer; a different body is `idempotency_conflict`.
+
+        **The session it was made in (slice 2f).** Send `till_session_id`,
+        kept with the sale when it was made: the cashier who opened that
+        session made the sale. The sale goes on that session while it is open
+        and the caller's own, and waits as `session_closed` when it is closed,
+        being counted or another cashier's. If it isn't a session of this
+        till, or the sale's time is more than 10 minutes outside it, the sale
+        waits as `made_by_unverified` and is nobody's until the reviewer says
+        who made it. Without it, a fast clock can put a sale in the next
+        cashier's session, so send it.
       operationId: syncSale
       security: [{ cashier: [] }]
       requestBody:
@@ -5502,6 +5512,7 @@ paths:
               properties:
                 sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
                 made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                till_session_id: { type: string, format: uuid, description: "The till session it was made in. Keep it with the sale when the sale is made; never fill it in when uploading. Left out, who made the sale is worked out from the device's clock and the till's sessions." }
                 provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
                 currency: { type: string, enum: [ZMW] }
                 payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
@@ -5620,8 +5631,11 @@ paths:
         proves who made it, so `possible_maker_user_ids` on the held sale
         lists who may have: the uploader, and whoever had the till open at
         that time, give or take 10 minutes (or last before and first after,
-        if nobody had). With one, it is theirs. With several the answer is
-        `maker_unclear` until the reviewer names one in `made_by_user_id`;
+        if nobody had, or if the sale is `made_by_unverified`). It is taken as
+        made by `maker_user_id`: who opened the session the sale names, or the
+        only one who may have made it. When that is `null` the answer is
+        `maker_unclear` until the reviewer names one in `made_by_user_id`,
+        which also overrules it;
         one of the several can't be that reviewer (`self_review`), unless they
         are the only active member. The sale is recorded as made by that cashier, and the
         audit keeps that the reviewer said so.
@@ -5658,7 +5672,7 @@ paths:
               minProperties: 1
               properties:
                 stock: { type: string, enum: [deduct, skip], description: Whether the product's latest opening count already holds this sale. }
-                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several." }
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` or wrong." }
       responses:
         "200":
           description: The sale, completed, with `provisional_reference`, `made_at_ms` and `review_flags`.
@@ -5676,7 +5690,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): it isn't clear who made it (`maker_user_id` is `null`); say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sync/held/{id}/reject:
@@ -5725,7 +5739,7 @@ paths:
                   status: { type: string, enum: [rejected] }
                   reject_reason: { type: string }
                   provisional_reference: { type: string }
-                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         "400":
           description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -5789,7 +5803,7 @@ paths:
                 resolution: { type: string, enum: [duplicate, reconcile, new_sale] }
                 reason: { type: string, minLength: 1, maxLength: 200, description: Why; no control characters. }
                 stock: { type: string, enum: [deduct, skip], description: "For `reconcile` and `new_sale` when a product's opening count was recorded after the sale was made: whether that count already holds it. Without it, `stock_decision_required` (stored; send it with a new `Idempotency-Key`). Ignored otherwise." }
-                made_by_user_id: { type: string, format: uuid, description: "For `reconcile` and `new_sale`: who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
+                made_by_user_id: { type: string, format: uuid, description: "For `reconcile` and `new_sale`: who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` (`maker_unclear`) or wrong." }
       responses:
         "200":
           description: "The record (`duplicate`) or the completed sale (`reconcile`, `new_sale`), with how it was resolved. `sale_id` is the sale's own id: the original for the first two, the new one for `new_sale`."
@@ -6925,7 +6939,11 @@ paths:
         the session has an open sale: tender or void each one first; refused
         `open_orders_remain` while it has an open Restaurant order,
         `open_bills_remain` while it has an unpaid Restaurant bill, and
-        `open_ticket_sales_remain` while it has an open Transit ticket sale. Expected
+        `open_ticket_sales_remain` while it has an open Transit ticket sale, and
+        `held_sales_remain` while an offline sale of the cashier who opened it
+        waits for review and could still go on it: an Owner or Manager accepts
+        or rejects it first. Another cashier's waiting sale, or one whose maker
+        isn't clear, doesn't stop it, nor does any stop a recount. Expected
         cash is the float plus the cash received by tenders, less the change
         given. Every count is kept. With no variance the session
         closes (200). With a variance it is held in `counting` and the answer
@@ -6981,7 +6999,7 @@ paths:
           description: "`till_session_not_found`, also for another till's or organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `open_bills_remain` (stored), `open_ticket_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `open_bills_remain` (stored), `open_ticket_sales_remain` (stored), `held_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
           content:
             application/json:
               schema:
@@ -9052,14 +9070,24 @@ paths:
         when it was made, or none was), `trip_full`, `seat_taken`,
         `trip_departed` (unless every ticket was boarded before the trip was
         marked departed), `trip_cancelled`, `session_closed` (no open session
-        of the syncing cashier begun before the sale was made) or
-        `sale_exists`. A held sale is not a sale: no receipt, cash or
+        of the syncing cashier begun before the sale was made),
+        `made_by_unverified` (below) or `sale_exists`. A held sale is not a sale: no receipt, cash or
         tickets, and until it is accepted its tickets can't be validated. An
         Owner or Manager accepts or rejects it; see `/v1/transit/sync/held`.
         A provisional reference names one sale of one device
         (`provisional_reference_taken`). Same sale id and body returns the
         same answer; a different body is `idempotency_conflict`. Only for an
         organization that runs Transit.
+
+        **The session it was made in (slice 2f).** Send `till_session_id`,
+        kept with the sale when it was made: the cashier who opened that
+        session made the sale. The sale goes on that session while it is open
+        and the caller's own, and waits as `session_closed` when it is closed,
+        being counted or another cashier's. If it isn't a session of this
+        till, or the sale's time is more than 10 minutes outside it, the sale
+        waits as `made_by_unverified` and is nobody's until the reviewer says
+        who made it. Without it, a fast clock can put a sale in the next
+        cashier's session, so send it.
       operationId: syncTicketSale
       security: [{ cashier: [] }]
       requestBody:
@@ -9074,6 +9102,7 @@ paths:
                 sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
                 trip_id: { type: string, format: uuid }
                 made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                till_session_id: { type: string, format: uuid, description: "The till session it was made in. Keep it with the sale when the sale is made; never fill it in when uploading. Left out, who made the sale is worked out from the device's clock and the till's sessions." }
                 provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
                 currency: { type: string, enum: [ZMW] }
                 payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
@@ -9187,9 +9216,9 @@ paths:
         the cashier who made the sale opened it, as for a Retail sale;
         otherwise it is refused and the sale stays held. Not
         the member who synced it (`self_review`), unless they are the
-        organization's only active member, audited as self-reviewed. When more
-        than one cashier may have made it (`possible_maker_user_ids`), the
-        reviewer names which, as for a Retail sale; otherwise no body.
+        organization's only active member, audited as self-reviewed. When it
+        isn't clear who made it (`maker_user_id` is `null`), the
+        reviewer names who, as for a Retail sale; otherwise no body.
         Send an `Idempotency-Key`; a retry replays.
       operationId: acceptHeldTicketSale
       security: [{ bearer: [] }]
@@ -9212,7 +9241,7 @@ paths:
               additionalProperties: false
               required: [made_by_user_id]
               properties:
-                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` (`maker_unclear`) or wrong." }
       responses:
         "200":
           description: The ticket sale, paid.
@@ -9230,7 +9259,7 @@ paths:
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): it isn't clear who made it (`maker_user_id` is `null`); say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/transit/sync/held/{id}/reject:
@@ -9445,21 +9474,23 @@ components:
       properties:
         status: { type: string, enum: [held_for_review] }
         sale_id: { type: string, format: uuid }
-        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string, example: P-T03-000017 }
         made_at_ms: { type: integer, format: int64 }
     HeldSale:
       type: object
-      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
+      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, maker_user_id, till_session_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
       properties:
         sale_id: { type: string, format: uuid }
         status: { type: string, enum: [held, accepted, rejected] }
-        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string }
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
         synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
-        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided." }
+        maker_user_id: { type: [string, "null"], format: uuid, description: "While it is `held`, who it is accepted for unless `made_by_user_id` names another: who opened the session it names, or the only one who may have made it. `null`: accepting needs `made_by_user_id`. Always `null` once decided." }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The till session it was made in, as the app said and the server checked. `null` if the app named none or it didn't check out (`made_by_unverified`)." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, description: What the device's own prices come to. }
@@ -9501,7 +9532,7 @@ components:
         receipt_number: { type: [string, "null"], example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
         provisional_reference: { type: [string, "null"], example: P-T03-000017, description: "A sale synced from a device that made it offline: the device's provisional receipt reference, linked to the final receipt_number; otherwise null or absent." }
         made_at_ms: { type: [integer, "null"], format: int64, description: "A sale synced from a device that made it offline: when the device says it made it, in Unix milliseconds; otherwise null or absent." }
-        review_flags: { type: [array, "null"], items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, stock_count_unclear] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
+        review_flags: { type: [array, "null"], items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, stock_count_unclear] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
         lines:
           type: array
           items:
@@ -10243,7 +10274,7 @@ components:
                 till_code: { type: string }
     TransitHoldReason:
       type: string
-      enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, sale_exists]
+      enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, made_by_unverified, sale_exists]
     TransitHeldAnswer:
       type: object
       required: [status, sale_id, reasons, provisional_reference, made_at_ms]
@@ -10255,7 +10286,7 @@ components:
         made_at_ms: { type: integer, format: int64 }
     TransitHeldTicketSale:
       type: object
-      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
+      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, maker_user_id, till_session_id, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
       properties:
         sale_id: { type: string, format: uuid }
         trip_id: { type: string, format: uuid }
@@ -10265,7 +10296,9 @@ components:
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
         synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
-        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided." }
+        maker_user_id: { type: [string, "null"], format: uuid, description: "While it is `held`, who it is accepted for unless `made_by_user_id` names another: who opened the session it names, or the only one who may have made it. `null`: accepting needs `made_by_user_id`. Always `null` once decided." }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The till session it was made in, as the app said and the server checked. `null` if the app named none or it didn't check out (`made_by_unverified`)." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64 }

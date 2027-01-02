@@ -1838,3 +1838,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** As before: a level's row is locked by its update, in product order within a branch |
 | 9 | A new migration; no earlier one is edited. **Backfill** as in the register. Forward-only. **Not compatible with an older API** (11 of its 12 stock tests fail), so the API is stopped for it: `docs/runbooks/deploy-order.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20270103000000`: the session an offline sale was made in
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** one cashier's cash must never land on another's. Who made an offline sale is worked out today from who uploaded it and the device's clock, so a fast clock can move it into the next cashier's session. The app will name the session instead (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270103000000_retail_offline_sale_sessions.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | No role and no grant. The producer's INSERT covers the new column and it can't update it (tested) |
+| 4 | RLS unchanged: both held tables already force it. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** A waiting sale names a session of its own till and organization, or none (foreign key). It never changes. One whose session didn't check out (`made_by_unverified`) names none, so nobody is taken to have made it |
+| 6 | **Changes to existing objects:** a nullable column and two constraints on each held table; the reasons and flags checks on four tables replaced, every earlier value kept (tested); a unique key on `till_sessions`, which can't fail since `id` is already unique; `held_sales_decided_once` replaced to cover the new column. Transit's own `decided_once` is unchanged: it has never compared columns, and the column grant stops the change |
+| 7 | Tests: 5 in `offline_sale_session_tables.rs`, seen failing without the migration, then passing; one of them upgrades a database that already holds waiting sales. The full run of 2 Jan 2027, with the commands built on it: 1,791 tests passed, 0 failed, on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** It briefly locks `till_sessions`, the two held tables and the two offline tables while it checks the rows and builds three indexes; all are small. Run it when shops are quiet |
+| 9 | A new migration; no earlier one is edited. **No backfill:** sales already waiting name no session and are decided as today. Forward-only. Run it before the API that names sessions: `docs/runbooks/deploy-order.md`. 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |

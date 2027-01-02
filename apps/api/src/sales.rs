@@ -120,6 +120,8 @@ struct OfflineLineBody {
 struct SyncBody {
     sale_id: Uuid,
     made_at_ms: i64,
+    /// The session it was made in, as the app kept it with the sale.
+    till_session_id: Option<Uuid>,
     provisional_reference: String,
     lines: Vec<OfflineLineBody>,
     currency: String,
@@ -567,6 +569,7 @@ async fn sync(
             cash_received: received,
             change,
         },
+        till_session_id: body.till_session_id,
     };
     let synced = db::sync_sale(&pool, &cashier, request_id(&headers), &sale).await;
     let status = match &synced {
@@ -2503,6 +2506,83 @@ mod tests {
             .await,
             "idempotency_conflict"
         );
+    }
+
+    #[tokio::test]
+    async fn accountability_an_offline_sale_names_its_session_and_waiting_stops_the_close() {
+        let router = router().await;
+        let owner = user(9_060).await;
+        let shop = shop(&owner).await;
+        let bearer = testing::seed_bound_bearer(&options().await, &owner, shop.org).await;
+        let cashier_user = member(shop.org, 9_061, "cashier").await;
+        let cashier = at_till(&cashier_user, shop.org, shop.till).await;
+        let session = open_till(&cashier).await;
+        backdate(session).await;
+        let code = till_code(shop.till).await;
+        let made = now_ms() - 60 * 60 * 1000;
+        let body = |counter: u32, price: i64, session: Value| {
+            let reference = format!("P-{code}-{counter:06}");
+            let mut body = offline_body(id_at(made), made, &reference, price);
+            body["lines"][0]["product_id"] = json!(shop.soda);
+            body["payable_minor"] = json!(2 * price);
+            body["change_minor"] = json!(5_000 - 2 * price);
+            body["till_session_id"] = session;
+            body
+        };
+        let own = sync_sale(&router, Some(&cashier), body(1, 1_500, json!(session))).await;
+        assert_eq!(own.status(), StatusCode::CREATED);
+        assert_eq!(json_body(own).await["till_session_id"], json!(session));
+        let bad = sync_sale(&router, Some(&cashier), body(2, 1_500, json!("mine"))).await;
+        assert_eq!(
+            refusal(bad, StatusCode::BAD_REQUEST).await,
+            "invalid_request"
+        );
+
+        let (named, unknown) = (
+            body(3, 1_400, json!(session)),
+            body(4, 1_500, json!(Uuid::now_v7())),
+        );
+        for (sale, reason) in [(&named, "price_changed"), (&unknown, "made_by_unverified")] {
+            let held = sync_sale(&router, Some(&cashier), sale.clone()).await;
+            assert_eq!(held.status(), StatusCode::ACCEPTED);
+            assert_eq!(json_body(held).await["reasons"], json!([reason]));
+        }
+        let list = send(&router, "GET", "/v1/sync/held", Some(&bearer), None, None).await;
+        let list = json_body(list).await;
+        let row = |sale: &Value| {
+            let rows = list["held"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["sale_id"] == sale["sale_id"]);
+            let row = row.unwrap();
+            (row["till_session_id"].clone(), row["maker_user_id"].clone())
+        };
+        assert_eq!(row(&named), (json!(session), json!(cashier_user.user_id)));
+        assert_eq!(row(&unknown), (Value::Null, Value::Null));
+
+        let uri = format!("/v1/till-sessions/{session}/close");
+        let count = async |counted: i64| {
+            let body = json!({ "currency": "ZMW", "counted_cash_minor": counted });
+            send(
+                &router,
+                "POST",
+                &uri,
+                Some(&cashier),
+                Some(&key()),
+                Some(body),
+            )
+            .await
+        };
+        assert_eq!(
+            refusal(count(3_000).await, StatusCode::CONFLICT).await,
+            "held_sales_remain"
+        );
+        let accept = format!(
+            "/v1/sync/held/{}/accept",
+            named["sale_id"].as_str().unwrap()
+        );
+        let accepted = send(&router, "POST", &accept, Some(&bearer), Some(&key()), None).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        // The unverified one is nobody's, so it stops nobody.
+        assert_eq!(count(5_800).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

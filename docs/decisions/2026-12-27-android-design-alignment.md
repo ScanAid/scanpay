@@ -13,7 +13,7 @@ Where an item changes an earlier decision, the earlier one is named. Until its s
 | **DEC-37** till and cash rules | Every refund and variance needs supervisor approval | **Partly decided:** cash in and out partway through a shift (`paid_out`, `safe_drop`, `float_top_up`) is recorded straight away and each needs approval before the till session closes (slice 5). Rounding and thresholds stay Open |
 | **N1** sole-Owner approver | Open: a sole Owner can't approve their own refund | **Decided for POS cash (amended 28 Dec 2026 by Mwapsam: keep the built rule):** an organization with exactly one active member (suspended and removed members don't count) approves its own cash refunds and till variances and reviews its own held offline sales, each audited as self-approved; a second active member brings R7 back (01 APR-05, built and tested 27 Dec 2026). This replaces the cash-only rule first recorded here (the Owner, with no other active Owner or Manager, approving their own cash-up difference and cash movements, with step-up and a flag on reports; refunds keeping R7), which was never built. Provider refunds stay Open (Phase 5) |
 | **USR-01** registration | Any signed-in user may create an organization (`POST /v1/organizations`) | **ScanPay registers businesses; no self-onboarding.** Staff create the business with its owner's phone, first branch and TPIN; the owner accepts a founding claim (slices R, 1a) |
-| **Held offline sales** (V17 as built) | The member who *synced* a sale can't decide it | The member who **made** the sale can't decide it; a Manager's own sale needs an Owner; each decision needs step-up; a till session can't close while a sale it synced is held (slice 2f) |
+| **Held offline sales** (V17 as built) | The member who *synced* a sale can't decide it | The member who **made** the sale can't decide it; a Manager's own sale needs an Owner; each decision needs step-up; a till session can't close while a sale it synced is held (slice 2f; amended by Mwapsam 1 Jan 2027: only the cashier's own held sales stop it) |
 
 ## 2. New decisions
 
@@ -48,7 +48,7 @@ Where an item changes an earlier decision, the earlier one is named. Until its s
 - Sizes are one product row per size under a parent group holding the shared name and category (slice 4).
 
 **Held offline sales** (slice 2f)
-- Every reason is returned (built: `reasons` is a list). A failed check of who made the sale holds it with `made_by_unverified`; it's never refused.
+- Every reason is returned (built: `reasons` is a list). A failed check of who made the sale holds it with `made_by_unverified`; it's never refused (built 2 Jan 2027: the app names the till session, `till_session_id`, not the user).
 - Rejecting stays (for fake, test or duplicated sales), with a reason and step-up. The cash shows as over at cash-up. **Every rejected sale is named at cash-up and in the owner's reports, even when the drawer matches.**
 - One SMS to each Owner and each Manager with `sync.review` the first time a till's close is refused for held sales, at most once per till session, with no personal data.
 - The app uploads every unsent sale before cash-up; the server knows only what it has received.

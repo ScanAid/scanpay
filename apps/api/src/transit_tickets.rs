@@ -739,6 +739,8 @@ struct SyncBody {
     sale_id: Uuid,
     trip_id: Uuid,
     made_at_ms: i64,
+    /// The session it was made in, as the app kept it with the sale.
+    till_session_id: Option<Uuid>,
     provisional_reference: String,
     tickets: Vec<OfflineTicketBody>,
     currency: String,
@@ -793,6 +795,7 @@ async fn sync_sale(
         tickets,
         made_at_ms: body.made_at_ms,
         provisional_ref: body.provisional_reference,
+        till_session_id: body.till_session_id,
         figures: ClientFigures {
             payable,
             cash_received: received,
@@ -2225,6 +2228,22 @@ mod tests {
             sync(&router, &depot.host, second.clone()).await.status(),
             StatusCode::ACCEPTED
         );
+
+        // One that names a session nobody has is nobody's.
+        let mut unknown = offline_body(depot.trip, now, &format!("P-{code}-9"), 15_000, false);
+        unknown["till_session_id"] = json!(Uuid::now_v7());
+        let unknown = sync(&router, &depot.host, unknown).await;
+        assert_eq!(unknown.status(), StatusCode::ACCEPTED);
+        let unknown = json_body(unknown).await;
+        assert_eq!(unknown["reasons"], json!(["made_by_unverified"]));
+        let reject = format!(
+            "/v1/transit/sync/held/{}/reject",
+            unknown["sale_id"].as_str().unwrap()
+        );
+        let body = json!({ "reason": "not ours" });
+        let owner = Some(depot.owner.as_str());
+        let rejected = send(&router, "POST", &reject, owner, Some(&key()), Some(body)).await;
+        assert_eq!(rejected.status(), StatusCode::OK);
 
         let mut bad_ref = offline_body(depot.trip, now, "P-NOPE-1", 15_000, false);
         bad_ref["sale_id"] = json!(id_at(now));

@@ -13,6 +13,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::offline::own_sales_wait;
 use crate::domain::till_session::TillSessionState;
 
 /// DEC-31: Owner, Manager and Cashier operate tills.
@@ -165,7 +166,10 @@ const CASH_UP: &str = "till_session_cash_up";
 /// order (each is cancelled first), `open_bills_remain` while it has an
 /// unpaid Restaurant bill (each is paid or voided first) and
 /// `open_ticket_sales_remain` while it has an open Transit ticket sale (each
-/// is paid or voided first).
+/// is paid or voided first). `held_sales_remain` while it is open and an
+/// offline sale of the cashier who opened it still waits for review and could
+/// go on it ([`own_sales_wait`]); a session being counted takes no sale, so
+/// its recount is never stopped for one.
 pub async fn close_till_session(
     pool: &PgPool,
     cashier: &Cashier,
@@ -293,6 +297,11 @@ pub async fn close_till_session(
                 if open_ticket_sales {
                     return Ok(Decision::Refuse {
                         code: "open_ticket_sales_remain",
+                    });
+                }
+                if state == TillSessionState::Open && own_sales_wait(tx, till_session_id).await? {
+                    return Ok(Decision::Refuse {
+                        code: "held_sales_remain",
                     });
                 }
 

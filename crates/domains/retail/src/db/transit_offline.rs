@@ -25,8 +25,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::offline::{
-    HeldPage, decisions, dropped_by, lock_device_references, maker_of, makers_session,
-    possible_makers, review_reason, sole_active_member,
+    HeldPage, MadeIn, decisions, dropped_by, lock_device_references, made_in, maker_of,
+    makers_session, possible_makers, presumed_maker, review_reason, session_named,
+    sole_active_member,
 };
 use super::organization_product::require_product;
 use super::sale::currency;
@@ -68,6 +69,9 @@ pub struct OfflineTicketSale {
     pub made_at_ms: i64,
     pub provisional_ref: String,
     pub figures: ClientFigures,
+    /// The till session it was made in, as the app kept it with the sale;
+    /// none from an app that doesn't send one.
+    pub till_session_id: Option<Uuid>,
 }
 
 fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
@@ -419,6 +423,7 @@ pub async fn sync_ticket_sale(
             u8::from(t.boarded)
         ));
     }
+    canonical.push_str(&session_named(sale.till_session_id));
     let command = Command::new(
         "sync_ticket_sale",
         key,
@@ -448,27 +453,11 @@ pub async fn sync_ticket_sale(
                     Err(OfflineRefusal::SaleTooOld) => true,
                     Err(e) => return refuse(e.code()),
                 };
-                // The syncing cashier's open session, begun before the sale
-                // was made; any other is no session for it (V17).
-                let session: Option<(Uuid, String, Uuid, String, i64)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id, state, opened_by_user_id, currency::text, \
-                                    (extract(epoch FROM opened_at) * 1000)::bigint \
-                             FROM retail.till_sessions \
-                             WHERE till_id = $1 AND state IN ('open', 'counting') FOR SHARE",
-                        )
-                        .bind(till),
-                    )
-                    .await?;
-                let open_session = match session {
-                    Some((id, state, opener, session_currency, opened_ms))
-                        if state == "open" && opener == user && sale.made_at_ms >= opened_ms =>
-                    {
-                        Some((id, currency(&session_currency)?))
-                    }
-                    _ => None,
-                };
+                let MadeIn {
+                    session: open_session,
+                    named,
+                    unverified,
+                } = made_in(tx, till, user, sale.made_at_ms, sale.till_session_id).await?;
                 let sale_currency =
                     open_session.map_or_else(|| sale.figures.payable.currency(), |(_, c)| c);
                 let till_code: String = tx
@@ -584,6 +573,7 @@ pub async fn sync_ticket_sale(
                     trip: trip_at_sync,
                     all_boarded: sale.tickets.iter().all(|t| t.boarded),
                     session_open: open_session.is_some(),
+                    made_by_unverified: unverified,
                     sale_exists,
                 });
 
@@ -610,10 +600,10 @@ pub async fn sync_ticket_sale(
                                (organization_id, sale_id, trip_id, device_ref, till_id, \
                                 synced_by_user_id, cashier_session_ref, provisional_ref, \
                                 made_at, held_at, reasons, currency, tickets, payable_minor, \
-                                cash_received_minor, change_minor) \
+                                cash_received_minor, change_minor, till_session_ref) \
                              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
                                      to_timestamp($9::double precision / 1000.0), \
-                                     clock_timestamp(), $10, $11, $12, $13, $14, $15)",
+                                     clock_timestamp(), $10, $11, $12, $13, $14, $15, $16)",
                         )
                         .bind(tx.organization_id().as_uuid())
                         .bind(sale.sale_id)
@@ -629,7 +619,8 @@ pub async fn sync_ticket_sale(
                         .bind(&tickets)
                         .bind(total)
                         .bind(sale.figures.cash_received.amount_minor())
-                        .bind(sale.figures.change.amount_minor()),
+                        .bind(sale.figures.change.amount_minor())
+                        .bind(named),
                     )
                     .await?;
                     return Ok(Decision::Commit {
@@ -700,16 +691,21 @@ struct Held {
     tickets: Value,
     cash_received_minor: i64,
     change_minor: i64,
+    till_session_ref: Option<Uuid>,
     possible_makers: Vec<Uuid>,
+    maker: Option<Uuid>,
 }
 
 const HELD: &str = concat!(
     "SELECT h.status, h.trip_id, h.till_id, h.device_ref, h.synced_by_user_id, \
             h.cashier_session_ref, h.provisional_ref, \
             (extract(epoch FROM h.made_at) * 1000)::bigint AS made_at_ms, h.reasons, \
-            h.currency::text AS currency, h.tickets, h.cash_received_minor, h.change_minor, ",
+            h.currency::text AS currency, h.tickets, h.cash_received_minor, h.change_minor, \
+            h.till_session_ref, ",
     possible_makers!(),
-    " AS possible_makers FROM retail.transit_held_ticket_sales h \
+    " AS possible_makers, ",
+    presumed_maker!(),
+    " AS maker FROM retail.transit_held_ticket_sales h \
      WHERE h.sale_id = $1 FOR UPDATE OF h"
 );
 
@@ -820,12 +816,20 @@ pub async fn accept_held_ticket_sale(
                 if exists {
                     return refuse("sale_exists");
                 }
-                let found = maker_of(tx, &held.possible_makers, made_by, reviewer).await?;
+                let found =
+                    maker_of(tx, &held.possible_makers, held.maker, made_by, reviewer).await?;
                 let maker = match found {
                     Ok(maker) => maker,
                     Err(code) => return refuse(code),
                 };
-                let found = makers_session(tx, held.till_id, maker, held.made_at_ms).await?;
+                let found = makers_session(
+                    tx,
+                    held.till_id,
+                    maker,
+                    held.made_at_ms,
+                    held.till_session_ref,
+                )
+                .await?;
                 let (session_id, _) = match found {
                     Ok(session) => session,
                     Err(code) => return refuse(code),
@@ -1000,6 +1004,8 @@ pub async fn list_held_ticket_sales(
                 concat!("SELECT h.sale_id, json_build_object( \
                    'possible_maker_user_ids', CASE WHEN h.status = 'held' THEN \
                      to_json(", possible_makers!(), ") ELSE '[]'::json END, \
+                   'maker_user_id', CASE WHEN h.status = 'held' THEN ", presumed_maker!(), " END, \
+                   'till_session_id', h.till_session_ref, \
                    'sale_id', h.sale_id, 'trip_id', h.trip_id, 'status', h.status, \
                    'reasons', h.reasons, 'provisional_reference', h.provisional_ref, \
                    'made_at_ms', (extract(epoch FROM h.made_at) * 1000)::bigint, \

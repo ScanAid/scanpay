@@ -44,7 +44,7 @@
 
 **A cashier's own sales (slice 2c, 1 Jan 2027, test first):** `sale.read_own` reads the sales one made on any drawer, and every sale of one's own till sessions (`read_sale`, `list_sales` with `mine`, `read_receipt`); reprints keep the till-session rule, and only a till session's opener sells on it (both decided by Mwapsam 1 Jan 2027).
 
-**Accountability among cashiers (Mwapsam, 1 Jan 2027):** nothing puts one cashier's cash or actions on another. `maker_of` and `makers_session` (`src/db/offline.rs`) decide who made a held sale, asking the reviewer when several may have, and the only session its cash may go on, for Retail and Transit; a cashier's cash-up shows no expected cash until it closes.
+**Accountability among cashiers (Mwapsam, 1 Jan 2027):** nothing puts one cashier's cash or actions on another. `maker_of` and `makers_session` (`src/db/offline.rs`) decide who made a held sale, asking the reviewer when several may have, and the only session its cash may go on, for Retail and Transit; a cashier's cash-up shows no expected cash until it closes. Since 2 Jan 2027 (slice 2f, migration `20270103000000`) a synced sale can name its till session: `made_in` checks it, `presumed_maker!` says whose a held sale is, and `own_sales_wait` stops a close for the cashier's own.
 
 **Stock per branch (slice 3, 1 Jan 2027, test first):** migration `20270102000000` (approved by Mwapsam that day). `src/db/stock.rs`: every level, movement and lock is in one branch. Commands take a `StockOf` (a product, or a product and a branch); `STOCK_BRANCH` resolves it (a till's own, the one named, or the only active one). `list_stock_levels` is `GET /v1/stock`. Returned goods go back to the branch that sold them; no transfers (both decided by Mwapsam).
 

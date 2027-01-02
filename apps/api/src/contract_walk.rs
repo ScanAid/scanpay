@@ -845,6 +845,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({
             "sale_id": offline_id,
             "made_at_ms": made_ms,
+            "till_session_id": session,
             "provisional_reference": "P-T01-000001",
             "lines": [{ "product_id": product, "quantity": 1, "unit_price_minor": 1200 }],
             "currency": "ZMW",

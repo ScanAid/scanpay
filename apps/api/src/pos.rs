@@ -186,6 +186,10 @@ pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "this till session has open ticket sales; pay or void each one first",
         ),
+        "held_sales_remain" => (
+            StatusCode::CONFLICT,
+            "offline sales of this cashier wait for review; an Owner or Manager decides each one first",
+        ),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
             "the count is in another currency than the session",

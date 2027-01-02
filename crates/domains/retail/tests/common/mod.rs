@@ -381,6 +381,7 @@ pub async fn two_sodas(shop: &Shop, ago_ms: i64, counter: u32) -> OfflineSale {
             cash_received: k(5_000),
             change: k(2_000),
         },
+        till_session_id: None,
     }
 }
 

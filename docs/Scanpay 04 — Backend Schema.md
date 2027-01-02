@@ -726,7 +726,7 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 - **Lock order:** till session, then sale, then till. Every retail command takes its locks in this order only, so retail commands can't deadlock on each other.
 - **Create a sale:** locks its till session `FOR SHARE` and is refused `session_closed` unless the session is `open`.
 - **Tender and void:** lock the till session `FOR SHARE`, then the sale `FOR UPDATE`, and only then check its state. The first to commit wins. The other then sees the sale `completed` or `voided`, is refused, and the refusal is stored on its command key.
-- **Close a till session:** locks the session `FOR UPDATE`. That waits for every create, tender and void holding the session, then refuses `open_sales_remain` if any sale is still `open`. A create that arrives after a successful close sees `closed` and is refused `session_closed`. Expected cash is computed under the same lock, so no tender's cash movement can land after it.
+- **Close a till session:** locks the session `FOR UPDATE`. That waits for every create, tender and void holding the session, then refuses `open_sales_remain` if any sale is still `open`. A create that arrives after a successful close sees `closed` and is refused `session_closed`. Expected cash is computed under the same lock, so no tender's cash movement can land after it. While the session is `open` it also refuses `held_sales_remain` if an offline sale of the session's opener waits for review and could still go on it (slice 2f); an upload shares the same lock until it commits, so neither misses the other.
 - **Receipt numbers:** the tender that completes a sale locks its till `FOR UPDATE`, takes `next_receipt_seq` and increments it, in the same transaction. A completion that fails rolls the counter back with it, so it consumes no number. PostgreSQL sequences aren't used, because they leave gaps on rollback. UNIQUE (`organization_id`, `number`) on `receipts` is the backstop. Whether numbers must be gapless is part of V28 (Open); this design leaves no gaps either way.
 
 **Sale completion and cash semantics (V29; Proposed safe defaults):**
@@ -767,6 +767,8 @@ infra         provider-sim · mtn-momo · (airtel, zamtel later)
 - a duplicate id is idempotent
 
 Nothing is silently dropped.
+
+**The session it was made in (slice 2f; decided 27 Dec 2026 and 1 Jan 2027; migration `20270103000000`, approved by Mwapsam 1 Jan 2027; built 2 Jan 2027).** A waiting sale, Retail's (`held_sales`) or Transit's (`transit_held_ticket_sales`), can name the till session it was made in (`till_session_ref`): one of its own till, never changed. That session's opener made the sale. A sale whose session doesn't check out waits as `made_by_unverified` and names none. Sales held before this name none.
 
 **Phase 4: industry products (V1 amended 17 Dec 2026; Proposed).** Scanpay runs four products: Retail, Restaurant, Fuel and Transit. Each organization runs exactly one. Phase 4 builds them in order: Restaurant, then Transit, then Fuel (order set by Mwapsam, 30 Dec 2026). This section authorises no implementation and no migration, and changes nothing in Phase 1: `pos_sales` and `crates/domains/retail/src/domain/sale.rs` are the Retail product's lifecycle, not a base the other products inherit.
 

@@ -81,6 +81,10 @@ Before it, tell every business with more than one branch (closed ones count): it
 SELECT organization_id, count(*) FROM shared.branches GROUP BY 1 HAVING count(*) > 1;
 ```
 
+## `20270103000000` (the session an offline sale was made in) needs no stop
+
+Run it **before** the API that takes `till_session_id` on an offline sale: that API reads the new column and answers `500` for held sales without it. An older API and worker work on it unchanged. It briefly locks the till sessions and the offline sale tables; run it when shops are quiet. Don't go back to an older API while sales that named a session still wait: it ignores the session and works out who made them from the clock again.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

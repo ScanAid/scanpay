@@ -1900,6 +1900,21 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &b_pos,
         )
         .await;
+    // Slice 2f: nor can it name another organization's till session, which is
+    // answered as an unknown one is. Held either way, never refused.
+    for (counter, session) in [(3, till_session.clone()), (4, nobody().to_string())] {
+        let mut sale = offline(&b_product, counter);
+        sale["till_session_id"] = json!(session);
+        let held = client
+            .own("POST", "/v1/sync/sales", &b_pos, Some(sale))
+            .await;
+        assert_eq!(
+            held["reasons"],
+            json!(["price_changed", "made_by_unverified"]),
+            "{held}"
+        );
+        assert!(!held.to_string().contains(&session), "{held}");
+    }
     // POS-22: B's Owner can't see or decide A's held sale.
     client
         .lists_none("/v1/sync/held", "/v1/sync/held", &b_bearer, &[&held_a])
@@ -2794,6 +2809,20 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .own("POST", "/v1/transit/sync/ticket-sales", &e_pos, Some(held))
         .await;
     assert_eq!(held["status"], "held_for_review", "{held}");
+    // Slice 2f: A's till session is no more E's than an unknown one is.
+    for (counter, session) in [(2, till_session.clone()), (3, nobody().to_string())] {
+        let (_, mut sale) = offline(&e_code, e_ms, counter, &trip, 8000);
+        sale["till_session_id"] = json!(session);
+        let held = client
+            .own("POST", "/v1/transit/sync/ticket-sales", &e_pos, Some(sale))
+            .await;
+        assert_eq!(
+            held["reasons"],
+            json!(["fare_changed", "made_by_unverified"]),
+            "{held}"
+        );
+        assert!(!held.to_string().contains(&session), "{held}");
+    }
     let (f_code, f_ms) = till_and_clock(f_till).await;
     client
         .as_unknown(
