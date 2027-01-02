@@ -2054,3 +2054,39 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | Replacing the constraint locks `shared.command_keys` while it checks every row; run it when shops are quiet, with the rest of `20270104…` |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
 | 10 | PR #35: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on commit `2bba841` (read from GitHub by Claude, 2 Jan 2027) |
+
+### `20270104000011`: who belongs to which businesses
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: its policy lets the contract role read live memberships across businesses, which is wider than `20270104000009`.**
+- **Why:** when ScanPay staff move a number, the other active Owners of every business its person belongs to are told (decided by Mwapsam 2 Jan 2027). The person may be a Manager or a Cashier there, so `active_owners_v1` isn't enough.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000011_organization_live_members_view.sql`, in the `organization` schema only |
+| 2 | Opens with the guard. One view, `live_members_v1`, owned by `organization_contract` |
+| 3 | SELECT on the view for `shared_auth` only; no producer can read it (`slice_s_no_runtime_role_reads_members_across_businesses`) |
+| 4 | **One new policy on `memberships`, for `organization_contract`:** active and suspended rows, and only when no organization is in context. The role's four other views over `memberships` were read one by one: each filters by organization, by user or to active Owners itself, so they show what they did; the same test checks `member_permissions_v1` |
+| 5 | The view holds an organization id and a user id: no name, number, role or status |
+| 6 | No existing table, view, function or grant changes |
+| 7 | Tests: `co_owner_phones_tables.rs`, seen failing without the migrations. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
+| 8 | Read only; no locking or ordering concern beyond a brief lock on `memberships` to add the policy |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000012`: the other Owners to text after a move
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** as `20270104000011`.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000012_shared_co_owner_phones.sql`, in the `shared` schema only. It reads organization through `live_members_v1` and `active_owners_v1`, never its tables |
+| 2 | Opens with the guard. One function, `co_owner_phones`, owned by `shared_auth` |
+| 3 | EXECUTE for `shared_producer` only, revoked from PUBLIC. No new table right for any role |
+| 4 | It answers only the staff member who approved that move, while they hold `manage_owners`, and only with no organization in context. The one who asked, other staff, the person moved and the Owners themselves get nothing |
+| 5 | **It returns phone numbers** (personal data) and nothing else: each verified number once, never the moved person's. The API only texts them; they are never logged or put in a response |
+| 6 | No existing object changes |
+| 7 | Tests: `co_owner_phones_tables.rs`, seen failing without the migrations, `owner_actions.rs` in shared and in the API (one text each, a retry sends none). Run locally on PostgreSQL **18**, not 17; CI runs 17 |
+| 8 | Read only; no locking or ordering concern |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |

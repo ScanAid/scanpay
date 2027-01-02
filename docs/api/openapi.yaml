@@ -1463,7 +1463,7 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`not_permitted`: the caller doesn't hold `manage_owners`; `own_account`; `user_held`."
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`; `own_account`; `own_business`: the caller belongs to this business; `user_held`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`organization_not_found`, `owner_not_found` (not an active Owner of it)."
@@ -1508,11 +1508,13 @@ paths:
       summary: Approve a staff action on an Owner
       description: |
         A second staff member holding `manage_owners`, never the one who asked
-        nor the Owner concerned. The business's Owners are checked again. A
+        nor the Owner concerned, nor anyone who belongs to the business. The
+        business's Owners are checked again. A
         suspension or removal is then carried out within moments (`approved`).
         A number moves at once (`applied`): the old number no longer signs
         in, every device, session and till session of the account ends in
-        every business, its PIN is cleared, and both numbers are texted.
+        every business, its PIN is cleared, and both numbers are texted. So are
+        the other active Owners of every business the person belongs to.
       operationId: approveOwnerAction
       security: [{ bearer: [] }]
       parameters:
@@ -1543,7 +1545,7 @@ paths:
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`not_permitted`, `self_approval`, `user_held`."
+          description: "`not_permitted`, `self_approval`, `own_business`: the caller belongs to this business, `user_held`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`owner_action_not_found`, `owner_not_found`."

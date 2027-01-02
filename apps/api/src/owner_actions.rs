@@ -112,6 +112,10 @@ fn refusal(headers: &HeaderMap, command_key: &'static str, code: &str) -> Respon
             StatusCode::FORBIDDEN,
             "ask another staff member: this is your own account",
         ),
+        "own_business" => (
+            StatusCode::FORBIDDEN,
+            "ask another staff member: you belong to this business",
+        ),
         "organization_not_found" => (StatusCode::NOT_FOUND, "no such business"),
         "owner_action_not_found" => (StatusCode::NOT_FOUND, "no such request"),
         "owner_not_found" => (
@@ -317,14 +321,15 @@ async fn approve(
     }) = &result
         && approved["kind"] == "move_number"
     {
-        tell_both_numbers(pool, signed_in, delivery, id);
+        tell_of_move(pool, signed_in, delivery, id);
     }
     answer(&headers, COMMAND, StatusCode::OK, result)
 }
 
-/// Texts the old and the new number that the account moved. In its own task,
-/// once: a failure, or a shutdown, loses the text, never the move.
-fn tell_both_numbers(pool: PgPool, signed_in: SignedIn, delivery: OtpDelivery, action: Uuid) {
+/// Texts the old and the new number that the account moved, then the other
+/// Owners of every business the person belongs to. In its own task, once: a
+/// failure, or a shutdown, loses the text, never the move.
+fn tell_of_move(pool: PgPool, signed_in: SignedIn, delivery: OtpDelivery, action: Uuid) {
     let OtpDelivery::Sender(sender) = delivery else {
         return;
     };
@@ -336,6 +341,14 @@ fn tell_both_numbers(pool: PgPool, signed_in: SignedIn, delivery: OtpDelivery, a
                 let _ = sender.number_moved(&new, MovedNumber::New).await;
             }
             Ok(None) | Err(_) => warn!("the numbers of a moved account were not told"),
+        }
+        match db::co_owner_phones(&pool, &signed_in, action).await {
+            Ok(phones) => {
+                for phone in &phones {
+                    let _ = sender.number_moved(phone, MovedNumber::CoOwner).await;
+                }
+            }
+            Err(_) => warn!("the other Owners of a moved account were not told"),
         }
     });
 }
@@ -648,6 +661,52 @@ mod tests {
         assert_eq!(
             refused(old.await, StatusCode::UNAUTHORIZED).await,
             "unauthenticated"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_s_other_owners_are_texted_once_and_staff_in_the_business_are_refused() {
+        let shop = setup(60, 1).await;
+        let options = options().await;
+        let person = shop.owners[0].user_id;
+        let co_owner = testing::seed_user(&options, 61).await.user_id;
+        for _ in 0..2 {
+            let other = testing::seed_organization(&options, co_owner, "active").await;
+            testing::seed_member(&options, other, person, "owner", "active").await;
+        }
+        let member = testing::seed_user(&options, 62).await;
+        testing::seed_staff_grant(&options, member.user_id, "manage_owners").await;
+        let org = scanpay_types::OrganizationId::try_from(shop.org).unwrap();
+        testing::seed_member(&options, org, member.user_id, "manager", "active").await;
+
+        let forbidden = StatusCode::FORBIDDEN;
+        let asks = shop.ask(&member.bearer, &key(), shop.moves(69)).await;
+        assert_eq!(refused(asks, forbidden).await, "own_business");
+        let action = asked(shop.ask(&shop.one, &key(), shop.moves(69)).await).await;
+        let approves = shop
+            .decide(&member.bearer, &key(), &action, "approve")
+            .await;
+        assert_eq!(refused(approves, forbidden).await, "own_business");
+
+        let same = key();
+        for _ in 0..2 {
+            let moved = shop.decide(&shop.two, &same, &action, "approve").await;
+            assert_eq!(moved.status(), StatusCode::OK);
+        }
+        for _ in 0..100 {
+            if shop.texts.0.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let told = shop.texts.0.lock().unwrap().clone();
+        assert_eq!(
+            told,
+            [
+                (testing::seeded_phone(60), MovedNumber::Old),
+                (testing::seeded_phone(69), MovedNumber::New),
+                (testing::seeded_phone(61), MovedNumber::CoOwner),
+            ]
         );
     }
 

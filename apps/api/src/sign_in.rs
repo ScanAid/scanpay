@@ -62,16 +62,19 @@ pub trait CodeSender: Send + Sync {
     /// close until it is decided (slice 2f).
     fn alert<'a>(&'a self, phone: &'a PhoneE164) -> SendFuture<'a>;
 
-    /// Texts a number that ScanPay staff moved an account from it, or to it
+    /// Texts a number that ScanPay staff moved an account from it, or to it,
+    /// or that they moved the account of someone in its holder's business
     /// (slice S).
     fn number_moved<'a>(&'a self, phone: &'a PhoneE164, which: MovedNumber) -> SendFuture<'a>;
 }
 
-/// Which of a moved account's two numbers is texted.
+/// Who is texted about a moved account: its two numbers, and the other
+/// Owners of the businesses its person belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovedNumber {
     Old,
     New,
+    CoOwner,
 }
 
 /// How codes reach people (decided 17 Dec 2026).

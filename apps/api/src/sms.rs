@@ -31,6 +31,11 @@ const MOVED_FROM: &str = "Scanpay: this number no longer signs in to its Scanpay
 const MOVED_TO: &str = "Scanpay: your account now uses this number. Sign in with it, then set \
      your PIN again. If you didn't ask for this, contact Scanpay now.";
 
+/// What the other Owners of a moved person's businesses are texted (wording
+/// approved by Mwapsam 2 Jan 2027; owned by 03). It names neither the person nor the business.
+const MOVED_IN_BUSINESS: &str = "Scanpay: we changed the sign-in number of someone in a \
+     business you own. If you didn't expect this, contact Scanpay now.";
+
 impl CodeSender for SmsCodeSender {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a> {
         Box::pin(async move {
@@ -55,6 +60,7 @@ impl CodeSender for SmsCodeSender {
         let text = match which {
             MovedNumber::Old => MOVED_FROM,
             MovedNumber::New => MOVED_TO,
+            MovedNumber::CoOwner => MOVED_IN_BUSINESS,
         };
         Box::pin(async move {
             self.0.send(phone, text).await.map_err(|err| {
@@ -116,7 +122,7 @@ mod tests {
 
     #[test]
     fn slice_s_the_moved_number_texts_are_one_plain_message_each() {
-        for text in [MOVED_FROM, MOVED_TO] {
+        for text in [MOVED_FROM, MOVED_TO, MOVED_IN_BUSINESS] {
             assert!(text.is_ascii() && text.len() <= 160, "{}", text.len());
             assert!(!text.contains(|c: char| c.is_ascii_digit()));
         }

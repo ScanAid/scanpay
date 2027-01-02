@@ -360,3 +360,85 @@ async fn slice_s_a_number_moves_only_for_a_sole_owner_and_to_a_free_number() {
     assert_eq!(number_of(owner).await, [phone(100).as_str()]);
     assert_eq!(status(&shop.one, action).await, "pending");
 }
+
+#[tokio::test]
+async fn slice_s_staff_who_belong_to_the_business_neither_ask_nor_approve() {
+    let shop = shop(110, 2).await;
+    let (options, pool) = (options().await, pool().await);
+    let request = asks(shop.owners[0].user_id, "suspend", None);
+    let action = action_id(&succeeded(ask(&shop, &shop.one, &request).await));
+    for (n, role, status) in [
+        (112, "manager", "active"),
+        (113, "finance", "active"),
+        (114, "cashier", "suspended"),
+        (118, "viewer", "active"),
+    ] {
+        let member = staff(n).await;
+        testing::seed_member(&options, shop.org, member.user_id(), role, status).await;
+        let asked = ask(&shop, &member, &request).await;
+        assert_eq!(refused(asked), "own_business", "{role}");
+        let same = key();
+        for _ in 0..2 {
+            let answer = db::approve_owner_action(&pool, &member, same, "req", action).await;
+            assert_eq!(refused(answer), "own_business", "{role}, and a retry");
+        }
+    }
+    // The other Owner, who is on ScanPay's staff too.
+    let other = &shop.owners[1];
+    testing::seed_staff_grant(&options, other.user_id, "manage_owners").await;
+    let other = authenticate(&pool, &other.token).await.unwrap().unwrap();
+    assert_eq!(refused(ask(&shop, &other, &request).await), "own_business");
+    assert_eq!(refused(approve(&other, action).await), "own_business");
+    assert_eq!(status(&shop.one, action).await, "pending");
+
+    // Belonging to another business, or having left this one, bars nobody.
+    let elsewhere = testing::seed_user(&options, 117).await;
+    let elsewhere = testing::seed_organization(&options, elsewhere.user_id, "active").await;
+    let two = shop.two.user_id();
+    testing::seed_member(&options, elsewhere, two, "manager", "active").await;
+    testing::seed_member(&options, shop.org, two, "cashier", "departed").await;
+    assert_eq!(
+        succeeded(approve(&shop.two, action).await)["status"],
+        "approved"
+    );
+}
+
+#[tokio::test]
+async fn slice_s_the_other_owners_of_a_moved_persons_businesses_are_told() {
+    let shop = shop(120, 1).await;
+    let (options, pool) = (options().await, pool().await);
+    let person = shop.owners[0].user_id;
+    // The person is a Manager of one other business and an Owner of a second;
+    // user 121 owns both, and is one person to tell.
+    let co_owner = testing::seed_user(&options, 121).await.user_id;
+    for role in ["manager", "owner"] {
+        let org = testing::seed_organization(&options, co_owner, "active").await;
+        testing::seed_member(&options, org, person, role, "active").await;
+        if role == "owner" {
+            for (n, role, status) in [
+                (122, "owner", "active"),
+                (123, "owner", "suspended"),
+                (124, "manager", "active"),
+            ] {
+                let member = testing::seed_user(&options, n).await.user_id;
+                testing::seed_member(&options, org, member, role, status).await;
+            }
+        }
+    }
+    // A business the person left tells nobody.
+    let past = testing::seed_user(&options, 127).await.user_id;
+    let past = testing::seed_organization(&options, past, "active").await;
+    testing::seed_member(&options, past, person, "manager", "departed").await;
+
+    let request = asks(person, "move_number", Some(phone(129)));
+    let action = action_id(&succeeded(ask(&shop, &shop.one, &request).await));
+    let told = async |by: &SignedIn| {
+        let mut told = db::co_owner_phones(&pool, by, action).await.unwrap();
+        told.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        told
+    };
+    assert!(told(&shop.two).await.is_empty(), "not before the move");
+    succeeded(approve(&shop.two, action).await);
+    assert_eq!(told(&shop.two).await, [phone(121), phone(122)]);
+    assert!(told(&shop.one).await.is_empty(), "only who approved it");
+}

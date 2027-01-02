@@ -103,6 +103,20 @@ async fn lock_for_staff(tx: &mut CommandTx<Shared>) -> Result<bool, sqlx::Error>
     tx.fetch_scalar(sqlx::query_scalar(HOLDS)).await
 }
 
+/// Whether the staff member belongs to the organization, in any role and even
+/// while suspended: then they neither ask nor approve (decided by Mwapsam
+/// 2 Jan 2027).
+async fn belongs_here(tx: &mut CommandTx<Shared>, staff: Uuid) -> Result<bool, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                            WHERE user_id = $1)",
+        )
+        .bind(staff),
+    )
+    .await
+}
+
 /// Whether the organization's Owners still allow the change: exactly two
 /// active ones to suspend or remove one, and only this one to move a number.
 fn refused_by_owners(
@@ -169,7 +183,7 @@ pub async fn organization_owners(
 /// active Owners, or to move a sole Owner to a new number, and say how they
 /// checked the person's identity. Nothing changes until another staff member
 /// approves. Stored refusals: `not_permitted`, `own_account`,
-/// `owner_not_found`, `not_two_owners`, `not_sole_owner`, `phone_in_use`,
+/// `own_business`, `owner_not_found`, `not_two_owners`, `not_sole_owner`, `phone_in_use`,
 /// `owner_action_open` (one at a time for an organization).
 pub async fn request_owner_action(
     pool: &PgPool,
@@ -211,6 +225,9 @@ pub async fn request_owner_action(
                 let owner = request.owner_user_id();
                 if owner == staff {
                     return refuse("own_account");
+                }
+                if belongs_here(tx, staff).await? {
+                    return refuse("own_business");
                 }
                 let new_phone = match request.change() {
                     OwnerChange::MoveNumber { new_phone } => Some(new_phone.as_str().to_owned()),
@@ -307,7 +324,8 @@ impl Answer {
 }
 
 /// `approve_owner_action`: a second staff member approves, never the one who
-/// asked nor the Owner concerned (`self_approval`). The Owners are checked
+/// asked nor the Owner concerned (`self_approval`), nor anyone who belongs to
+/// the business (`own_business`). The Owners are checked
 /// again. A number moves now (`applied`); a suspension or removal is
 /// `approved` and organization carries it out, rechecking under its own lock.
 /// Stored refusals also: `owner_action_not_pending`, `owner_not_found`,
@@ -402,6 +420,9 @@ async fn decide(
                 }
                 if answer != Answer::Withdraw && (staff == requester || staff == owner) {
                     return refuse("self_approval");
+                }
+                if answer == Answer::Approve && belongs_here(tx, staff).await? {
+                    return refuse("own_business");
                 }
                 if status != "pending" {
                     return refuse("owner_action_not_pending");
@@ -553,6 +574,25 @@ pub async fn moved_numbers(
     read.finish().await?;
     Ok(found
         .and_then(|(old, new)| Some((PhoneE164::parse(&old).ok()?, PhoneE164::parse(&new).ok()?))))
+}
+
+/// Once a number has moved, the phones of the other active Owners of every
+/// business the moved person belongs to, for texting; each once. Only the
+/// staff member who approved the move gets any.
+pub async fn co_owner_phones(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    action: Uuid,
+) -> Result<Vec<PhoneE164>, sqlx::Error> {
+    let mut read = ReadTx::<Shared>::begin_user(pool, signed_in).await?;
+    let phones: Vec<(String,)> = read
+        .fetch_all(sqlx::query_as("SELECT shared.co_owner_phones($1)").bind(action))
+        .await?;
+    read.finish().await?;
+    Ok(phones
+        .iter()
+        .filter_map(|(phone,)| PhoneE164::parse(phone).ok())
+        .collect())
 }
 
 /// `end_owner_action`: organization's answer to an approved suspension or
