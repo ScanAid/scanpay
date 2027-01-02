@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod branch;
+pub mod business_lookup;
 pub mod cashier;
 pub mod device;
 pub mod outbox;
@@ -13,6 +14,7 @@ pub mod review_alert;
 pub mod staff;
 pub mod step_up;
 
+pub use business_lookup::{FoundBusiness, FoundBusinesses, FoundOwner, look_up_business};
 pub use owner_action::{
     OrganizationOwner, OrganizationOwners, OwnerAction, approve_owner_action, moved_numbers,
     organization_owners, owner_actions, reject_owner_action, request_owner_action,

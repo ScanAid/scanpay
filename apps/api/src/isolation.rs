@@ -2685,6 +2685,26 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         .await;
     assert_eq!(listed.status, StatusCode::FORBIDDEN, "{}", listed.text());
     assert!(!listed.text().contains(&owner_action));
+    // Nor can B look A up: the answer is the same for a number nobody has.
+    let mut answers = Vec::new();
+    for phone in [testing::seeded_phone(1), "+260979999999".to_owned()] {
+        let looked = client
+            .send(
+                Some("/v1/business-lookups"),
+                "POST",
+                "/v1/business-lookups",
+                &b_bearer,
+                Some(json!({ "owner_phone": phone })),
+            )
+            .await;
+        assert_eq!(
+            (looked.status, looked.code()),
+            (StatusCode::FORBIDDEN, "not_permitted")
+        );
+        assert!(!looked.text().contains(&a.as_uuid().to_string()));
+        answers.push(looked.code().to_owned());
+    }
+    assert_eq!(answers[0], answers[1]);
     // Staff reads of registrations (slice R3): B's Owner holds no grant, so
     // A's business answers as an unknown one does, and the list is refused
     // without naming any business.

@@ -560,6 +560,19 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     let sole_org = testing::seed_organization(&options, sole.user_id, "active").await;
     let sole_uri = format!("/v1/organizations/{}", sole_org.as_uuid());
     let (one, two) = (Some(&*owner_staff[0]), Some(&*owner_staff[1]));
+    let found = walk
+        .expect(
+            200,
+            "POST",
+            "/v1/business-lookups",
+            one,
+            Some(json!({ "owner_phone": testing::seeded_phone(9_103) })),
+        )
+        .await;
+    assert_eq!(
+        found["businesses"][0]["organization_id"],
+        json!(sole_org.as_uuid())
+    );
     walk.expect(200, "GET", &format!("{sole_uri}/owners"), one, None)
         .await;
     for how in ["withdraw", "reject", "approve"] {

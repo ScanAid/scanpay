@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod branch;
+pub mod business_lookup;
 pub mod cashier;
 pub mod device;
 pub mod outbox;

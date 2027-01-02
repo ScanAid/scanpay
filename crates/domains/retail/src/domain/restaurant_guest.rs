@@ -8,9 +8,9 @@ use uuid::Uuid;
 use super::restaurant_menu::check_option_ids;
 use super::restaurant_modifier::check_modifier_ids;
 
-/// The most lines one guest order holds (Proposed).
+/// The most lines one guest order holds (approved by Mwapsam 2 Jan 2027).
 pub const MAX_LINES: usize = 20;
-/// The most of one dish on a line (Proposed).
+/// The most of one dish on a line (approved by Mwapsam 2 Jan 2027).
 pub const MAX_QUANTITY: u32 = 99;
 const NOTE_MAX_CHARS: usize = 140;
 

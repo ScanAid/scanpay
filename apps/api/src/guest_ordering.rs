@@ -667,7 +667,7 @@ async fn v32_guests_are_limited_by_address_code_and_phone() {
             per_address,
             per_code,
             per_phone,
-            ..GuestQuotas::PROPOSED
+            ..GuestQuotas::APPROVED
         };
         let routes = crate::guest::routes(crate::guest::GuestState {
             pool: testing::app_pool(&options().await, 2).await,

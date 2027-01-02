@@ -1859,7 +1859,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000000`: branch phone and address
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** each branch's phone and address go on its receipts, and the Owner keeps them right (slice 2d, decided 27 Dec 2026).
 
 | # | Evidence |
@@ -1877,7 +1877,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000001`: a receipt keeps the shop's details
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** a reprint must show the name, TPIN, phone and address the receipt was issued with (slice 2d).
 
 | # | Evidence |
@@ -1895,7 +1895,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000002`: a step-up for a held offline sale
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** deciding a held offline sale on one's own phone takes a fresh check for each decision (slice 2f).
 
 | # | Evidence |
@@ -1913,7 +1913,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000003`: whom to text when a till can't close
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** each Owner and Manager is texted once when a cashier's held sales stop a close (slice 2f).
 
 | # | Evidence |
@@ -1931,7 +1931,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000004`: which tills are still connected
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** an Owner or Manager closes a lost till's session from elsewhere, and only once its device is revoked (slice 2c; open items decided by Mwapsam 2 Jan 2027).
 
 | # | Evidence |
@@ -1949,7 +1949,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000005`: a count made elsewhere
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** an Owner or Manager counting a lost till isn't in any cashier session there, and the count must not be put down to another till's cashier (slice 2c).
 
 | # | Evidence |
@@ -1967,7 +1967,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000006`: an approval that needs a step-up
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** approving a lost till's difference on one's own phone takes a second check, as the decision of 27 Dec 2026 says (slice 2c).
 
 | # | Evidence |
@@ -1985,7 +1985,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000007`: guests order from their phones
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** V32, M3. Its design was approved by Mwapsam on 31 Dec 2026 (`docs/decisions/2026-12-31-restaurant-menu-guest-ordering-migration-design.md`); this is the migration that design allows to be drafted.
 
 | # | Evidence |
@@ -2003,7 +2003,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000008`: ScanPay staff actions on Owners
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open. **Read this one closely: it lets ScanPay staff change who can sign in to a business.**
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: it lets ScanPay staff change who can sign in to a business.**
 - **Why:** slice S, decided by Mwapsam on 27 Dec 2026 (`docs/decisions/2026-12-27-android-design-alignment.md`).
 
 | # | Evidence |
@@ -2017,4 +2017,40 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests: `owner_action_tables.rs`, `owner_actions.rs` in shared and in organization, `sign_in.rs` (the old number can't sign in), and the worker's `dispatch.rs` end to end. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
 | 8 | **Concurrency.** Commands lock the business; organization rechecks the two Owners under its own lock. A sign-in, refresh or business selection under way when a number moves ends before it and is revoked with the rest, or is refused after it |
 | 9 | A new migration; no earlier one is edited. No backfill. Update the worker with the API: an older worker has no consumer for an approved action |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000009`: which users own which businesses
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** **Read this one closely: its policy lets the contract role read active Owners across businesses.**
+- **Why:** ScanPay staff find a business by its Owner's number (decided by Mwapsam 2 Jan 2027).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000009_organization_active_owners_view.sql`, in the `organization` schema only |
+| 2 | Opens with the guard. One view, `active_owners_v1`, owned by `organization_contract` |
+| 3 | SELECT on the view for `shared_auth` only; no producer can read it (`slice_s_no_runtime_role_reads_owners_across_businesses`) |
+| 4 | **One new policy on `memberships`, for `organization_contract`:** rows of active Owners, and only when no organization is in context. The role's other views over `memberships` filter by organization or by user themselves, so they show what they did; the same test checks `member_permissions_v1` |
+| 5 | The view holds an organization id and a user id: no name, number or role |
+| 6 | No existing table, view, function or grant changes |
+| 7 | Tests: `business_lookup_tables.rs`, seen failing without the migration. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | Read only; no locking or ordering concern |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000010`: finding a business by an Owner's number
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.**
+- **Why:** as `20270104000009`. A TPIN needs no function: `manage_owners` staff already read `organizations` (`20270104000008`).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000010_shared_business_lookup.sql`, in the `shared` schema only. It reads organization through `active_owners_v1`, never its tables |
+| 2 | Opens with the guard. Two functions owned by `shared_auth`: `businesses_owned_by_phone` and `owners_of_businesses` |
+| 3 | EXECUTE for `shared_producer` only, revoked from PUBLIC. No new table right for any role |
+| 4 | Each function checks `holds_staff_scope('manage_owners')` itself and answers nobody else. Both are empty while an organization is in context |
+| 5 | They give ids and Owners' names, never a number. An unknown number, a Manager's and a suspended Owner's all find nothing |
+| 6 | **One existing constraint widened:** `command_keys_platform_kinds` also allows `look_up_business`; its other kinds are as `20261228000007` left them |
+| 7 | Tests: `business_lookup_tables.rs` (roles), `business_lookup.rs` in shared (audit, retries, a revoked grant), `owner_actions.rs` in the API. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | Replacing the constraint locks `shared.command_keys` while it checks every row; run it when shops are quiet, with the rest of `20270104…` |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
 | 10 | Pending: complete on the pull request |

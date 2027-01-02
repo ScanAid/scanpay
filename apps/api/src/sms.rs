@@ -24,8 +24,8 @@ fn message(code: &OtpCode) -> String {
 const REVIEW_ALERT: &str = "Scanpay: a till can't close until an offline sale is checked. \
      Open Scanpay, or go to the till, to accept or reject it.";
 
-/// What a moved account's two numbers are texted (slice S; wording Proposed;
-/// owned by 03). Neither names the other number, the person or the business.
+/// What a moved account's two numbers are texted (slice S; wording
+/// approved by Mwapsam 2 Jan 2027; owned by 03). Neither names the other number, the person or the business.
 const MOVED_FROM: &str = "Scanpay: this number no longer signs in to its Scanpay account. \
      If you didn't ask for this, contact Scanpay now.";
 const MOVED_TO: &str = "Scanpay: your account now uses this number. Sign in with it, then set \

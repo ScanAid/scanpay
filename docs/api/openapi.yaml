@@ -1286,6 +1286,81 @@ paths:
           description: "`grant_not_active`, `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/business-lookups:
+    post:
+      tags: [staff]
+      summary: Find a business by its TPIN or an Owner's number
+      description: |
+        For ScanPay staff holding `manage_owners`, to find the business of an
+        Owner they act on. Send exactly one of `tpin` and `owner_phone`, whole:
+        part of one, or a name, finds nothing. `owner_phone` matches the number
+        an active Owner signs in with. Finding none is `200` with an empty
+        list. At most 20 are listed; `more` says others match. No phone number
+        is returned: read the business's Owners for the numbers to call back.
+        Every lookup is audited as the caller's, with the businesses found and
+        without the number or TPIN. A retry with the same key finds the same
+        businesses, with their names and Owners as they are now.
+      operationId: lookUpBusiness
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                tpin: { type: string, pattern: "^[0-9]{10}$" }
+                owner_phone: { type: string, description: "E.164, such as `+260971234567`." }
+      responses:
+        "200":
+          description: The businesses found, possibly none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [businesses, more]
+                properties:
+                  businesses:
+                    type: array
+                    maxItems: 20
+                    items:
+                      type: object
+                      required: [organization_id, legal_name, trading_name, owners]
+                      properties:
+                        organization_id: { type: string, format: uuid }
+                        legal_name: { type: string }
+                        trading_name: { type: [string, "null"] }
+                        owners:
+                          type: array
+                          description: Active Owners; empty until the first has joined.
+                          items:
+                            type: object
+                            required: [user_id, display_name]
+                            properties:
+                              user_id: { type: string, format: uuid }
+                              display_name: { type: [string, "null"] }
+                  more: { type: boolean }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` (not exactly one of the two), `invalid_tpin`, `invalid_phone`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/organizations/{id}/owners:
     get:
       tags: [staff]
@@ -3834,8 +3909,8 @@ paths:
         go straight to the kitchen. The server prices every dish from today's
         menu. `guest_order_id` is a UUID v7 the phone makes, and is the order's
         idempotency key: the same id, phone and dishes returns the same order,
-        anything else is refused. One order may wait for each phone
-        (Proposed). Starts no payment. Audited as `send_guest_order`.
+        anything else is refused. One order may wait for each phone.
+        Starts no payment. Audited as `send_guest_order`.
       operationId: sendGuestOrder
       security: []
       parameters:
@@ -3928,8 +4003,8 @@ paths:
       summary: Hold what this guest will pay of the table's bill
       description: |
         V32, M2 and M3. As `POST /v1/restaurant/bills/{id}/shares`, for a phone
-        staff confirmed: held for 10 minutes, one at a time for each phone
-        (Proposed). It pays nothing: the guest pays staff, who record it
+        staff confirmed: held for 10 minutes (Proposed), one at a time for each
+        phone. It pays nothing: the guest pays staff, who record it
         against the share. Audited as `hold_guest_share`.
       operationId: holdGuestShare
       security: []

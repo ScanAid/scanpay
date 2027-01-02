@@ -97,7 +97,7 @@ People: one Owner, alone in a new organization; they also operate the till.
 2. `POST /v1/sales/{id}/tenders` with a part-cash tender, then with `origin: recorded_external`. **Expect:** both refused `422 tender_kind_disabled`, and nothing recorded.
 3. One cash tender for the whole amount. **Expect:** works as before.
 
-**Part 2, setting on.** Only if Mwapsam approves turning it on for staging; record the change in the configuration record.
+**Part 2, setting on.** Mwapsam approved turning it on for staging on 2 Jan 2027 (section C). Run part 1 first, while it is still off.
 1. Set `POS_RECORDED_TENDERS=true`, then `docker compose --profile staging up -d --no-deps api`.
 2. A sale paid part cash, part recorded:
    - it stays open until covered;
@@ -117,5 +117,5 @@ One row per environment, filled in when a value is set or changed:
 
 | Environment | `POS_RECORDED_TENDERS` | Customer records reachable | Decided by | Date | Reason |
 | --- | --- | --- | --- | --- | --- |
-| staging | | yes (no switch exists; see the V24 decision pack) | | | |
+| staging | `true` (decided; **not yet set on the host**: whoever sets it adds the date here) | yes (no switch exists; see the V24 decision pack) | Mwapsam (recorded tenders only) | 2 Jan 2027 | Mwapsam's instruction. Split Restaurant bills and recorded card or mobile money payments are refused without it |
 | production | not deployed | not deployed | | | |

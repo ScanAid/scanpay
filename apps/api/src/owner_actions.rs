@@ -1,6 +1,8 @@
 //! ScanPay staff actions on Owners (slice S; decided by Mwapsam 27 Dec 2026).
 //! Staff holding `manage_owners`, never a business's own members:
 //!
+//! - `POST /v1/business-lookups`: find a business by its exact TPIN or an
+//!   Owner's number; audited.
 //! - `GET /v1/organizations/{id}/owners`: its active Owners and their numbers.
 //! - `POST /v1/organizations/{id}/owner-actions`: ask to suspend or remove one
 //!   of exactly two, or to move a sole Owner to a new number, saying how the
@@ -23,7 +25,9 @@ use axum::{
 };
 use scanpay_shared::{
     db,
-    domain::{owner_action::OwnerActionRequest, registration::EndReason},
+    domain::{
+        business_lookup::BusinessLookup, owner_action::OwnerActionRequest, registration::EndReason,
+    },
 };
 use scanpay_tx::{CommandError, Completed, Outcome, SignedIn};
 use scanpay_types::PhoneE164;
@@ -44,6 +48,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 
 pub fn routes(api: Api, delivery: OtpDelivery) -> Router {
     Router::new()
+        .route("/v1/business-lookups", post(look_up))
         .route("/v1/organizations/{id}/owners", get(owners))
         .route("/v1/organizations/{id}/owner-actions", post(request))
         .route("/v1/owner-actions", get(list))
@@ -69,6 +74,13 @@ struct RequestBody {
 #[serde(deny_unknown_fields)]
 struct RejectBody {
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookupBody {
+    tpin: Option<String>,
+    owner_phone: Option<String>,
 }
 
 fn bad_request(headers: &HeaderMap, code: &str, message: &str) -> Response {
@@ -173,6 +185,35 @@ fn answer(
             ..
         }) => refusal(headers, command_key, &code),
         Err(err) => failure(headers, command_key, err),
+    }
+}
+
+async fn look_up(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    body: Result<Json<LookupBody>, JsonRejection>,
+) -> Response {
+    const COMMAND: &str = "look_up_business";
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let lookup = match BusinessLookup::new(body.tpin.as_deref(), body.owner_phone.as_deref()) {
+        Ok(lookup) => lookup,
+        Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
+    };
+    match db::look_up_business(&pool, &signed_in, key, request_id(&headers), &lookup).await {
+        Ok(found) => {
+            info!(command_key = COMMAND, outcome = "succeeded");
+            Json(found).into_response()
+        }
+        Err(err) => failure(&headers, COMMAND, err),
     }
 }
 
@@ -679,5 +720,62 @@ mod tests {
         let action = asked(two.ask(&two.one, &key(), two.suspends()).await).await;
         let rejected = two.decide(&two.two, &key(), &action, "reject").await;
         assert_eq!(json_body(rejected).await["status"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn slice_s_staff_look_up_a_business_by_tpin_or_an_owners_number() {
+        let shop = setup(50, 2).await;
+        let uri = "/v1/business-lookups";
+        let look = async |bearer: &str, key: Option<&str>, body: Value| {
+            shop.send("POST", uri, bearer, key, Some(body)).await
+        };
+        let by_phone = json!({ "owner_phone": testing::seeded_phone(51) });
+        let same = key();
+        let found = look(&shop.one, Some(&same), by_phone.clone()).await;
+        assert_eq!(found.status(), StatusCode::OK);
+        let found = json_body(found).await;
+        let businesses = found["businesses"].as_array().unwrap();
+        assert_eq!(businesses.len(), 1);
+        assert_eq!(businesses[0]["organization_id"], json!(shop.org));
+        assert_eq!(businesses[0]["owners"].as_array().unwrap().len(), 2);
+        assert_eq!(found["more"], false);
+        let again = look(&shop.one, Some(&same), by_phone.clone()).await;
+        assert_eq!(json_body(again).await, found);
+
+        let by_tpin = json!({ "tpin": "5550005550" });
+        let changed = look(&shop.one, Some(&same), by_tpin.clone()).await;
+        assert_eq!(
+            refused(changed, StatusCode::CONFLICT).await,
+            "idempotency_conflict"
+        );
+        let nothing = look(&shop.one, Some(&key()), by_tpin).await;
+        assert_eq!(nothing.status(), StatusCode::OK);
+        assert_eq!(json_body(nothing).await["businesses"], json!([]));
+
+        for (body, code) in [
+            (json!({}), "invalid_request"),
+            (
+                json!({ "tpin": "5550005550", "owner_phone": "+260971234567" }),
+                "invalid_request",
+            ),
+            (json!({ "name": "Shop" }), "invalid_request"),
+            (json!({ "tpin": "555" }), "invalid_tpin"),
+            (json!({ "owner_phone": "0971" }), "invalid_phone"),
+        ] {
+            let bad = look(&shop.one, Some(&key()), body).await;
+            assert_eq!(refused(bad, StatusCode::BAD_REQUEST).await, code);
+        }
+        let keyless = look(&shop.one, None, by_phone.clone()).await;
+        assert_eq!(
+            refused(keyless, StatusCode::BAD_REQUEST).await,
+            "invalid_idempotency_key"
+        );
+        let owner = look(&shop.owners[0].bearer, Some(&key()), by_phone.clone()).await;
+        assert_eq!(refused(owner, StatusCode::FORBIDDEN).await, "not_permitted");
+        let nobody = look("Bearer nobody", Some(&key()), by_phone).await;
+        assert_eq!(
+            refused(nobody, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
     }
 }

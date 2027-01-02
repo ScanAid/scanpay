@@ -7,7 +7,7 @@ A staff grant (`shared.staff_grants`) lets one ScanPay person do one kind of thi
 | Scope | What it allows | Built |
 | --- | --- | --- |
 | `register_business` | `POST /v1/organizations`: create a business for its owner's phone, with its TPIN. The owner then accepts the founding claim and becomes Owner | Yes (slice R) |
-| `manage_owners` | Staff actions on Owners (switch off one of exactly two Owners, move a lost number), each approved by a second staff member (`GET /v1/organizations/{id}/owners`, `/v1/owner-actions`). Finding a business by name or TPIN needs `register_business`; with this scope alone, its id must be known | Yes (slice S, 2 Jan 2027; migration `20270104000008` awaiting approval) |
+| `manage_owners` | Staff actions on Owners (switch off one of exactly two Owners, move a lost number), each approved by a second staff member (`GET /v1/organizations/{id}/owners`, `/v1/owner-actions`). They find the business by its exact TPIN or an active Owner's number (`POST /v1/business-lookups`, audited; 2 Jan 2027, its migrations `20270104000009` and `20270104000010` await approval). Searching by name needs `register_business` | Yes (slice S, 2 Jan 2027; migration `20270104000008` approved by Mwapsam 2 Jan 2027) |
 
 One scope never implies another. A grant ends once, by revocation, and is never edited.
 

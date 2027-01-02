@@ -104,6 +104,10 @@ Guests can order only once an Owner or Manager switches it on for a branch (`PUT
 
 Run it before the new API and worker. Update the worker before any staff member uses it: an older worker has no consumer for `owner_action.approved`, so an approved suspension would stay `approved` and never be carried out. Give `manage_owners` to at least two people (`staff-grants.md`).
 
+## `20270104000009` and `20270104000010` (finding a business for a staff action)
+
+Run both before the new API: `POST /v1/business-lookups` uses them. An older API works on them unchanged, and no data is moved.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

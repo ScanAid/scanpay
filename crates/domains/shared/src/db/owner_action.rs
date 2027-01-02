@@ -20,7 +20,7 @@ use crate::domain::{
     registration::EndReason,
 };
 
-const HOLDS: &str = "SELECT shared.holds_staff_scope('manage_owners')";
+pub(super) const HOLDS: &str = "SELECT shared.holds_staff_scope('manage_owners')";
 const OWNERS: &str = "SELECT user_id, display_name, phone_e164 \
                       FROM shared.organization_owners() ORDER BY user_id";
 /// The newest actions are listed, at most this many.

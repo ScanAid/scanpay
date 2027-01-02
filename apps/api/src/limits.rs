@@ -364,8 +364,8 @@ pub struct GuestQuotas {
 }
 
 impl GuestQuotas {
-    /// Proposed (M3, 2 Jan 2027).
-    pub const PROPOSED: GuestQuotas = GuestQuotas {
+    /// M3, approved by Mwapsam 2 Jan 2027.
+    pub const APPROVED: GuestQuotas = GuestQuotas {
         per_address: 600,
         per_code: 120,
         per_phone: 30,
@@ -385,7 +385,7 @@ struct GuestInner {
 
 impl Default for GuestLimits {
     fn default() -> Self {
-        GuestLimits::new(GuestQuotas::PROPOSED)
+        GuestLimits::new(GuestQuotas::APPROVED)
     }
 }
 
