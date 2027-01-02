@@ -13,6 +13,10 @@ pub const MAX_LINES: usize = 20;
 /// The most of one dish on a line (approved by Mwapsam 2 Jan 2027).
 pub const MAX_QUANTITY: u32 = 99;
 const NOTE_MAX_CHARS: usize = 140;
+/// The most orders that wait for staff at one table, each from a phone they
+/// haven't confirmed, so one table's never hide another's in the branch's list
+/// (approved by Mwapsam 2 Jan 2027, review of PR 35).
+pub const MAX_WAITING: i64 = 10;
 
 /// Why a guest's order or a branch's setting is refused. The codes are part of
 /// the API contract; never change one.

@@ -1697,6 +1697,21 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &d_pos,
         )
         .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/sittings/{id}/refuse-orders",
+            (
+                &format!("/v1/restaurant/sittings/{c_sitting}/refuse-orders"),
+                reason.clone(),
+            ),
+            (
+                &format!("/v1/restaurant/sittings/{}/refuse-orders", nobody()),
+                reason.clone(),
+            ),
+            &d_pos,
+        )
+        .await;
     // A guest at C's table orders none of D's dishes, as one nobody sells.
     let d_table = client
         .own(

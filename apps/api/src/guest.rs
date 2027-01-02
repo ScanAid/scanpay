@@ -132,6 +132,14 @@ fn guest_refusal(headers: &HeaderMap, code: &str) -> Option<Response> {
             StatusCode::CONFLICT,
             "your last order still waits for staff; they confirm it first",
         ),
+        "too_many_orders_waiting" => (
+            StatusCode::CONFLICT,
+            "staff are still answering this table's other orders; ask them, or try again soon",
+        ),
+        "other_table_code" => (
+            StatusCode::CONFLICT,
+            "this code is another table's; start again there, or scan your own table's",
+        ),
         "order_has_bill" => (
             StatusCode::CONFLICT,
             "the table has its bill; ask staff to order more",
@@ -317,8 +325,23 @@ async fn sitting(
     }
 }
 
-/// The phone's token says where it sits. Only one that never ordered is asked
-/// for the table's code, so a code replaced mid-meal stops no one.
+/// The working code sent with a token already used, if any. A missing,
+/// malformed, unknown or replaced one is none, and stops no one.
+async fn scanned_again(
+    state: &GuestState,
+    headers: &HeaderMap,
+) -> Result<Option<GuestCode>, Box<Response>> {
+    let Some(code) = header_text(headers, "guest-code").and_then(|raw| raw.parse().ok()) else {
+        return Ok(None);
+    };
+    find_table_code(&state.pool, &code)
+        .await
+        .map_err(|err| Box::new(error::internal(headers, &err, "find_table_code")))
+}
+
+/// The phone's token says where it sits. Only one that never ordered needs
+/// the table's code, so a code replaced mid-meal stops no one; but one that
+/// works at another table stops the order, for the guest has moved.
 async fn order(
     State(state): State<GuestState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -331,10 +354,13 @@ async fn order(
     let Some(token) = header_text(&headers, "guest-token").and_then(|raw| raw.parse().ok()) else {
         return unauthenticated(&headers);
     };
-    let caller = match phone(&state, &headers, &token).await {
-        Ok(Some(guest)) => GuestCaller::Seated(guest),
+    let (caller, again) = match phone(&state, &headers, &token).await {
+        Ok(Some(guest)) => match scanned_again(&state, &headers).await {
+            Ok(code) => (GuestCaller::Seated(guest), code),
+            Err(response) => return *response,
+        },
         Ok(None) => match scanned(&state, &headers).await {
-            Ok(code) => GuestCaller::AtTable(code),
+            Ok(code) => (GuestCaller::AtTable(code), None),
             Err(response) => return *response,
         },
         Err(response) => return *response,
@@ -345,6 +371,7 @@ async fn order(
     let sent = db::send_guest_order(
         &state.pool,
         &caller,
+        again,
         &token,
         request_id(&headers),
         body.guest_order_id,

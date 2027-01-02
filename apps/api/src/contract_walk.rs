@@ -2055,9 +2055,22 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "kind": "all" })),
     )
     .await;
-    walk.expect(200, "GET", "/v1/guest/sitting", None, None)
+    let mine = walk
+        .expect(200, "GET", "/v1/guest/sitting", None, None)
         .await;
     walk.guest.clear();
+    // Everything waiting at the table is refused at once: nothing, here.
+    walk.expect(
+        200,
+        "POST",
+        &format!(
+            "/v1/restaurant/sittings/{}/refuse-orders",
+            text(&mine, "sitting_id")
+        ),
+        Some(&cafe_pos),
+        Some(json!({ "reason": "Not seated" })),
+    )
+    .await;
     // A sitting no one confirmed is ended by staff.
     let other = walk
         .expect(

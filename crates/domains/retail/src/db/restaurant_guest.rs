@@ -25,7 +25,9 @@ use super::restaurant_bill_share::{ShareMaker, make_share};
 use super::restaurant_kitchen;
 use super::restaurant_order::{Recorder, next_record, price_line, record_line, table_is_busy};
 use crate::domain::restaurant_bill_share::ShareRequest;
-use crate::domain::restaurant_guest::{GuestLine, GuestRefusal, canonical, check_lines};
+use crate::domain::restaurant_guest::{
+    GuestLine, GuestRefusal, MAX_WAITING, canonical, check_lines,
+};
 use crate::domain::restaurant_order::{OrderStatus, check_open, check_order_id};
 
 /// A guest order `g`, in sitting `gs` at table `gt`, as staff and its own
@@ -340,9 +342,12 @@ async fn phone_of(tx: &mut CommandTx<Retail>, phone: Uuid) -> Result<(bool, bool
 
 /// `send_guest_order` (V32, M3): what a guest's phone sends from its table.
 /// `caller` is the phone when `token` has ordered before, else the code it
-/// scanned. Keyed by the order id the phone made (a v7 id), and the same id
-/// with other dishes, or from another phone, is refused the same way. The server
-/// prices every dish as the menu has it now.
+/// scanned. `scanned` is the working code sent with a used token, if any: one
+/// for elsewhere means the guest moved, so nothing goes to their old table
+/// (`other_table_code`); a replaced one is no code, and stops nobody. Keyed by
+/// the order id the phone made (a v7 id), and the same id with other dishes,
+/// or from another phone, is refused the same way. The server prices every
+/// dish as the menu has it now.
 ///
 /// A phone's first order waits for staff, and starts the table's sitting if
 /// it has none; one from a phone they confirmed goes straight onto the
@@ -352,11 +357,14 @@ async fn phone_of(tx: &mut CommandTx<Retail>, phone: Uuid) -> Result<(bool, bool
 /// `answer_repeated`. Stored: `product_not_enabled`, `order_id_invalid`,
 /// `code_not_found`, `table_code_required`, `ordering_closed` (off, or the
 /// till isn't open), `table_served_by_staff`, `sitting_closed`,
-/// `phone_blocked`, `order_waiting` (this phone's last one still waits),
+/// `other_table_code`, `phone_blocked`, `order_waiting` (this phone's last one
+/// still waits), `too_many_orders_waiting` (the table's, from phones not
+/// confirmed: [`MAX_WAITING`]),
 /// `order_has_bill`, `too_many_lines`, and [`price_line`]'s. Audited.
 pub async fn send_guest_order(
     pool: &PgPool,
     caller: &GuestCaller,
+    scanned: Option<GuestCode>,
     token: &GuestToken,
     correlation_id: &str,
     guest_order_id: Uuid,
@@ -379,7 +387,7 @@ pub async fn send_guest_order(
     let caller = *caller;
     CommandTx::run_guest(pool, &caller, command, |tx: &mut CommandTx<Retail>| {
         let lines = lines.clone();
-        Box::pin(async move { send(tx, caller, token_hash, guest_order_id, &lines).await })
+        Box::pin(async move { send(tx, caller, scanned, token_hash, guest_order_id, &lines).await })
     })
     .await
 }
@@ -388,9 +396,19 @@ fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
     Ok(Decision::Refuse { code })
 }
 
+/// Whether a working code is this sitting's table's, or its branch's for the
+/// menu alone.
+fn is_here(code: &GuestCode, sitting: &Sitting) -> bool {
+    code.table_id()
+        .map_or(code.branch_id() == sitting.branch, |table| {
+            table == sitting.table
+        })
+}
+
 async fn send(
     tx: &mut CommandTx<Retail>,
     caller: GuestCaller,
+    scanned: Option<GuestCode>,
     token_hash: [u8; 32],
     guest_order: Uuid,
     lines: &[GuestLine],
@@ -416,6 +434,9 @@ async fn send(
             None => return refuse("sitting_closed"),
         },
     };
+    if scanned.is_some_and(|code| !is_here(&code, &sitting)) {
+        return refuse("other_table_code");
+    }
     let (confirmed, blocked) = phone_of(tx, phone).await?;
     if blocked {
         return refuse("phone_blocked");
@@ -441,6 +462,21 @@ async fn send(
         .await?;
     if waits {
         return refuse("order_waiting");
+    }
+    if !confirmed {
+        // Under the sitting's lock, so two phones never take the last place.
+        let waiting: i64 = tx
+            .fetch_scalar(
+                sqlx::query_scalar(
+                    "SELECT count(*) FROM retail.restaurant_guest_orders \
+                     WHERE sitting_id = $1 AND state = 'waiting'",
+                )
+                .bind(sitting.id),
+            )
+            .await?;
+        if waiting >= MAX_WAITING {
+            return refuse("too_many_orders_waiting");
+        }
     }
     let organization = tx.organization_id().as_uuid();
     tx.execute(
@@ -585,14 +621,13 @@ pub(super) async fn accept(
     Ok(Ok(()))
 }
 
-/// Closes a locked sitting. Orders still waiting in it are refused for the
-/// same reason.
-pub(super) async fn close(
+/// Refuses every order waiting in a locked sitting, and says how many.
+pub(super) async fn refuse_waiting(
     tx: &mut CommandTx<Retail>,
     sitting: Uuid,
     user: Uuid,
     reason: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<u64, sqlx::Error> {
     tx.execute(
         sqlx::query(
             "UPDATE retail.restaurant_guest_orders \
@@ -604,7 +639,18 @@ pub(super) async fn close(
         .bind(user)
         .bind(reason),
     )
-    .await?;
+    .await
+}
+
+/// Closes a locked sitting. Orders still waiting in it are refused for the
+/// same reason.
+pub(super) async fn close(
+    tx: &mut CommandTx<Retail>,
+    sitting: Uuid,
+    user: Uuid,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    refuse_waiting(tx, sitting, user, reason).await?;
     tx.execute(
         sqlx::query(
             "UPDATE retail.restaurant_sittings \
@@ -834,7 +880,9 @@ pub async fn read_guest_menu(pool: &PgPool, code: &GuestCode) -> Result<Value, C
 /// What a guest's phone shows of its own sitting: whether staff confirmed it,
 /// this phone's orders, and the table's bills once there are any (one, or each
 /// part staff split it into), with what is still owed on each and which shares
-/// are this phone's. Nothing of who paid or how.
+/// are this phone's. Nothing of who paid or how. The bills are shown only to a
+/// phone staff confirmed and haven't blocked: anyone with the code can send an
+/// order, and that alone shows them nothing of the table's.
 /// A closed sitting is still readable, so the guest sees it ended.
 /// Refused `product_not_enabled`.
 pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, CommandError> {
@@ -854,7 +902,8 @@ pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, Co
                 " ORDER BY g.sent_at, g.id)",
                 guest_orders_from!(),
                 "WHERE g.guest_phone_id = p.id), '[]'::json), \
-                   'bills', COALESCE((SELECT json_agg(json_build_object( \
+                   'bills', CASE WHEN p.confirmed_at IS NULL OR p.blocked_at IS NOT NULL \
+                                 THEN '[]'::json ELSE COALESCE((SELECT json_agg(json_build_object( \
                         'bill_id', b.id, \
                         'status', b.status, \
                         'currency', b.currency::text, \
@@ -884,7 +933,7 @@ pub async fn read_guest_sitting(pool: &PgPool, guest: Guest) -> Result<Value, Co
                         ORDER BY b.part_no) \
                       FROM retail.restaurant_bills b \
                       WHERE b.organization_id = s.organization_id AND b.order_id = s.order_id \
-                        AND b.status <> 'voided'), '[]'::json))::text \
+                        AND b.status <> 'voided'), '[]'::json) END)::text \
                  FROM retail.restaurant_guest_phones p \
                  JOIN retail.restaurant_sittings s \
                    ON s.organization_id = p.organization_id AND s.id = p.sitting_id \

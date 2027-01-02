@@ -6,8 +6,8 @@
 //! (`/v1/restaurant/guest-settings`), and the codes on its tables
 //! (`/v1/restaurant/guest-codes`). With a cashier token, holding
 //! `sale.create`, at any till of the branch: the orders that wait
-//! (`/v1/restaurant/guest-orders`), confirming or refusing one, and ending a
-//! sitting no one confirmed. An Owner or Manager (`till.manage`) also refuses
+//! (`/v1/restaurant/guest-orders`), confirming or refusing one, refusing all of
+//! a table's at once, and ending a sitting no one confirmed. An Owner or Manager (`till.manage`) also refuses
 //! one with their own token, or at another till with their PIN when its till is
 //! disconnected (slice 2c), so that till can close. An organization that doesn't run Restaurant is
 //! refused `product_not_enabled` on every route (POS-26); the organization
@@ -53,6 +53,7 @@ pub fn routes(api: Api, pepper: PinPepper) -> Router {
         .route("/v1/restaurant/guest-orders/{id}/confirm", post(confirm))
         .route("/v1/restaurant/guest-orders/{id}/refuse", post(deny))
         .route("/v1/restaurant/sittings/{id}/close", post(close))
+        .route("/v1/restaurant/sittings/{id}/refuse-orders", post(deny_all))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(Pepper(pepper)))
         .with_state(api)
@@ -96,6 +97,14 @@ struct RefuseBody {
 #[serde(deny_unknown_fields)]
 struct CloseBody {
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefuseAllBody {
+    reason: String,
+    #[serde(default)]
+    block_phones: bool,
 }
 
 fn refusal(headers: &HeaderMap, code: &str) -> Response {
@@ -398,4 +407,29 @@ async fn close(
     let result =
         db::close_sitting(&pool, &cashier, key, request_id(&headers), id, &body.reason).await;
     respond(&headers, "close_sitting", StatusCode::OK, result)
+}
+
+async fn deny_all(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+    body: Result<Json<RefuseAllBody>, JsonRejection>,
+) -> Response {
+    let cashier = match cashier(&pool, &limits, &headers).await {
+        Ok(cashier) => cashier,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let Ok(Path(id)) = id else {
+        return refusal(&headers, "sitting_not_found");
+    };
+    let Ok(Json(body)) = body else {
+        return invalid_request(&headers);
+    };
+    let (correlation, reason, block) = (request_id(&headers), &body.reason, body.block_phones);
+    let result =
+        db::refuse_waiting_orders(&pool, &cashier, key, correlation, id, reason, block).await;
+    respond(&headers, "refuse_waiting_orders", StatusCode::OK, result)
 }

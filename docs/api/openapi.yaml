@@ -3818,7 +3818,8 @@ paths:
         V32, M3. Permission `sale.create`, by anyone at any till of the
         branch, with a reason. Every order waiting in it is refused for the
         same reason. A sitting with an order ends when that is paid or
-        cancelled. Audited as `close_sitting`.
+        cancelled; to clear what waits there, use `refuse-orders`. Audited as
+        `close_sitting`.
       operationId: closeGuestSitting
       security: [{ cashier: [] }]
       parameters:
@@ -3870,6 +3871,70 @@ paths:
           description: "`sitting_closed` or `sitting_has_order` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/sittings/{id}/refuse-orders:
+    post:
+      tags: [restaurant]
+      summary: Refuse every order waiting at a table
+      description: |
+        V32, M3. Permission `sale.create`, by anyone at any till of the
+        branch, with one reason the guests see. Every order waiting in the
+        sitting is refused, whether or not the table already has an order;
+        what was accepted stays. `block_phones` also stops the phones that
+        sent them from ordering again in this sitting. A sitting no one
+        confirmed then ends, as when its last order is refused. Works with
+        ordering switched off. Audited as `refuse_waiting_orders`.
+      operationId: refuseWaitingGuestOrders
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each refusal. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                block_phones: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The sitting, and how many orders were refused.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sitting_id, table_id, state, refused_count]
+                properties:
+                  sitting_id: { type: string, format: uuid }
+                  table_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open, closed] }
+                  refused_count: { type: integer, minimum: 0, description: 0 when none waited. }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sitting_not_found`, also another branch's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sitting_closed` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/guest/menu:
     get:
       tags: [guest]
@@ -3909,7 +3974,8 @@ paths:
         go straight to the kitchen. The server prices every dish from today's
         menu. `guest_order_id` is a UUID v7 the phone makes, and is the order's
         idempotency key: the same id, phone and dishes returns the same order,
-        anything else is refused. One order may wait for each phone.
+        anything else is refused. One order may wait for each phone, and ten
+        at a table.
         Starts no payment. Audited as `send_guest_order`.
       operationId: sendGuestOrder
       security: []
@@ -3922,7 +3988,7 @@ paths:
         - name: Guest-Code
           in: header
           required: false
-          description: "The table's code. Needed until this token has ordered once; ignored after."
+          description: "The table's code. Needed until this token has ordered once. After that, one that works somewhere other than the phone's own table or branch menu is refused `other_table_code`; a replaced or unknown one is ignored, so a guest already seated goes on ordering."
           schema: { type: string, pattern: "^[A-Za-z0-9_-]{22}$" }
       requestBody:
         required: true
@@ -3966,7 +4032,7 @@ paths:
           description: "`code_not_found`: this token hasn't ordered and its code is missing, unknown or replaced. `product_not_found`, `modifier_not_found` or `option_not_found`: read the menu again (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`ordering_closed`: switched off, or its till isn't open; `table_code_required`: that code shows the menu only; `table_served_by_staff`; `sitting_closed`: make a new token and scan again; `order_waiting`; `order_has_bill`; a dish's own: `product_inactive`, `dish_off_today`, `choice_required`, `unit_price_too_high`, `too_many_lines` (stored). `idempotency_conflict`."
+          description: "`ordering_closed`: switched off, or its till isn't open; `table_code_required`: that code shows the menu only; `table_served_by_staff`; `sitting_closed`: make a new token and scan again; `other_table_code`: the guest moved, so make a new token there; `order_waiting`; `too_many_orders_waiting`: staff answer some first; `order_has_bill`; a dish's own: `product_inactive`, `dish_off_today`, `choice_required`, `unit_price_too_high`, `too_many_lines` (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/GuestRateLimited" }
   /v1/guest/sitting:
@@ -3976,8 +4042,8 @@ paths:
       description: |
         V32, M3. Whether staff confirmed the phone, what it ordered (not what
         others did) and, once the table has its bill (or each part staff split
-        it into), what is owed and the shares held or paid. Nothing of who paid, or how. Still readable
-        once `closed`.
+        it into), what is owed and the shares held or paid. Nothing of who paid, or how. The bill is shown
+        only to a phone that is `confirmed` and not `blocked`. Still readable once `closed`.
       operationId: readGuestSitting
       security: []
       parameters:
@@ -6756,7 +6822,8 @@ paths:
         reply send the same request with the same `Idempotency-Key` and the
         PIN typed again: it replays. **A Manager's own sale** is an Owner's to
         decide (`owner_required`), unless each active Owner may have made it
-        too.
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: acceptHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -6942,7 +7009,8 @@ paths:
         reply send the same request with the same `Idempotency-Key` and the
         PIN typed again: it replays. **A Manager's own sale** is an Owner's to
         decide (`owner_required`), unless each active Owner may have made it
-        too.
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: resolveHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -10595,7 +10663,8 @@ paths:
         reply send the same request with the same `Idempotency-Key` and the
         PIN typed again: it replays. **A Manager's own sale** is an Owner's to
         decide (`owner_required`), unless each active Owner may have made it
-        too.
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: acceptHeldTicketSale
       security: [{ bearer: [] }]
       parameters:
@@ -10905,7 +10974,7 @@ components:
         orders: { type: array, items: { $ref: "#/components/schemas/RestaurantGuestOrder" }, description: This phone's. }
         bills:
           type: array
-          description: "None until staff make the bill; then one, or each part when staff split it. What the table owes is the sum of `remaining_minor`."
+          description: "None until staff make the bill, and always none for a phone not `confirmed`, or `blocked`; then one, or each part when staff split it. What the table owes is the sum of `remaining_minor`."
           items:
             type: object
             required: [bill_id, status, currency, total_minor, remaining_minor, lines, shares]

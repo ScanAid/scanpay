@@ -182,6 +182,83 @@ async fn slice_2f_a_managers_own_sale_needs_an_owner() {
     succeeded(db::reject_held_sale(&pool, &owner, key(), "req", dropped, "no").await);
 }
 
+/// Naming a cashier doesn't take a Manager's sale past the Owner (review of
+/// PR 35): a second Manager neither accepts nor resolves one a Manager made,
+/// or may have made, whoever they say did.
+#[tokio::test]
+async fn slice_2f_naming_a_cashier_does_not_get_around_the_owner() {
+    let (pool, shop) = (pool().await, offline_shop(200).await);
+    let till = shop.cashier.till_id();
+    let close = async |who: &Cashier, session, counted| {
+        succeeded(db::close_till_session(&pool, who, key(), "req", session, k(counted)).await);
+    };
+    let open = async |who: &Cashier| {
+        let opened = db::open_till_session(&pool, who, key(), "req", till, k(0)).await;
+        uuid(&succeeded(opened), "till_session_id")
+    };
+    close(&shop.cashier, shop.till_session, 10_000).await;
+    let manager = at_till(&pool, &shop.manager, shop.org, till).await;
+    let theirs = open(&manager).await;
+    // The manager's, as the app says; a copy of one Ann has open; and one
+    // from an app that names no session.
+    let (mut made, mut copy, unclear) = (
+        two_sodas(&shop, 0, 1).await,
+        two_sodas(&shop, 0, 2).await,
+        two_sodas(&shop, 0, 3).await,
+    );
+    made.till_session_id = Some(theirs);
+    copy.till_session_id = Some(theirs);
+    close(&manager, theirs, 0).await;
+    let anns = open(&shop.cashier).await;
+    let lines = [db::SaleLineRequest {
+        product_id: shop.soda,
+        quantity: 2,
+    }];
+    succeeded(db::create_sale(&pool, &shop.cashier, "req", copy.sale_id, &lines).await);
+    for sale in [&made, &copy, &unclear] {
+        let held = succeeded(db::sync_sale(&pool, &shop.cashier, "req", sale).await);
+        assert_eq!(held["status"], "held_for_review", "{held}");
+    }
+
+    let second = second_manager(&shop, 209).await;
+    let second = Terminal::at_till(&shop.cashier, second.user_id());
+    let owner = Terminal::at_till(&shop.cashier, shop.owner.user_id());
+    let ann = Some(shop.cashier.user_id());
+    let accept = async |who: &Terminal, sale: Uuid| {
+        db::accept_held_sale(&pool, who, key(), "req", sale, None, ann).await
+    };
+    let resolve = async |who: &Terminal, resolution| {
+        let resolve = db::Resolve {
+            resolution,
+            reason: "Ann's",
+            stock: None,
+            made_by: ann,
+        };
+        db::resolve_held_sale(&pool, who, key(), "req", copy.sale_id, resolve).await
+    };
+    for answer in [
+        accept(&second, made.sale_id).await,
+        accept(&second, unclear.sale_id).await,
+        resolve(&second, db::Resolution::NewSale).await,
+        resolve(&second, db::Resolution::Reconcile).await,
+    ] {
+        assert_eq!(refused(answer), "owner_required");
+    }
+    let expected: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(amount_minor), 0)::bigint FROM retail.cash_movements \
+         WHERE till_session_id = $1",
+    )
+    .bind(anns)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(expected, 0, "nothing went into Ann's drawer");
+    // The Owner says who made them.
+    succeeded(accept(&owner, made.sale_id).await);
+    succeeded(accept(&owner, unclear.sale_id).await);
+    succeeded(resolve(&owner, db::Resolution::Reconcile).await);
+}
+
 #[tokio::test]
 async fn slice_2f_on_ones_own_phone_a_decision_takes_a_step_up_once() {
     let (pool, shop) = (pool().await, offline_shop(140).await);

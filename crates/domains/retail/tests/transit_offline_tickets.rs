@@ -1032,3 +1032,40 @@ async fn accountability_a_ticket_sale_goes_by_the_session_it_was_made_in() {
         "closed"
     );
 }
+
+/// As for a Retail sale (review of PR 35): a second Manager doesn't take a
+/// Manager's ticket sale past the Owner by naming the conductor.
+#[tokio::test]
+async fn slice_2f_naming_a_conductor_does_not_get_around_the_owner() {
+    let depot = depot(960).await;
+    let pool = pool().await;
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let till = depot.conductor.till_id();
+    let session = db::current_till_session(&pool, &depot.conductor).await;
+    let session = session.unwrap().unwrap().till_session_id;
+    let close = async |who: &Cashier, session, counted| {
+        succeeded(db::close_till_session(&pool, who, key(), "req", session, k(counted)).await);
+    };
+    let open = async |who: &Cashier| {
+        let opened = db::open_till_session(&pool, who, key(), "req", till, k(0)).await;
+        uuid(&succeeded(opened), "till_session_id")
+    };
+    close(&depot.conductor, session, 10_000).await;
+    let manager = at_till(&pool, &depot.manager_user, depot.org, till).await;
+    let theirs = open(&manager).await;
+    let one = || vec![ticket(15_000, false, None)];
+    let mut sale = made(&depot, trip, 0, 1, one()).await;
+    sale.till_session_id = Some(theirs);
+    close(&manager, theirs, 0).await;
+    open(&depot.conductor).await;
+    hold(&depot, &sale).await;
+
+    let second = signed_in(&pool, &member(depot.org, 969, "manager").await, depot.org).await;
+    let named = async |who: &SignedIn| {
+        let key = confirmed(who, "accept_held_ticket_sale").await;
+        let conductor = Some(depot.conductor.user_id());
+        db::accept_held_ticket_sale(&pool, who, key, "req", sale.sale_id, conductor).await
+    };
+    assert_eq!(refused(named(&second).await), "owner_required");
+    assert_eq!(succeeded(named(&depot.owner).await)["status"], "paid");
+}

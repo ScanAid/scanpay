@@ -587,6 +587,107 @@ async fn v32_staff_refuse_block_and_end_a_sitting_and_the_till_waits_for_them() 
     assert_eq!(staff(&close, count).await.0, 200, "nothing waits now");
 }
 
+/// Review of PR 35: staff answer a whole table at once.
+#[tokio::test]
+async fn v32_staff_refuse_every_order_waiting_at_a_table() {
+    let router = router().await;
+    let cafe = cafe(&router, 80).await;
+    let first = ordered(&router, &cafe, &token(80)).await;
+    let staff = async |uri: &str, body| cafe.staff(&router, &cafe.pos, "POST", uri, body).await;
+    let confirmed = staff(&format!("{WAITING}/{first}/confirm"), None).await;
+    let uri = format!(
+        "/v1/restaurant/sittings/{}/refuse-orders",
+        text(&confirmed, "sitting_id")
+    );
+    for n in 81..91 {
+        ordered(&router, &cafe, &token(n)).await;
+    }
+    let body = Some(sodas(&cafe, Uuid::now_v7(), 1));
+    let late = guest(&router, &cafe, &token(91), "POST", "/v1/guest/orders", body).await;
+    assert_eq!(code(&late), (409, "too_many_orders_waiting"));
+
+    for (body, want) in [
+        (json!({ "reason": " " }), "reason_required"),
+        (json!({ "reason": "a".repeat(201) }), "reason_too_long"),
+        (json!({ "reason": "a\u{7}" }), "reason_invalid"),
+        (json!({}), "invalid_request"),
+        (json!({ "reason": "x", "approver": 1 }), "invalid_request"),
+    ] {
+        assert_eq!(code(&staff(&uri, Some(body)).await), (400, want));
+    }
+    let body = json!({ "reason": "Not seated", "block_phones": true });
+    for (headers, want) in [
+        (&[][..], (401, "unauthenticated")),
+        (&[("authorization", &*cafe.owner)], (401, "unauthenticated")),
+        (
+            &[("authorization", &*cafe.pos)],
+            (400, "invalid_idempotency_key"),
+        ),
+    ] {
+        let answer = send(&router, "POST", &uri, headers, Some(body.clone())).await;
+        assert_eq!(code(&answer), want);
+    }
+    let nowhere = format!("/v1/restaurant/sittings/{}/refuse-orders", key());
+    for nowhere in [&*nowhere, "/v1/restaurant/sittings/x/refuse-orders"] {
+        let answer = staff(nowhere, Some(body.clone())).await;
+        assert_eq!(code(&answer), (404, "sitting_not_found"));
+    }
+
+    let same = key();
+    let headers = [("authorization", &*cafe.pos), ("idempotency-key", &*same)];
+    let all = send(&router, "POST", &uri, &headers, Some(body.clone())).await;
+    assert_eq!((all.0, &all.1["refused_count"]), (200, &json!(10)));
+    assert_eq!(all.1["state"], "open");
+    let again = send(&router, "POST", &uri, &headers, Some(body)).await;
+    assert_eq!(again, all);
+    let other = Some(json!({ "reason": "Not seated" }));
+    let other = send(&router, "POST", &uri, &headers, other).await;
+    assert_eq!(code(&other), (409, "idempotency_conflict"));
+    let waiting = cafe.staff(&router, &cafe.pos, "GET", WAITING, None).await;
+    assert_eq!(waiting.1["orders"], json!([]));
+}
+
+/// Review of PR 35: a used token with another table's working code.
+#[tokio::test]
+async fn v32_a_guest_who_moved_tables_is_told_to_start_again() {
+    let router = router().await;
+    let mut cafe = cafe(&router, 95).await;
+    let phone = token(95);
+    let first = ordered(&router, &cafe, &phone).await;
+    cafe.staff(
+        &router,
+        &cafe.pos,
+        "POST",
+        &format!("{WAITING}/{first}/confirm"),
+        None,
+    )
+    .await;
+    let orders = "/v1/guest/orders";
+    let table = json!({ "name": "Table 2" });
+    let table = cafe
+        .staff(
+            &router,
+            &cafe.owner,
+            "POST",
+            "/v1/restaurant/tables",
+            Some(table),
+        )
+        .await;
+    let table = json!({ "table_id": text(&table, "table_id") });
+    let moved = cafe
+        .staff(&router, &cafe.owner, "POST", CODES, Some(table))
+        .await;
+    let own = std::mem::replace(&mut cafe.code, text(&moved, "code"));
+    let body = || Some(sodas(&cafe, Uuid::now_v7(), 1));
+    let answer = guest(&router, &cafe, &phone, "POST", orders, body()).await;
+    assert_eq!(code(&answer), (409, "other_table_code"));
+    for fine in [&*own, "x", &"A".repeat(22)] {
+        let headers = [("guest-code", fine), ("guest-token", &*phone)];
+        let answer = send(&router, "POST", orders, &headers, body()).await;
+        assert_eq!((answer.0, &answer.1["state"]), (201, &json!("accepted")));
+    }
+}
+
 #[tokio::test]
 async fn v32_an_organization_that_runs_another_product_has_none_of_it() {
     let router = router().await;
@@ -632,6 +733,12 @@ async fn v32_an_organization_that_runs_another_product_has_none_of_it() {
             &cafe.pos,
             "POST",
             format!("/v1/restaurant/sittings/{}/close", key()),
+            Some(reason.clone()),
+        ),
+        (
+            &cafe.pos,
+            "POST",
+            format!("/v1/restaurant/sittings/{}/refuse-orders", key()),
             Some(reason),
         ),
     ] {

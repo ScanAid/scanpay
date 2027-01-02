@@ -570,8 +570,7 @@ pub(super) async fn dropped_by(
     if self_reviewed {
         return Ok(Ok(Some(SELF_REVIEWED)));
     }
-    let makers = presumed.map_or_else(|| possible.to_vec(), |maker| vec![maker]);
-    if an_owner_decides(tx, &makers, possible, reviewer).await? {
+    if an_owner_decides(tx, &taken_to_be(possible, presumed), possible, reviewer).await? {
         return Ok(Err("owner_required"));
     }
     if !possible.contains(&reviewer) {
@@ -593,6 +592,12 @@ pub(super) async fn dropped_by(
     } else {
         Ok(Some(MAY_HAVE_MADE))
     })
+}
+
+/// Whose sale it may be before a reviewer says: the `presumed` maker's, or
+/// any of the `possible` ones' when nobody is presumed.
+fn taken_to_be(possible: &[Uuid], presumed: Option<Uuid>) -> Vec<Uuid> {
+    presumed.map_or_else(|| possible.to_vec(), |maker| vec![maker])
 }
 
 /// Takes the transaction-scoped lock of a device's provisional references:
@@ -919,7 +924,9 @@ pub(super) fn session_named(session: Option<Uuid>) -> String {
 /// and the device's clock, are never enough alone. Refusals: `self_review` (the reviewer may
 /// have made it, so they don't say who did, unless they are the only active
 /// member), `maker_unclear` (nobody presumed, none named),
-/// `not_a_possible_maker`.
+/// `not_a_possible_maker`, and `owner_required` ([`an_owner_decides`]) for the
+/// one named and for whoever it was taken to be made by: naming a cashier
+/// doesn't take a Manager's sale past the Owner (review of PR 35).
 pub(super) async fn maker_of(
     tx: &mut CommandTx<Retail>,
     possible: &[Uuid],
@@ -935,10 +942,12 @@ pub(super) async fn maker_of(
         Some(named) if possible.contains(&named) => Ok(named),
         Some(_) => Err("not_a_possible_maker"),
     };
-    if let Ok(maker) = maker
-        && an_owner_decides(tx, &[maker], possible, reviewer).await?
-    {
-        return Ok(Err("owner_required"));
+    if let Ok(maker) = maker {
+        let mut makers = taken_to_be(possible, presumed);
+        makers.push(maker);
+        if an_owner_decides(tx, &makers, possible, reviewer).await? {
+            return Ok(Err("owner_required"));
+        }
     }
     Ok(maker)
 }

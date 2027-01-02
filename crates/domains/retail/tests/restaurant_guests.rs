@@ -139,8 +139,12 @@ async fn send_as(
     id: Uuid,
     lines: Vec<GuestLine>,
 ) -> Result<Completed, CommandError> {
+    let pool = pool().await;
     let caller = caller(code, token).await.expect("the code works");
-    db::send_guest_order(&pool().await, &caller, token, "req", id, lines).await
+    let scanned = find_table_code(&pool, &code.parse().unwrap())
+        .await
+        .unwrap();
+    db::send_guest_order(&pool, &caller, scanned, token, "req", id, lines).await
 }
 
 async fn send(
@@ -168,6 +172,19 @@ async fn sitting(token: &GuestToken) -> Value {
     let pool = pool().await;
     let guest = authenticate_guest(&pool, token).await.unwrap().unwrap();
     db::read_guest_sitting(&pool, guest).await.unwrap()
+}
+
+async fn refuse_all(who: &Cashier, sitting: Uuid, block: bool) -> Result<Completed, CommandError> {
+    db::refuse_waiting_orders(
+        &pool().await,
+        who,
+        key(),
+        "req",
+        sitting,
+        "Not seated",
+        block,
+    )
+    .await
 }
 
 /// The table's order, once staff confirmed someone there.
@@ -380,6 +397,7 @@ async fn v32_a_replaced_code_stops_at_once_and_who_is_seated_stays() {
     let late = db::send_guest_order(
         &pool().await,
         &held,
+        None,
         &phone(),
         "req",
         Uuid::now_v7(),
@@ -479,8 +497,9 @@ async fn v32_two_phones_at_once_share_one_sitting_and_one_phone_joins_once() {
     let token = phone();
     let scanned = caller(&other, &token).await.unwrap();
     let pool = pool().await;
-    let order =
-        async || db::send_guest_order(&pool, &scanned, &token, "req", Uuid::now_v7(), soda()).await;
+    let order = async || {
+        db::send_guest_order(&pool, &scanned, None, &token, "req", Uuid::now_v7(), soda()).await
+    };
     let (one, two) = tokio::join!(order(), order());
     let (stored, second) = match one.as_ref().map(|c| &c.outcome) {
         Ok(scanpay_tx::Outcome::Succeeded(_)) => (one, two),
@@ -547,10 +566,8 @@ async fn v32_a_guest_holds_a_share_and_only_staff_record_its_payment() {
     let mine = sitting(&token).await;
     assert_eq!(mine["bills"][0]["remaining_minor"], 5_000);
     assert_eq!(mine["bills"][0]["shares"][0]["mine"], true);
-    assert_eq!(
-        sitting(&friend).await["bills"][0]["shares"][0]["mine"],
-        false
-    );
+    let theirs = sitting(&friend).await;
+    assert_eq!(theirs["bills"], serde_json::json!([]), "not confirmed");
     let tenders = "SELECT count(*) FROM retail.restaurant_bill_tenders WHERE organization_id = $1";
     assert_eq!(count(&cafe, tenders).await, 0, "a hold pays nothing");
 
@@ -699,6 +716,171 @@ async fn v32_a_confirmed_table_ends_with_its_order_not_by_hand() {
     assert_eq!(sitting(&token).await["state"], "closed");
 }
 
+/// Review of PR 35: whoever holds a photo of the code reads nobody's bill.
+#[tokio::test]
+async fn v32_only_a_confirmed_phone_reads_the_tables_bill() {
+    let cafe = cafe(190).await;
+    let pool = pool().await;
+    let (guest, order) = seated(&cafe).await;
+    let friend = phone();
+    let theirs = sent(&cafe, &friend, vec![dish(cafe.soda, 1)]).await;
+    succeeded(confirm(&cafe.host, theirs).await);
+    let (ignored, refused, blocked) = (phone(), phone(), phone());
+    for (token, answer) in [
+        (&ignored, None),
+        (&refused, Some(false)),
+        (&blocked, Some(true)),
+    ] {
+        let id = sent(&cafe, token, vec![dish(cafe.soda, 1)]).await;
+        if let Some(block) = answer {
+            succeeded(refuse(&cafe.host, id, block).await);
+        }
+    }
+    succeeded(db::produce_bill(&pool, &cafe.waiter, key(), "req", order).await);
+    let holder = authenticate_guest(&pool, &guest).await.unwrap().unwrap();
+    let all = ShareRequest::All;
+    succeeded(db::hold_guest_share(&pool, holder, key(), "req", all, true).await);
+    for (token, mine) in [(&guest, true), (&friend, false)] {
+        let shown = sitting(token).await;
+        assert_eq!(shown["bills"][0]["shares"][0]["mine"], mine, "{shown}");
+    }
+    let bills = async |token| sitting(token).await["bills"].as_array().unwrap().len();
+    for token in [&ignored, &refused, &blocked] {
+        assert_eq!(bills(token).await, 0);
+        let orders = sitting(token).await["orders"].as_array().unwrap().len();
+        assert_eq!(orders, 1, "it still sees its own");
+    }
+}
+
+/// Review of PR 35: one table's phones never fill the branch's list, and
+/// staff clear them all at once.
+#[tokio::test]
+async fn v32_ten_orders_wait_at_a_table_and_staff_refuse_them_together() {
+    let cafe = cafe(200).await;
+    let pool = pool().await;
+    let (guest, order) = seated(&cafe).await;
+    let id = uuid(&sitting(&guest).await, "sitting_id");
+    let soda = || vec![dish(cafe.soda, 1)];
+    let crowd: Vec<GuestToken> = (0..10).map(|_| phone()).collect();
+    for token in &crowd {
+        sent(&cafe, token, soda()).await;
+    }
+    let late = phone();
+    assert_eq!(
+        refused(send(&cafe, &late, soda()).await),
+        "too_many_orders_waiting"
+    );
+    let unknown = authenticate_guest(&pool, &late).await.unwrap();
+    assert!(unknown.is_none(), "it never joined");
+    let next = succeeded(send(&cafe, &guest, soda()).await);
+    assert_eq!(next["state"], "accepted", "a confirmed phone still orders");
+
+    // Another table's order is still listed, and isn't touched.
+    let table = table(&cafe.owner, "Table 2").await;
+    let code = code(&cafe.owner, CodeFor::Table(table)).await;
+    let there = succeeded(send_as(&code, &phone(), Uuid::now_v7(), soda()).await);
+    let waiting = db::list_waiting_guest_orders(&pool, &cafe.waiter).await;
+    let waiting = waiting.unwrap();
+    assert_eq!(waiting.len(), 11);
+    assert_eq!(waiting[10], there);
+
+    let viewer = member(cafe.org, 203, "viewer").await;
+    let viewer = at_till(&pool, &viewer, cafe.org, cafe.till).await;
+    assert_eq!(
+        refused(refuse_all(&viewer, id, true).await),
+        "not_permitted"
+    );
+    let all = succeeded(refuse_all(&cafe.waiter, id, true).await);
+    assert_eq!(all["refused_count"], 10, "{all}");
+    assert_eq!(all["state"], "open", "the table keeps its order: {all}");
+    let waiting = db::list_waiting_guest_orders(&pool, &cafe.waiter).await;
+    assert_eq!(waiting.unwrap(), vec![there.clone()]);
+    for token in &crowd {
+        assert_eq!(refused(send(&cafe, token, soda()).await), "phone_blocked");
+    }
+    let mine = sitting(&crowd[0]).await;
+    assert_eq!(mine["orders"][0]["refuse_reason"], "Not seated");
+    assert_eq!(mine["blocked"], true);
+    assert_eq!(sitting(&guest).await["blocked"], false);
+    assert_eq!(order_of(&cafe).await, Some(order));
+    let none = succeeded(refuse_all(&cafe.waiter, id, false).await);
+    assert_eq!(none["refused_count"], 0, "nothing waits");
+    sent(&cafe, &late, soda()).await;
+
+    // A table nobody confirmed is free again, as when its last is refused.
+    // Switched off first: that stops new orders, not staff's answer.
+    let off = set(&cafe.owner, cafe.branch, 1, GuestSetting::Off).await;
+    succeeded(off);
+    let there = uuid(&there, "sitting_id");
+    let all = succeeded(refuse_all(&cafe.host, there, false).await);
+    assert_eq!(
+        (&all["state"], &all["refused_count"]),
+        (&"closed".into(), &1.into())
+    );
+    assert_eq!(
+        refused(refuse_all(&cafe.host, there, false).await),
+        "sitting_closed"
+    );
+}
+
+/// Two phones after the last place: the sitting's lock lets one in.
+#[tokio::test]
+async fn v32_the_last_place_at_a_table_is_taken_once() {
+    let cafe = cafe(210).await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    for _ in 0..9 {
+        sent(&cafe, &phone(), soda()).await;
+    }
+    let (one, two) = (phone(), phone());
+    let (one, two) = tokio::join!(send(&cafe, &one, soda()), send(&cafe, &two, soda()));
+    let (won, lost) = match &one.as_ref().unwrap().outcome {
+        scanpay_tx::Outcome::Succeeded(_) => (one, two),
+        scanpay_tx::Outcome::Refused(_) => (two, one),
+    };
+    succeeded(won);
+    assert_eq!(refused(lost), "too_many_orders_waiting");
+}
+
+/// Review of PR 35: a guest who changed tables never orders at the old one.
+#[tokio::test]
+async fn v32_a_code_from_elsewhere_stops_a_seated_phones_order() {
+    let cafe = cafe(220).await;
+    let theirs = self::cafe(225).await;
+    let (token, order) = seated(&cafe).await;
+    let table = table(&cafe.owner, "Table 2").await;
+    let moved = code(&cafe.owner, CodeFor::Table(table)).await;
+    let menu = CodeFor::Menu {
+        branch: theirs.branch,
+    };
+    let their_menu = code(&theirs.owner, menu).await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    for elsewhere in [&moved, &theirs.code, &their_menu] {
+        let id = Uuid::now_v7();
+        for _ in 0..2 {
+            let sent = send_as(elsewhere, &token, id, soda()).await;
+            assert_eq!(refused(sent), "other_table_code");
+        }
+    }
+    let orders = "SELECT count(*) FROM retail.restaurant_guest_orders WHERE organization_id = $1";
+    assert_eq!(count(&cafe, orders).await, 1, "only the first");
+
+    // Its own table's, its branch's menu, one replaced and one unknown don't.
+    let menu = CodeFor::Menu {
+        branch: cafe.branch,
+    };
+    let menu = code(&cafe.owner, menu).await;
+    let new = code(&cafe.owner, CodeFor::Table(cafe.table)).await;
+    for fine in [&new, &menu, &cafe.code, &"A".repeat(22)] {
+        let sent = succeeded(send_as(fine, &token, Uuid::now_v7(), soda()).await);
+        assert_eq!(sent["state"], "accepted");
+    }
+    assert_eq!(order_of(&cafe).await, Some(order));
+    // What was sent before they moved is answered as it was.
+    let id = Uuid::now_v7();
+    let sent = succeeded(send_as(&new, &token, id, soda()).await);
+    assert_eq!(succeeded(send_as(&moved, &token, id, soda()).await), sent);
+}
+
 #[tokio::test]
 async fn v32_no_one_reaches_another_branch_or_organization() {
     let cafe = cafe(130).await;
@@ -748,6 +930,8 @@ async fn v32_no_one_reaches_another_branch_or_organization() {
         );
         let end = db::close_sitting(&pool, who, key(), "req", sitting_id, "x").await;
         assert_eq!(refused(end), "sitting_not_found");
+        let all = refuse_all(who, sitting_id, true).await;
+        assert_eq!(refused(all), "sitting_not_found");
         let waiting = db::list_waiting_guest_orders(&pool, who).await.unwrap();
         assert!(waiting.is_empty());
     }
@@ -885,6 +1069,7 @@ async fn v32_an_organization_no_longer_a_restaurant_is_refused_everywhere() {
         set(&cafe.owner, cafe.branch, 1, GuestSetting::Off).await,
         db::replace_table_code(&pool, &cafe.owner, key(), "req", CodeFor::Table(cafe.table)).await,
         db::close_sitting(&pool, &cafe.host, key(), "req", guest.sitting_id(), "x").await,
+        refuse_all(&cafe.host, guest.sitting_id(), false).await,
     ] {
         assert_eq!(refused(answer), "product_not_enabled");
     }
