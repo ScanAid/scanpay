@@ -2021,7 +2021,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000009`: which users own which businesses
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** **Read this one closely: its policy lets the contract role read active Owners across businesses.**
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: its policy lets the contract role read active Owners across businesses.**
 - **Why:** ScanPay staff find a business by its Owner's number (decided by Mwapsam 2 Jan 2027).
 
 | # | Evidence |
@@ -2039,7 +2039,7 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 
 ### `20270104000010`: finding a business by an Owner's number
 
-- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.**
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
 - **Why:** as `20270104000009`. A TPIN needs no function: `manage_owners` staff already read `organizations` (`20270104000008`).
 
 | # | Evidence |

@@ -7,7 +7,8 @@ use scanpay_types::PhoneE164;
 
 use super::registration::Tpin;
 
-/// The most businesses one lookup returns; several can share a TPIN.
+/// The most businesses one lookup returns; several can share a TPIN (approved
+/// by Mwapsam 2 Jan 2027).
 pub const MAX_FOUND: usize = 20;
 
 /// What to look a business up by.

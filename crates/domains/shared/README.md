@@ -50,4 +50,4 @@
 
 **Staff actions on Owners (slice S; 2 Jan 2027):** migration `20270104000008` (approved by Mwapsam 2 Jan 2027); `src/domain/owner_action.rs` (what may be asked, and with which identity check), `src/db/owner_action.rs` (ask, approve, reject, withdraw, list; the number move), `consumers::owner_action_ended`. Organization carries out a suspension or removal: `db::team::apply_owner_action`.
 
-**Finding the business (slice S; decided by Mwapsam 2 Jan 2027, test first):** migrations `20270104000009` and `20270104000010`, **not approved: awaiting Mwapsam**; `src/domain/business_lookup.rs` (one exact TPIN or one number), `src/db/business_lookup.rs` (`look_up_business`). The audit record and the stored command hold the ids found, never the number, TPIN or a name.
+**Finding the business (slice S; decided by Mwapsam 2 Jan 2027, test first):** migrations `20270104000009` and `20270104000010`, **approved by Mwapsam 2 Jan 2027**; `src/domain/business_lookup.rs` (one exact TPIN or one number), `src/db/business_lookup.rs` (`look_up_business`). The audit record and the stored command hold the ids found, never the number, TPIN or a name.

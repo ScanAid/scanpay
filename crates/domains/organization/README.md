@@ -30,6 +30,6 @@
 
 **`own_memberships_v1` (29 Dec 2026; migration `20261229000000`, approved by Mwapsam 29 Dec 2026):** the context user's own active and suspended memberships in every organization, with each organization's product. Rows show only when no organization is in context. Read only by `shared_contract`, inside shared's `member_organizations_v1`.
 
-**`active_owners_v1` (2 Jan 2027; migration `20270104000009`, not approved: awaiting Mwapsam):** which users are active Owners of which businesses, nothing else. Rows show only when no organization is in context. Read only by `shared_auth`, inside the two functions of shared's business lookup, which answer only `manage_owners` staff.
+**`active_owners_v1` (2 Jan 2027; migration `20270104000009`, approved by Mwapsam 2 Jan 2027):** which users are active Owners of which businesses, nothing else. Rows show only when no organization is in context. Read only by `shared_auth`, inside the two functions of shared's business lookup, which answer only `manage_owners` staff.
 
 **Names in the team list (30 Dec 2026; migration `20261230000000`, approved by Mwapsam 30 Dec 2026):** `team::list_members` reads each member's name from shared's `member_names_v1`, which shows the live members of the context organization only. A member who gave no name is still listed, with none.
