@@ -192,6 +192,13 @@ fn main() -> ExitCode {
     scanpay_telemetry::run(telemetry, run(config))
 }
 
+/// What a deployment turns on, each off by default (`ApiConfig`).
+#[derive(Default)]
+struct Switches {
+    recorded_tenders: bool,
+    guest_web_origin: Option<axum::http::HeaderValue>,
+}
+
 /// The API's server-side secrets: the key that hashes tokens and signs
 /// challenges, and the pepper PIN hashes are keyed with.
 struct Secrets<'a> {
@@ -211,7 +218,10 @@ fn api_routes(
     trusted_proxies: TrustedProxies,
     limits: Limits,
     sign_in_limits: SignInLimits,
-    recorded_tenders: bool,
+    Switches {
+        recorded_tenders,
+        guest_web_origin,
+    }: Switches,
 ) -> Router {
     let api = Api {
         pool: pool.clone(),
@@ -256,6 +266,7 @@ fn api_routes(
         limits: limits::GuestLimits::default(),
         trusted_proxies: trusted_proxies.clone(),
         recorded_tenders,
+        web_origin: guest_web_origin,
     }))
     .merge(restaurant_menu::routes(api.clone()))
     .merge(restaurant_modifiers::routes(api.clone()))
@@ -295,7 +306,10 @@ async fn run(config: ApiConfig) -> ExitCode {
     let pin_pepper = config.pin_pepper;
     let serve_docs = config.serve_docs;
     let trusted_proxies = config.trusted_proxies;
-    let recorded_tenders = config.recorded_tenders;
+    let switches = Switches {
+        recorded_tenders: config.recorded_tenders,
+        guest_web_origin: config.guest_web_origin,
+    };
     scanpay_db::with_pool(config.db, async |pool| {
         let checked = match scanpay_db::check_runtime_role(pool).await {
             Ok(()) => scanpay_db::check_schema(pool).await,
@@ -348,7 +362,7 @@ async fn run(config: ApiConfig) -> ExitCode {
             trusted_proxies,
             Limits::default(),
             SignInLimits::default(),
-            recorded_tenders,
+            switches,
         );
         if serve_docs {
             info!("API docs at http://{bind_addr}/docs (local and dev only)");

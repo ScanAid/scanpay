@@ -442,7 +442,7 @@ pub struct Approval {
 
 /// The organization's pending requests, newest first, at most 500.
 /// Permission `cash.approve`; `member_role_change` requests only for a
-/// caller who also holds `team.approve`.
+/// caller who also holds `team.approve`, and only for seven days.
 pub async fn list_approvals(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -456,7 +456,8 @@ pub async fn list_approvals(
                     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                         AS created_at, status \
              FROM workflow.approval_requests WHERE status = 'pending' \
-               AND (kind <> 'member_role_change' OR EXISTS ( \
+               AND (kind <> 'member_role_change' OR \
+                    created_at > clock_timestamp() - interval '7 days' AND EXISTS ( \
                    SELECT 1 FROM organization.member_permissions_v1 \
                    WHERE user_id = $1 AND permission_code = 'team.approve' \
                      AND membership_status = 'active')) \
@@ -467,6 +468,61 @@ pub async fn list_approvals(
         .await?;
     tx.finish().await?;
     Ok(pending)
+}
+
+/// Cash a business's only active member approved alone.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct SelfApproval {
+    pub approval_id: Uuid,
+    pub kind: String,
+    pub subject_id: Uuid,
+    pub subject_ref: Uuid,
+    pub currency: String,
+    pub amount_minor: i64,
+    pub approved_by_user_id: Uuid,
+    pub created_at: String,
+    pub approved_at: String,
+    pub reason: String,
+}
+
+/// One page of the cash refunds and till differences that the member who
+/// asked for them also approved, newest first, and the cursor of the next.
+/// [`decide`] allows that only to an organization's only active member, so
+/// who asked and who decided being one person is the record of it. Permission
+/// `cash.approve`, whose holders see these requests while they wait
+/// (Proposed).
+pub async fn list_self_approved(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<(Vec<SelfApproval>, Option<Uuid>), CommandError> {
+    let mut tx = ReadTx::<Workflow>::begin_member(pool, signed_in, Some(APPROVE)).await?;
+    let mut found: Vec<SelfApproval> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT id AS approval_id, kind, subject_id, subject_ref, \
+                        currency::text AS currency, amount_minor, \
+                        decided_by_user_id AS approved_by_user_id, \
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS created_at, \
+                        to_char(decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+                            AS approved_at, reason \
+                 FROM workflow.approval_requests \
+                 WHERE status = 'approved' AND kind <> 'member_role_change' \
+                   AND decided_by_user_id = requested_by_user_id \
+                   AND ($1::uuid IS NULL OR id < $1) \
+                 ORDER BY id DESC LIMIT $2",
+            )
+            .bind(after)
+            .bind(i64::from(limit) + 1),
+        )
+        .await?;
+    tx.finish().await?;
+    let more = found.len() > usize::from(limit);
+    found.truncate(usize::from(limit));
+    let next = found.last().filter(|_| more).map(|a| a.approval_id);
+    Ok((found, next))
 }
 
 /// The pending request for `subject_id` (a till session's variance, a cash
@@ -543,7 +599,9 @@ pub async fn view_approval_at_till(
 }
 
 /// A request as `decide_approval` locks it: status, kind, subject id and
-/// ref, requester, subject user and version.
+/// ref, requester, subject user, whether it ends a membership, whether it
+/// needs a step-up, version, and whether it is a role change made seven days
+/// ago or more.
 type Pending = (
     String,
     String,
@@ -554,6 +612,7 @@ type Pending = (
     bool,
     bool,
     i32,
+    bool,
 );
 
 /// What an approver decides.
@@ -581,7 +640,8 @@ impl Verdict {
 
 /// `approve_request` / `reject_request`: permission `cash.approve`,
 /// sensitive, with a reason. Stored refusals: `approval_not_found` (also
-/// another organization's), `approval_not_pending`, `self_approval` (the
+/// another organization's), `approval_not_pending`, `approval_expired` (a
+/// role change, after seven days), `self_approval` (the
 /// requester decides their own request, R7; a role change's own member too,
 /// unless there are exactly two Owners; for a variance or a cash refund, an
 /// organization with exactly one active member decides its own, audited as
@@ -681,7 +741,9 @@ async fn decide(
         .fetch_optional(
             sqlx::query_as(
                 "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
-                        subject_user_id, ends_membership, needs_step_up, version \
+                        subject_user_id, ends_membership, needs_step_up, version, \
+                        kind = 'member_role_change' \
+                            AND created_at <= clock_timestamp() - interval '7 days' \
                  FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
             )
             .bind(approval_id),
@@ -697,6 +759,7 @@ async fn decide(
         ends_membership,
         needs_step_up,
         version,
+        expired,
     )) = request
     else {
         return Ok(Decision::Refuse {
@@ -723,6 +786,12 @@ async fn decide(
         if !owner {
             return Ok(Decision::Refuse {
                 code: "not_permitted",
+            });
+        }
+        // Open for seven days; a new request replaces it after that.
+        if expired {
+            return Ok(Decision::Refuse {
+                code: "approval_expired",
             });
         }
         // R7: never the requester. The member the change is about

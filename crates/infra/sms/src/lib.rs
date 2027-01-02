@@ -81,8 +81,11 @@ pub enum SendError {
     NotDelivered { status_code: u16 },
     /// A 2xx answer without exactly one recognisable recipient.
     UnexpectedAnswer,
-    /// No answer: connection failed or [`SEND_TIMEOUT`] passed.
+    /// The connection could not be made, so nothing was sent.
     Unreachable,
+    /// Connected, but no whole answer came before [`SEND_TIMEOUT`]: it may
+    /// have been sent.
+    NoAnswer,
     /// The HTTP client could not be built (no TLS roots, for example).
     Client,
 }
@@ -96,8 +99,20 @@ impl fmt::Display for SendError {
             }
             Self::UnexpectedAnswer => f.write_str("unexpected answer"),
             Self::Unreachable => f.write_str("unreachable"),
+            Self::NoAnswer => f.write_str("no answer, so it may have been sent"),
             Self::Client => f.write_str("HTTP client could not be built"),
         }
+    }
+}
+
+impl SendError {
+    /// Whether the message certainly wasn't sent and may be if tried again
+    /// soon: no connection, or Africa's Talking was too busy to take it.
+    pub fn worth_sending_again(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable | Self::Rejected { status: 429 | 503 }
+        )
     }
 }
 
@@ -165,14 +180,20 @@ impl AfricasTalking {
             .form(&form)
             .send()
             .await
-            .map_err(|_| SendError::Unreachable)?;
+            .map_err(|err| {
+                if err.is_connect() {
+                    SendError::Unreachable
+                } else {
+                    SendError::NoAnswer
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(SendError::Rejected {
                 status: status.as_u16(),
             });
         }
-        let body = response.bytes().await.map_err(|_| SendError::Unreachable)?;
+        let body = response.bytes().await.map_err(|_| SendError::NoAnswer)?;
         recipient_outcome(&body)
     }
 }
@@ -379,6 +400,45 @@ mod tests {
             client.send(&phone(), "hi").await,
             Err(SendError::Unreachable)
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_up_may_have_sent_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                // Takes the request, then closes without a word.
+                let (socket, _) = listener.accept().await.unwrap();
+                socket.readable().await.unwrap();
+                let _ = socket.try_read(&mut [0; 4096]);
+            }
+        });
+        let url = format!("http://{addr}/version1/messaging");
+        let client = AfricasTalking::at(&url, account("sandbox", None)).unwrap();
+        assert_eq!(client.send(&phone(), "hi").await, Err(SendError::NoAnswer));
+    }
+
+    #[test]
+    fn only_a_message_that_certainly_wasnt_sent_is_worth_sending_again() {
+        for again in [
+            SendError::Unreachable,
+            SendError::Rejected { status: 429 },
+            SendError::Rejected { status: 503 },
+        ] {
+            assert!(again.worth_sending_again(), "{again}");
+        }
+        for not in [
+            SendError::NoAnswer,
+            SendError::UnexpectedAnswer,
+            SendError::Client,
+            SendError::Rejected { status: 401 },
+            SendError::Rejected { status: 500 },
+            SendError::Rejected { status: 504 },
+            SendError::NotDelivered { status_code: 403 },
+        ] {
+            assert!(!not.worth_sending_again(), "{not}");
+        }
     }
 
     #[test]

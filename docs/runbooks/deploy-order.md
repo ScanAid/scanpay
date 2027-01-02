@@ -112,6 +112,10 @@ Run both before the new API: `POST /v1/business-lookups` uses them. An older API
 
 Run both before the new API: after a move it reads the numbers to text through them. Without them the move still happens, and the other Owners are not told. An older API works on them unchanged, and no data is moved.
 
+## `20270104000013` (role-change requests stay open for seven days)
+
+Run it before the new API and worker: asking again after seven days writes the status it adds. An older API and worker work on it unchanged, and no data is moved. Requests already waiting count from when they were made, so one older than seven days can no longer be approved once the new API runs; ask for it again.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

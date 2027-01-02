@@ -1853,15 +1853,50 @@ async fn pos22_a_sole_member_reviews_their_own_held_sales_and_only_while_alone()
         audited_reason("reject_held_sale", second).await.as_deref(),
         Some("self-reviewed: sole active member")
     );
+    let report = async |who: &SignedIn, after, limit| {
+        let period = recent().await;
+        db::self_reviewed_sales_report(&pool().await, who, period, None, after, limit).await
+    };
+    let page = report(&owner_in, None, 1).await.unwrap();
+    assert_eq!(page.next_cursor, Some(second));
+    assert_eq!(page.rows[0]["sale_id"], json!(second));
+    assert_eq!(page.rows[0]["outcome"], "rejected");
+    assert_eq!(page.rows[0]["reject_reason"], "never sold");
+    let page = report(&owner_in, page.next_cursor, 1).await.unwrap();
+    assert_eq!((page.rows.len(), page.next_cursor), (1, None));
+    let row = &page.rows[0];
+    assert_eq!(row["sale_id"], json!(first));
+    assert_eq!(
+        (&row["kind"], &row["outcome"]),
+        (&json!("sale"), &json!("accepted"))
+    );
+    assert_eq!(row["reviewed_by_user_id"], json!(owner.user_id));
+    assert_eq!(row["reject_reason"], Value::Null);
 
     // A second active member brings the two-person rule back.
-    member(org, 482, "manager").await;
+    let manager = member(org, 482, "manager").await;
     let third = held_at(&at, till, soda, 3).await;
     assert_eq!(refused(accept(&owner_in, third).await), "self_review");
     assert_eq!(
         refused(reject(&owner_in, third, "mine").await),
         "self_review"
     );
+
+    // One that someone else decided is never in the list.
+    let manager = signed_in(&pool().await, &manager, org).await;
+    succeeded(reject(&manager, third, "checked with the owner").await);
+    let page = report(&manager, None, 50).await.unwrap();
+    let ids: Vec<&Value> = page.rows.iter().map(|r| &r["sale_id"]).collect();
+    assert_eq!(ids, [&json!(second), &json!(first)]);
+    let cashier = member(org, 483, "cashier").await;
+    let cashier = signed_in(&pool().await, &cashier, org).await;
+    assert!(matches!(
+        report(&cashier, None, 50).await,
+        Err(CommandError::Refused("not_permitted"))
+    ));
+    let other = offline_shop(484).await;
+    let theirs = report(&other.owner, None, 50).await.unwrap();
+    assert!(theirs.rows.is_empty(), "another organization's");
 }
 
 // ---------------------------------------------------------------------------

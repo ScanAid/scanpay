@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use axum::http::HeaderValue;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scanpay_config::{ConfigError, DbConfig, Deployment, Env, optional};
 use scanpay_shared::domain::{
@@ -43,6 +44,10 @@ pub struct ApiConfig {
     /// whole amount (V25, decided 23 Dec 2026: recorded and split tenders).
     /// Off until G1's configuration record turns it on.
     pub recorded_tenders: bool,
+    /// `GUEST_WEB_ORIGIN`: where the restaurant guests' web app is served,
+    /// such as `https://menu.example.com`. Only pages from there may call
+    /// `/v1/guest` from a browser; none when unset (V32, M3).
+    pub guest_web_origin: Option<HeaderValue>,
 }
 
 impl ApiConfig {
@@ -67,6 +72,7 @@ impl ApiConfig {
         let sms = errors.absorb(sms_account(env));
         let trusted_proxies = errors.absorb(trusted_proxies(env));
         let recorded_tenders = errors.absorb(recorded_tenders(env));
+        let guest_web_origin = errors.absorb(guest_web_origin(env));
         if let (Some(Some(_)), Some(Some(_))) = (&local_otp_code, &sms) {
             errors.push("set only one of AUTH_LOCAL_OTP_CODE and AFRICAS_TALKING_API_KEY");
             return Err(errors);
@@ -80,6 +86,7 @@ impl ApiConfig {
             sms,
             trusted_proxies,
             recorded_tenders,
+            guest_web_origin,
         ) {
             (
                 Some(db),
@@ -90,6 +97,7 @@ impl ApiConfig {
                 Some(sms),
                 Some(trusted_proxies),
                 Some(recorded_tenders),
+                Some(guest_web_origin),
             ) => Ok(Self {
                 db,
                 bind_addr,
@@ -100,6 +108,7 @@ impl ApiConfig {
                 serve_docs: serve_docs(env),
                 trusted_proxies,
                 recorded_tenders,
+                guest_web_origin,
             }),
             _ => Err(errors),
         }
@@ -160,6 +169,48 @@ fn recorded_tenders(env: &impl Env) -> Result<bool, ConfigError> {
             "POS_RECORDED_TENDERS must be true or false",
         )),
     }
+}
+
+/// One origin, written exactly as a browser sends it in `Origin`: anything
+/// else would never match, or would let more than the web app in.
+fn guest_web_origin(env: &impl Env) -> Result<Option<HeaderValue>, ConfigError> {
+    let Some(raw) = env.var("GUEST_WEB_ORIGIN")? else {
+        return Ok(None);
+    };
+    let own_machine = serve_docs(env)
+        && raw.strip_prefix("http://").is_some_and(|host| {
+            let name = host.split(':').next();
+            matches!(name, Some("localhost" | "127.0.0.1")) && is_host(host)
+        });
+    let https = raw
+        .strip_prefix("https://")
+        .is_some_and(|host| is_host(host) && !host.ends_with(":443"));
+    if !(https || own_machine) {
+        return Err(ConfigError::new(
+            "GUEST_WEB_ORIGIN must be one address such as https://menu.example.com: https, lower case, no path (http://localhost only when SCANPAY_ENV is local or dev)",
+        ));
+    }
+    HeaderValue::from_str(&raw)
+        .map(Some)
+        .map_err(|_| ConfigError::new("GUEST_WEB_ORIGIN must be one address"))
+}
+
+/// A lower-case host name or IPv4 address, with an optional port.
+fn is_host(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    let label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    name.split('.').all(label)
+        && port.is_none_or(|port| {
+            !port.starts_with('0') && !port.starts_with('+') && port.parse::<u16>().is_ok()
+        })
 }
 
 fn trusted_proxies(env: &impl Env) -> Result<TrustedProxies, ConfigError> {
@@ -245,6 +296,52 @@ mod tests {
         let config = ApiConfig::from_env(&env(&[])).unwrap();
         assert_eq!(config.bind_addr.to_string(), "127.0.0.1:3000");
         assert!(config.local_otp_code.is_none());
+    }
+
+    #[test]
+    fn v32_the_guest_web_app_is_one_https_address_and_none_by_default() {
+        let origin = |vars: &[(&'static str, &'static str)]| {
+            ApiConfig::from_env(&env(vars)).map(|config| config.guest_web_origin)
+        };
+        assert_eq!(origin(&[]).unwrap(), None);
+        for good in ["https://menu.example.com", "https://menu.example.com:8443"] {
+            let set = origin(&[("GUEST_WEB_ORIGIN", good)]).unwrap();
+            assert_eq!(set.unwrap(), good);
+        }
+        let bad = [
+            "*",
+            "null",
+            "menu.example.com",
+            "https://",
+            "https://*.example.com",
+            "https://menu.example.com/",
+            "https://menu.example.com/app",
+            "https://menu.example.com?x",
+            "https://Menu.example.com",
+            "https://u:p@menu.example.com",
+            "https://menu.example.com:443",
+            "https://a.example.com,https://b.example.com",
+            "http://menu.example.com",
+            "http://localhost:5173",
+        ];
+        for bad in bad {
+            let err = origin(&[("GUEST_WEB_ORIGIN", bad)]).unwrap_err();
+            assert_eq!(err.problems().len(), 1, "{bad}");
+            assert!(err.problems()[0].starts_with("GUEST_WEB_ORIGIN must be"));
+        }
+        // A developer's own machine, over plain HTTP.
+        for (deployment, allowed) in [
+            ("local", true),
+            ("dev", true),
+            ("staging", false),
+            ("production", false),
+        ] {
+            let vars = [
+                ("SCANPAY_ENV", deployment),
+                ("GUEST_WEB_ORIGIN", "http://localhost:5173"),
+            ];
+            assert_eq!(origin(&vars).is_ok(), allowed, "{deployment}");
+        }
     }
 
     #[test]

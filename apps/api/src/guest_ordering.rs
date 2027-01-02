@@ -9,7 +9,7 @@ use axum::{
     Router,
     body::Body,
     extract::connect_info::MockConnectInfo,
-    http::{Request, header},
+    http::{HeaderMap, HeaderValue, Request, header},
 };
 use http_body_util::BodyExt;
 use scanpay_shared::domain::{auth::AuthKey, pin::PinPepper};
@@ -37,6 +37,11 @@ async fn options() -> PgConnectOptions {
 }
 
 async fn router() -> Router {
+    router_for(None).await
+}
+
+/// The router, with the guests' web app served at `web_app`.
+async fn router_for(web_app: Option<&'static str>) -> Router {
     let pool = testing::app_pool(&options().await, 2).await;
     let routes = crate::api_routes(
         &pool,
@@ -48,7 +53,10 @@ async fn router() -> Router {
         TrustedProxies::default(),
         Limits::unlimited(),
         SignInLimits::unlimited(),
-        true,
+        crate::Switches {
+            recorded_tenders: true,
+            guest_web_origin: web_app.map(HeaderValue::from_static),
+        },
     );
     crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 8, 0, 1], 4000))))
 }
@@ -806,6 +814,102 @@ async fn v32_an_organization_that_runs_another_product_has_none_of_it() {
     }
 }
 
+/// A browser's request: its status and headers.
+async fn browser(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (u16, HeaderMap) {
+    let mut request = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let answer = router.clone().oneshot(request).await.unwrap();
+    (answer.status().as_u16(), answer.headers().clone())
+}
+
+/// A browser may call the guest endpoints from the web app's own address, and
+/// no other; nothing else in the API answers a page elsewhere.
+#[tokio::test]
+async fn v32_a_browser_calls_the_guest_endpoints_from_the_web_apps_address_only() {
+    const APP: &str = "https://menu.example.com";
+    const ALLOWED: &str = "access-control-allow-origin";
+    let (on, off) = (router_for(Some(APP)).await, router().await);
+    let cafe = cafe(&on, 90).await;
+    let menu = "/v1/guest/menu";
+    let asks = |origin: &'static str| {
+        [
+            ("origin", origin),
+            ("access-control-request-method", "POST"),
+            (
+                "access-control-request-headers",
+                "content-type,guest-code,guest-token,idempotency-key",
+            ),
+        ]
+    };
+    for uri in [
+        "/v1/guest/orders",
+        "/v1/guest/orders/0193b3a0-0000-7000-8000-000000000001/withdraw",
+        "/v1/guest/bill-shares",
+    ] {
+        let (status, headers) = browser(&on, "OPTIONS", uri, &asks(APP)).await;
+        assert_eq!(
+            (status, &headers[ALLOWED]),
+            (200, &HeaderValue::from_static(APP))
+        );
+        let names = headers["access-control-allow-headers"].to_str().unwrap();
+        for name in [
+            "content-type",
+            "guest-code",
+            "guest-token",
+            "idempotency-key",
+        ] {
+            assert!(names.contains(name), "{uri}: {names}");
+        }
+        assert!(headers.get("access-control-allow-credentials").is_none());
+    }
+    for other in [
+        "https://evil.example.com",
+        "http://menu.example.com",
+        "https://menu.example.com.evil.com",
+        "null",
+    ] {
+        let (_, headers) = browser(&on, "OPTIONS", menu, &asks(other)).await;
+        assert!(
+            headers.get(ALLOWED).is_none_or(|v| v != other && v != "*"),
+            "{other}"
+        );
+    }
+    // The answer itself, and a refusal, can be read there.
+    let code = [("origin", APP), ("guest-code", &*cafe.code)];
+    let (status, headers) = browser(&on, "GET", menu, &code).await;
+    assert_eq!(
+        (status, &headers[ALLOWED]),
+        (200, &HeaderValue::from_static(APP))
+    );
+    assert!(headers["vary"].to_str().unwrap().contains("origin"));
+    let (status, headers) = browser(&on, "GET", menu, &[("origin", APP)]).await;
+    assert_eq!(
+        (status, &headers[ALLOWED]),
+        (404, &HeaderValue::from_static(APP))
+    );
+    let exposed = headers["access-control-expose-headers"].to_str().unwrap();
+    assert!(exposed.contains("retry-after"), "{exposed}");
+
+    // Staff's endpoints never, and nothing at all unless it is set.
+    for uri in [WAITING, "/v1/auth/otp", "/v1/products"] {
+        let (_, headers) = browser(&on, "OPTIONS", uri, &asks(APP)).await;
+        assert!(headers.get(ALLOWED).is_none(), "{uri}");
+    }
+    let (_, headers) = browser(&off, "OPTIONS", menu, &asks(APP)).await;
+    assert!(headers.get(ALLOWED).is_none());
+    let (status, headers) = browser(&off, "GET", menu, &code).await;
+    assert_eq!(status, 200);
+    assert!(headers.get(ALLOWED).is_none());
+}
+
 /// Each address, code and phone has its own quota, and a refused request does
 /// nothing.
 #[tokio::test]
@@ -823,6 +927,7 @@ async fn v32_guests_are_limited_by_address_code_and_phone() {
             limits: GuestLimits::new(quotas),
             trusted_proxies: TrustedProxies::default(),
             recorded_tenders: true,
+            web_origin: None,
         });
         crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 8, 0, 2], 4000))))
     };

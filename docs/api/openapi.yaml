@@ -2232,8 +2232,10 @@ paths:
       description: >-
         Permission `team.manage` (Owner). Requests to change a member's role
         to or from Owner or Finance, or to invite as Owner or Finance, that
-        wait for another Owner's approval (TEAM-05). Oldest first, at most
-        500, unpaged. `phone_e164` is set for an invitation only.
+        wait for another Owner's approval (TEAM-05). Each stays open for seven
+        days, until `expires_at`; after that it is no longer listed, can't be
+        approved, and the change may be asked for again. Oldest first, at
+        most 500, unpaged. `phone_e164` is set for an invitation only.
       operationId: listRoleChangeRequests
       security: [{ bearer: [] }]
       responses:
@@ -2249,7 +2251,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [request_id, kind, membership_id, from_role_code, phone_e164, to_role_code, requested_by_user_id, created_at]
+                      required: [request_id, kind, membership_id, from_role_code, phone_e164, to_role_code, requested_by_user_id, created_at, expires_at]
                       properties:
                         request_id: { type: string, format: uuid }
                         kind: { type: string, enum: [role_change, invitation, suspend, remove] }
@@ -2259,6 +2261,7 @@ paths:
                         to_role_code: { type: string }
                         requested_by_user_id: { type: string, format: uuid }
                         created_at: { type: string, format: date-time }
+                        expires_at: { type: string, format: date-time }
         "401":
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -2374,6 +2377,69 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`, or at a till `session_not_active` or `device_revoked`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/approvals/self-approved:
+    get:
+      tags: [approvals]
+      summary: Cash the business's only active member approved alone
+      description: |
+        Permission `cash.approve` (Owner, Manager; Proposed), with a member's
+        own token. The cash refunds, ticket refunds and till differences whose
+        asker also approved them, which only a business's only active member
+        may do (APR-05), newest first. One they turned down isn't listed, nor
+        is an approval by someone else. Offline sales they reviewed alone are
+        in `GET /v1/reports/self-reviewed-sales`.
+      operationId: listSelfApproved
+      security: [{ bearer: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [self_approved, next_cursor]
+                properties:
+                  self_approved:
+                    type: array
+                    items:
+                      type: object
+                      required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, approved_by_user_id, created_at, approved_at, reason]
+                      properties:
+                        approval_id: { type: string, format: uuid }
+                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund] }
+                        subject_id: { type: string, format: uuid, description: "The till session or the refund, as in `GET /v1/approvals`." }
+                        subject_ref: { type: string, format: uuid }
+                        currency: { type: string }
+                        amount_minor: { type: integer, format: int64, description: "The refund, or the difference: counted less expected." }
+                        approved_by_user_id: { type: string, format: uuid, description: Who asked for it and approved it. }
+                        created_at: { type: string, format: date-time }
+                        approved_at: { type: string, format: date-time }
+                        reason: { type: string }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
           description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted`."
@@ -2526,7 +2592,7 @@ paths:
           description: "`approval_not_found` (stored; also another organization's)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`approval_not_pending` (stored) or `idempotency_conflict`."
+          description: "`approval_not_pending` or `approval_expired` (a `member_role_change` request, seven days after it was made; ask for the change again) (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
           description: |
@@ -2599,7 +2665,7 @@ paths:
           description: "`approval_not_found` (stored; also another organization's)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`approval_not_pending` (stored) or `idempotency_conflict`."
+          description: "`approval_not_pending` or `approval_expired` (a `member_role_change` request, seven days after it was made; ask for the change again) (stored), or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429":
           description: |
@@ -3946,7 +4012,10 @@ paths:
       summary: The menu a scanned code opens
       description: |
         V32, M3. Dishes as sold today, with prices, and whether this table can
-        order now. Send the code in the header, never in an address.
+        order now. Send the code in the header, never in an address. A
+        browser may call the guest operations from the guests' web app's own
+        address only, set on the server (`GUEST_WEB_ORIGIN`); none is set by
+        default.
       operationId: readGuestMenu
       security: []
       parameters:
@@ -9183,6 +9252,77 @@ paths:
           description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/self-reviewed-sales:
+    get:
+      tags: [reports]
+      summary: Held offline sales the business's only active member reviewed alone
+      description: |
+        Needs `sale.read` (Owner, Manager, Finance, Viewer), with a member's
+        token. Every held offline sale, Retail's and Transit's, that the
+        member who uploaded it also accepted or rejected in the period, which
+        only a business's only active member may do (APR-05), newest first.
+        Cash they approved alone is in `GET /v1/approvals/self-approved`.
+        Read from the sales themselves, so without the other reports' delay.
+      operationId: reportSelfReviewedSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page. An unknown one returns an empty page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the sales made in this branch; without it, every branch.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The report, one page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, time_zone, self_reviewed_sales, next_cursor]
+                properties:
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  time_zone: { type: string, enum: [Africa/Lusaka] }
+                  self_reviewed_sales:
+                    type: array
+                    items: { $ref: "#/components/schemas/SelfReviewedSale" }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/returns:
     post:
       tags: [returns]
@@ -11196,6 +11336,25 @@ components:
         rejected_at: { type: string, format: date-time }
         reject_reason: { type: string }
         resolution: { type: [string, "null"], enum: [duplicate, null] }
+    SelfReviewedSale:
+      type: object
+      required: [sale_id, kind, branch_id, till_id, till_session_id, provisional_reference, made_at_ms, currency, payable_minor, reasons, outcome, reviewed_by_user_id, reviewed_at, reject_reason, resolution]
+      properties:
+        sale_id: { type: string, format: uuid }
+        kind: { type: string, enum: [sale, ticket_sale] }
+        branch_id: { type: [string, "null"], format: uuid, description: The branch it was made in. }
+        till_id: { type: string, format: uuid }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The session it named, if that checked out." }
+        provisional_reference: { type: string }
+        made_at_ms: { type: integer, format: int64, description: "When the device says it was made, in Unix milliseconds." }
+        currency: { type: string }
+        payable_minor: { type: integer, format: int64, description: What it came to. }
+        reasons: { type: array, items: { type: string }, description: Why it was held. }
+        outcome: { type: string, enum: [accepted, rejected] }
+        reviewed_by_user_id: { type: string, format: uuid, description: Who uploaded it and decided it. }
+        reviewed_at: { type: string, format: date-time }
+        reject_reason: { type: [string, "null"] }
+        resolution: { type: [string, "null"], enum: [duplicate, reconciled, new_sale, null] }
     TillCount:
       type: object
       required: [till_session_id, state, currency, expected_cash_minor, counted_cash_minor, variance_minor]

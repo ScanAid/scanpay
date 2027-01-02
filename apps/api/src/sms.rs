@@ -1,10 +1,12 @@
 //! Sends sign-in codes, and alerts to managers, by SMS through Africa's Talking, sandbox or live
 //! (owner, 18 Dec 2026).
 
+use std::time::Duration;
+
 use scanpay_shared::domain::auth::{OTP_VALID_FOR, OtpCode};
-use scanpay_sms::AfricasTalking;
+use scanpay_sms::{AfricasTalking, SendError};
 use scanpay_types::PhoneE164;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::sign_in::{CodeNotSent, CodeSender, MovedNumber, SendFuture};
 
@@ -36,6 +38,10 @@ const MOVED_TO: &str = "Scanpay: your account now uses this number. Sign in with
 const MOVED_IN_BUSINESS: &str = "Scanpay: we changed the sign-in number of someone in a \
      business you own. If you didn't expect this, contact Scanpay now.";
 
+/// How long after each failed try a moved number's text is sent again
+/// (Proposed): three tries in about a minute.
+const SECURITY_TEXT_WAITS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(45)];
+
 impl CodeSender for SmsCodeSender {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a> {
         Box::pin(async move {
@@ -63,16 +69,48 @@ impl CodeSender for SmsCodeSender {
             MovedNumber::CoOwner => MOVED_IN_BUSINESS,
         };
         Box::pin(async move {
-            self.0.send(phone, text).await.map_err(|err| {
-                warn!(provider = "africas_talking", error = %err, "moved number not told");
-                CodeNotSent
-            })
+            match send_security_text(&self.0, phone, text, &SECURITY_TEXT_WAITS).await {
+                Ok(tries) => {
+                    info!(provider = "africas_talking", tries, "moved number told");
+                    Ok(())
+                }
+                Err(err) => {
+                    warn!(provider = "africas_talking", error = %err, "moved number not told");
+                    Err(CodeNotSent)
+                }
+            }
         })
     }
 }
 
+/// Sends `text`, and again after each of `waits` while it certainly wasn't
+/// sent and may be next time: never once it was, or may have been, sent.
+/// Answers how many tries it took, or why it wasn't sent.
+async fn send_security_text(
+    client: &AfricasTalking,
+    phone: &PhoneE164,
+    text: &str,
+    waits: &[Duration],
+) -> Result<usize, SendError> {
+    let mut tries = 1;
+    for wait in waits {
+        match client.send(phone, text).await {
+            Err(err) if err.worth_sending_again() => {}
+            sent => return sent.map(|()| tries),
+        }
+        tokio::time::sleep(*wait).await;
+        tries += 1;
+    }
+    client.send(phone, text).await.map(|()| tries)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::post;
@@ -125,6 +163,54 @@ mod tests {
         for text in [MOVED_FROM, MOVED_TO, MOVED_IN_BUSINESS] {
             assert!(text.is_ascii() && text.len() <= 160, "{}", text.len());
             assert!(!text.contains(|c: char| c.is_ascii_digit()));
+        }
+    }
+
+    /// Answers each request with the next status, the last one for good, and
+    /// counts them.
+    async fn answering(statuses: &'static [StatusCode]) -> (String, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let app = Router::new().route(
+            "/version1/messaging",
+            post(move || async move {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                (statuses[n.min(statuses.len() - 1)], SENT)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/version1/messaging"), asked)
+    }
+
+    #[tokio::test]
+    async fn slice_s_a_security_text_is_sent_again_only_until_it_is_sent() {
+        const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+        const TAKEN: StatusCode = StatusCode::CREATED;
+        let cases: [(&'static [StatusCode], usize, Result<usize, SendError>); 5] = [
+            (&[TAKEN], 1, Ok(1)),
+            (&[BUSY, TAKEN], 2, Ok(2)),
+            (&[BUSY], 3, Err(SendError::Rejected { status: 503 })),
+            // It may have been sent, or never will be: not again.
+            (
+                &[StatusCode::BAD_GATEWAY],
+                1,
+                Err(SendError::Rejected { status: 502 }),
+            ),
+            (
+                &[StatusCode::UNAUTHORIZED],
+                1,
+                Err(SendError::Rejected { status: 401 }),
+            ),
+        ];
+        let phone = PhoneE164::parse("+260971234567").unwrap();
+        for (statuses, tries, expected) in cases {
+            let (url, asked) = answering(statuses).await;
+            let waits = [Duration::ZERO; 2];
+            let sent = send_security_text(&sender(&url).0, &phone, "hi", &waits).await;
+            assert_eq!(sent, expected, "{statuses:?}");
+            assert_eq!(asked.load(Ordering::SeqCst), tries, "{statuses:?}");
         }
     }
 

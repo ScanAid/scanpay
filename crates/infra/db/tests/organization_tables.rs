@@ -983,6 +983,54 @@ async fn team_05_a_role_change_request_ends_once_and_is_never_edited_or_deleted(
     .unwrap();
 }
 
+/// A request is open for seven days (task 32, 2 Jan 2027): only after that can
+/// it end `expired`, which makes room for a new one.
+#[tokio::test]
+async fn team_05_a_request_expires_only_after_seven_days() {
+    let o = org(88);
+    let mut conn = producer(&o).await;
+    for (n, age, allowed) in [(880, "6 days 23 hours", false), (881, "7 days", true)] {
+        sqlx::query(
+            "INSERT INTO organization.role_change_requests \
+             (id, organization_id, kind, phone_e164, to_role_code, requested_by_user_id, \
+              status, created_at, version) \
+             VALUES ($1::uuid, $2::uuid, 'invitation', $3, 'finance', $4::uuid, 'pending', \
+                     clock_timestamp() - $5::interval, 1)",
+        )
+        .bind(id(n))
+        .bind(&o)
+        .bind(format!("+260971000{n}"))
+        .bind(user(88))
+        .bind(age)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let ended = sqlx::query(
+            "UPDATE organization.role_change_requests SET status = 'expired', \
+             ended_at = clock_timestamp(), version = 2 WHERE id = $1::uuid",
+        )
+        .bind(id(n))
+        .execute(&mut conn)
+        .await;
+        if allowed {
+            ended.unwrap();
+        } else {
+            assert_eq!(code(ended).as_deref(), Some("23514"), "{age}");
+        }
+    }
+    role_change_request(
+        &mut conn,
+        &o,
+        882,
+        None,
+        None,
+        Some("+260971000881"),
+        "owner",
+    )
+    .await
+    .unwrap();
+}
+
 /// A pending `suspend` or `remove` request `n` of `membership`, an Owner,
 /// with `to` as the role it names.
 async fn ending_request(

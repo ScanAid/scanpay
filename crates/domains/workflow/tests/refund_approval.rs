@@ -228,6 +228,31 @@ async fn r7_a_sole_member_decides_their_own_refund_and_only_while_alone() {
             .is_some_and(|r| r.contains("self-approved")),
         "a self-approval says so in the audit"
     );
+    let alone = approval;
+    let listed = async |who: &SignedIn, after, limit| {
+        db::list_self_approved(&pool, who, after, limit)
+            .await
+            .unwrap()
+    };
+    let (found, next) = listed(&owner_in, None, 50).await;
+    assert_eq!((found.len(), next), (1, None));
+    assert_eq!(found[0].approval_id, alone);
+    assert_eq!(found[0].kind, "cash_refund");
+    assert_eq!(found[0].approved_by_user_id, owner.user_id);
+    assert_eq!(found[0].reason, reason().as_str());
+    // One they turned down was no cash approved.
+    let (turned_down, _) = open_request(&pool, org, owner.user_id).await;
+    let no = Verdict::Reject;
+    let why = reason();
+    succeeded(db::decide_approval(&pool, &owner_in, key(), "req", turned_down, no, &why).await);
+    // A second one, and the list in pages of one.
+    let (second, _) = open_request(&pool, org, owner.user_id).await;
+    let yes = Verdict::Approve;
+    succeeded(db::decide_approval(&pool, &owner_in, key(), "req", second, yes, &why).await);
+    let (page, next) = listed(&owner_in, None, 1).await;
+    assert_eq!((page[0].approval_id, next), (second, Some(second)));
+    let (page, next) = listed(&owner_in, next, 1).await;
+    assert_eq!((page[0].approval_id, next), (alone, None));
 
     // Once a second member is active, nobody decides their own again.
     let (approval, _) = open_request(&pool, org, owner.user_id).await;
@@ -287,6 +312,23 @@ async fn r7_a_sole_member_decides_their_own_refund_and_only_while_alone() {
         )
         .await,
     );
+
+    // A normal approval is never in the list; a Manager reads it, a Cashier
+    // and another business don't.
+    let (normal, _) = open_request(&pool, org, manager.user_id).await;
+    succeeded(db::decide_approval(&pool, &owner_in, key(), "req", normal, yes, &why).await);
+    let (found, _) = listed(&bound(&pool, &manager, org).await, None, 50).await;
+    let ids: Vec<Uuid> = found.iter().map(|a| a.approval_id).collect();
+    assert_eq!(ids, [second, alone]);
+    let cashier = bound(&pool, &member(org, 13, "cashier").await, org).await;
+    assert!(matches!(
+        db::list_self_approved(&pool, &cashier, None, 50).await,
+        Err(CommandError::Refused("not_permitted"))
+    ));
+    let other = user(14).await;
+    let theirs = testing::seed_organization(&options().await, other.user_id, "active").await;
+    let other = bound(&pool, &other, theirs).await;
+    assert!(listed(&other, None, 50).await.0.is_empty());
 }
 
 #[tokio::test]

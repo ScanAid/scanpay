@@ -51,7 +51,7 @@ pub use refund::{
 };
 pub use report::{
     Counted, ReportPage, cashiers_report, count_in_reports, products_report, rebuild_report_totals,
-    rejected_sales_report, sales_report,
+    rejected_sales_report, sales_report, self_reviewed_sales_report,
 };
 pub use restaurant_bill::{
     get_bill, list_unpaid_bills, produce_bill, produce_split_bill, tender_bill, void_bill,

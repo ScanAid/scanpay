@@ -47,6 +47,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/reports/products", get(products))
         .route("/v1/reports/cashiers", get(cashiers))
         .route("/v1/reports/rejected-sales", get(rejected_sales))
+        .route("/v1/reports/self-reviewed-sales", get(self_reviewed_sales))
         .route("/v1/reports/rebuild", post(rebuild))
         .with_state(api)
 }
@@ -185,6 +186,36 @@ async fn rejected_sales(
             json!({ "rejected_sales": rows, "next_cursor": next_cursor }),
         ),
         Err(err) => failure(&headers, err, "rejected_sales_report"),
+    }
+}
+
+async fn self_reviewed_sales(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PagedQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some((query, (period, limit))) = paged(query) else {
+        return invalid_request(&headers);
+    };
+    match db::self_reviewed_sales_report(
+        &pool,
+        &signed_in,
+        period,
+        query.branch_id,
+        query.cursor,
+        limit,
+    )
+    .await
+    {
+        Ok(ReportPage { rows, next_cursor }) => report(
+            period,
+            json!({ "self_reviewed_sales": rows, "next_cursor": next_cursor }),
+        ),
+        Err(err) => failure(&headers, err, "self_reviewed_sales_report"),
     }
 }
 

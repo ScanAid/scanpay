@@ -5,6 +5,8 @@
 //! - `POST /v1/approvals/{id}/approve`, `/reject`: decide one, with a reason,
 //!   never on one's own count (R7). An approval moves no money (R4); retail
 //!   closes the till session when it consumes the decision.
+//! - `GET /v1/approvals/self-approved`: the cash a business's only active
+//!   member approved alone.
 //!
 //! At a till (slice 2; ADR-018): with the till's cashier token, `GET` takes
 //! `subject_id` (a till session, a cash refund) and finds its pending
@@ -38,7 +40,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, Reader, reader},
+    caller::{Api, Reader, reader, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
     pin::{ApproverBody, approver_at_till},
 };
@@ -46,6 +48,9 @@ use crate::{
 /// A reason of at most 500 characters; anything larger is refused before
 /// parsing.
 const BODY_LIMIT: usize = 4096;
+/// Rows a page (Proposed, as the sales list).
+const PAGE_DEFAULT: u16 = 50;
+const PAGE_MAX: u16 = 200;
 
 #[derive(Clone)]
 struct Approvals {
@@ -56,6 +61,7 @@ struct Approvals {
 pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/approvals", get(list))
+        .route("/v1/approvals/self-approved", get(self_approved))
         .route("/v1/approvals/{id}/view", post(view))
         .route("/v1/approvals/{id}/approve", post(approve))
         .route("/v1/approvals/{id}/reject", post(reject))
@@ -94,6 +100,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         ),
         "approval_not_found" => (StatusCode::NOT_FOUND, "no such approval request here"),
         "approval_not_pending" => (StatusCode::CONFLICT, "this request is already decided"),
+        "approval_expired" => (
+            StatusCode::CONFLICT,
+            "this request was open for seven days and has ended; ask for the change again",
+        ),
         "idempotency_conflict" => (
             StatusCode::CONFLICT,
             "this Idempotency-Key was used for a different request",
@@ -142,6 +152,44 @@ async fn list(
         Ok(approvals) => (StatusCode::OK, Json(json!({ "approvals": approvals }))).into_response(),
         Err(CommandError::Refused(code)) => refusal(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_approvals"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    cursor: Option<Uuid>,
+    limit: Option<u16>,
+}
+
+async fn self_approved(
+    State(Approvals {
+        api: Api { pool, limits },
+        ..
+    }): State<Approvals>,
+    headers: HeaderMap,
+    query: Result<Query<PageQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Query(PageQuery { cursor, limit })) = query else {
+        return invalid_request(&headers);
+    };
+    let limit = limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return invalid_request(&headers);
+    }
+    match db::list_self_approved(&pool, &signed_in, cursor, limit).await {
+        Ok((rows, next_cursor)) => {
+            Json(json!({ "self_approved": rows, "next_cursor": next_cursor })).into_response()
+        }
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_self_approved"),
         Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
             unauthenticated(&headers)
         }
@@ -505,6 +553,61 @@ mod tests {
         body["code"].as_str().unwrap().to_owned()
     }
 
+    /// Task 32 (2 Jan 2027): a role-change request stays open for seven days.
+    #[tokio::test]
+    async fn team_05_a_role_change_older_than_seven_days_is_refused_approval_expired() {
+        let options = options().await;
+        let pool = testing::app_pool(&options, 2).await;
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
+        let owner = user(90).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        let second = member(org, 91, "owner").await;
+        let manager = member(org, 92, "manager").await;
+        let as_second = bound(&second, org).await;
+        let approval = Uuid::now_v7();
+        let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow.approval_requests \
+             (id, organization_id, kind, subject_id, subject_ref, subject_user_id, \
+              ends_membership, requested_by_user_id, status, created_at, version) \
+             VALUES ($1, $2, 'member_role_change', $1, $1, $3, false, $4, 'pending', \
+                     clock_timestamp() - interval '7 days', 1)",
+        )
+        .bind(approval)
+        .bind(org.as_uuid())
+        .bind(manager.user_id)
+        .bind(owner.user_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let listed = send(&router, "GET", "/v1/approvals", &as_second, None, None).await;
+        assert_eq!(json_body(listed).await["approvals"], json!([]));
+        for (n, verdict) in [(900, "approve"), (901, "reject")] {
+            assert_eq!(
+                code(
+                    send(
+                        &router,
+                        "POST",
+                        &format!("/v1/approvals/{approval}/{verdict}"),
+                        &as_second,
+                        Some(&key(n)),
+                        Some(json!({ "reason": "agreed" })),
+                    )
+                    .await,
+                    StatusCode::CONFLICT
+                )
+                .await,
+                "approval_expired"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn dec37_r07_an_owner_or_manager_approves_or_rejects_a_variance_once() {
         let options = options().await;
@@ -667,6 +770,60 @@ mod tests {
         .await;
         assert_eq!(rejected.status(), StatusCode::OK);
         assert_eq!(json_body(rejected).await["status"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn apr05_cash_the_only_member_approved_alone_is_listed() {
+        let pool = testing::app_pool(&options().await, 2).await;
+        let router = crate::app(routes(Api::for_tests(pool.clone()), pepper()));
+        let owner = user(80).await;
+        let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+        let bearer = bound(&owner, org).await;
+        let id = pending(&pool, org, owner.user_id).await;
+        let approve = format!("/v1/approvals/{id}/approve");
+        let why = json!({ "reason": "counted twice" });
+        let done = send(
+            &router,
+            "POST",
+            &approve,
+            &bearer,
+            Some(&key(80)),
+            Some(why),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+
+        let uri = "/v1/approvals/self-approved";
+        let listed = send(&router, "GET", uri, &bearer, None, None).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = json_body(listed).await;
+        let rows = listed["self_approved"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["approval_id"], json!(id));
+        assert_eq!(rows[0]["kind"], "till_variance");
+        assert_eq!(rows[0]["amount_minor"], 300);
+        assert_eq!(rows[0]["approved_by_user_id"], json!(owner.user_id));
+        assert_eq!(rows[0]["reason"], "counted twice");
+        assert_eq!(listed["next_cursor"], Value::Null);
+
+        for bad in ["?limit=0", "?limit=201", "?cursor=x", "?who=me"] {
+            let answer = send(&router, "GET", &format!("{uri}{bad}"), &bearer, None, None).await;
+            let refused = code(answer, StatusCode::BAD_REQUEST).await;
+            assert_eq!(refused, "invalid_request", "{bad}");
+        }
+        let cashier = bound(&member(org, 81, "cashier").await, org).await;
+        let denied = send(&router, "GET", uri, &cashier, None, None).await;
+        assert_eq!(code(denied, StatusCode::FORBIDDEN).await, "not_permitted");
+        let nobody = send(&router, "GET", uri, "Bearer nobody", None, None).await;
+        assert_eq!(
+            code(nobody, StatusCode::UNAUTHORIZED).await,
+            "unauthenticated"
+        );
+        let other = user(82).await;
+        let theirs = testing::seed_organization(&options().await, other.user_id, "active").await;
+        let other = bound(&other, theirs).await;
+        let listed = send(&router, "GET", uri, &other, None, None).await;
+        assert_eq!(json_body(listed).await["self_approved"], json!([]));
     }
 
     #[tokio::test]

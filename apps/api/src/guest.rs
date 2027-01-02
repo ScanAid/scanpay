@@ -14,7 +14,7 @@
 //! its phone ([`crate::limits::GuestLimits`]), and never against the
 //! organization's own quota, so no guest can stop a till.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
@@ -22,7 +22,7 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Path, State,
         rejection::{JsonRejection, PathRejection},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -33,6 +33,7 @@ use scanpay_tx::{
 };
 use serde::Deserialize;
 use sqlx::PgPool;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::info;
 use uuid::Uuid;
 
@@ -56,17 +57,43 @@ pub struct GuestState {
     pub trusted_proxies: TrustedProxies,
     /// `POS_RECORDED_TENDERS`: whether a bill can be split at all.
     pub recorded_tenders: bool,
+    /// `GUEST_WEB_ORIGIN`: the one web address whose pages may call these
+    /// from a browser; none when unset.
+    pub web_origin: Option<HeaderValue>,
 }
 
 pub fn routes(state: GuestState) -> Router {
-    Router::new()
+    let web_origin = state.web_origin.clone();
+    let routes = Router::new()
         .route("/v1/guest/menu", get(menu))
         .route("/v1/guest/orders", post(order))
         .route("/v1/guest/orders/{id}/withdraw", post(withdraw))
         .route("/v1/guest/sitting", get(sitting))
         .route("/v1/guest/bill-shares", post(hold_share))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(state)
+        .with_state(state);
+    match web_origin {
+        Some(origin) => routes.layer(from_the_web_app(origin)),
+        None => routes,
+    }
+}
+
+/// Lets pages served at `origin`, and no others, call these from a browser.
+/// The browser enforces it: a page elsewhere can't send a code or a token, or
+/// read an answer. It is no access check, which the code and the token are.
+/// Without cookies, so no credentials are allowed.
+fn from_the_web_app(origin: HeaderValue) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list([origin]))
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            HeaderName::from_static("guest-code"),
+            HeaderName::from_static("guest-token"),
+            HeaderName::from_static("idempotency-key"),
+        ])
+        .expose_headers([header::RETRY_AFTER, HeaderName::from_static("x-request-id")])
+        .max_age(Duration::from_secs(600))
 }
 
 #[derive(Deserialize)]

@@ -97,6 +97,8 @@ services:
       API_TRUSTED_PROXIES: ${API_TRUSTED_PROXIES:-}
       # V25: recorded and split tenders; off unless `true` (see .env.example).
       POS_RECORDED_TENDERS: ${POS_RECORDED_TENDERS:-}
+      # V32: the guests' web app's address; no browser page when unset.
+      GUEST_WEB_ORIGIN: ${GUEST_WEB_ORIGIN:-}
       RUST_LOG: ${RUST_LOG:-}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}

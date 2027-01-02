@@ -417,7 +417,10 @@ async fn r08_no_operation_reaches_another_organizations_records() {
         crate::client::TrustedProxies::default(),
         crate::limits::Limits::unlimited(),
         crate::limits::SignInLimits::unlimited(),
-        true,
+        crate::Switches {
+            recorded_tenders: true,
+            ..Default::default()
+        },
     );
     let mut client = Client {
         router: crate::app(routes).layer(MockConnectInfo(SocketAddr::from(([10, 2, 0, 1], 4000)))),
@@ -2276,10 +2279,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
     }
-    let uri = format!("/v1/reports/rejected-sales?{days}");
-    client
-        .lists_none("/v1/reports/rejected-sales", &uri, &b_bearer, &[&held_a])
-        .await;
+    for operation in [
+        "/v1/reports/rejected-sales",
+        "/v1/reports/self-reviewed-sales",
+    ] {
+        let uri = format!("{operation}?{days}");
+        client
+            .lists_none(operation, &uri, &b_bearer, &[&held_a])
+            .await;
+    }
     // B rebuilding its totals leaves A's alone.
     let rebuilt = client
         .send(
@@ -2437,6 +2445,8 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     client
         .lists_none("/v1/approvals", "/v1/approvals", &b_bearer, &theirs)
         .await;
+    let uri = "/v1/approvals/self-approved";
+    client.lists_none(uri, uri, &b_bearer, &theirs).await;
     let pin = json!({ "pin": "3691" });
     client.own("POST", "/v1/me/pin", &b_bearer, Some(pin)).await;
     let by = json!({ "approver": { "user_id": b_owner.user_id, "pin": "3691" } });

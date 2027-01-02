@@ -739,3 +739,93 @@ async fn team_05_the_sole_owner_removes_a_suspended_owner_alone_with_step_up() {
     assert!(events(org, "role_change.requested").await.is_empty());
     assert_eq!(active_owners(org).await, 1);
 }
+
+/// Makes a request `days` older, as a superuser with triggers off: no role
+/// the product uses can change when a request was made.
+async fn age(request_id: Uuid, days: i32) {
+    let mut conn = superuser().await;
+    sqlx::query("SET session_replication_role = replica")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let aged = sqlx::query(
+        "UPDATE organization.role_change_requests \
+         SET created_at = created_at - make_interval(days => $2) WHERE id = $1",
+    )
+    .bind(request_id)
+    .bind(days)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(aged.rows_affected(), 1);
+}
+
+/// Task 32 (2 Jan 2027): a role-change request stays open for seven days.
+#[tokio::test]
+async fn team_05_a_request_older_than_seven_days_changes_nothing_and_can_be_made_again() {
+    let pool = pool().await;
+    let a = user(150).await;
+    let org = shop(&a).await;
+    let b = member(org, 151, "owner").await;
+    let manager = member(org, 152, "manager").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (manager_m, _) = membership_of(org, manager.user_id).await;
+
+    step_up(&as_a, org, "change_member_role", 1500).await;
+    let first = uuid(
+        &succeeded(role_change(&pool, &as_a, 1500, manager_m, Role::Finance).await)["request_id"],
+    );
+    step_up(&as_a, org, "invite_member", 1501).await;
+    let invited =
+        uuid(&succeeded(invite(&pool, &as_a, 1501, 153, Role::Finance).await)["request_id"]);
+
+    // Six days on, both are still open and still in the way of another.
+    age(first, 6).await;
+    age(invited, 6).await;
+    let listed = team::list_role_change_requests(&pool, &as_a).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|r| r.expires_at > r.created_at));
+    step_up(&as_a, org, "change_member_role", 1502).await;
+    assert_eq!(
+        refused(role_change(&pool, &as_a, 1502, manager_m, Role::Owner).await),
+        "role_change_pending"
+    );
+
+    // After seven they are not listed, and another may be made.
+    age(first, 1).await;
+    age(invited, 1).await;
+    assert!(
+        team::list_role_change_requests(&pool, &as_a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        refused(role_change(&pool, &as_a, 1503, manager_m, Role::Owner).await),
+        "step_up_required"
+    );
+    assert_eq!(
+        request(first).await.0,
+        "pending",
+        "a refused command ends nothing"
+    );
+    step_up(&as_a, org, "change_member_role", 1504).await;
+    let second = uuid(
+        &succeeded(role_change(&pool, &as_a, 1504, manager_m, Role::Owner).await)["request_id"],
+    );
+    assert_eq!(request(first).await, ("expired".to_owned(), None, None));
+    assert_eq!(request(second).await.0, "pending");
+    step_up(&as_a, org, "invite_member", 1505).await;
+    succeeded(invite(&pool, &as_a, 1505, 153, Role::Finance).await);
+    assert_eq!(request(invited).await.0, "expired");
+
+    // An approval that reaches an old request lapses it.
+    age(second, 7).await;
+    succeeded(decide(&pool, org, 1506, second, true, b.user_id).await);
+    let (status, _, reason) = request(second).await;
+    assert_eq!(
+        (status.as_str(), reason.as_deref()),
+        ("lapsed", Some("request_expired"))
+    );
+    assert_eq!(membership_of(org, manager.user_id).await.1, "manager");
+}

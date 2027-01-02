@@ -2090,3 +2090,21 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | Read only; no locking or ordering concern |
 | 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
 | 10 | **No pull request: commit `2af5025` was pushed straight to `main`**, a departure from `branch-protection.md`. CI ran on that push, so after the merge and not before it: `fmt, clippy, test`, `security: dependencies`, `security: secrets` and `container` all passed on `2af5025` (read from GitHub by Claude, 2 Jan 2027). Mwapsam's approval came before the push |
+
+### `20270104000013`: role-change requests open for seven days
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** TEAM-05's requests never ended by themselves, so an old one could be approved months later. Seven days is the answer recorded on the project manager's list (task 32, 2 Jan 2027).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000013_organization_role_change_expiry.sql`, in the `organization` schema only |
+| 2 | Opens with the guard. Changes one table, `role_change_requests`: its status check and its ending trigger's function |
+| 3 | No grant, policy, index or owner changes. Replacing the function keeps its owner and that PUBLIC can't execute it |
+| 4 | The status check adds `expired` and keeps the other five. The other checks already make an expired request name no approval and no lapse reason, and carry when it ended |
+| 5 | The function is `20261219000009`'s with one rule added: `expired` is refused before seven days. It still ends once, moves its version by one, and nothing else is edited |
+| 6 | The seven days are also written in `organization`'s and `workflow`'s queries. Changing the number means changing all three together |
+| 7 | Tests, seen failing first: `organization_tables.rs` (6 days 23 hours refused, 7 days allowed, then a new request), `role_change.rs`, `role_change_approval.rs`. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
+| 8 | Replacing the check locks the table while it reads every row; it is small (team changes only) |
+| 9 | A new migration; no earlier one is edited. No backfill: waiting requests count from when they were made. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |

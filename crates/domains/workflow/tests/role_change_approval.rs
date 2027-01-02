@@ -439,3 +439,47 @@ async fn team_05_the_member_being_suspended_or_removed_never_decides_it_even_wit
         assert!(decided_events(org).await.is_empty());
     }
 }
+
+/// Task 32 (2 Jan 2027): a role-change request stays open for seven days.
+#[tokio::test]
+async fn team_05_a_role_change_older_than_seven_days_is_not_listed_or_decided() {
+    let pool = pool().await;
+    let a = user(150).await;
+    let org = testing::seed_organization(&options().await, a.user_id, "active").await;
+    let b = member(org, 151, "owner").await;
+    let manager = member(org, 152, "manager").await;
+    let as_b = bound(&pool, &b, org).await;
+    let (approval, _) = open_request(&pool, org, a.user_id, Some(manager.user_id)).await;
+    let age = async |days: i32| {
+        let mut conn = superuser().await;
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE workflow.approval_requests \
+             SET created_at = created_at - make_interval(days => $2) WHERE id = $1",
+        )
+        .bind(approval)
+        .bind(days)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    };
+
+    age(6).await;
+    assert_eq!(db::list_approvals(&pool, &as_b).await.unwrap().len(), 1);
+    age(1).await;
+    assert!(db::list_approvals(&pool, &as_b).await.unwrap().is_empty());
+    for verdict in [Verdict::Approve, Verdict::Reject] {
+        let k = key();
+        testing::seed_step_up(&options().await, &as_b, "decide_approval", k).await;
+        assert_eq!(
+            refused(
+                db::decide_approval(&pool, &as_b, k, "req", approval, verdict, &reason()).await
+            ),
+            "approval_expired"
+        );
+    }
+    assert!(decided_events(org).await.is_empty());
+}

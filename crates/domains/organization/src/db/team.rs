@@ -82,23 +82,31 @@ async fn active_owners(tx: &mut CommandTx<Organization>) -> Result<i64, sqlx::Er
     .await
 }
 
-/// Whether a request is pending for this member (`role_change`) or phone
-/// (`invitation`).
+/// Whether a request is open for this member or phone (`invitation`). One
+/// that nobody decided in seven days ends `expired` here, so a new one can
+/// replace it. The caller holds the head's lock.
 async fn request_pending(
     tx: &mut CommandTx<Organization>,
     membership: Option<Uuid>,
     phone: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
-    tx.fetch_scalar(
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM organization.role_change_requests \
-             WHERE status = 'pending' \
-               AND (membership_id = $1 OR phone_e164 = $2))",
+    let pending: Option<(Uuid, bool)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id, created_at <= clock_timestamp() - interval '7 days' \
+                 FROM organization.role_change_requests \
+                 WHERE status = 'pending' \
+                   AND (membership_id = $1 OR phone_e164 = $2) FOR UPDATE",
+            )
+            .bind(membership)
+            .bind(phone.map(str::to_owned)),
         )
-        .bind(membership)
-        .bind(phone.map(str::to_owned)),
-    )
-    .await
+        .await?;
+    if let Some((id, true)) = pending {
+        end_request(tx, id, "expired", None, None).await?;
+        return Ok(false);
+    }
+    Ok(pending.is_some())
 }
 
 /// What a role-change request is about.
@@ -1032,6 +1040,8 @@ struct PendingRequest {
     to_role_code: String,
     requested_by_user_id: Uuid,
     status: String,
+    /// Made seven days ago or more.
+    expired: bool,
 }
 
 async fn lock_request(
@@ -1041,7 +1051,8 @@ async fn lock_request(
     tx.fetch_optional(
         sqlx::query_as(
             "SELECT kind, membership_id, from_role_code, phone_e164, to_role_code, \
-                    requested_by_user_id, status \
+                    requested_by_user_id, status, \
+                    created_at <= clock_timestamp() - interval '7 days' AS expired \
              FROM organization.role_change_requests WHERE id = $1 FOR UPDATE",
         )
         .bind(request_id),
@@ -1050,7 +1061,7 @@ async fn lock_request(
 }
 
 /// Ends a pending request: `applied`, `rejected` or `lapsed` (with its
-/// reason) by a decision, or `withdrawn` by its requester.
+/// reason) by a decision, `withdrawn` by its requester, or `expired`.
 async fn end_request(
     tx: &mut CommandTx<Organization>,
     request_id: Uuid,
@@ -1074,8 +1085,8 @@ async fn end_request(
 
 /// `apply_role_change`: a system command keyed by the `approval.decided`
 /// event (TEAM-05). A rejection ends the request `rejected`. An approval is
-/// rechecked first and applied only if the requester is still an active
-/// Owner and, for a role change, the member still holds the role the
+/// rechecked first and applied only if the request is less than seven days
+/// old (`request_expired`), the requester is still an active Owner and, for a role change, the member still holds the role the
 /// request started from (`requester_not_owner`, `member_changed`), or, for
 /// an invitation, no invitation to that phone is pending
 /// (`invitation_pending`); otherwise the request ends `lapsed` with that
@@ -1141,7 +1152,11 @@ pub async fn apply_role_change(
                     )
                     .await?;
                 let to = stored_role(&request.to_role_code)?;
-                let mut reason = (!still_owner).then_some("requester_not_owner");
+                let mut reason = if request.expired {
+                    Some("request_expired")
+                } else {
+                    (!still_owner).then_some("requester_not_owner")
+                };
                 if reason.is_none() && request.kind == "invitation" {
                     let phone = request.phone_e164.clone().unwrap_or_default();
                     if pending_invitation(tx, &phone).await? == Some(false) {
@@ -1390,10 +1405,12 @@ pub struct RoleChangeRequest {
     pub to_role_code: String,
     pub requested_by_user_id: Uuid,
     pub created_at: String,
+    /// Seven days after `created_at`; nobody can approve it from then.
+    pub expires_at: String,
 }
 
-/// The organization's pending role-change requests, oldest first
-/// (permission `team.manage`). At most 500, unpaged.
+/// The organization's role-change requests still open, oldest first: pending
+/// and made less than seven days ago (permission `team.manage`). At most 500, unpaged.
 pub async fn list_role_change_requests(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -1404,8 +1421,11 @@ pub async fn list_role_change_requests(
             "SELECT id AS request_id, kind, membership_id, from_role_code, phone_e164, \
                 to_role_code, requested_by_user_id, \
                 to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-                    AS created_at \
+                    AS created_at, \
+                to_char((created_at + interval '7 days') AT TIME ZONE 'UTC', \
+                        'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS expires_at \
              FROM organization.role_change_requests WHERE status = 'pending' \
+                AND created_at > clock_timestamp() - interval '7 days' \
              ORDER BY created_at, id LIMIT 500",
         ))
         .await?;

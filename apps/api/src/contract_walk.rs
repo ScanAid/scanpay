@@ -333,7 +333,10 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         TrustedProxies::default(),
         Limits::unlimited(),
         SignInLimits::unlimited(),
-        true,
+        crate::Switches {
+            recorded_tenders: true,
+            ..Default::default()
+        },
     )
     .merge(crate::docs::routes());
     let mut walk = Walk {
@@ -2511,6 +2514,25 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         review_key,
     )
     .await;
+    // APR-05: what the line's only member decided alone is listed.
+    let uri = format!(
+        "/v1/reports/self-reviewed-sales?{}",
+        recent_days(&pool).await
+    );
+    let alone = walk.expect(200, "GET", &uri, Some(line_bearer), None).await;
+    assert_eq!(alone["self_reviewed_sales"].as_array().unwrap().len(), 2);
+    let own = pending_approval(&pool, line, line_owner.user_id).await;
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/approvals/{own}/approve"),
+        Some(line_bearer),
+        Some(json!({ "reason": "counted twice" })),
+    )
+    .await;
+    let uri = "/v1/approvals/self-approved";
+    let alone = walk.expect(200, "GET", uri, Some(line_bearer), None).await;
+    assert_eq!(alone["self_approved"][0]["approval_id"], json!(own));
     walk.expect(
         200,
         "POST",
