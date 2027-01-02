@@ -2011,6 +2011,12 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     ];
     walk.expect(200, "GET", "/v1/guest/menu", None, None).await;
     let order_dish = json!([{ "product_id": dish, "quantity": 1, "note": "No salt" }]);
+    let sent = Uuid::now_v7();
+    let body = json!({ "guest_order_id": sent, "lines": order_dish });
+    walk.expect(201, "POST", "/v1/guest/orders", None, Some(body))
+        .await;
+    let back = format!("/v1/guest/orders/{sent}/withdraw");
+    walk.expect(200, "POST", &back, None, None).await;
     let waiting = "/v1/restaurant/guest-orders";
     for (answer, body) in [
         ("refuse", Some(json!({ "reason": "Table not ready" }))),

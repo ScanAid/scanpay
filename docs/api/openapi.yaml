@@ -3680,7 +3680,9 @@ paths:
       summary: Guests' orders that wait for staff, oldest first
       description: |
         V32, M3. Permission `sale.create`, at any till of the branch; that
-        branch's only. At most 100.
+        branch's only. At most 100. With more waiting, each table's oldest
+        order comes before any table's next, so a full table never hides
+        another.
       operationId: listWaitingGuestOrders
       security: [{ cashier: [] }]
       responses:
@@ -4033,6 +4035,54 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`ordering_closed`: switched off, or its till isn't open; `table_code_required`: that code shows the menu only; `table_served_by_staff`; `sitting_closed`: make a new token and scan again; `other_table_code`: the guest moved, so make a new token there; `order_waiting`; `too_many_orders_waiting`: staff answer some first; `order_has_bill`; a dish's own: `product_inactive`, `dish_off_today`, `choice_required`, `unit_price_too_high`, `too_many_lines` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/GuestRateLimited" }
+  /v1/guest/orders/{id}/withdraw:
+    post:
+      tags: [guest]
+      summary: Take back an order staff haven't answered
+      description: |
+        V32, M3. Only this phone's own, and only while it is `waiting`; also
+        while ordering is off. It is then `withdrawn`, staff no longer see it,
+        and the phone may order again with the same token. Taking back one
+        already `withdrawn` returns it. If staff answer at the same moment,
+        one of the two wins. No body. Audited as `withdraw_guest_order`.
+      operationId: withdrawGuestOrder
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The order's `guest_order_id`.
+          schema: { type: string, format: uuid }
+        - name: Guest-Token
+          in: header
+          required: true
+          description: "The phone's token, as for ordering."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each order taken back. The same key and order returns the same answer; the same key with another order is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The order, `withdrawn`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestOrder" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`: no token, or one that never ordered."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`product_not_enabled` (stored) or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`guest_order_not_found`, also another phone's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`guest_order_decided`: staff confirmed or refused it (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/GuestRateLimited" }
   /v1/guest/sitting:

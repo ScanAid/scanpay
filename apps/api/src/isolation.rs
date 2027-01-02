@@ -1748,6 +1748,19 @@ async fn r08_no_operation_reaches_another_organizations_records() {
     client
         .lists_none("/v1/guest/menu", "/v1/guest/menu", "", &[&c_product])
         .await;
+    // Nor, once seated, takes back an order of C's guest.
+    client
+        .own("POST", "/v1/guest/orders", "", dish(&d_product))
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/guest/orders/{id}/withdraw",
+            (&format!("/v1/guest/orders/{c_order}/withdraw"), None),
+            (&format!("/v1/guest/orders/{}/withdraw", nobody()), None),
+            "",
+        )
+        .await;
     client.guest = None;
     client
         .own(

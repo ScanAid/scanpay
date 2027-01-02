@@ -437,6 +437,10 @@ async fn send(
     if scanned.is_some_and(|code| !is_here(&code, &sitting)) {
         return refuse("other_table_code");
     }
+    // Staff may have opened the table's order since this sitting began.
+    if sitting.order.is_none() && table_is_busy(tx, sitting.table).await? {
+        return refuse("table_served_by_staff");
+    }
     let (confirmed, blocked) = phone_of(tx, phone).await?;
     if blocked {
         return refuse("phone_blocked");
@@ -544,6 +548,80 @@ async fn send(
         audit: Audit::new("send_guest_order", "restaurant_guest_order", guest_order),
         events: vec![],
     })
+}
+
+/// `withdraw_guest_order` (V32, M3; asked for by Mwapsam 2 Jan 2027): a guest
+/// takes back an order of their own phone's that staff haven't answered, also
+/// while ordering is off. One already taken back is returned as it is. The
+/// phone may order again. No user ends a sitting here, so one left with
+/// nothing waiting stays for the next order, until its till or table closes
+/// ([`close_idle`]). Stored: `product_not_enabled`, `guest_order_not_found`
+/// (also another phone's), `guest_order_decided`. Audited.
+pub async fn withdraw_guest_order(
+    pool: &PgPool,
+    guest: Guest,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    guest_order_id: Uuid,
+) -> Result<Completed, CommandError> {
+    let canonical = format!("{}|{guest_order_id}", guest.phone_id());
+    let command = Command::new(
+        "withdraw_guest_order",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    CommandTx::run_guest(
+        pool,
+        &GuestCaller::Seated(guest),
+        command,
+        |tx: &mut CommandTx<Retail>| {
+            Box::pin(async move {
+                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+                    return Ok(refusal);
+                }
+                // Staff answer under the same lock, so one of them is first.
+                lock_sitting(tx, guest.sitting_id()).await?;
+                let state: Option<(String,)> = tx
+                    .fetch_optional(
+                        sqlx::query_as(
+                            "SELECT state FROM retail.restaurant_guest_orders \
+                             WHERE id = $1 AND guest_phone_id = $2 FOR UPDATE",
+                        )
+                        .bind(guest_order_id)
+                        .bind(guest.phone_id()),
+                    )
+                    .await?;
+                match state.as_ref().map(|(state,)| state.as_str()) {
+                    None => return refuse("guest_order_not_found"),
+                    Some("withdrawn") => {}
+                    Some("waiting") => {
+                        tx.execute(
+                            sqlx::query(
+                                "UPDATE retail.restaurant_guest_orders \
+                                 SET state = 'withdrawn', decided_at = clock_timestamp(), \
+                                     version = version + 1 \
+                                 WHERE id = $1",
+                            )
+                            .bind(guest_order_id),
+                        )
+                        .await?;
+                    }
+                    Some(_) => return refuse("guest_order_decided"),
+                }
+                Ok(Decision::Commit {
+                    result: guest_order_shown(tx, guest_order_id).await?,
+                    audit: Audit::new(
+                        "withdraw_guest_order",
+                        "restaurant_guest_order",
+                        guest_order_id,
+                    ),
+                    events: vec![],
+                })
+            })
+        },
+    )
+    .await
 }
 
 type StoredLine = (i16, Uuid, String, i64, i32, Vec<Uuid>, Vec<Uuid>);
@@ -661,6 +739,32 @@ pub(super) async fn close(
         .bind(sitting)
         .bind(user)
         .bind(reason),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Ends the sittings with nothing waiting and no order, left by guests who
+/// took their orders back, of a till session or a table (`place`) that closes:
+/// one that outlived its session would take no order at that table again. The
+/// caller holds `place`, so none gets an order meanwhile.
+pub(super) async fn close_idle(
+    tx: &mut CommandTx<Retail>,
+    place: Uuid,
+    user: Uuid,
+) -> Result<(), sqlx::Error> {
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_sittings s \
+             SET state = 'closed', closed_by_user_id = $2, closed_at = clock_timestamp(), \
+                 close_reason = 'Nothing was waiting', version = version + 1 \
+             WHERE (s.till_session_id = $1 OR s.table_id = $1) AND s.state = 'waiting' \
+               AND NOT EXISTS (SELECT 1 FROM retail.restaurant_guest_orders g \
+                               WHERE g.organization_id = s.organization_id \
+                                 AND g.sitting_id = s.id AND g.state = 'waiting')",
+        )
+        .bind(place)
+        .bind(user),
     )
     .await?;
     Ok(())
@@ -791,7 +895,7 @@ pub async fn read_guest_menu(pool: &PgPool, code: &GuestCode) -> Result<Value, C
             sqlx::query_as(
                 "SELECT COALESCE(s.mode, 'off'), t.name, \
                         CASE WHEN c.table_id IS NULL OR s.mode <> 'order' THEN 'menu_only' \
-                             WHEN live.id IS NULL AND EXISTS ( \
+                             WHEN live.order_id IS NULL AND EXISTS ( \
                                     SELECT 1 FROM retail.restaurant_orders o \
                                      WHERE o.organization_id = c.organization_id \
                                        AND o.table_id = c.table_id \

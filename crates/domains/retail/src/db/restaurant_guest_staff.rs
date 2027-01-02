@@ -367,8 +367,9 @@ pub async fn list_table_codes(
     rows(found)
 }
 
-/// The guest orders waiting for staff in this till's branch, oldest first, the
-/// first 100: any till there can answer them.
+/// The guest orders waiting for staff in this till's branch, oldest first, at
+/// most 100: any till there can answer them. With more, each table's oldest
+/// come before any table's next, so a full table never hides another.
 pub async fn list_waiting_guest_orders(
     pool: &PgPool,
     cashier: &Cashier,
@@ -382,9 +383,19 @@ pub async fn list_waiting_guest_orders(
                 guest_order_json!(),
                 "::text",
                 guest_orders_from!(),
-                "WHERE g.state = 'waiting' \
-                   AND ts.branch_ref = (SELECT branch_ref FROM retail.tills WHERE id = $1) \
-                 ORDER BY g.sent_at, g.id LIMIT 100"
+                "WHERE g.id IN ( \
+                   SELECT w.id FROM ( \
+                     SELECT o.id, o.sent_at, row_number() OVER ( \
+                              PARTITION BY o.sitting_id ORDER BY o.sent_at, o.id) AS place \
+                       FROM retail.restaurant_guest_orders o \
+                       JOIN retail.restaurant_sittings s \
+                         ON s.organization_id = o.organization_id AND s.id = o.sitting_id \
+                       JOIN retail.till_sessions t \
+                         ON t.organization_id = s.organization_id AND t.id = s.till_session_id \
+                      WHERE o.state = 'waiting' AND s.state <> 'closed' AND t.branch_ref = \
+                            (SELECT branch_ref FROM retail.tills WHERE id = $1)) w \
+                   ORDER BY w.place, w.sent_at, w.id LIMIT 100) \
+                 ORDER BY g.sent_at, g.id"
             ))
             .bind(cashier.till_id()),
         )

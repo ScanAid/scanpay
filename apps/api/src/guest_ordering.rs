@@ -587,6 +587,46 @@ async fn v32_staff_refuse_block_and_end_a_sitting_and_the_till_waits_for_them() 
     assert_eq!(staff(&close, count).await.0, 200, "nothing waits now");
 }
 
+#[tokio::test]
+async fn v32_a_guest_takes_back_a_waiting_order() {
+    let router = router().await;
+    let cafe = cafe(&router, 100).await;
+    let phone = token(100);
+    let order = ordered(&router, &cafe, &phone).await;
+    let uri = format!("/v1/guest/orders/{order}/withdraw");
+    let none = send(&router, "POST", &uri, &[], None).await;
+    assert_eq!(code(&none), (401, "unauthenticated"));
+    let never = guest(&router, &cafe, &token(101), "POST", &uri, None).await;
+    assert_eq!(code(&never), (401, "unauthenticated"), "never ordered");
+    let no_key = [("guest-token", &*phone)];
+    let answer = send(&router, "POST", &uri, &no_key, None).await;
+    assert_eq!(code(&answer), (400, "invalid_idempotency_key"));
+    let friends = token(102);
+    ordered(&router, &cafe, &friends).await;
+    let theirs = guest(&router, &cafe, &friends, "POST", &uri, None).await;
+    assert_eq!(code(&theirs), (404, "guest_order_not_found"));
+    for nowhere in [key(), "x".to_owned()] {
+        let uri = format!("/v1/guest/orders/{nowhere}/withdraw");
+        let answer = guest(&router, &cafe, &phone, "POST", &uri, None).await;
+        assert_eq!(code(&answer), (404, "guest_order_not_found"));
+    }
+
+    let same = key();
+    let headers = [("guest-token", &*phone), ("idempotency-key", &*same)];
+    let back = send(&router, "POST", &uri, &headers, None).await;
+    assert_eq!((back.0, &back.1["state"]), (200, &json!("withdrawn")));
+    assert_eq!(send(&router, "POST", &uri, &headers, None).await, back);
+    let next = ordered(&router, &cafe, &phone).await;
+    let uri = format!("/v1/guest/orders/{next}/withdraw");
+    let other = send(&router, "POST", &uri, &headers, None).await;
+    assert_eq!(code(&other), (409, "idempotency_conflict"));
+    let confirm = format!("{WAITING}/{next}/confirm");
+    let confirmed = cafe.staff(&router, &cafe.pos, "POST", &confirm, None).await;
+    assert_eq!(confirmed.0, 200, "{}", confirmed.1);
+    let late = guest(&router, &cafe, &phone, "POST", &uri, None).await;
+    assert_eq!(code(&late), (409, "guest_order_decided"));
+}
+
 /// Review of PR 35: staff answer a whole table at once.
 #[tokio::test]
 async fn v32_staff_refuse_every_order_waiting_at_a_table() {
@@ -745,6 +785,7 @@ async fn v32_an_organization_that_runs_another_product_has_none_of_it() {
         let answer = cafe.staff(&router, bearer, method, &uri, body).await;
         assert_eq!(code(&answer), refused, "{method} {uri}");
     }
+    let withdraw = format!("/v1/guest/orders/{order}/withdraw");
     for (method, uri, body) in [
         ("GET", "/v1/guest/menu", None),
         ("GET", "/v1/guest/sitting", None),
@@ -758,6 +799,7 @@ async fn v32_an_organization_that_runs_another_product_has_none_of_it() {
             "/v1/guest/bill-shares",
             Some(json!({ "kind": "all" })),
         ),
+        ("POST", &*withdraw, None),
     ] {
         let answer = guest(&router, &cafe, &phone, method, uri, body).await;
         assert_eq!(code(&answer), refused, "{method} {uri}");

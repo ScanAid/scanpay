@@ -187,6 +187,12 @@ async fn refuse_all(who: &Cashier, sitting: Uuid, block: bool) -> Result<Complet
     .await
 }
 
+async fn take_back(token: &GuestToken, order: Uuid) -> Result<Completed, CommandError> {
+    let pool = pool().await;
+    let guest = authenticate_guest(&pool, token).await.unwrap().unwrap();
+    db::withdraw_guest_order(&pool, guest, key(), "req", order).await
+}
+
 /// The table's order, once staff confirmed someone there.
 async fn order_of(cafe: &Cafe) -> Option<Uuid> {
     sqlx::query_scalar(
@@ -477,6 +483,148 @@ async fn v32_confirmed_and_refused_at_once_only_one_answer_stands() {
             other => panic!("{other}"),
         }
     }
+}
+
+#[tokio::test]
+async fn v32_a_guest_takes_back_an_order_nobody_answered() {
+    let cafe = cafe(250).await;
+    let theirs = self::cafe(255).await;
+    let pool = pool().await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    let (token, friend, stranger) = (phone(), phone(), phone());
+    let first = sent(&cafe, &token, soda()).await;
+    sent(&cafe, &friend, soda()).await;
+    sent(&theirs, &stranger, vec![dish(theirs.soda, 1)]).await;
+    for other in [&friend, &stranger] {
+        assert_eq!(
+            refused(take_back(other, first).await),
+            "guest_order_not_found"
+        );
+    }
+    let back = succeeded(take_back(&token, first).await);
+    assert_eq!(back["state"], "withdrawn", "{back}");
+    assert_eq!(back["refuse_reason"], Value::Null);
+    assert_eq!(succeeded(take_back(&token, first).await), back, "again");
+    for late in [
+        confirm(&cafe.host, first).await,
+        refuse(&cafe.host, first, true).await,
+    ] {
+        assert_eq!(refused(late), "guest_order_decided");
+    }
+    let waiting = db::list_waiting_guest_orders(&pool, &cafe.host).await;
+    assert_eq!(waiting.unwrap().len(), 1, "the friend's still waits");
+
+    // They may order again; what staff answered stays.
+    let second = sent(&cafe, &token, soda()).await;
+    succeeded(confirm(&cafe.host, second).await);
+    assert_eq!(
+        refused(take_back(&token, second).await),
+        "guest_order_decided"
+    );
+    let prank = phone();
+    let third = sent(&cafe, &prank, soda()).await;
+    succeeded(refuse(&cafe.host, third, false).await);
+    assert_eq!(
+        refused(take_back(&prank, third).await),
+        "guest_order_decided"
+    );
+
+    // Also once ordering is switched off.
+    let fourth = sent(&cafe, &prank, soda()).await;
+    succeeded(set(&cafe.owner, cafe.branch, 1, GuestSetting::Off).await);
+    succeeded(take_back(&prank, fourth).await);
+    let audited: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT actor_kind, actor_ref FROM shared.audit_records \
+         WHERE action = 'withdraw_guest_order' AND target_id = $1 AND outcome = 'succeeded'",
+    )
+    .bind(fourth)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    let guest = authenticate_guest(&pool, &prank).await.unwrap().unwrap();
+    assert_eq!(audited, [("guest".to_owned(), Some(guest.phone_id()))]);
+}
+
+#[tokio::test]
+async fn v32_taken_back_and_confirmed_at_once_only_one_stands() {
+    let cafe = cafe(260).await;
+    for _ in 0..5 {
+        let token = phone();
+        let order = sent(&cafe, &token, vec![dish(cafe.soda, 1)]).await;
+        let (back, yes) = tokio::join!(take_back(&token, order), confirm(&cafe.host, order));
+        let (won, lost, lines) = match sitting(&token).await["orders"][0]["state"].as_str() {
+            Some("withdrawn") => (back, yes, 0),
+            Some("accepted") => (yes, back, 1),
+            other => panic!("{other:?}"),
+        };
+        succeeded(won);
+        assert_eq!(refused(lost), "guest_order_decided");
+        let on_table: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM retail.restaurant_order_lines WHERE guest_order_id = $1",
+        )
+        .bind(order)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+        assert_eq!(on_table, lines);
+    }
+}
+
+/// A table whose only order was taken back holds nothing up, and never stays
+/// tied to a till that has closed since.
+#[tokio::test]
+async fn v32_a_table_left_with_nothing_waiting_is_free() {
+    let cafe = cafe(270).await;
+    let pool = pool().await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    let token = phone();
+    let only = sent(&cafe, &token, soda()).await;
+    succeeded(take_back(&token, only).await);
+    let close = db::close_till_session(&pool, &cafe.host, key(), "req", cafe.session, k(10_000));
+    assert_eq!(succeeded(close.await)["state"], "closed");
+    assert_eq!(sitting(&token).await["state"], "closed");
+    succeeded(db::open_till_session(&pool, &cafe.host, key(), "req", cafe.till, k(0)).await);
+    let next = phone();
+    let order = sent(&cafe, &next, soda()).await;
+    succeeded(take_back(&next, order).await);
+
+    // Staff serve the table meanwhile: phones are told so, old and new.
+    let opened = Uuid::now_v7();
+    let table = Some(cafe.table);
+    succeeded(db::open_order(&pool, &cafe.host, "req", opened, table).await);
+    for token in [&next, &phone()] {
+        assert_eq!(
+            refused(send(&cafe, token, soda()).await),
+            "table_served_by_staff"
+        );
+    }
+    let scanned = find_table_code(&pool, &cafe.code.parse().unwrap()).await;
+    let menu = db::read_guest_menu(&pool, &scanned.unwrap().unwrap()).await;
+    assert_eq!(menu.unwrap()["ordering"], "served_by_staff");
+    succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", opened, "left").await);
+
+    let closed = db::close_restaurant_table(&pool, &cafe.owner, key(), "req", cafe.table, 1).await;
+    succeeded(closed);
+    assert_eq!(sitting(&next).await["state"], "closed");
+}
+
+/// Task 24: two waiters answer the same guest.
+#[tokio::test]
+async fn v32_confirmed_twice_at_once_is_one_order_and_one_ticket() {
+    let cafe = cafe(240).await;
+    let pool = pool().await;
+    for round in 1..=5 {
+        let order = sent(&cafe, &phone(), vec![dish(cafe.soda, 2)]).await;
+        let (one, two) = tokio::join!(confirm(&cafe.host, order), confirm(&cafe.waiter, order));
+        assert_eq!(succeeded(one), succeeded(two));
+        let orders = "SELECT count(*) FROM retail.restaurant_orders WHERE organization_id = $1";
+        assert_eq!(count(&cafe, orders).await, 1, "the table has one order");
+        let feed = db::kitchen_feed(&pool, &cafe.host, 0, 10).await.unwrap();
+        assert_eq!(feed["tickets"].as_array().unwrap().len(), round);
+    }
+    let open = order_of(&cafe).await.unwrap();
+    let shown = db::get_order(&pool, &cafe.host, open).await;
+    assert_eq!(shown.unwrap().unwrap()["total_minor"], 5 * 3_000);
 }
 
 #[tokio::test]
@@ -821,6 +969,28 @@ async fn v32_ten_orders_wait_at_a_table_and_staff_refuse_them_together() {
         refused(refuse_all(&cafe.host, there, false).await),
         "sitting_closed"
     );
+}
+
+/// Task 22: ten full tables fill the list of 100, and an eleventh's order is
+/// still on it.
+#[tokio::test]
+async fn v32_every_table_that_waits_is_on_the_staffs_list() {
+    let cafe = cafe(230).await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    for n in 0..10 {
+        let table = table(&cafe.owner, &format!("Full {n}")).await;
+        let code = code(&cafe.owner, CodeFor::Table(table)).await;
+        for _ in 0..10 {
+            succeeded(send_as(&code, &phone(), Uuid::now_v7(), soda()).await);
+        }
+    }
+    let last = succeeded(send(&cafe, &phone(), soda()).await);
+    let listed = db::list_waiting_guest_orders(&pool().await, &cafe.waiter).await;
+    let listed = listed.unwrap();
+    assert_eq!(listed.len(), 100);
+    assert_eq!(listed[99], last, "the newest, and still oldest first");
+    let times: Vec<_> = listed.iter().map(|o| o["sent_at"].as_str()).collect();
+    assert!(times.is_sorted());
 }
 
 /// Two phones after the last place: the sitting's lock lets one in.

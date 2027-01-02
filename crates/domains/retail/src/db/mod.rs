@@ -60,7 +60,7 @@ pub use restaurant_bill::{
 pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
 pub use restaurant_bill_share::{make_bill_share, pay_bill_share, release_bill_share};
 pub use restaurant_guest::{
-    hold_guest_share, read_guest_menu, read_guest_sitting, send_guest_order,
+    hold_guest_share, read_guest_menu, read_guest_sitting, send_guest_order, withdraw_guest_order,
 };
 pub use restaurant_guest_staff::{
     CodeFor, close_sitting, confirm_guest_order, list_guest_settings, list_table_codes,
