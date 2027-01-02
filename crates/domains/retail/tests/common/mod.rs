@@ -75,6 +75,14 @@ pub fn key() -> IdempotencyKey {
     Uuid::now_v7().to_string().parse().unwrap()
 }
 
+/// A fresh key for `who`'s command `action`, with their step-up on it, as the
+/// app asks for before a decision on the member's own phone.
+pub async fn confirmed(who: &SignedIn, action: &str) -> IdempotencyKey {
+    let key = key();
+    testing::seed_step_up(&options().await, who, action, key).await;
+    key
+}
+
 pub fn k(ngwee: i64) -> Money {
     cash_amount(ngwee, "ZMW").unwrap()
 }
@@ -356,6 +364,24 @@ pub fn rand_bits() -> u64 {
     Uuid::now_v7().as_u128() as u64 & 0x3fff_ffff_ffff_ffff
 }
 
+pub async fn shop_address(org: OrganizationId, address: &str) {
+    let mut conn = superuser().await;
+    sqlx::query("UPDATE shared.organizations SET tpin = '1002003004' WHERE id = $1")
+        .bind(org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE shared.branches SET phone = '+260211234567', address = $2 \
+         WHERE organization_id = $1",
+    )
+    .bind(org.as_uuid())
+    .bind(address)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
 pub async fn till_code(org: OrganizationId) -> String {
     sqlx::query_scalar("SELECT code FROM retail.tills WHERE organization_id = $1")
         .bind(org.as_uuid())
@@ -381,6 +407,7 @@ pub async fn two_sodas(shop: &Shop, ago_ms: i64, counter: u32) -> OfflineSale {
             cash_received: k(5_000),
             change: k(2_000),
         },
+        till_session_id: None,
     }
 }
 
@@ -419,6 +446,7 @@ pub async fn sync(shop: &Shop, sale: &OfflineSale) -> Result<scanpay_tx::Complet
 pub async fn count(table: &str, org: OrganizationId) -> i64 {
     let sql = match table {
         "pos_sales" => "SELECT count(*) FROM retail.pos_sales WHERE organization_id = $1",
+        "products" => "SELECT count(*) FROM retail.products WHERE organization_id = $1",
         "receipts" => "SELECT count(*) FROM retail.receipts WHERE organization_id = $1",
         "tenders" => "SELECT count(*) FROM retail.tenders WHERE organization_id = $1",
         "offline_sales" => "SELECT count(*) FROM retail.offline_sales WHERE organization_id = $1",

@@ -289,8 +289,9 @@ pub async fn rename_restaurant_table(
 
 /// `close_restaurant_table`: permission `table.manage`. Final: a closed table
 /// is never reopened, renamed or used again, and its name is free. Needs the
-/// table's current `version`. Refusals `table_not_found`, `table_closed` and
-/// `version_conflict` are stored. Audited.
+/// table's current `version`. Refusals `table_not_found`, `table_closed`,
+/// `version_conflict`, `table_has_open_order` and `guest_orders_waiting` (V32,
+/// M3) are stored. Audited.
 pub async fn close_restaurant_table(
     pool: &PgPool,
     signed_in: &SignedIn,
@@ -335,6 +336,22 @@ pub async fn close_restaurant_table(
                 if busy {
                     return Ok(Decision::Refuse {
                         code: "table_has_open_order",
+                    });
+                }
+                // Guests' orders lock this row too. Here it has no open order,
+                // so a live sitting has one still waiting for staff.
+                let guests_wait: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.restaurant_sittings \
+                             WHERE table_id = $1 AND state = 'waiting')",
+                        )
+                        .bind(table_id),
+                    )
+                    .await?;
+                if guests_wait {
+                    return Ok(Decision::Refuse {
+                        code: "guest_orders_waiting",
                     });
                 }
                 tx.execute(

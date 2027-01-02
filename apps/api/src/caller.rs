@@ -5,6 +5,7 @@
 //! Boxed: a `Response` is large, and these are only the refusal paths.
 
 use axum::{http::HeaderMap, response::Response};
+use scanpay_retail::db::{DisconnectedReader, SaleReader};
 use scanpay_tx::{Cashier, SignedIn, authenticate, authenticate_cashier};
 use sqlx::PgPool;
 
@@ -72,6 +73,22 @@ pub enum Reader {
 }
 
 impl Reader {
+    /// The same caller as retail reads for them.
+    pub fn as_sale_reader(&self) -> SaleReader<'_> {
+        match self {
+            Reader::Member(signed_in) => SaleReader::Member(signed_in),
+            Reader::Terminal(cashier) => SaleReader::Terminal(cashier),
+        }
+    }
+
+    /// The same caller as retail lists disconnected tills for them.
+    pub fn as_disconnected_reader(&self) -> DisconnectedReader<'_> {
+        match self {
+            Reader::Member(signed_in) => DisconnectedReader::Member(signed_in),
+            Reader::Terminal(cashier) => DisconnectedReader::Terminal(cashier),
+        }
+    }
+
     /// The organization the session is for, as text for the logs; empty when
     /// a member hasn't selected one.
     pub fn organization_id(&self) -> String {

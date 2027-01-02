@@ -62,6 +62,12 @@ tags:
       Restaurant (V5, decided 26 Dec 2026; POS-26). Only for an organization that runs
       Restaurant: any other is refused `product_not_enabled`. Tables are named places
       in a branch; Owners and Managers manage them and every member reads them.
+  - name: guest
+    description: |
+      A restaurant's guest on their own phone (V32, M3, decided 31 Dec 2026).
+      No sign-in: the code on the table (`Guest-Code`) or the token the phone
+      made (`Guest-Token`) says where they are. Nothing here starts or records
+      a payment; staff record what was paid.
   - name: transit
     description: |
       Transit (V2, decided 27 Dec 2026: a module inside `retail`; POS-26). Only for an
@@ -383,7 +389,7 @@ paths:
               additionalProperties: false
               required: [action, request_key]
               properties:
-                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status], description: The command that needs the step-up. }
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status, accept_held_sale, reject_held_sale, resolve_held_sale, accept_held_ticket_sale, reject_held_ticket_sale, close_disconnected_till, void_disconnected_sale, void_disconnected_bill, void_disconnected_ticket_sale], description: The command that needs the step-up. }
                 request_key: { type: string, format: uuid, description: "The `Idempotency-Key` the command will carry." }
       responses:
         "201":
@@ -432,7 +438,7 @@ paths:
               required: [challenge, action, request_key, signature]
               properties:
                 challenge: { type: string }
-                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status] }
+                action: { type: string, enum: [change_member_role, invite_member, decide_approval, change_member_status, accept_held_sale, reject_held_sale, resolve_held_sale, accept_held_ticket_sale, reject_held_ticket_sale, close_disconnected_till, void_disconnected_sale, void_disconnected_bill, void_disconnected_ticket_sale] }
                 request_key: { type: string, format: uuid }
                 signature: { type: string, description: "Standard base64 of the DER ECDSA signature of `scanpay-step-up-v2:<action>:<request_key>:<challenge>`." }
       responses:
@@ -556,6 +562,8 @@ paths:
                   description: The one product the organization runs (POS-26). Set here and never changed (V30 is Open); every product module refuses another product's commands with `product_not_enabled`.
                 owner_phone: { type: string, description: "The owner's phone, E.164 such as +260971234567, or the Zambian local form." }
                 tpin: { type: string, description: "The business's ZRA TPIN: 10 digits. Only the format is checked." }
+                branch_phone: { type: string, example: "+260211234567", description: "The first branch's phone, for its receipts (slice 2d)." }
+                branch_address: { type: string, minLength: 1, maxLength: 200, description: "The first branch's address, one line." }
       responses:
         "201":
           description: Created. A retry with the same key and body returns the same result.
@@ -569,7 +577,7 @@ paths:
                   founding_claim_id: { type: string, format: uuid }
                   claim_expires_at: { type: string, format: date-time }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`, `invalid_product`, `invalid_phone` or `invalid_tpin`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`, `invalid_phone`, `branch_address_required`, `branch_address_too_long`, `address_has_control_character`, `invalid_product`, `invalid_phone` or `invalid_tpin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`. Checked first."
@@ -641,7 +649,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [founding_claim_id, organization_id, legal_name, trading_name, tpin, product, expires_at]
+                      required: [founding_claim_id, organization_id, legal_name, trading_name, tpin, product, expires_at, branch_phone, branch_address]
                       properties:
                         founding_claim_id: { type: string, format: uuid }
                         organization_id: { type: string, format: uuid }
@@ -650,6 +658,8 @@ paths:
                         tpin: { type: string }
                         product: { type: string, enum: [retail, restaurant, fuel, transit] }
                         expires_at: { type: string, format: date-time }
+                        branch_phone: { type: [string, "null"], example: "+260211234567", description: "The first branch's, if ScanPay recorded one (slice 2d). The Owner can change it after accepting." }
+                        branch_address: { type: [string, "null"], description: "As `branch_phone`." }
         "401":
           description: "`unauthenticated`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -899,6 +909,8 @@ paths:
                   enum: [retail, restaurant, fuel, transit]
                   description: "`retail` when left out."
                 tpin: { type: string, pattern: "^[0-9]{10}$" }
+                branch_phone: { type: [string, "null"], example: "+260211234567", description: "The first branch's phone (slice 2d). Left out, it stays; `null` removes it." }
+                branch_address: { type: [string, "null"], minLength: 1, maxLength: 200, description: "As `branch_phone`." }
       responses:
         "200":
           description: Corrected; the new claim replaces the old one.
@@ -907,7 +919,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/FoundingClaimIssued"
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_product`, `invalid_tpin`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_product`, `invalid_tpin`, `legal_name_required`, `legal_name_too_long`, `trading_name_too_long`, `name_has_control_character`, `invalid_phone`, `branch_address_required`, `branch_address_too_long`, `address_has_control_character`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`."
@@ -1272,6 +1284,373 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`grant_not_active`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/business-lookups:
+    post:
+      tags: [staff]
+      summary: Find a business by its TPIN or an Owner's number
+      description: |
+        For ScanPay staff holding `manage_owners`, to find the business of an
+        Owner they act on. Send exactly one of `tpin` and `owner_phone`, whole:
+        part of one, or a name, finds nothing. `owner_phone` matches the number
+        an active Owner signs in with. Finding none is `200` with an empty
+        list. At most 20 are listed; `more` says others match. No phone number
+        is returned: read the business's Owners for the numbers to call back.
+        Every lookup is audited as the caller's, with the businesses found and
+        without the number or TPIN. A retry with the same key finds the same
+        businesses, with their names and Owners as they are now.
+      operationId: lookUpBusiness
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                tpin: { type: string, pattern: "^[0-9]{10}$" }
+                owner_phone: { type: string, description: "E.164, such as `+260971234567`." }
+      responses:
+        "200":
+          description: The businesses found, possibly none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [businesses, more]
+                properties:
+                  businesses:
+                    type: array
+                    maxItems: 20
+                    items:
+                      type: object
+                      required: [organization_id, legal_name, trading_name, owners]
+                      properties:
+                        organization_id: { type: string, format: uuid }
+                        legal_name: { type: string }
+                        trading_name: { type: [string, "null"] }
+                        owners:
+                          type: array
+                          description: Active Owners; empty until the first has joined.
+                          items:
+                            type: object
+                            required: [user_id, display_name]
+                            properties:
+                              user_id: { type: string, format: uuid }
+                              display_name: { type: [string, "null"] }
+                  more: { type: boolean }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` (not exactly one of the two), `invalid_tpin`, `invalid_phone`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/organizations/{id}/owners:
+    get:
+      tags: [staff]
+      summary: A business's active Owners and the numbers to call back
+      description: |
+        For ScanPay staff holding `manage_owners`, before acting on an Owner:
+        the business's name, its active Owners and the number on record for
+        each.
+      operationId: listOrganizationOwners
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The business and its active Owners.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [organization_id, legal_name, trading_name, owners]
+                properties:
+                  organization_id: { type: string, format: uuid }
+                  legal_name: { type: string }
+                  trading_name: { type: [string, "null"] }
+                  owners:
+                    type: array
+                    items:
+                      type: object
+                      required: [user_id, display_name, phone_e164]
+                      properties:
+                        user_id: { type: string, format: uuid }
+                        display_name: { type: [string, "null"] }
+                        phone_e164: { type: [string, "null"] }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`organization_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/organizations/{id}/owner-actions:
+    post:
+      tags: [staff]
+      summary: Ask to suspend or remove an Owner, or move a sole Owner's number
+      description: |
+        ScanPay staff holding `manage_owners` ask, after checking the
+        person's identity; nothing changes until another staff member
+        approves. `suspend` and `remove` need exactly two active Owners, so
+        the last one is never ended. `move_number` is for a business's only
+        active Owner, who lost the number on record, and needs `new_phone`
+        and the document checked in person. Only that the check was done, and
+        how, is kept: never send a document or its number. One request at a
+        time for a business. Audited in the business, with the reason.
+      operationId: requestOwnerAction
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [owner_user_id, kind, identity_check, reason]
+              properties:
+                owner_user_id: { type: string, format: uuid }
+                kind: { $ref: "#/components/schemas/OwnerActionKind" }
+                new_phone: { type: string, description: "E.164; for `move_number` only." }
+                identity_check: { $ref: "#/components/schemas/IdentityCheck" }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "201":
+          description: Waiting for a second staff member.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner_action_id, status]
+                properties:
+                  owner_action_id: { type: string, format: uuid }
+                  status: { type: string, enum: [pending] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `invalid_kind`, `invalid_identity_check`, `identity_check_in_person`, `invalid_new_phone`, `invalid_phone`, `reason_required`, `reason_too_long`, `reason_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`; `own_account`; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`organization_not_found`, `owner_not_found` (not an active Owner of it)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`not_two_owners`, `not_sole_owner`, `phone_in_use`, `owner_action_open`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/owner-actions:
+    get:
+      tags: [staff]
+      summary: Staff actions on Owners, newest first
+      description: |
+        For ScanPay staff holding `manage_owners`: the newest 200, in every
+        business. `approved` means a suspension or removal is being carried
+        out; it then shows `applied`, or `lapsed` with why
+        (`owner_changed`, `not_two_owners`).
+      operationId: listOwnerActions
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The actions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner_actions]
+                properties:
+                  owner_actions:
+                    type: array
+                    items: { $ref: "#/components/schemas/OwnerAction" }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: the caller doesn't hold `manage_owners`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/owner-actions/{id}/approve:
+    post:
+      tags: [staff]
+      summary: Approve a staff action on an Owner
+      description: |
+        A second staff member holding `manage_owners`, never the one who asked
+        nor the Owner concerned. The business's Owners are checked again. A
+        suspension or removal is then carried out within moments (`approved`).
+        A number moves at once (`applied`): the old number no longer signs
+        in, every device, session and till session of the account ends in
+        every business, its PIN is cleared, and both numbers are texted.
+      operationId: approveOwnerAction
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner_action_id, kind, status]
+                properties:
+                  owner_action_id: { type: string, format: uuid }
+                  kind: { $ref: "#/components/schemas/OwnerActionKind" }
+                  status: { type: string, enum: [approved, applied] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`, `self_approval`, `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`owner_action_not_found`, `owner_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`owner_action_not_pending`, `not_two_owners`, `not_sole_owner`, `phone_in_use`, `number_already_changed`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/owner-actions/{id}/reject:
+    post:
+      tags: [staff]
+      summary: Turn down a staff action on an Owner
+      description: |
+        A second staff member holding `manage_owners`, with a reason kept in
+        the audit record.
+      operationId: rejectOwnerAction
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner_action_id, kind, status]
+                properties:
+                  owner_action_id: { type: string, format: uuid }
+                  kind: { $ref: "#/components/schemas/OwnerActionKind" }
+                  status: { type: string, enum: [rejected] }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long`, `reason_has_control_character`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`, `self_approval`, `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`owner_action_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`owner_action_not_pending`, `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/owner-actions/{id}/withdraw:
+    post:
+      tags: [staff]
+      summary: Take back a staff action on an Owner
+      description: |
+        Only the staff member who asked, while it is pending.
+      operationId: withdrawOwnerAction
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Decided.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [owner_action_id, kind, status]
+                properties:
+                  owner_action_id: { type: string, format: uuid }
+                  kind: { $ref: "#/components/schemas/OwnerActionKind" }
+                  status: { type: string, enum: [withdrawn] }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`not_permitted`: not the one who asked, or no longer staff; `user_held`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`owner_action_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`owner_action_not_pending`, `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/invitations:
@@ -2090,7 +2469,7 @@ paths:
         except in an organization with exactly one active member: that member
         approves their own `till_variance` or `cash_refund`, audited as
         self-approved (decided by Mwapsam 27 Dec 2026); a suspended member
-        doesn't count, and a second active member brings the rule back. For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
+        doesn't count, and a second active member brings the rule back. For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. A variance of a disconnected till, approved with one's own token, needs the same step-up as a `member_role_change` below; with a PIN at another till it doesn't. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
       operationId: approveRequest
       security: [{ bearer: [] }, { cashier: [] }]
       parameters:
@@ -2448,15 +2827,49 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/branches/{id}:
+    get:
+      tags: [branches]
+      summary: One branch, with the business's registration for its Owner
+      description: |
+        Any active member, every role (slice 2d). `business` holds what
+        ScanPay registered, for whoever holds `branch.manage` (the Owner) and
+        `null` for anyone else; only ScanPay changes it.
+      operationId: getBranch
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The branch.
+          content: { application/json: { schema: { $ref: "#/components/schemas/BranchDetail" } } }
+        "400":
+          description: "`invalid_request`: the id is not a UUID."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: no such branch in this organization."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
     patch:
       tags: [branches]
-      summary: Rename a branch
+      summary: Change a branch's name, phone or address
       description: |
-        Permission `branch.manage` (Owner). The default branch may be renamed;
-        a closed branch may not (`branch_closed`). A branch's code never
-        changes, and there is no delete: a branch is kept for the sales and
-        till sessions that name it.
-      operationId: renameBranch
+        Permission `branch.manage` (Owner). Send at least one of the three
+        (`invalid_request`); what is left out stays as it is, and `null`
+        removes the phone or the address (slice 2d). Receipts issued from
+        then on carry the new details; earlier ones keep theirs. The default
+        branch may change; a closed branch may not (`branch_closed`). A
+        branch's code never changes, and there is no delete: a branch is kept
+        for the sales and till sessions that name it. Audited.
+      operationId: updateBranch
       security: [{ bearer: [] }]
       parameters:
         - name: id
@@ -2475,15 +2888,17 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name]
+              minProperties: 1
               properties:
                 name: { type: string, minLength: 1, maxLength: 80, example: Kitwe central }
+                phone: { type: [string, "null"], example: "+260211234567", description: "E.164; `0211234567` is read as Zambian. `null` removes it." }
+                address: { type: [string, "null"], minLength: 1, maxLength: 200, example: "Plot 5, Cairo Road, Lusaka", description: "One line. `null` removes it." }
       responses:
         "200":
           description: Renamed. A retry with the same key and body returns the same branch.
           content: { application/json: { schema: { $ref: "#/components/schemas/Branch" } } }
         "400":
-          description: "`invalid_idempotency_key`, `invalid_request`, `branch_name_required`, `branch_name_too_long` or `name_has_control_character`."
+          description: "`invalid_idempotency_key`, `invalid_request`, `branch_name_required`, `branch_name_too_long`, `name_has_control_character`, `invalid_phone`, `branch_address_required`, `branch_address_too_long` or `address_has_control_character`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
           description: "`unauthenticated`. Checked first."
@@ -3092,9 +3507,631 @@ paths:
           description: "`table_not_found` (stored: a retry gets the same answer)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`table_closed`, `version_conflict` or `table_has_open_order` (stored: the table has an open order). `idempotency_conflict`: this key was used with a different body."
+          description: "`table_closed`, `version_conflict`, `table_has_open_order` (the table has an open order) or `guest_orders_waiting` (a guest's order waits there; confirm or refuse it) (stored). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/guest-settings:
+    get:
+      tags: [restaurant]
+      summary: What guests can do from their phones, for each active branch
+      description: |
+        V32, M3. Permission `table.manage` (Owner, Manager). A branch never
+        set is `off` with version 0.
+      operationId: listGuestSettings
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The settings, one per active branch.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [settings]
+                properties:
+                  settings:
+                    type: array
+                    items: { $ref: "#/components/schemas/RestaurantGuestSettings" }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    put:
+      tags: [restaurant]
+      summary: Set what a branch's guests can do from their phones
+      description: |
+        V32, M3. Permission `table.manage` (Owner, Manager). `off`; `menu`:
+        read the menu; `order`: read it and order, at the till `till_id` names,
+        which is required for `order` and only for it. Guests can order while
+        that till has an open session. Another till takes the next tables;
+        those already ordering stay where they are. `off` or `menu` stops
+        every table at once. Send the `version` last read, 0 for a branch never
+        set. Audited as `set_guest_settings`.
+      operationId: setGuestSettings
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each change. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [branch_id, mode, version]
+              properties:
+                branch_id: { type: string, format: uuid }
+                mode: { type: string, enum: ["off", menu, order] }
+                till_id: { type: [string, "null"], format: uuid }
+                version: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: The setting as it is now.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestSettings" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request` or `guest_till_required`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`; `till_not_found`: not a till of that branch (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`till_inactive` or `version_conflict` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/guest-codes:
+    get:
+      tags: [restaurant]
+      summary: A branch's working codes, to print
+      description: |
+        V32, M3. Permission `table.manage` (Owner, Manager). The menu's code
+        first, then the tables' by name. Each QR holds the guest app's address
+        with the `code`; put it where a browser doesn't send it to a server
+        (after `#`). Never cached and never logged.
+      operationId: listGuestCodes
+      security: [{ bearer: [] }]
+      parameters:
+        - name: branch_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The codes; none for a branch this organization doesn't have.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [codes]
+                properties:
+                  codes:
+                    type: array
+                    items: { $ref: "#/components/schemas/RestaurantGuestCode" }
+        "400":
+          description: "`invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    post:
+      tags: [restaurant]
+      summary: Make a table's code, or a branch's menu code, replacing the one before
+      description: |
+        V32, M3. Permission `table.manage` (Owner, Manager). Name exactly one
+        of `table_id` and `menu_branch_id`. The code before it stops at once;
+        phones that already ordered at the table stay. Audited as
+        `replace_table_code`, without the code.
+      operationId: replaceGuestCode
+      security: [{ bearer: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each code. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                table_id: { type: string, format: uuid }
+                menu_branch_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: The new code.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestCode" } } }
+        "400":
+          description: "`invalid_idempotency_key` or `invalid_request`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`table_not_found` or `branch_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`table_closed` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/guest-orders:
+    get:
+      tags: [restaurant]
+      summary: Guests' orders that wait for staff, oldest first
+      description: |
+        V32, M3. Permission `sale.create`, at any till of the branch; that
+        branch's only. At most 100.
+      operationId: listWaitingGuestOrders
+      security: [{ cashier: [] }]
+      responses:
+        "200":
+          description: The waiting orders.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orders]
+                properties:
+                  orders:
+                    type: array
+                    items: { $ref: "#/components/schemas/RestaurantGuestOrder" }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/guest-orders/{id}/confirm:
+    post:
+      tags: [restaurant]
+      summary: Confirm a guest's first order
+      description: |
+        V32, M3. Permission `sale.create`, by anyone at any till of the
+        branch. The dishes go onto the table's order and to the kitchen in one
+        step; the table's first opens its order on the till that takes
+        guests' orders. That phone's later orders need no one. Confirming one
+        already `accepted` returns it. Audited as `confirm_guest_order`.
+      operationId: confirmGuestOrder
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each answer. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The order, `accepted`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestOrder" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`guest_order_not_found`, also another branch's or organization's (stored). `product_not_found`, `modifier_not_found` or `option_not_found`: a dish can't be ordered any more; refuse the order (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`guest_order_decided`: refused, or its sitting ended; `session_closed`; `table_has_open_order`: staff opened one there since; `order_not_open`: the table has its bill; `guest_order_changed`: a dish's name or price changed since, so refuse it; a dish's own: `product_inactive`, `dish_off_today`, `choice_required`, `unit_price_too_high`, `too_many_lines` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/guest-orders/{id}/refuse:
+    post:
+      tags: [restaurant]
+      summary: Refuse a guest's waiting order
+      description: |
+        V32, M3. Permission `sale.create`, by anyone at any till of the
+        branch, with a reason the guest sees. `block_phone` also stops that
+        phone from ordering again in this sitting. A sitting no one confirmed
+        ends with its last waiting order. Audited as `refuse_guest_order`.
+
+        So a lost till can close (slice 2c), an Owner or Manager
+        (`till.manage`) refuses any branch's waiting order with their own
+        member token, or at another till with that till's cashier token and
+        `approver`, their `user_id` and 4-digit `pin`; then
+        `till_still_connected` while the order's till has an active device.
+      operationId: refuseGuestOrder
+      security: [{ cashier: [] }, { bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each answer. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                block_phone: { type: boolean, default: false }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
+      responses:
+        "200":
+          description: The order, `refused`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestOrder" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long`, `reason_invalid` or `invalid_pin`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`, `session_not_active` or `pin_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected` (member token), `pin_locked`, `pin_not_set`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`guest_order_not_found`, also another branch's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`guest_order_decided` or `till_still_connected` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/sittings/{id}/close:
+    post:
+      tags: [restaurant]
+      summary: End a sitting no one confirmed
+      description: |
+        V32, M3. Permission `sale.create`, by anyone at any till of the
+        branch, with a reason. Every order waiting in it is refused for the
+        same reason. A sitting with an order ends when that is paid or
+        cancelled; to clear what waits there, use `refuse-orders`. Audited as
+        `close_sitting`.
+      operationId: closeGuestSitting
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each close. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: The sitting, closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sitting_id, table_id, state, close_reason]
+                properties:
+                  sitting_id: { type: string, format: uuid }
+                  table_id: { type: string, format: uuid }
+                  state: { type: string, enum: [closed] }
+                  close_reason: { type: string }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sitting_not_found`, also another branch's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sitting_closed` or `sitting_has_order` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/sittings/{id}/refuse-orders:
+    post:
+      tags: [restaurant]
+      summary: Refuse every order waiting at a table
+      description: |
+        V32, M3. Permission `sale.create`, by anyone at any till of the
+        branch, with one reason the guests see. Every order waiting in the
+        sitting is refused, whether or not the table already has an order;
+        what was accepted stays. `block_phones` also stops the phones that
+        sent them from ordering again in this sitting. A sitting no one
+        confirmed then ends, as when its last order is refused. Works with
+        ordering switched off. Audited as `refuse_waiting_orders`.
+      operationId: refuseWaitingGuestOrders
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each refusal. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 200 }
+                block_phones: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The sitting, and how many orders were refused.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sitting_id, table_id, state, refused_count]
+                properties:
+                  sitting_id: { type: string, format: uuid }
+                  table_id: { type: string, format: uuid }
+                  state: { type: string, enum: [open, closed] }
+                  refused_count: { type: integer, minimum: 0, description: 0 when none waited. }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`. A member's own token is not a cashier token."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored for a write)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`sitting_not_found`, also another branch's or organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sitting_closed` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/guest/menu:
+    get:
+      tags: [guest]
+      summary: The menu a scanned code opens
+      description: |
+        V32, M3. Dishes as sold today, with prices, and whether this table can
+        order now. Send the code in the header, never in an address.
+      operationId: readGuestMenu
+      security: []
+      parameters:
+        - name: Guest-Code
+          in: header
+          required: true
+          description: "The code the QR held."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{22}$" }
+      responses:
+        "200":
+          description: The menu.
+          content: { application/json: { schema: { $ref: "#/components/schemas/GuestMenu" } } }
+        "403":
+          description: "`product_not_enabled` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`code_not_found`: missing, malformed, unknown or replaced."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`guest_menu_off`: the branch has it switched off."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/GuestRateLimited" }
+  /v1/guest/orders:
+    post:
+      tags: [guest]
+      summary: Send dishes to order from a guest's phone
+      description: |
+        V32, M3. A phone's first order is `waiting` until staff confirm it, and
+        joins the table's sitting or starts one. Later ones are `accepted` and
+        go straight to the kitchen. The server prices every dish from today's
+        menu. `guest_order_id` is a UUID v7 the phone makes, and is the order's
+        idempotency key: the same id, phone and dishes returns the same order,
+        anything else is refused. One order may wait for each phone, and ten
+        at a table.
+        Starts no payment. Audited as `send_guest_order`.
+      operationId: sendGuestOrder
+      security: []
+      parameters:
+        - name: Guest-Token
+          in: header
+          required: true
+          description: "Made by the phone before its first order: 32 random bytes as 43 characters of unpadded base64url, kept on the phone for this visit. A new visit takes a new one. ScanPay keeps its hash only."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+        - name: Guest-Code
+          in: header
+          required: false
+          description: "The table's code. Needed until this token has ordered once. After that, one that works somewhere other than the phone's own table or branch menu is refused `other_table_code`; a replaced or unknown one is ignored, so a guest already seated goes on ordering."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{22}$" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [guest_order_id, lines]
+              properties:
+                guest_order_id: { type: string, format: uuid, description: A UUID v7 made within the last 10 minutes. }
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  description: At most 20 (Proposed).
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [product_id, quantity]
+                    properties:
+                      product_id: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1, maximum: 99 }
+                      modifier_ids: { type: array, maxItems: 10, items: { type: string, format: uuid } }
+                      option_ids: { type: array, maxItems: 5, items: { type: string, format: uuid }, description: "One answer for each question the dish asks." }
+                      note: { type: [string, "null"], maxLength: 140, description: For the kitchen. }
+      responses:
+        "201":
+          description: The order, `waiting` or `accepted`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantGuestOrder" } } }
+        "400":
+          description: "`invalid_request`, `order_lines_invalid`, `quantity_invalid`, `note_invalid`, `too_many_modifiers`, `modifier_repeated`, `too_many_answers` or `answer_repeated`. `order_id_invalid` or `currency_mismatch` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`: no well-formed `Guest-Token`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`phone_blocked`: staff refused this phone; `product_not_enabled` (stored). `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`code_not_found`: this token hasn't ordered and its code is missing, unknown or replaced. `product_not_found`, `modifier_not_found` or `option_not_found`: read the menu again (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`ordering_closed`: switched off, or its till isn't open; `table_code_required`: that code shows the menu only; `table_served_by_staff`; `sitting_closed`: make a new token and scan again; `other_table_code`: the guest moved, so make a new token there; `order_waiting`; `too_many_orders_waiting`: staff answer some first; `order_has_bill`; a dish's own: `product_inactive`, `dish_off_today`, `choice_required`, `unit_price_too_high`, `too_many_lines` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/GuestRateLimited" }
+  /v1/guest/sitting:
+    get:
+      tags: [guest]
+      summary: This phone's orders and its table's bill
+      description: |
+        V32, M3. Whether staff confirmed the phone, what it ordered (not what
+        others did) and, once the table has its bill (or each part staff split
+        it into), what is owed and the shares held or paid. Nothing of who paid, or how. The bill is shown
+        only to a phone that is `confirmed` and not `blocked`. Still readable once `closed`.
+      operationId: readGuestSitting
+      security: []
+      parameters:
+        - name: Guest-Token
+          in: header
+          required: true
+          description: "The phone's token, as for ordering."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+      responses:
+        "200":
+          description: The sitting.
+          content: { application/json: { schema: { $ref: "#/components/schemas/GuestSitting" } } }
+        "401":
+          description: "`unauthenticated`: no token, or one that never ordered."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`product_not_enabled` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/GuestRateLimited" }
+  /v1/guest/bill-shares:
+    post:
+      tags: [guest]
+      summary: Hold what this guest will pay of the table's bill
+      description: |
+        V32, M2 and M3. As `POST /v1/restaurant/bills/{id}/shares`, for a phone
+        staff confirmed: held for 10 minutes (Proposed), one at a time for each
+        phone. It pays nothing: the guest pays staff, who record it
+        against the share. Audited as `hold_guest_share`.
+      operationId: holdGuestShare
+      security: []
+      parameters:
+        - name: Guest-Token
+          in: header
+          required: true
+          description: "The phone's token, as for ordering."
+          schema: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each share. The same key and body returns the same answer; the same key with a different body is refused.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [items, equal, all] }
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [line_no, unit_no]
+                    properties:
+                      line_no: { type: integer, minimum: 1, maximum: 1000 }
+                      unit_no: { type: integer, minimum: 1, maximum: 9999 }
+                      shared_by: { type: integer, minimum: 1, maximum: 50, default: 1 }
+                people: { type: integer, minimum: 2, maximum: 50 }
+                join_share_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: The share, `held`.
+          content: { application/json: { schema: { $ref: "#/components/schemas/GuestShareHeld" } } }
+        "400":
+          description: "`invalid_request`, `invalid_idempotency_key`, `share_people_invalid` or `share_items_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated`: no token, or one that never ordered."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`phone_blocked` or `product_not_enabled` (stored). `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`bill_not_found`: the table has none yet; `item_not_found`; `share_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`sitting_closed`; `phone_not_confirmed`; `share_already_held`; `bill_not_open`; `session_closed`; `bill_has_tender`; `bill_already_split`; `nothing_to_share`; `item_taken`; `split_by_items_closed`; `split_changed`; `split_too_small`; `too_many_shares` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422":
+          description: "`amount_exceeds_remaining` or `tender_kind_disabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/GuestRateLimited" }
   /v1/restaurant/modifiers:
     get:
       tags: [restaurant]
@@ -4128,6 +5165,11 @@ paths:
         ticket in the same transaction, `kind` `cancel` with this reason,
         removing every line the kitchen has; an order the kitchen never saw
         gets none. The reason is never logged.
+
+        At another till, an order of one whose device is revoked (slice 2c) is
+        cancelled with that till's cashier token and `approver`, an Owner's or
+        Manager's `user_id` and 4-digit `pin`; `till_still_connected` while the
+        till has an active device. On their own phone it is as above.
       operationId: cancelRestaurantOrder
       security: [{ cashier: [] }, { bearer: [] }]
       parameters:
@@ -4150,24 +5192,32 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200 }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: Cancelled; the body is the order.
           content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantOrder" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored); `invalid_pin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`, or `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected` (member token), `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (a member token without `till.manage`) or `product_not_enabled` (stored), or `cancel_not_allowed` (stored): only the order's opener, or someone at its till holding `till.manage` (Owner, Manager), cancels it."
+          description: "`organization_not_selected` (member token), `pin_locked`, `pin_not_set`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (a member token without `till.manage`) or `product_not_enabled` (stored), or `cancel_not_allowed` (stored): only the order's opener, or someone at its till holding `till.manage` (Owner, Manager), cancels it."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`order_not_found` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`order_not_open` (stored). `idempotency_conflict`: this key was used with a different body."
+          description: "`till_still_connected` (stored). `order_not_open` (stored). `idempotency_conflict`: this key was used with a different body."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/orders/{id}/tickets:
@@ -4776,8 +5826,18 @@ paths:
         anew. A part of a split voids every part of it, with the same reason,
         and only while no part has a tender (`bill_has_tender`). A share someone holds (V32) is released first, unless its time ran out. The reason
         is never logged. Audited as `void_bill`.
+
+        **From elsewhere (slice 2c).** Once the till's device is revoked (lost
+        or broken), an Owner or Manager voids a bill it left unpaid without standing there: on
+        their own phone with their own token, after
+        `POST /v1/sessions/step-up` for action `void_disconnected_bill` and
+        this `Idempotency-Key` (`step_up_required` without one; given last),
+        or at another till with that till's cashier token and `approver`, their
+        `user_id` and 4-digit `pin`, checked and counted on that till and
+        never stored or logged. While the till still has an active device it
+        is `till_still_connected`. Audited as them.
       operationId: voidRestaurantBill
-      security: [{ cashier: [] }]
+      security: [{ cashier: [] }, { bearer: [] }]
       parameters:
         - name: id
           in: path
@@ -4798,24 +5858,32 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200 }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: Voided; the body is the bill.
           content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBill" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored); `invalid_pin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`."
+          description: "`unauthenticated`, `session_not_active` or `pin_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `void_not_allowed` (stored): only the bill's producer, or someone at its till holding `till.manage`, voids it."
+          description: "`organization_not_selected`, `step_up_required` (stored), `pin_locked`, `pin_not_set`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `void_not_allowed` (stored): only the bill's producer, or someone at its till holding `till.manage`, voids it."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`bill_not_found` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`bill_not_open` (stored). `bill_has_shares`: someone holds a share (V32); release it first. `bill_has_tender`: a tender is on it (stored). `idempotency_conflict`."
+          description: "`till_still_connected` (stored). `bill_not_open` (stored). `bill_has_shares`: someone holds a share (V32); release it first. `bill_has_tender`: a tender is on it (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products:
@@ -4948,6 +6016,89 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
           description: "`sku_taken` or `barcode_taken` (stored: a retry gets the same answer), or `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/products/import:
+    post:
+      tags: [catalogue]
+      summary: Add every product of a CSV file, or none
+      description: |
+        Permission `catalogue.manage` (Owner, Manager), with a member's token
+        bound to the organization or a till terminal's cashier token, as for
+        `POST /v1/products` (slice 2e; decided by Mwapsam 2 Jan 2027). The
+        body is the file itself: UTF-8 CSV, commas between cells, at most 2 MB
+        and 5,000 products. Its first line names the columns in any order:
+        `name` and `price`, and optionally `sku` and `barcode`; any other
+        column is refused. A price is in kwacha with at most two decimals
+        (`15`, `15.5` or `15.50`) and is kept exactly, in ngwee; no currency
+        sign, comma or exponent. Blank rows are skipped.
+
+        The whole file is checked before anything is added. One bad row stops
+        it, and the answer names every bad row by its number in the file, the
+        column names being row 1, with the reason: a code
+        `POST /v1/products` gives the same value, or `row_malformed` (more or
+        fewer cells than columns), `sku_repeated`, `barcode_repeated` or
+        `name_repeated` (an earlier row has it), or `name_taken`. A row names
+        its first problem only. A name has to be new only for a product with
+        neither a SKU nor a barcode, because nothing else would tell it from
+        one already there. So sending the same file again never adds a
+        product twice, even with a new key. The file isn't kept. Audited once,
+        as `import_products`.
+      operationId: importProducts
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each file. After a lost reply send the same file with the same key; the same key with a different file is refused. A file whose rows were refused as already in the shop needs a new key once it is corrected.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string, example: "name,price,sku,barcode" }
+      responses:
+        "201":
+          description: Every product was added. A retry with the same key and file returns the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [import_id, products_added]
+                properties:
+                  import_id: { type: string, format: uuid, description: The id the audit record has. }
+                  products_added: { type: integer, minimum: 1 }
+        "400":
+          description: "Nothing was added. `import_rows_invalid` with `rows`; `import_unreadable`, `import_header_invalid`, `import_empty` or `import_too_many_rows`; `invalid_idempotency_key`, or `invalid_request` when the file was cut off on the way."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, message, request_id]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  request_id: { type: string }
+                  rows:
+                    type: array
+                    description: With `import_rows_invalid` only; every bad row, in order.
+                    items:
+                      type: object
+                      required: [row, code]
+                      properties:
+                        row: { type: integer, minimum: 2 }
+                        code: { type: string, enum: [product_name_required, product_name_too_long, name_has_control_character, price_invalid, sku_invalid, barcode_invalid, row_malformed, sku_repeated, barcode_repeated, name_repeated, sku_taken, barcode_taken, name_taken] }
+        "401":
+          description: "`unauthenticated`, or `session_not_active` for an ended cashier session. Checked first."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `device_not_bound`, `device_revoked` or `not_permitted` (a Cashier, at a till too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`import_key_refused`: this key was refused for rows that are free now; send the file again with a new key. `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413":
+          description: "`import_too_large`: more than 2 MB."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/products/{id}:
@@ -5489,6 +6640,16 @@ paths:
         not. A provisional reference names one sale of one device, held or
         completed (`provisional_reference_taken`). Same sale id and body
         returns the same answer; a different body is `idempotency_conflict`.
+
+        **The session it was made in (slice 2f).** Send `till_session_id`,
+        kept with the sale when it was made: the cashier who opened that
+        session made the sale. The sale goes on that session while it is open
+        and the caller's own, and waits as `session_closed` when it is closed,
+        being counted or another cashier's. If it isn't a session of this
+        till, or the sale's time is more than 10 minutes outside it, the sale
+        waits as `made_by_unverified` and is nobody's until the reviewer says
+        who made it. Without it, a fast clock can put a sale in the next
+        cashier's session, so send it.
       operationId: syncSale
       security: [{ cashier: [] }]
       requestBody:
@@ -5502,6 +6663,7 @@ paths:
               properties:
                 sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
                 made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                till_session_id: { type: string, format: uuid, description: "The till session it was made in. Keep it with the sale when the sale is made; never fill it in when uploading. Left out, who made the sale is worked out from the device's clock and the till's sessions." }
                 provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
                 currency: { type: string, enum: [ZMW] }
                 payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
@@ -5556,6 +6718,8 @@ paths:
         synced it and, once decided, who decided it, when and why. Newest
         first, by sale id; pass `next_cursor` back as `cursor` until it is
         `null`. An unknown cursor returns an empty page.
+        With a till's cashier token (slice 2f) the list holds only that
+        till's sales, so a manager's PIN can decide one there.
       operationId: listHeldSales
       security: [{ bearer: [] }]
       parameters:
@@ -5598,7 +6762,7 @@ paths:
           description: "`unauthenticated` or `session_not_active`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sync.review`)."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sync.review`; at a till, without `sale.create`), `device_revoked`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/sync/held/{id}/accept:
@@ -5606,7 +6770,7 @@ paths:
       tags: [sales]
       summary: Accept a held offline sale; it becomes a sale at the price paid, flagged
       description: |
-        Permission `sync.review` (Owner, Manager), with a member's own token;
+        Permission `sync.review` (Owner, Manager);
         sensitive and audited. The held sale becomes a sale **at the unit
         prices the device charged** and its cash figures, made by the
         cashier who synced it at that device, completed with a receipt. Its
@@ -5620,8 +6784,11 @@ paths:
         proves who made it, so `possible_maker_user_ids` on the held sale
         lists who may have: the uploader, and whoever had the till open at
         that time, give or take 10 minutes (or last before and first after,
-        if nobody had). With one, it is theirs. With several the answer is
-        `maker_unclear` until the reviewer names one in `made_by_user_id`;
+        if nobody had, or if the sale is `made_by_unverified`). It is taken as
+        made by `maker_user_id`: who opened the session the sale names, or the
+        only one who may have made it. When that is `null` the answer is
+        `maker_unclear` until the reviewer names one in `made_by_user_id`,
+        which also overrules it;
         one of the several can't be that reviewer (`self_review`), unless they
         are the only active member. The sale is recorded as made by that cashier, and the
         audit keeps that the reviewer said so.
@@ -5640,6 +6807,23 @@ paths:
         `stock_decision_required`, stored: send the decision with a new
         `Idempotency-Key`. A sale no count came after needs none, and a
         decision sent anyway changes nothing.
+
+        **Who decides (slice 2f).** On the reviewer's own phone: their own
+        token, after `POST /v1/sessions/step-up` for action
+        `accept_held_sale` and this `Idempotency-Key`
+        (`step_up_required` without one; given last, so any other refusal
+        comes first and uses none up). At a till: the till's cashier token and
+        `approver` with the deciding Owner's or Manager's `user_id` and 4-digit
+        `pin`. The PIN is checked and counted on that till first, as at
+        `POST /v1/approvals/{id}/approve`, and is never stored or logged; the
+        decision then runs as that member, once, audited with the till's
+        cashier session and device. With a member's own token `approver` is
+        `invalid_request`; with a cashier token it is required. After a lost
+        reply send the same request with the same `Idempotency-Key` and the
+        PIN typed again: it replays. **A Manager's own sale** is an Owner's to
+        decide (`owner_required`), unless each active Owner may have made it
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: acceptHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -5658,33 +6842,45 @@ paths:
               minProperties: 1
               properties:
                 stock: { type: string, enum: [deduct, skip], description: Whether the product's latest opening count already holds this sale. }
-                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several." }
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` or wrong." }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: The sale, completed, with `provisional_reference`, `made_at_ms` and `review_flags`.
           content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
         "400":
-          description: "`invalid_request` (an empty object, an unknown field, or a `stock` other than `deduct` or `skip`) or `invalid_idempotency_key`."
+          description: "`invalid_pin` (not 4 digits); `invalid_request` (an empty object, an unknown field, or a `stock` other than `deduct` or `skip`) or `invalid_idempotency_key`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`; at a till, `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
+          description: "`step_up_required`, `owner_required` (stored); at a till, `pin_locked`, `pin_not_set`, `device_revoked`; `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): it isn't clear who made it (`maker_user_id` is `null`); say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `stock_decision_required` (stored), `session_closed` (stored), `sale_exists` (an online sale already has this id: it is never overwritten, so reject this one as a duplicate; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: "`rate_limited`, or `pin_rate_limited`: too many wrong PINs at this till. `Retry-After` says how many seconds to wait."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sync/held/{id}/reject:
     post:
       tags: [sales]
       summary: Reject a held offline sale with a reason; it never becomes a sale
       description: |
-        Permission `sync.review` (Owner, Manager), with a member's own token;
+        Permission `sync.review` (Owner, Manager);
         sensitive and audited. The held sale stays as a record with who
         rejected it, when and why. It creates no sale, receipt, cash movement
         or stock change: the printed provisional receipt stays the
@@ -5695,6 +6891,22 @@ paths:
         who can't have made it could; with nobody else they may, and the
         audit says so (1 Jan 2027).
         Send an `Idempotency-Key`; a retry replays.
+
+        **Who decides (slice 2f).** On the reviewer's own phone: their own
+        token, after `POST /v1/sessions/step-up` for action
+        `reject_held_sale` and this `Idempotency-Key`
+        (`step_up_required` without one; given last, so any other refusal
+        comes first and uses none up). At a till: the till's cashier token and
+        `approver` with the deciding Owner's or Manager's `user_id` and 4-digit
+        `pin`. The PIN is checked and counted on that till first, as at
+        `POST /v1/approvals/{id}/approve`, and is never stored or logged; the
+        decision then runs as that member, once, audited with the till's
+        cashier session and device. With a member's own token `approver` is
+        `invalid_request`; with a cashier token it is required. After a lost
+        reply send the same request with the same `Idempotency-Key` and the
+        PIN typed again: it replays. **A Manager's own sale** is an Owner's to
+        decide (`owner_required`), unless each active Owner may have made it
+        too.
       operationId: rejectHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -5712,6 +6924,14 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200, description: Why it is rejected; no control characters. }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: The record, `rejected`.
@@ -5725,15 +6945,15 @@ paths:
                   status: { type: string, enum: [rejected] }
                   reject_reason: { type: string }
                   provisional_reference: { type: string }
-                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+                  reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_pin` (not 4 digits); `invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`; at a till, `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
+          description: "`step_up_required`, `owner_required` (stored); at a till, `pin_locked`, `pin_not_set`, `device_revoked`; `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`held_sale_not_found`, also another organization's (stored)."
@@ -5741,13 +6961,17 @@ paths:
         "409":
           description: "`held_sale_not_open` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: "`rate_limited`, or `pin_rate_limited`: too many wrong PINs at this till. `Retry-After` says how many seconds to wait."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sync/held/{id}/resolve:
     post:
       tags: [sales]
       summary: Settle an offline sale held because an online sale already uses its id
       description: |
-        Permission `sync.review` (Owner, Manager), with a member's own token;
+        Permission `sync.review` (Owner, Manager);
         sensitive and audited (POS-22; V17, decided 26 Dec 2026). For a held
         sale whose `reasons` include `sale_exists` only (`not_a_collision`
         otherwise: accept or reject it). Not the member who synced it
@@ -5770,6 +6994,23 @@ paths:
           the till's open session (`session_closed` if none), flagged with its
           other reasons. The held record keeps the original id; the response
           carries both ids. The existing sale is left as it is.
+
+        **Who decides (slice 2f).** On the reviewer's own phone: their own
+        token, after `POST /v1/sessions/step-up` for action
+        `resolve_held_sale` and this `Idempotency-Key`
+        (`step_up_required` without one; given last, so any other refusal
+        comes first and uses none up). At a till: the till's cashier token and
+        `approver` with the deciding Owner's or Manager's `user_id` and 4-digit
+        `pin`. The PIN is checked and counted on that till first, as at
+        `POST /v1/approvals/{id}/approve`, and is never stored or logged; the
+        decision then runs as that member, once, audited with the till's
+        cashier session and device. With a member's own token `approver` is
+        `invalid_request`; with a cashier token it is required. After a lost
+        reply send the same request with the same `Idempotency-Key` and the
+        PIN typed again: it replays. **A Manager's own sale** is an Owner's to
+        decide (`owner_required`), unless each active Owner may have made it
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: resolveHeldSale
       security: [{ bearer: [] }]
       parameters:
@@ -5789,7 +7030,15 @@ paths:
                 resolution: { type: string, enum: [duplicate, reconcile, new_sale] }
                 reason: { type: string, minLength: 1, maxLength: 200, description: Why; no control characters. }
                 stock: { type: string, enum: [deduct, skip], description: "For `reconcile` and `new_sale` when a product's opening count was recorded after the sale was made: whether that count already holds it. Without it, `stock_decision_required` (stored; send it with a new `Idempotency-Key`). Ignored otherwise." }
-                made_by_user_id: { type: string, format: uuid, description: "For `reconcile` and `new_sale`: who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
+                made_by_user_id: { type: string, format: uuid, description: "For `reconcile` and `new_sale`: who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` (`maker_unclear`) or wrong." }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: "The record (`duplicate`) or the completed sale (`reconcile`, `new_sale`), with how it was resolved. `sale_id` is the sale's own id: the original for the first two, the new one for `new_sale`."
@@ -5804,13 +7053,13 @@ paths:
                   original_sale_id: { type: string, format: uuid, description: The id the device used and the held record keeps. }
                   resolved_sale_id: { type: string, format: uuid, description: The sale the hold was settled against or became. }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_pin` (not 4 digits); `invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`; at a till, `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
+          description: "`step_up_required`, `owner_required` (stored); at a till, `pin_locked`, `pin_not_set`, `device_revoked`; `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `self_review` (stored); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`held_sale_not_found`, also another organization's (stored)."
@@ -5818,7 +7067,11 @@ paths:
         "409":
           description: "`held_sale_not_open`, `not_a_collision`, `not_same_transaction`, `stock_decision_required`, `existing_sale_not_completed` (`duplicate`), `existing_sale_not_open` (`reconcile`), `session_closed` (`new_sale`, or `reconcile` if the sale's session is closed), `session_not_makers` (the cash would go on another cashier's session), `till_in_another_branch` (`new_sale`), `maker_unclear` or `not_a_possible_maker` (`reconcile` and `new_sale`, as for accepting), `total_mismatch` or `change_mismatch` (all stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: "`rate_limited`, or `pin_rate_limited`: too many wrong PINs at this till. `Retry-After` says how many seconds to wait."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/sales/{id}:
     get:
       tags: [sales]
@@ -5959,8 +7212,18 @@ paths:
         recorded tender is never voided: Scanpay can't hand that payment back,
         so complete it or return the goods. The sale and its lines are kept,
         marked `voided`, and never get a receipt number. Audited.
+
+        **From elsewhere (slice 2c).** Once the till's device is revoked (lost
+        or broken), an Owner or Manager voids a sale it left open without standing there: on
+        their own phone with their own token, after
+        `POST /v1/sessions/step-up` for action `void_disconnected_sale` and
+        this `Idempotency-Key` (`step_up_required` without one; given last),
+        or at another till with that till's cashier token and `approver`, their
+        `user_id` and 4-digit `pin`, checked and counted on that till and
+        never stored or logged. While the till still has an active device it
+        is `till_still_connected`. Audited as them.
       operationId: voidSale
-      security: [{ cashier: [] }]
+      security: [{ cashier: [] }, { bearer: [] }]
       parameters:
         - name: id
           in: path
@@ -5980,24 +7243,32 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200, example: customer left, description: Trimmed; no control characters. }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: Voided. A retry with the same key and body returns the same.
           content: { application/json: { schema: { $ref: "#/components/schemas/Sale" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored); `invalid_pin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`."
+          description: "`unauthenticated`, `session_not_active` or `pin_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored; also for a sale of another till); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
+          description: "`organization_not_selected`, `step_up_required` (stored), `pin_locked`, `pin_not_set`, `device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (stored; also for a sale of another till); `product_not_enabled` (stored) when the organization doesn't run Retail (POS-26)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`sale_not_found`, also for another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`sale_has_tender`: a completed sale can't be voided; use a return (stored). `sale_has_recorded_tender`: a sale holding a recorded tender can't be voided (stored). `insufficient_cash`: the sale is partly paid in cash and the till session no longer holds that cash (stored; retry with a new key once it does). `sale_not_open`: already voided (stored). `idempotency_conflict`."
+          description: "`till_still_connected` (stored). `sale_has_tender`: a completed sale can't be voided; use a return (stored). `sale_has_recorded_tender`: a sale holding a recorded tender can't be voided (stored). `insufficient_cash`: the sale is partly paid in cash and the till session no longer holds that cash (stored; retry with a new key once it does). `sale_not_open`: already voided (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/receipts/{number}:
@@ -6919,13 +8190,19 @@ paths:
     post:
       tags: [pos]
       summary: Count the cash and close the till session
-      description: >-
+      description: |
         Permission `till.operate`, with the cashier token; the caller opened
         the session or holds `till.manage`. Refused `open_sales_remain` while
         the session has an open sale: tender or void each one first; refused
         `open_orders_remain` while it has an open Restaurant order,
+        `guest_orders_waiting` while a guest's order waits to be confirmed,
         `open_bills_remain` while it has an unpaid Restaurant bill, and
-        `open_ticket_sales_remain` while it has an open Transit ticket sale. Expected
+        `open_ticket_sales_remain` while it has an open Transit ticket sale, and
+        `held_sales_remain` while an offline sale of the cashier who opened it
+        waits for review and could still go on it: an Owner or Manager accepts
+        or rejects it first, and the first such refusal of a session texts
+        each Owner and Manager once, after the answer. Another cashier's waiting sale, or one whose maker
+        isn't clear, doesn't stop it, nor does any stop a recount. Expected
         cash is the float plus the cash received by tenders, less the change
         given. Every count is kept. With no variance the session
         closes (200). With a variance it is held in `counting` and the answer
@@ -6940,8 +8217,23 @@ paths:
         newer count replaces the pending request, and once an Owner or
         Manager other than the counter approves the latest count the worker
         closes the session with that count's figures.
+
+        **From elsewhere (slice 2c).** Once the till's device is revoked (lost
+        or broken), an Owner or Manager counts the drawer and closes its session without standing there: on
+        their own phone with their own token, after
+        `POST /v1/sessions/step-up` for action `close_disconnected_till` and
+        this `Idempotency-Key` (`step_up_required` without one; given last),
+        or at another till with that till's cashier token and `approver`, their
+        `user_id` and 4-digit `pin`, checked and counted on that till and
+        never stored or logged. While the till still has an active device it
+        is `till_still_connected`. Audited as them.
+        The count is theirs and shows them the difference. What is still open
+        there blocks the close as always: `GET /v1/till-sessions/disconnected`
+        lists it, and they void or cancel each first. A difference waits for
+        approval like any other, and approving it on one's own phone then takes
+        a step-up for `decide_approval` too, so an only Owner confirms twice.
       operationId: closeTillSession
-      security: [{ cashier: [] }]
+      security: [{ cashier: [] }, { bearer: [] }]
       parameters:
         - name: id
           in: path
@@ -6962,6 +8254,14 @@ paths:
               properties:
                 currency: { type: string, enum: [ZMW] }
                 counted_cash_minor: { type: integer, format: int64, minimum: 0 }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: Closed.
@@ -6969,19 +8269,19 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TillCount" }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch` (stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `amount_negative`, `unsupported_currency` or `currency_mismatch` (stored); `invalid_pin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`."
+          description: "`unauthenticated`, `session_not_active` or `pin_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller neither opened the session nor holds `till.manage`)."
+          description: "`device_revoked`, `membership_inactive`, `organization_inactive` or `not_permitted` (also stored when the caller neither opened the session nor holds `till.manage`), `organization_not_selected`, `step_up_required` (stored), `pin_locked` or `pin_not_set`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`till_session_not_found`, also for another till's or organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `open_bills_remain` (stored), `open_ticket_sales_remain` (stored), `session_closed` (stored), or `idempotency_conflict`."
+          description: "`variance_needs_approval` (the count is recorded; the body is `TillCount` plus `code`, `message` and `request_id`), `open_sales_remain` (stored), `open_orders_remain` (stored), `guest_orders_waiting` (stored), `open_bills_remain` (stored), `open_ticket_sales_remain` (stored), `held_sales_remain` (stored), `session_closed` (stored), `till_still_connected` (stored), or `idempotency_conflict`."
           content:
             application/json:
               schema:
@@ -6990,6 +8290,60 @@ paths:
                   - allOf:
                       - { $ref: "#/components/schemas/Error" }
                       - { $ref: "#/components/schemas/TillCount" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/till-sessions/disconnected:
+    get:
+      tags: [pos]
+      summary: Sessions left open on tills whose device is gone
+      description: |
+        The unclosed sessions of tills with no active device (slice 2c), oldest
+        first, the first 100, each with what is still open in it (the first
+        100, oldest first) to void or cancel before
+        `POST /v1/till-sessions/{id}/close`. With a member's own token,
+        permission `till.manage` (Owner, Manager): every branch's. With a
+        cashier token, permission `till.operate`: its till's branch only. Never
+        what the drawer should hold: it is counted without knowing.
+      operationId: listDisconnectedTillSessions
+      security: [{ bearer: [] }, { cashier: [] }]
+      responses:
+        "200":
+          description: The sessions; none is an empty list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [till_sessions]
+                properties:
+                  till_sessions:
+                    type: array
+                    items:
+                      type: object
+                      required: [till_session_id, till_id, till_code, till_name, branch_id, opened_by_user_id, opened_at, state, currency, open_items]
+                      properties:
+                        till_session_id: { type: string, format: uuid }
+                        till_id: { type: string, format: uuid }
+                        till_code: { type: string }
+                        till_name: { type: string }
+                        branch_id: { type: [string, "null"], format: uuid }
+                        opened_by_user_id: { type: string, format: uuid }
+                        opened_at: { type: string, format: date-time }
+                        state: { type: string, enum: [open, counting] }
+                        currency: { type: string }
+                        open_items:
+                          type: array
+                          items:
+                            type: object
+                            required: [kind, id, total_minor]
+                            properties:
+                              kind: { type: string, enum: [sale, order, guest_order, bill, ticket_sale] }
+                              id: { type: string, format: uuid }
+                              total_minor: { type: [integer, "null"], format: int64, description: "`null` for an order, which has no total until it is billed, and for a guest's order that waits." }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `not_permitted`, `device_revoked`, `membership_inactive` or `organization_inactive`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/till-sessions/current:
     get:
@@ -7005,7 +8359,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [till_session_id, till_id, branch_id, state, currency, float_minor, expected_cash_minor, opened_by_user_id, opened_at]
+                required: [till_session_id, till_id, branch_id, state, currency, float_minor, expected_cash_minor, cash_refunds_paid_minor, opened_by_user_id, opened_at]
                 properties:
                   till_session_id: { type: string, format: uuid }
                   till_id: { type: string, format: uuid }
@@ -7014,6 +8368,7 @@ paths:
                   currency: { type: string }
                   float_minor: { type: integer, format: int64 }
                   expected_cash_minor: { type: [integer, "null"], format: int64, description: "Only for a caller holding `till.manage`; `null` for a cashier, who counts without knowing it." }
+                  cash_refunds_paid_minor: { type: integer, format: int64, description: "Cash refunds paid out of this session's drawer so far, whatever day their sales were made. A cashier sees it." }
                   opened_by_user_id: { type: string, format: uuid }
                   opened_at: { type: string, format: date-time }
         "401":
@@ -7687,6 +9042,77 @@ paths:
                   cashiers:
                     type: array
                     items: { $ref: "#/components/schemas/ReportCashier" }
+                  next_cursor:
+                    type: [string, "null"]
+                    format: uuid
+                    description: "`null` on the last page."
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, a bad `cursor` or `limit`, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive` or `not_permitted` (without `sale.read`)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/reports/rejected-sales:
+    get:
+      tags: [reports]
+      summary: Offline sales that were rejected
+      description: |
+        Needs `sale.read` (Owner, Manager, Finance, Viewer), with a member's
+        token. Every offline sale rejected in the period (slice 2f), Retail's
+        and Transit's, newest first, whether or not the drawer matched: what
+        it came to is in no total, so this says what was dropped, by whom and
+        why. `resolution` is `duplicate` when an online sale already held it.
+        Read from the sales themselves, so without the other reports' delay.
+      operationId: reportRejectedSales
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page. An unknown one returns an empty page.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          description: Rows per page, 1 to 200 (default 50; Proposed).
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the sales made in this branch; without it, every branch.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The report, one page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from, to, time_zone, rejected_sales, next_cursor]
+                properties:
+                  from: { type: string, format: date }
+                  to: { type: string, format: date }
+                  time_zone: { type: string, enum: [Africa/Lusaka] }
+                  rejected_sales:
+                    type: array
+                    items: { $ref: "#/components/schemas/RejectedSale" }
                   next_cursor:
                     type: [string, "null"]
                     format: uuid
@@ -8698,8 +10124,18 @@ paths:
         reason of 1 to 200 characters. The sale and its tickets stay on
         record as `voided` and their seats are free. The reason is never
         logged. Audited as `void_ticket_sale`.
+
+        **From elsewhere (slice 2c).** Once the till's device is revoked (lost
+        or broken), an Owner or Manager voids a ticket sale it left unpaid without standing there: on
+        their own phone with their own token, after
+        `POST /v1/sessions/step-up` for action `void_disconnected_ticket_sale` and
+        this `Idempotency-Key` (`step_up_required` without one; given last),
+        or at another till with that till's cashier token and `approver`, their
+        `user_id` and 4-digit `pin`, checked and counted on that till and
+        never stored or logged. While the till still has an active device it
+        is `till_still_connected`. Audited as them.
       operationId: voidTransitTicketSale
-      security: [{ cashier: [] }]
+      security: [{ cashier: [] }, { bearer: [] }]
       parameters:
         - name: id
           in: path
@@ -8720,24 +10156,32 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200 }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: Voided; the body is the sale.
           content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored); `invalid_pin`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`."
+          description: "`unauthenticated`, `session_not_active` or `pin_invalid`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `void_not_allowed` (stored): only the sale's creator, or someone at its till holding `till.manage`, voids it."
+          description: "`organization_not_selected`, `step_up_required` (stored), `pin_locked`, `pin_not_set`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored), or `void_not_allowed` (stored): only the sale's creator, or someone at its till holding `till.manage`, voids it."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`ticket_sale_not_found` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`ticket_sale_not_open` (stored). `ticket_sale_has_tender`: a tender is on it (stored). `idempotency_conflict`."
+          description: "`till_still_connected` (stored). `ticket_sale_not_open` (stored). `ticket_sale_has_tender`: a tender is on it (stored). `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/transit/tickets/{id}:
@@ -9052,14 +10496,24 @@ paths:
         when it was made, or none was), `trip_full`, `seat_taken`,
         `trip_departed` (unless every ticket was boarded before the trip was
         marked departed), `trip_cancelled`, `session_closed` (no open session
-        of the syncing cashier begun before the sale was made) or
-        `sale_exists`. A held sale is not a sale: no receipt, cash or
+        of the syncing cashier begun before the sale was made),
+        `made_by_unverified` (below) or `sale_exists`. A held sale is not a sale: no receipt, cash or
         tickets, and until it is accepted its tickets can't be validated. An
         Owner or Manager accepts or rejects it; see `/v1/transit/sync/held`.
         A provisional reference names one sale of one device
         (`provisional_reference_taken`). Same sale id and body returns the
         same answer; a different body is `idempotency_conflict`. Only for an
         organization that runs Transit.
+
+        **The session it was made in (slice 2f).** Send `till_session_id`,
+        kept with the sale when it was made: the cashier who opened that
+        session made the sale. The sale goes on that session while it is open
+        and the caller's own, and waits as `session_closed` when it is closed,
+        being counted or another cashier's. If it isn't a session of this
+        till, or the sale's time is more than 10 minutes outside it, the sale
+        waits as `made_by_unverified` and is nobody's until the reviewer says
+        who made it. Without it, a fast clock can put a sale in the next
+        cashier's session, so send it.
       operationId: syncTicketSale
       security: [{ cashier: [] }]
       requestBody:
@@ -9074,6 +10528,7 @@ paths:
                 sale_id: { type: string, format: uuid, description: "A UUID v7 made by the device when it made the sale." }
                 trip_id: { type: string, format: uuid }
                 made_at_ms: { type: integer, format: int64, description: "When the device made the sale, in Unix milliseconds." }
+                till_session_id: { type: string, format: uuid, description: "The till session it was made in. Keep it with the sale when the sale is made; never fill it in when uploading. Left out, who made the sale is worked out from the device's clock and the till's sessions." }
                 provisional_reference: { type: string, description: "`P-<till code>-<device counter>`, the till's own code and one to nine digits." }
                 currency: { type: string, enum: [ZMW] }
                 payable_minor: { type: integer, format: int64, description: "What the device says is payable; compared, never trusted." }
@@ -9130,6 +10585,8 @@ paths:
         who synced it and, once decided, who decided it, when and why.
         Newest first, by sale id; pass `next_cursor` back as `cursor` until
         it is `null`. Only for an organization that runs Transit.
+        With a till's cashier token (slice 2f) the list holds only that
+        till's sales, so a manager's PIN can decide one there.
       operationId: listHeldTicketSales
       security: [{ bearer: [] }]
       parameters:
@@ -9167,7 +10624,7 @@ paths:
           description: "`unauthenticated` or `session_not_active`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`) or `product_not_enabled`."
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`; at a till, without `sale.create`), `device_revoked` or `product_not_enabled`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/transit/sync/held/{id}/accept:
@@ -9175,7 +10632,7 @@ paths:
       tags: [transit]
       summary: Accept a held offline ticket sale; it becomes a paid sale at the price paid, flagged
       description: |
-        Permission `sync.review` (Owner, Manager), with a member's own token;
+        Permission `sync.review` (Owner, Manager);
         sensitive and audited (V17). The held sale becomes a paid ticket sale
         **at the prices the device charged** and its cash figures, made by the
         cashier who synced it, with a receipt; its reasons are kept as its
@@ -9187,10 +10644,27 @@ paths:
         the cashier who made the sale opened it, as for a Retail sale;
         otherwise it is refused and the sale stays held. Not
         the member who synced it (`self_review`), unless they are the
-        organization's only active member, audited as self-reviewed. When more
-        than one cashier may have made it (`possible_maker_user_ids`), the
-        reviewer names which, as for a Retail sale; otherwise no body.
+        organization's only active member, audited as self-reviewed. When it
+        isn't clear who made it (`maker_user_id` is `null`), the
+        reviewer names who, as for a Retail sale; otherwise no body.
         Send an `Idempotency-Key`; a retry replays.
+
+        **Who decides (slice 2f).** On the reviewer's own phone: their own
+        token, after `POST /v1/sessions/step-up` for action
+        `accept_held_ticket_sale` and this `Idempotency-Key`
+        (`step_up_required` without one; given last, so any other refusal
+        comes first and uses none up). At a till: the till's cashier token and
+        `approver` with the deciding Owner's or Manager's `user_id` and 4-digit
+        `pin`. The PIN is checked and counted on that till first, as at
+        `POST /v1/approvals/{id}/approve`, and is never stored or logged; the
+        decision then runs as that member, once, audited with the till's
+        cashier session and device. With a member's own token `approver` is
+        `invalid_request`; with a cashier token it is required. After a lost
+        reply send the same request with the same `Idempotency-Key` and the
+        PIN typed again: it replays. **A Manager's own sale** is an Owner's to
+        decide (`owner_required`), unless each active Owner may have made it
+        too. Naming someone else doesn't change that: it is asked of whoever the
+        sale is taken to be made by, or may have been, and of whoever is named.
       operationId: acceptHeldTicketSale
       security: [{ bearer: [] }]
       parameters:
@@ -9210,35 +10684,47 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [made_by_user_id]
+              minProperties: 1
               properties:
-                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when there are several (`maker_unclear`)." }
+                made_by_user_id: { type: string, format: uuid, description: "Who made the sale, one of `possible_maker_user_ids`, when `maker_user_id` is `null` (`maker_unclear`) or wrong." }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: The ticket sale, paid.
           content: { application/json: { schema: { $ref: "#/components/schemas/TransitTicketSale" } } }
         "400":
-          description: "`invalid_idempotency_key`, or `invalid_request` for a body that is not as above."
+          description: "`invalid_pin` (not 4 digits); `invalid_idempotency_key`, or `invalid_request` for a body that is not as above."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`; at a till, `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
+          description: "`step_up_required`, `owner_required` (stored); at a till, `pin_locked`, `pin_not_set`, `device_revoked`; `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`held_sale_not_found`, also another organization's (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "409":
-          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): more than one cashier may have made it; say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
+          description: "`session_not_makers` (stored): another cashier has the till open, and one cashier's cash never goes on another's session, so wait for the cashier who made the sale to open it. `till_in_another_branch` (stored): the till has moved since the sale was made, and a sale stays with its branch, so move the till back to accept it. `maker_unclear` (stored): it isn't clear who made it (`maker_user_id` is `null`); say who with `made_by_user_id` and a new `Idempotency-Key`. `not_a_possible_maker` (stored): none of `possible_maker_user_ids`. `held_sale_not_open` (already accepted or rejected), `session_closed`, `sale_exists` (a ticket sale already has this id: reject this one; stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: "`rate_limited`, or `pin_rate_limited`: too many wrong PINs at this till. `Retry-After` says how many seconds to wait."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/transit/sync/held/{id}/reject:
     post:
       tags: [transit]
       summary: Reject a held offline ticket sale with a reason; it never becomes a sale
       description: |
-        Permission `sync.review` (Owner, Manager), with a member's own token;
+        Permission `sync.review` (Owner, Manager);
         sensitive and audited (V17). The held sale stays a record with who
         rejected it, when and why; it creates no sale, receipt, cash movement
         or ticket. The printed provisional receipt stays the passenger's, so
@@ -9249,6 +10735,22 @@ paths:
         who can't have made it could; with nobody else they may, and the
         audit says so (1 Jan 2027).
         Send an `Idempotency-Key`; a retry replays.
+
+        **Who decides (slice 2f).** On the reviewer's own phone: their own
+        token, after `POST /v1/sessions/step-up` for action
+        `reject_held_ticket_sale` and this `Idempotency-Key`
+        (`step_up_required` without one; given last, so any other refusal
+        comes first and uses none up). At a till: the till's cashier token and
+        `approver` with the deciding Owner's or Manager's `user_id` and 4-digit
+        `pin`. The PIN is checked and counted on that till first, as at
+        `POST /v1/approvals/{id}/approve`, and is never stored or logged; the
+        decision then runs as that member, once, audited with the till's
+        cashier session and device. With a member's own token `approver` is
+        `invalid_request`; with a cashier token it is required. After a lost
+        reply send the same request with the same `Idempotency-Key` and the
+        PIN typed again: it replays. **A Manager's own sale** is an Owner's to
+        decide (`owner_required`), unless each active Owner may have made it
+        too.
       operationId: rejectHeldTicketSale
       security: [{ bearer: [] }]
       parameters:
@@ -9270,6 +10772,14 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 200, description: Why it is rejected; no control characters. }
+                approver:
+                  type: object
+                  additionalProperties: false
+                  required: [user_id, pin]
+                  description: "At a till only: the Owner or Manager who decides, and their PIN."
+                  properties:
+                    user_id: { type: string, format: uuid }
+                    pin: { type: string, pattern: '^[0-9]{4}$', description: Never stored or logged. }
       responses:
         "200":
           description: The record, `rejected`.
@@ -9285,13 +10795,13 @@ paths:
                   provisional_reference: { type: string }
                   reasons: { type: array, items: { $ref: "#/components/schemas/TransitHoldReason" } }
         "400":
-          description: "`invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
+          description: "`invalid_pin` (not 4 digits); `invalid_request`, `invalid_idempotency_key`, `reason_required`, `reason_too_long` or `reason_invalid` (not stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "401":
-          description: "`unauthenticated` or `session_not_active`. Checked first."
+          description: "`unauthenticated` or `session_not_active`; at a till, `pin_invalid`. Checked first."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
+          description: "`step_up_required`, `owner_required` (stored); at a till, `pin_locked`, `pin_not_set`, `device_revoked`; `organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `sync.review`), `self_review` or `product_not_enabled` (stored)."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`held_sale_not_found`, also another organization's (stored)."
@@ -9299,7 +10809,11 @@ paths:
         "409":
           description: "`held_sale_not_open` (stored) or `idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "429": { $ref: "#/components/responses/RateLimited" }
+        "429":
+          description: "`rate_limited`, or `pin_rate_limited`: too many wrong PINs at this till. `Retry-After` says how many seconds to wait."
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 components:
   securitySchemes:
     bearer:
@@ -9321,7 +10835,197 @@ components:
           description: Whole seconds until the limit admits a request again; at least 1.
           schema: { type: integer, minimum: 1 }
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    GuestRateLimited:
+      description: |
+        `rate_limited`: this address, this code or this phone has made too many
+        requests this minute (600, 120 and 30; Proposed). Nothing was done;
+        send it again after `Retry-After` seconds.
+      headers:
+        Retry-After:
+          description: Whole seconds until the limit admits a request again; at least 1.
+          schema: { type: integer, minimum: 1 }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   schemas:
+    RestaurantGuestSettings:
+      type: object
+      required: [branch_id, mode, till_id, version]
+      properties:
+        branch_id: { type: string, format: uuid }
+        mode: { type: string, enum: ["off", menu, order] }
+        till_id: { type: [string, "null"], format: uuid, description: The till that takes guests' orders; only with `order`. }
+        version: { type: integer, minimum: 0 }
+    RestaurantGuestCode:
+      type: object
+      required: [code_id, code, branch_id, table_id, table_name, created_at]
+      properties:
+        code_id: { type: string, format: uuid }
+        code: { type: string, pattern: "^[A-Za-z0-9_-]{22}$", description: "For the QR only; whoever has it can order at the table." }
+        branch_id: { type: string, format: uuid }
+        table_id: { type: [string, "null"], format: uuid, description: "`null` for the branch's menu code." }
+        table_name: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+    RestaurantGuestOrder:
+      type: object
+      required: [guest_order_id, sitting_id, table_id, table_name, state, refuse_reason, sent_at, currency, total_minor, lines]
+      properties:
+        guest_order_id: { type: string, format: uuid }
+        sitting_id: { type: string, format: uuid }
+        table_id: { type: string, format: uuid }
+        table_name: { type: string }
+        state: { type: string, enum: [waiting, accepted, refused, withdrawn] }
+        refuse_reason: { type: [string, "null"] }
+        sent_at: { type: string, format: date-time }
+        currency: { type: string }
+        total_minor: { type: integer, format: int64, minimum: 0 }
+        lines:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [line_no, product_id, product_name, unit_price_minor, quantity, modifiers, choices, note]
+            properties:
+              line_no: { type: integer, minimum: 1, maximum: 20 }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string }
+              unit_price_minor: { type: integer, format: int64, minimum: 0, description: "With its modifiers and answers, as the guest saw it." }
+              quantity: { type: integer, minimum: 1, maximum: 99 }
+              modifiers:
+                type: array
+                items:
+                  type: object
+                  required: [modifier_id, name]
+                  properties:
+                    modifier_id: { type: string, format: uuid }
+                    name: { type: string }
+              choices:
+                type: array
+                items:
+                  type: object
+                  required: [choice_id, name, option_id, option_name]
+                  properties:
+                    choice_id: { type: string, format: uuid }
+                    name: { type: string }
+                    option_id: { type: string, format: uuid }
+                    option_name: { type: string }
+              note: { type: [string, "null"] }
+    GuestMenu:
+      type: object
+      required: [business_name, table_name, ordering, groups, dishes, choices, modifiers]
+      properties:
+        business_name: { type: string }
+        table_name: { type: [string, "null"], description: "`null` for a menu code." }
+        ordering: { type: string, enum: [open, closed, menu_only, served_by_staff], description: "`served_by_staff`: staff have the table's order, so order with them." }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [group_id, name]
+            properties:
+              group_id: { type: string, format: uuid }
+              name: { type: string }
+        dishes:
+          type: array
+          items:
+            type: object
+            required: [product_id, name, unit_price_minor, currency, group_id, off_today, choice_ids]
+            properties:
+              product_id: { type: string, format: uuid }
+              name: { type: string }
+              unit_price_minor: { type: integer, format: int64, minimum: 0 }
+              currency: { type: string }
+              group_id: { type: [string, "null"], format: uuid }
+              off_today: { type: boolean }
+              choice_ids: { type: array, items: { type: string, format: uuid }, description: The questions it asks; each needs one answer. }
+        choices:
+          type: array
+          items:
+            type: object
+            required: [choice_id, name, options]
+            properties:
+              choice_id: { type: string, format: uuid }
+              name: { type: string }
+              options:
+                type: [array, "null"]
+                items:
+                  type: object
+                  required: [option_id, name, price_change_minor]
+                  properties:
+                    option_id: { type: string, format: uuid }
+                    name: { type: string }
+                    price_change_minor: { type: integer, format: int64 }
+        modifiers:
+          type: array
+          items:
+            type: object
+            required: [modifier_id, name, price_change_minor]
+            properties:
+              modifier_id: { type: string, format: uuid }
+              name: { type: string }
+              price_change_minor: { type: integer, format: int64 }
+    GuestSitting:
+      type: object
+      required: [sitting_id, table_name, state, confirmed, blocked, orders, bills]
+      properties:
+        sitting_id: { type: string, format: uuid }
+        table_name: { type: string }
+        state: { type: string, enum: [waiting, open, closed] }
+        confirmed: { type: boolean, description: Staff confirmed this phone. }
+        blocked: { type: boolean }
+        orders: { type: array, items: { $ref: "#/components/schemas/RestaurantGuestOrder" }, description: This phone's. }
+        bills:
+          type: array
+          description: "None until staff make the bill, and always none for a phone not `confirmed`, or `blocked`; then one, or each part when staff split it. What the table owes is the sum of `remaining_minor`."
+          items:
+            type: object
+            required: [bill_id, status, currency, total_minor, remaining_minor, lines, shares]
+            properties:
+              bill_id: { type: string, format: uuid }
+              status: { type: string, enum: [open, paid] }
+              currency: { type: string }
+              total_minor: { type: integer, format: int64, minimum: 0 }
+              remaining_minor: { type: integer, format: int64, minimum: 0 }
+              lines:
+                type: array
+                items:
+                  type: object
+                  required: [line_no, product_name, unit_price_minor, quantity]
+                  properties:
+                    line_no: { type: integer, minimum: 1 }
+                    product_name: { type: string }
+                    unit_price_minor: { type: integer, format: int64 }
+                    quantity: { type: integer, minimum: 1 }
+              shares:
+                type: array
+                items:
+                  type: object
+                  required: [share_id, kind, state, amount_minor, mine, held_until, items]
+                  properties:
+                    share_id: { type: string, format: uuid }
+                    kind: { type: string, enum: [items, equal, all] }
+                    state: { type: string, enum: [held, paid] }
+                    amount_minor: { type: integer, format: int64, minimum: 1 }
+                    mine: { type: boolean, description: This phone holds it. }
+                    held_until: { type: string, format: date-time }
+                    items:
+                      type: array
+                      items:
+                        type: object
+                        required: [line_no, unit_no, amount_minor]
+                        properties:
+                          line_no: { type: integer, minimum: 1 }
+                          unit_no: { type: integer, minimum: 1 }
+                          amount_minor: { type: integer, format: int64, minimum: 1 }
+    GuestShareHeld:
+      type: object
+      required: [share_id, bill_id, kind, state, currency, amount_minor, held_until]
+      properties:
+        share_id: { type: string, format: uuid }
+        bill_id: { type: string, format: uuid }
+        kind: { type: string, enum: [items, equal, all] }
+        state: { type: string, enum: [held] }
+        currency: { type: string }
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        held_until: { type: string, format: date-time }
     RegisteredBusiness:
       type: object
       description: A business as ScanPay staff see it, with its latest founding claim.
@@ -9355,6 +11059,35 @@ components:
         expires_at: { type: string, format: date-time }
         ended_at: { type: [string, "null"], format: date-time, description: "When it was accepted, cancelled or ended by expiry." }
         end_reason: { type: [string, "null"], description: "Why staff cancelled it." }
+    OwnerActionKind:
+      type: string
+      enum: [suspend, remove, move_number]
+    IdentityCheck:
+      type: string
+      description: |
+        How staff checked the person: an ID document matching the registered
+        owner, and a call back to the number on record or in person. The
+        business's name, shop phone and TPIN never count.
+      enum: [document_and_call_back, document_in_person]
+    OwnerAction:
+      type: object
+      required: [owner_action_id, organization_id, kind, owner_user_id, old_phone, new_phone, identity_check, reason, requested_by_user_id, status, created_at, decided_by_user_id, decided_at, ended_at, lapse_reason]
+      properties:
+        owner_action_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        kind: { $ref: "#/components/schemas/OwnerActionKind" }
+        owner_user_id: { type: string, format: uuid }
+        old_phone: { type: [string, "null"] }
+        new_phone: { type: [string, "null"] }
+        identity_check: { $ref: "#/components/schemas/IdentityCheck" }
+        reason: { type: string }
+        requested_by_user_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, approved, applied, lapsed, rejected, withdrawn] }
+        created_at: { type: string, format: date-time }
+        decided_by_user_id: { type: [string, "null"], format: uuid }
+        decided_at: { type: [string, "null"], format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        lapse_reason: { type: [string, "null"] }
     StaffScope:
       type: string
       enum: [register_business, manage_owners]
@@ -9391,6 +11124,25 @@ components:
         status: { type: string, enum: [active, revoked] }
         enrolled_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
+    RejectedSale:
+      type: object
+      required: [sale_id, kind, branch_id, till_id, till_session_id, provisional_reference, made_at_ms, currency, payable_minor, reasons, maker_user_id, rejected_by_user_id, rejected_at, reject_reason, resolution]
+      properties:
+        sale_id: { type: string, format: uuid }
+        kind: { type: string, enum: [sale, ticket_sale] }
+        branch_id: { type: [string, "null"], format: uuid, description: The branch it was made in. }
+        till_id: { type: string, format: uuid }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The session it named, if that checked out." }
+        provisional_reference: { type: string }
+        made_at_ms: { type: integer, format: int64, description: "When the device says it was made, in Unix milliseconds." }
+        currency: { type: string }
+        payable_minor: { type: integer, format: int64, description: What it came to. }
+        reasons: { type: array, items: { type: string }, description: Why it was held. }
+        maker_user_id: { type: [string, "null"], format: uuid, description: Who it is taken to be made by; `null` when that isn't clear. }
+        rejected_by_user_id: { type: string, format: uuid }
+        rejected_at: { type: string, format: date-time }
+        reject_reason: { type: string }
+        resolution: { type: [string, "null"], enum: [duplicate, null] }
     TillCount:
       type: object
       required: [till_session_id, state, currency, expected_cash_minor, counted_cash_minor, variance_minor]
@@ -9401,6 +11153,21 @@ components:
         expected_cash_minor: { type: [integer, "null"], format: int64, description: "`null` for a cashier while the session is `counting`." }
         counted_cash_minor: { type: integer, format: int64 }
         variance_minor: { type: [integer, "null"], format: int64, description: "Counted minus expected; `null` for a cashier while the session is `counting`." }
+        rejected_sales:
+          type: array
+          description: "The rejected offline sales made in this session, or that may have been, newest first (slice 2f): their cash may be in the drawer and is expected in none, so they are named even when the count matches. Absent from an answer stored before this."
+          items:
+            type: object
+            required: [sale_id, kind, provisional_reference, made_at_ms, currency, payable_minor, reject_reason, resolution]
+            properties:
+              sale_id: { type: string, format: uuid }
+              kind: { type: string, enum: [sale, ticket_sale] }
+              provisional_reference: { type: string }
+              made_at_ms: { type: integer, format: int64 }
+              currency: { type: string }
+              payable_minor: { type: [integer, "null"], format: int64, description: "`null` for a cashier while the session is `counting`, as for the variance." }
+              reject_reason: { type: string }
+              resolution: { type: [string, "null"], enum: [duplicate, null] }
     Product:
       type: object
       required: [product_id, name, unit_price_minor, currency, sku, barcode, active, version, stock_on_hand]
@@ -9445,21 +11212,23 @@ components:
       properties:
         status: { type: string, enum: [held_for_review] }
         sale_id: { type: string, format: uuid }
-        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+        reasons: { type: array, minItems: 1, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string, example: P-T03-000017 }
         made_at_ms: { type: integer, format: int64 }
     HeldSale:
       type: object
-      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
+      required: [sale_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, maker_user_id, till_session_id, till_id, currency, payable_minor, cash_received_minor, change_minor, lines, resolved_by_user_id, resolved_at, reject_reason, resolution, resolved_sale_id]
       properties:
         sale_id: { type: string, format: uuid }
         status: { type: string, enum: [held, accepted, rejected] }
-        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, sale_exists, stock_count_unclear] } }
+        reasons: { type: array, items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, sale_exists, stock_count_unclear] } }
         provisional_reference: { type: string }
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
         synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
-        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided." }
+        maker_user_id: { type: [string, "null"], format: uuid, description: "While it is `held`, who it is accepted for unless `made_by_user_id` names another: who opened the session it names, or the only one who may have made it. `null`: accepting needs `made_by_user_id`. Always `null` once decided." }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The till session it was made in, as the app said and the server checked. `null` if the app named none or it didn't check out (`made_by_unverified`)." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64, description: What the device's own prices come to. }
@@ -9501,7 +11270,7 @@ components:
         receipt_number: { type: [string, "null"], example: B01-T03-000123, description: Issued when the sale is completed; a voided sale never gets one. }
         provisional_reference: { type: [string, "null"], example: P-T03-000017, description: "A sale synced from a device that made it offline: the device's provisional receipt reference, linked to the final receipt_number; otherwise null or absent." }
         made_at_ms: { type: [integer, "null"], format: int64, description: "A sale synced from a device that made it offline: when the device says it made it, in Unix milliseconds; otherwise null or absent." }
-        review_flags: { type: [array, "null"], items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, stock_count_unclear] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
+        review_flags: { type: [array, "null"], items: { type: string, enum: [too_old, price_changed, product_inactive, session_closed, made_by_unverified, stock_count_unclear] }, description: "A sale accepted from the review queue: why it was held, so it was made at the price paid; otherwise null or absent." }
         lines:
           type: array
           items:
@@ -9669,7 +11438,10 @@ components:
       properties:
         receipt_number: { type: string, example: B01-T03-000123 }
         issued_at: { type: string, format: date-time }
-        organization_name: { type: string, description: "The trading name, else the legal name." }
+        organization_name: { type: string, description: "The trading name, else the legal name, as it was when the receipt was issued." }
+        tpin: { type: [string, "null"], example: "1002003004", description: "The business's, as it was when the receipt was issued, and the same on every reprint (slice 2d). `null` if none was recorded, and on every receipt issued before these were kept. Left out only of a reprint's answer stored before then." }
+        branch_phone: { type: [string, "null"], example: "+260211234567", description: "As `tpin`: the branch's phone." }
+        branch_address: { type: [string, "null"], example: "Plot 5, Cairo Road, Lusaka", description: "As `tpin`: the branch's address." }
         till:
           type: object
           description: The till that issued it.
@@ -9965,7 +11737,10 @@ components:
           required: [issued_at, organization_name, till, call_number, table, reprint_count, reprint, share]
           properties:
             issued_at: { type: string, format: date-time, description: "When the bill, or the share the receipt is for, was paid." }
-            organization_name: { type: string, description: "The trading name, else the legal name." }
+            organization_name: { type: string, description: "The trading name, else the legal name, as it was when the receipt was issued." }
+            tpin: { type: [string, "null"], example: "1002003004", description: "The business's, as it was when the receipt was issued, and the same on every reprint (slice 2d). `null` if none was recorded, and on every receipt issued before these were kept. Left out only of a reprint's answer stored before then." }
+            branch_phone: { type: [string, "null"], example: "+260211234567", description: "As `tpin`: the branch's phone." }
+            branch_address: { type: [string, "null"], example: "Plot 5, Cairo Road, Lusaka", description: "As `tpin`: the branch's address." }
             till:
               type: object
               required: [till_id, code, name]
@@ -10014,7 +11789,7 @@ components:
           minItems: 1
           items:
             type: object
-            required: [line_no, change, station, product_name, quantity, previous_quantity, modifiers, previous_modifiers, choices, previous_choices, reason]
+            required: [line_no, change, station, product_name, quantity, previous_quantity, modifiers, previous_modifiers, choices, previous_choices, reason, note]
             properties:
               line_no: { type: integer, minimum: 1, maximum: 1000 }
               change: { type: string, enum: [new, changed, removed] }
@@ -10022,6 +11797,7 @@ components:
               product_name: { type: string }
               quantity: { type: [integer, "null"], minimum: 1, maximum: 9999, description: "`null` when removed." }
               previous_quantity: { type: [integer, "null"], minimum: 1, maximum: 9999, description: "What the kitchen had; `null` when new." }
+              note: { type: [string, "null"], maxLength: 140, description: "What a guest wrote for the kitchen (V32, M3); `null` on a line staff added." }
               modifiers:
                 type: array
                 description: The line's modifiers now; none when removed, except on a `cancel` ticket, where they are the line's at the cancel.
@@ -10224,7 +12000,10 @@ components:
           required: [issued_at, organization_name, till, reprint_count, reprint]
           properties:
             issued_at: { type: string, format: date-time, description: When the sale was paid. }
-            organization_name: { type: string, description: "The trading name, else the legal name." }
+            organization_name: { type: string, description: "The trading name, else the legal name, as it was when the receipt was issued." }
+            tpin: { type: [string, "null"], example: "1002003004", description: "The business's, as it was when the receipt was issued, and the same on every reprint (slice 2d). `null` if none was recorded, and on every receipt issued before these were kept. Left out only of a reprint's answer stored before then." }
+            branch_phone: { type: [string, "null"], example: "+260211234567", description: "As `tpin`: the branch's phone." }
+            branch_address: { type: [string, "null"], example: "Plot 5, Cairo Road, Lusaka", description: "As `tpin`: the branch's address." }
             till:
               type: object
               required: [till_id, code, name]
@@ -10243,7 +12022,7 @@ components:
                 till_code: { type: string }
     TransitHoldReason:
       type: string
-      enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, sale_exists]
+      enum: [too_old, fare_changed, trip_full, seat_taken, trip_departed, trip_cancelled, session_closed, made_by_unverified, sale_exists]
     TransitHeldAnswer:
       type: object
       required: [status, sale_id, reasons, provisional_reference, made_at_ms]
@@ -10255,7 +12034,7 @@ components:
         made_at_ms: { type: integer, format: int64 }
     TransitHeldTicketSale:
       type: object
-      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
+      required: [sale_id, trip_id, status, reasons, provisional_reference, made_at_ms, held_at, synced_by_user_id, possible_maker_user_ids, maker_user_id, till_session_id, till_id, currency, payable_minor, cash_received_minor, change_minor, tickets, resolved_by_user_id, resolved_at, reject_reason]
       properties:
         sale_id: { type: string, format: uuid }
         trip_id: { type: string, format: uuid }
@@ -10265,7 +12044,9 @@ components:
         made_at_ms: { type: integer, format: int64 }
         held_at: { type: string, format: date-time }
         synced_by_user_id: { type: string, format: uuid, description: "Who uploaded it, who may not be who made it." }
-        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided. More than one: accepting needs `made_by_user_id`." }
+        possible_maker_user_ids: { type: array, items: { type: string, format: uuid }, description: "Who may have made it, while it is `held`; empty once decided." }
+        maker_user_id: { type: [string, "null"], format: uuid, description: "While it is `held`, who it is accepted for unless `made_by_user_id` names another: who opened the session it names, or the only one who may have made it. `null`: accepting needs `made_by_user_id`. Always `null` once decided." }
+        till_session_id: { type: [string, "null"], format: uuid, description: "The till session it was made in, as the app said and the server checked. `null` if the app named none or it didn't check out (`made_by_unverified`)." }
         till_id: { type: string, format: uuid }
         currency: { type: string, example: ZMW }
         payable_minor: { type: integer, format: int64 }
@@ -10375,6 +12156,7 @@ components:
     Branch:
       type: object
       required: [branch_id, code, name, status, is_default, connect_ref]
+      description: "`phone` and `address` are always sent, except in a retry's answer stored before they existed (4 Jan 2027)."
       properties:
         branch_id: { type: string, format: uuid }
         code: { type: string, example: B01 }
@@ -10382,6 +12164,24 @@ components:
         status: { type: string, enum: [active, closed], description: "A closed branch is final: never reopened, never renamed." }
         is_default: { type: boolean, description: "Every organization has exactly one default branch, B01 until renamed." }
         connect_ref: { type: string, example: K7M2Q, description: "What a terminal types with its 6-digit code to connect here (slice 2b): 5 characters, no 0, O, 1 or I, unique across Scanpay." }
+        phone: { type: [string, "null"], example: "+260211234567", description: "Printed on receipts from now on; `null` when none is recorded (slice 2d)." }
+        address: { type: [string, "null"], example: "Plot 5, Cairo Road, Lusaka", description: "As `phone`." }
+    BranchDetail:
+      allOf:
+        - $ref: "#/components/schemas/Branch"
+        - type: object
+          required: [phone, address, business]
+          properties:
+            business:
+              description: What ScanPay registered; `null` unless the caller is an Owner.
+              oneOf:
+                - type: "null"
+                - type: object
+                  required: [legal_name, trading_name, tpin]
+                  properties:
+                    legal_name: { type: string }
+                    trading_name: { type: [string, "null"] }
+                    tpin: { type: [string, "null"], description: "`null` for a business registered before TPINs were recorded." }
     Customer:
       type: object
       required: [customer_id, name, phone, note, status, version]

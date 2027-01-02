@@ -242,6 +242,88 @@ async fn pos09_a_reprint_is_numbered_per_receipt_and_never_a_new_sale() {
     assert_eq!((sales, receipts, reprints, audits), (2, 2, 2, 2));
 }
 
+/// The details every one of `org`'s branches and the business show from now on.
+async fn shop_details(org: OrganizationId, name: &str, tpin: &str, phone: &str, address: &str) {
+    let mut conn = superuser().await;
+    sqlx::query("UPDATE shared.organizations SET trading_name = $2, tpin = $3 WHERE id = $1")
+        .bind(org.as_uuid())
+        .bind(name)
+        .bind(tpin)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shared.branches SET phone = $2, address = $3 WHERE organization_id = $1")
+        .bind(org.as_uuid())
+        .bind(phone)
+        .bind(address)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn slice_2d_a_receipt_and_its_reprints_keep_the_shops_details_as_issued() {
+    let pool = pool().await;
+    let owner = user(80).await;
+    let shop = shop(&owner).await;
+    let cashier = at_till(&pool, &owner, shop.org, shop.till).await;
+    open_till(&pool, &cashier).await;
+    shop_details(
+        shop.org,
+        "Kabwe Mart",
+        "1002003004",
+        "+260215111111",
+        "Plot 1",
+    )
+    .await;
+    let (_, number) = sold(&pool, &cashier, &shop).await;
+    shop_details(
+        shop.org,
+        "New Mart",
+        "2003004005",
+        "+260215222222",
+        "Plot 2",
+    )
+    .await;
+    let (_, later) = sold(&pool, &cashier, &shop).await;
+
+    let shown = |receipt: &Value| {
+        [
+            "organization_name",
+            "tpin",
+            "branch_phone",
+            "branch_address",
+        ]
+        .map(|field| receipt[field].as_str().unwrap_or("none").to_owned())
+    };
+    let old = ["Kabwe Mart", "1002003004", "+260215111111", "Plot 1"];
+    let read = async |number: &str| {
+        db::read_receipt(&pool, SaleReader::Terminal(&cashier), number)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(shown(&read(&number).await), old);
+    let reprinted = succeeded(reprint(&pool, &cashier, key(), &number).await);
+    assert_eq!(shown(&reprinted), old, "a reprint never changes");
+    assert_eq!(
+        shown(&read(&later).await),
+        ["New Mart", "2003004005", "+260215222222", "Plot 2"]
+    );
+
+    // A receipt from before these were kept: empty, never today's.
+    sqlx::query("DELETE FROM retail.receipt_shops WHERE organization_id = $1 AND number = $2")
+        .bind(shop.org.as_uuid())
+        .bind(&number)
+        .execute(&mut superuser().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        shown(&read(&number).await),
+        ["New Mart", "none", "none", "none"]
+    );
+}
+
 #[tokio::test]
 async fn pos09_dec31_who_reprints_and_where() {
     let pool = pool().await;

@@ -11,7 +11,8 @@
 //! be paid until another share, a void or a payment of the whole bill needs
 //! what it holds; that command releases it. Nothing here starts a payment:
 //! staff record what was paid outside Scanpay (V25), so splitting needs
-//! `POS_RECORDED_TENDERS`. Guests making shares are M3.
+//! `POS_RECORDED_TENDERS`. A guest holds their own from their phone
+//! (M3, `restaurant_guest.rs`).
 //!
 //! Lock order (TX-6): as for a bill (`restaurant_bill.rs`). The bill's lock
 //! covers its shares, so they are always locked bill first.
@@ -26,9 +27,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::require_product;
+use super::receipt_shop::issue_receipt_number;
 use super::restaurant_bill::{
-    CREATE, LockedBill, complete_bill, insert_tender, issue_receipt_number, live_shares, lock_bill,
-    parse, refuse, share_json, shown,
+    CREATE, LockedBill, complete_bill, insert_tender, live_shares, lock_bill, parse, refuse,
+    share_json, shown,
 };
 use super::sale::canonical_tender;
 use crate::domain::restaurant_bill::{BillRefusal, BillStatus};
@@ -266,48 +268,12 @@ pub async fn make_bill_share(
                 if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
                     return Ok(refusal);
                 }
-                let Some(bill) = lock_bill(tx, till, bill_id).await? else {
-                    return refuse("bill_not_found");
-                };
-                if let Some(code) = not_payable(&bill) {
-                    return refuse(code);
-                }
-                if !takes_split_payments(split_enabled, &bill) {
-                    return refuse(BillRefusal::RecordedTendersDisabled.code());
-                }
-                if bill.split_id.is_some() {
-                    return refuse(BillRefusal::BillAlreadySplit.code());
-                }
-                let live = live_shares(tx, bill_id).await?;
-                // Payments and shares never mix, so without a share every
-                // payment is of the bill itself.
-                if live == 0 && bill.tenders > 0 {
-                    return refuse(BillRefusal::BillHasTender.code());
-                }
-                let taken: i64 = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(
-                            "SELECT COALESCE(sum(amount_minor), 0)::bigint \
-                             FROM retail.restaurant_bill_shares \
-                             WHERE bill_id = $1 AND state <> 'released'",
-                        )
-                        .bind(bill_id),
-                    )
-                    .await?;
-                let currency = bill.total.currency();
-                let owed = Money::new(bill.total.amount_minor() - taken, currency);
-                if owed.amount_minor() <= 0 {
-                    return refuse(BillRefusal::NothingToShare.code());
-                }
-                let share = match work_out(tx, bill_id, &what, owed, live).await? {
-                    Ok(share) => share,
-                    Err(refusal) => return refuse(refusal.code()),
-                };
-                if let Err(refusal) = check_room(share.amount, owed, live) {
-                    return refuse(refusal.code());
-                }
-                let share_id = new_id();
-                insert_share(tx, bill_id, share_id, &share, user).await?;
+                let maker = ShareMaker::Staff { user };
+                let share_id =
+                    match make_share(tx, till, bill_id, maker, &what, split_enabled).await? {
+                        Ok(share_id) => share_id,
+                        Err(code) => return refuse(code),
+                    };
                 Ok(Decision::Commit {
                     result: answer(tx, bill_id, share_id).await?,
                     audit: Audit::new("make_bill_share", "restaurant_bill_share", share_id),
@@ -317,6 +283,84 @@ pub async fn make_bill_share(
         },
     )
     .await
+}
+
+/// Who makes a share: staff, or a guest's phone (V32, M3).
+#[derive(Clone, Copy)]
+pub(super) enum ShareMaker {
+    Staff { user: Uuid },
+    Guest { phone: Uuid },
+}
+
+/// Locks a bill of `till`, works out the share asked for and holds it, as
+/// [`make_bill_share`] says. A guest's phone holds one at a time
+/// (`share_already_held`), so no one guest can take the whole bill.
+pub(super) async fn make_share(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+    bill_id: Uuid,
+    maker: ShareMaker,
+    what: &ShareRequest,
+    split_enabled: bool,
+) -> Result<Result<Uuid, &'static str>, sqlx::Error> {
+    let Some(bill) = lock_bill(tx, till, bill_id).await? else {
+        return Ok(Err("bill_not_found"));
+    };
+    if let Some(code) = not_payable(&bill) {
+        return Ok(Err(code));
+    }
+    if !takes_split_payments(split_enabled, &bill) {
+        return Ok(Err(BillRefusal::RecordedTendersDisabled.code()));
+    }
+    if bill.split_id.is_some() {
+        return Ok(Err(BillRefusal::BillAlreadySplit.code()));
+    }
+    let live = live_shares(tx, bill_id).await?;
+    if let ShareMaker::Guest { phone } = maker {
+        let holds: bool = tx
+            .fetch_scalar(
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM retail.restaurant_bill_shares \
+                     WHERE bill_id = $1 AND guest_phone_id = $2 AND state = 'held')",
+                )
+                .bind(bill_id)
+                .bind(phone),
+            )
+            .await?;
+        if holds {
+            return Ok(Err("share_already_held"));
+        }
+    }
+    // Payments and shares never mix, so without a share every payment is of
+    // the bill itself.
+    if live == 0 && bill.tenders > 0 {
+        return Ok(Err(BillRefusal::BillHasTender.code()));
+    }
+    let taken: i64 = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT COALESCE(sum(amount_minor), 0)::bigint \
+                 FROM retail.restaurant_bill_shares \
+                 WHERE bill_id = $1 AND state <> 'released'",
+            )
+            .bind(bill_id),
+        )
+        .await?;
+    let currency = bill.total.currency();
+    let owed = Money::new(bill.total.amount_minor() - taken, currency);
+    if owed.amount_minor() <= 0 {
+        return Ok(Err(BillRefusal::NothingToShare.code()));
+    }
+    let share = match work_out(tx, bill_id, what, owed, live).await? {
+        Ok(share) => share,
+        Err(refusal) => return Ok(Err(refusal.code())),
+    };
+    if let Err(refusal) = check_room(share.amount, owed, live) {
+        return Ok(Err(refusal.code()));
+    }
+    let share_id = new_id();
+    insert_share(tx, bill_id, share_id, &share, maker).await?;
+    Ok(Ok(share_id))
 }
 
 /// Why no share of this bill is made or paid now, if so.
@@ -335,17 +379,21 @@ async fn insert_share(
     bill: Uuid,
     id: Uuid,
     share: &NewShare,
-    user: Uuid,
+    maker: ShareMaker,
 ) -> Result<(), sqlx::Error> {
     let organization = tx.organization_id().as_uuid();
+    let (user, phone) = match maker {
+        ShareMaker::Staff { user } => (Some(user), None),
+        ShareMaker::Guest { phone } => (None, Some(phone)),
+    };
     tx.execute(
         sqlx::query(
             "INSERT INTO retail.restaurant_bill_shares \
                (id, organization_id, bill_id, kind, currency, amount_minor, equal_of_minor, \
                 equal_count, state, held_until, created_by_user_id, created_at, version, \
-                equal_first_share_id) \
+                equal_first_share_id, guest_phone_id) \
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'held', \
-                    at.now + make_interval(mins => $9), $10, at.now, 1, $11 \
+                    at.now + make_interval(mins => $9), $10, at.now, 1, $11, $12 \
              FROM (SELECT clock_timestamp() AS now OFFSET 0) at",
         )
         .bind(id)
@@ -358,7 +406,8 @@ async fn insert_share(
         .bind(share.equal.map(|split| split.people))
         .bind(HOLD_MINUTES)
         .bind(user)
-        .bind(share.equal.map(|split| split.first.unwrap_or(id))),
+        .bind(share.equal.map(|split| split.first.unwrap_or(id)))
+        .bind(phone),
     )
     .await?;
     if share.items.is_empty() {

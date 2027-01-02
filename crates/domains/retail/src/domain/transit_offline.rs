@@ -3,7 +3,7 @@
 //! of becoming a paid sale when it syncs. Pure logic, no I/O.
 
 /// The reasons a synced ticket sale is held, in their fixed order.
-pub const HOLD_REASONS: [&str; 8] = [
+pub const HOLD_REASONS: [&str; 9] = [
     "too_old",
     "fare_changed",
     "trip_full",
@@ -11,6 +11,7 @@ pub const HOLD_REASONS: [&str; 8] = [
     "trip_departed",
     "trip_cancelled",
     "session_closed",
+    "made_by_unverified",
     "sale_exists",
 ];
 
@@ -40,9 +41,11 @@ pub struct SyncFacts {
     pub trip: TripAtSync,
     /// Every ticket was boarded when it was sold.
     pub all_boarded: bool,
-    /// The till has an open session the syncing cashier opened before the
-    /// sale was made.
+    /// The sale goes on the syncing cashier's open session.
     pub session_open: bool,
+    /// The session it says it was made in doesn't check out. Said instead of
+    /// `session_closed`.
+    pub made_by_unverified: bool,
     /// The sale id already names a sale (or a held sale).
     pub sale_exists: bool,
 }
@@ -63,7 +66,8 @@ pub fn hold_reasons(facts: SyncFacts) -> Vec<&'static str> {
                 TripAtSync::Departed { made_before } if !(made_before && facts.all_boarded)
             ),
             "trip_cancelled" => facts.trip == TripAtSync::Cancelled,
-            "session_closed" => !facts.session_open,
+            "session_closed" => !facts.session_open && !facts.made_by_unverified,
+            "made_by_unverified" => facts.made_by_unverified,
             _ => facts.sale_exists,
         })
         .collect()
@@ -82,6 +86,7 @@ mod tests {
             trip: TripAtSync::Scheduled,
             all_boarded: false,
             session_open: true,
+            made_by_unverified: false,
             sale_exists: false,
         }
     }
@@ -119,6 +124,7 @@ mod tests {
             trip: TripAtSync::Cancelled,
             all_boarded: false,
             session_open: false,
+            made_by_unverified: false,
             sale_exists: true,
         };
         assert_eq!(
@@ -133,5 +139,11 @@ mod tests {
                 "sale_exists"
             ]
         );
+        let unverified = SyncFacts {
+            session_open: false,
+            made_by_unverified: true,
+            ..clean()
+        };
+        assert_eq!(hold_reasons(unverified), ["made_by_unverified"]);
     }
 }

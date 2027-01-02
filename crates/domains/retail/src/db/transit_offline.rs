@@ -16,20 +16,22 @@
 //! then the till (for the receipt number).
 
 use scanpay_tx::{
-    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint,
+    domain::Retail,
 };
 use scanpay_types::{Currency, IdempotencyKey, Money, Product, new_id};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decider::Decider;
 use super::offline::{
-    HeldPage, decisions, dropped_by, lock_device_references, maker_of, makers_session,
-    possible_makers, review_reason, sole_active_member,
+    HeldPage, MadeIn, begin_queue, decisions, dropped_by, lock_device_references, made_in,
+    maker_of, makers_session, possible_makers, presumed_maker, review_reason, session_named,
+    sole_active_member,
 };
 use super::organization_product::require_product;
-use super::sale::currency;
+use super::sale::{SaleReader, currency};
 use super::transit_ticket::{complete_ticket_sale, shown};
 use crate::domain::offline::{OfflineRefusal, check_offline_sale, check_provisional_reference};
 use crate::domain::sale::{
@@ -68,6 +70,9 @@ pub struct OfflineTicketSale {
     pub made_at_ms: i64,
     pub provisional_ref: String,
     pub figures: ClientFigures,
+    /// The till session it was made in, as the app kept it with the sale;
+    /// none from an app that doesn't send one.
+    pub till_session_id: Option<Uuid>,
 }
 
 fn refuse(code: &'static str) -> Result<Decision, sqlx::Error> {
@@ -419,6 +424,7 @@ pub async fn sync_ticket_sale(
             u8::from(t.boarded)
         ));
     }
+    canonical.push_str(&session_named(sale.till_session_id));
     let command = Command::new(
         "sync_ticket_sale",
         key,
@@ -448,27 +454,11 @@ pub async fn sync_ticket_sale(
                     Err(OfflineRefusal::SaleTooOld) => true,
                     Err(e) => return refuse(e.code()),
                 };
-                // The syncing cashier's open session, begun before the sale
-                // was made; any other is no session for it (V17).
-                let session: Option<(Uuid, String, Uuid, String, i64)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT id, state, opened_by_user_id, currency::text, \
-                                    (extract(epoch FROM opened_at) * 1000)::bigint \
-                             FROM retail.till_sessions \
-                             WHERE till_id = $1 AND state IN ('open', 'counting') FOR SHARE",
-                        )
-                        .bind(till),
-                    )
-                    .await?;
-                let open_session = match session {
-                    Some((id, state, opener, session_currency, opened_ms))
-                        if state == "open" && opener == user && sale.made_at_ms >= opened_ms =>
-                    {
-                        Some((id, currency(&session_currency)?))
-                    }
-                    _ => None,
-                };
+                let MadeIn {
+                    session: open_session,
+                    named,
+                    unverified,
+                } = made_in(tx, till, user, sale.made_at_ms, sale.till_session_id).await?;
                 let sale_currency =
                     open_session.map_or_else(|| sale.figures.payable.currency(), |(_, c)| c);
                 let till_code: String = tx
@@ -584,6 +574,7 @@ pub async fn sync_ticket_sale(
                     trip: trip_at_sync,
                     all_boarded: sale.tickets.iter().all(|t| t.boarded),
                     session_open: open_session.is_some(),
+                    made_by_unverified: unverified,
                     sale_exists,
                 });
 
@@ -610,10 +601,10 @@ pub async fn sync_ticket_sale(
                                (organization_id, sale_id, trip_id, device_ref, till_id, \
                                 synced_by_user_id, cashier_session_ref, provisional_ref, \
                                 made_at, held_at, reasons, currency, tickets, payable_minor, \
-                                cash_received_minor, change_minor) \
+                                cash_received_minor, change_minor, till_session_ref) \
                              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
                                      to_timestamp($9::double precision / 1000.0), \
-                                     clock_timestamp(), $10, $11, $12, $13, $14, $15)",
+                                     clock_timestamp(), $10, $11, $12, $13, $14, $15, $16)",
                         )
                         .bind(tx.organization_id().as_uuid())
                         .bind(sale.sale_id)
@@ -629,7 +620,8 @@ pub async fn sync_ticket_sale(
                         .bind(&tickets)
                         .bind(total)
                         .bind(sale.figures.cash_received.amount_minor())
-                        .bind(sale.figures.change.amount_minor()),
+                        .bind(sale.figures.change.amount_minor())
+                        .bind(named),
                     )
                     .await?;
                     return Ok(Decision::Commit {
@@ -700,16 +692,21 @@ struct Held {
     tickets: Value,
     cash_received_minor: i64,
     change_minor: i64,
+    till_session_ref: Option<Uuid>,
     possible_makers: Vec<Uuid>,
+    maker: Option<Uuid>,
 }
 
 const HELD: &str = concat!(
     "SELECT h.status, h.trip_id, h.till_id, h.device_ref, h.synced_by_user_id, \
             h.cashier_session_ref, h.provisional_ref, \
             (extract(epoch FROM h.made_at) * 1000)::bigint AS made_at_ms, h.reasons, \
-            h.currency::text AS currency, h.tickets, h.cash_received_minor, h.change_minor, ",
+            h.currency::text AS currency, h.tickets, h.cash_received_minor, h.change_minor, \
+            h.till_session_ref, ",
     possible_makers!(),
-    " AS possible_makers FROM retail.transit_held_ticket_sales h \
+    " AS possible_makers, ",
+    presumed_maker!(),
+    " AS maker FROM retail.transit_held_ticket_sales h \
      WHERE h.sale_id = $1 FOR UPDATE OF h"
 );
 
@@ -774,16 +771,22 @@ fn held_tickets(tickets: &Value) -> Result<Vec<OfflineTicket>, sqlx::Error> {
 /// `till_in_another_branch`,
 /// `maker_unclear` and `not_a_possible_maker` (its cash goes only on a session
 /// opened by the cashier who made it, whom the reviewer names with `made_by`
-/// when that isn't clear, as for a Retail sale). Audited.
+/// when that isn't clear, as for a Retail sale), `owner_required` and
+/// `step_up_required` (as for a Retail sale). Audited.
 pub async fn accept_held_ticket_sale(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    decider: impl Into<Decider<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
     made_by: Option<Uuid>,
 ) -> Result<Completed, CommandError> {
-    let canonical = format!("{sale_id}{}", decisions(None, made_by));
+    let decider = decider.into();
+    let canonical = format!(
+        "{sale_id}{}{}",
+        decisions(None, made_by),
+        decider.fingerprint()
+    );
     let command = Command::new(
         "accept_held_ticket_sale",
         key,
@@ -792,13 +795,9 @@ pub async fn accept_held_ticket_sale(
     )
     .sensitive()
     .target("held_ticket_sale", sale_id);
-    let reviewer = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        REVIEW,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let reviewer = decider.user_id();
+    decider
+        .run(pool, REVIEW, command, move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
                 if let Some(refusal) = require_product(tx, Product::Transit).await? {
                     return Ok(refusal);
@@ -820,12 +819,20 @@ pub async fn accept_held_ticket_sale(
                 if exists {
                     return refuse("sale_exists");
                 }
-                let found = maker_of(tx, &held.possible_makers, made_by, reviewer).await?;
+                let found =
+                    maker_of(tx, &held.possible_makers, held.maker, made_by, reviewer).await?;
                 let maker = match found {
                     Ok(maker) => maker,
                     Err(code) => return refuse(code),
                 };
-                let found = makers_session(tx, held.till_id, maker, held.made_at_ms).await?;
+                let found = makers_session(
+                    tx,
+                    held.till_id,
+                    maker,
+                    held.made_at_ms,
+                    held.till_session_ref,
+                )
+                .await?;
                 let (session_id, _) = match found {
                     Ok(session) => session,
                     Err(code) => return refuse(code),
@@ -898,9 +905,8 @@ pub async fn accept_held_ticket_sale(
                     events: vec![event],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// `reject_held_ticket_sale` (V17): permission `sync.review`, sensitive,
@@ -910,31 +916,30 @@ pub async fn accept_held_ticket_sale(
 /// becomes a sale: no receipt, cash or tickets. Stored refusals:
 /// `product_not_enabled`, `held_sale_not_found`, `held_sale_not_open`,
 /// `self_review` (also one who may have made it while someone else could
-/// review it, as for a Retail sale). Audited.
+/// review it, as for a Retail sale), `owner_required`, `step_up_required`.
+/// Audited.
 pub async fn reject_held_ticket_sale(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    decider: impl Into<Decider<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
     reason: &str,
 ) -> Result<Completed, CommandError> {
     let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let decider = decider.into();
+    let canonical = format!("{sale_id}\n{reason}{}", decider.fingerprint());
     let command = Command::new(
         "reject_held_ticket_sale",
         key,
-        Fingerprint::new(1, format!("{sale_id}\n{reason}").as_bytes()),
+        Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     )
     .sensitive()
     .target("held_ticket_sale", sale_id);
-    let reviewer = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        REVIEW,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let reviewer = decider.user_id();
+    decider
+        .run(pool, REVIEW, command, move |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
                 if let Some(refusal) = require_product(tx, Product::Transit).await? {
@@ -945,10 +950,11 @@ pub async fn reject_held_ticket_sale(
                     Err(code) => return refuse(code),
                 };
                 let possible = &held.possible_makers;
-                let note = match dropped_by(tx, possible, reviewer, self_reviewed).await? {
-                    Ok(note) => note,
-                    Err(code) => return refuse(code),
-                };
+                let note =
+                    match dropped_by(tx, possible, held.maker, reviewer, self_reviewed).await? {
+                        Ok(note) => note,
+                        Err(code) => return refuse(code),
+                    };
                 tx.execute(
                     sqlx::query(
                         "UPDATE retail.transit_held_ticket_sales SET status = 'rejected', \
@@ -976,23 +982,23 @@ pub async fn reject_held_ticket_sale(
                     events: vec![],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
-/// `list_held_ticket_sales` (V17): permission `sync.review`. Newest first (by
+/// `list_held_ticket_sales` (V17): permission `sync.review`, or a cashier at a
+/// till for that till's. Newest first (by
 /// sale id, a UUID v7 made when the sale was), a page at a time, optionally
 /// only `held`, `accepted` or `rejected` ones. Refused
 /// `product_not_enabled` outside Transit.
 pub async fn list_held_ticket_sales(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    reader: SaleReader<'_>,
     status: Option<&str>,
     after: Option<Uuid>,
     limit: u16,
 ) -> Result<HeldPage, CommandError> {
-    let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(REVIEW)).await?;
+    let (mut tx, till) = begin_queue(pool, &reader).await?;
     super::organization_product::require_product_for_read(&mut tx, Product::Transit).await?;
     let rows: Vec<(Uuid, String)> = tx
         .fetch_all(
@@ -1000,6 +1006,8 @@ pub async fn list_held_ticket_sales(
                 concat!("SELECT h.sale_id, json_build_object( \
                    'possible_maker_user_ids', CASE WHEN h.status = 'held' THEN \
                      to_json(", possible_makers!(), ") ELSE '[]'::json END, \
+                   'maker_user_id', CASE WHEN h.status = 'held' THEN ", presumed_maker!(), " END, \
+                   'till_session_id', h.till_session_ref, \
                    'sale_id', h.sale_id, 'trip_id', h.trip_id, 'status', h.status, \
                    'reasons', h.reasons, 'provisional_reference', h.provisional_ref, \
                    'made_at_ms', (extract(epoch FROM h.made_at) * 1000)::bigint, \
@@ -1013,11 +1021,13 @@ pub async fn list_held_ticket_sales(
                  FROM retail.transit_held_ticket_sales h \
                  WHERE ($1::text IS NULL OR h.status = $1) \
                    AND ($2::uuid IS NULL OR h.sale_id < $2) \
+                   AND ($4::uuid IS NULL OR h.till_id = $4) \
                  ORDER BY h.sale_id DESC LIMIT $3"),
             )
             .bind(status)
             .bind(after)
-            .bind(i64::from(limit) + 1),
+            .bind(i64::from(limit) + 1)
+            .bind(till),
         )
         .await?;
     tx.finish().await?;

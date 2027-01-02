@@ -17,6 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::receipt_shop::shop_parts;
 use super::restaurant_bill::bill_json_text;
 use super::sale::SaleReader;
 
@@ -47,14 +48,16 @@ const BY_NUMBER: &str = "SELECT b.id AS bill, ts.opened_by_user_id AS opener, s.
        (SELECT id FROM retail.restaurant_bills WHERE receipt_number = $1), \
        (SELECT bill_id FROM retail.restaurant_bill_shares WHERE receipt_number = $1))";
 
-/// What a receipt adds to the bill (`$1`), for its share `$2` if it is one's: when it was issued, the
-/// organization's trading name (else its legal name), the till, the order's
+/// What a receipt numbered `$3` adds to the bill (`$1`), for its share `$2` if
+/// it is one's: when it was issued, the shop's details as they were then
+/// (slice 2d), the till, the order's
 /// call number and table, and how often it has been reprinted.
-const RECEIPT_PARTS: &str = "SELECT json_build_object( \
+const RECEIPT_PARTS: &str = concat!(
+    "SELECT json_build_object( \
        'issued_at', to_char(b.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-       'organization_name', (SELECT coalesce(o.trading_name, o.legal_name) \
-                             FROM shared.organization_v1 o), \
-       'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
+       ",
+    shop_parts!("$3"),
+    "'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
        'call_number', ord.call_number, \
        'table', CASE WHEN tb.id IS NULL THEN NULL \
                      ELSE json_build_object('table_id', tb.id, 'name', tb.name) END, \
@@ -68,7 +71,8 @@ const RECEIPT_PARTS: &str = "SELECT json_build_object( \
        ON ord.organization_id = b.organization_id AND ord.id = b.order_id \
      LEFT JOIN retail.restaurant_tables tb \
        ON tb.organization_id = ord.organization_id AND tb.id = ord.table_id \
-     WHERE b.id = $1";
+     WHERE b.id = $1"
+);
 
 fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))
@@ -155,7 +159,12 @@ pub async fn read_bill_receipt(
         .fetch_scalar(sqlx::query_scalar(bill_json_text()).bind(bill))
         .await?;
     let parts: String = tx
-        .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill).bind(share))
+        .fetch_scalar(
+            sqlx::query_scalar(RECEIPT_PARTS)
+                .bind(bill)
+                .bind(share)
+                .bind(number),
+        )
         .await?;
     tx.finish().await?;
     receipt(&bill_text, &parts, share, Value::Null)
@@ -274,7 +283,12 @@ pub async fn reprint_bill_receipt(
                     .fetch_scalar(sqlx::query_scalar(bill_json_text()).bind(bill))
                     .await?;
                 let parts: String = tx
-                    .fetch_scalar(sqlx::query_scalar(RECEIPT_PARTS).bind(bill).bind(share))
+                    .fetch_scalar(
+                        sqlx::query_scalar(RECEIPT_PARTS)
+                            .bind(bill)
+                            .bind(share)
+                            .bind(&number),
+                    )
                     .await?;
                 let shown = receipt(
                     &bill_text,

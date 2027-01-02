@@ -41,7 +41,7 @@ G1 (Phase 2, retail operations) passes only when every criterion in 06 §5 "G1 R
 
 **Missing evidence** (the behaviour exists, the proof doesn't):
 - Criterion 3: no staging run of reports or exports.
-- Criterion 4: no `POS_RECORDED_TENDERS` configuration record.
+- Criterion 4: `POS_RECORDED_TENDERS` is decided `true` for staging (Mwapsam, 2 Jan 2027; configuration record in `staging-verification-checklist.md` section C), but not yet set on the host and V5 has not been run there.
 - Criterion 5: restore runbook written (28 Dec 2026), not built or rehearsed; no drill record.
 - Criteria 6–7: no review records.
 - Every row: no "test report" artifact as such. The evidence is test names plus a CI run. A green CI run on the commit being accepted, with the `test-report` artifact, should be linked.

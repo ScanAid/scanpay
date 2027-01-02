@@ -17,6 +17,9 @@
 //! (18 Dec 2026): `authenticate_cashier`, `CommandTx::run_pos` and
 //! `ReadTx::begin_pos`, which check the cashier session and its device
 //! inside the transaction before the membership and permission.
+//! Guests at a restaurant table (V32, M3): `find_table_code` and
+//! `authenticate_guest` find the organization, and `CommandTx::run_guest` and
+//! `ReadTx::begin_guest` run there with no user and no permission.
 //! **Not built yet:** step-up (CR-5): a permission that requires step-up is
 //! refused.
 //!
@@ -29,6 +32,7 @@
 
 mod auth;
 mod command;
+mod guest;
 mod outbox;
 #[cfg(feature = "test-support")]
 pub mod testing;
@@ -40,6 +44,10 @@ pub use auth::{
 pub use command::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Event, Fingerprint,
     HandlerFuture, Outcome, SystemCommand,
+};
+pub use guest::{
+    Guest, GuestCaller, GuestCode, GuestToken, MalformedGuestCredential, TableCode,
+    authenticate_guest, find_table_code,
 };
 pub use outbox::{ConsumeError, ConsumerFuture, DispatchTx, OutboxEvent};
 
@@ -215,6 +223,23 @@ impl<D: Domain> ReadTx<D> {
         })
     }
 
+    /// Opens a read for ScanPay staff in an organization they don't belong to
+    /// (slice S): the signed-in user and `organization_id` as context, and no
+    /// membership check. Only shared's staff reads open it, after checking
+    /// the caller's staff scope, and what they read checks that scope again
+    /// (`shared.organization_owners`).
+    pub async fn begin_staff(
+        pool: &PgPool,
+        signed_in: &SignedIn,
+        organization_id: OrganizationId,
+    ) -> Result<Self, sqlx::Error> {
+        let auth = Authenticated {
+            organization_id,
+            user_id: signed_in.user_id(),
+        };
+        Self::begin(pool, &auth).await
+    }
+
     /// Opens a read in an organization with no user (slice 1): what a shared
     /// till reads before anyone has given a PIN, in the organization its
     /// device is enrolled in, such as who may sign in there. Only shared's
@@ -302,6 +327,18 @@ impl<D: Domain> ReadTx<D> {
             return Err(CommandError::Refused(code));
         }
         Ok(read)
+    }
+
+    /// Opens a read for a guest at a restaurant table (V32, M3): in the
+    /// organization their code or token names, with no user and no
+    /// permission, refused `organization_inactive` unless it is active. The
+    /// reader checks that the code still works or whose sitting it is.
+    pub async fn begin_guest(pool: &PgPool, caller: &GuestCaller) -> Result<Self, CommandError> {
+        let mut read = Self::begin_device(pool, caller.organization_id()).await?;
+        match command::organization_refusal(&mut read.tx).await? {
+            Some(code) => Err(CommandError::Refused(code)),
+            None => Ok(read),
+        }
     }
 
     /// Runs a query that returns one value.

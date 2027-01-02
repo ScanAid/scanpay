@@ -3,14 +3,23 @@
 
 pub mod auth;
 pub mod branch;
+pub mod business_lookup;
 pub mod cashier;
 pub mod device;
 pub mod outbox;
+pub mod owner_action;
 pub mod pin;
 pub mod registration;
+pub mod review_alert;
 pub mod staff;
 pub mod step_up;
 
+pub use business_lookup::{FoundBusiness, FoundBusinesses, FoundOwner, look_up_business};
+pub use owner_action::{
+    OrganizationOwner, OrganizationOwners, OwnerAction, approve_owner_action, moved_numbers,
+    organization_owners, owner_actions, reject_owner_action, request_owner_action,
+    withdraw_owner_action,
+};
 pub use registration::{
     ClaimRecord, FoundingClaim, MyOrganization, RegisteredBusiness, RegisteredBusinessDetail,
     RegisteredBusinessPage, SEARCH_MAX, accept_founding_claim, cancel_founding_claim,
@@ -31,7 +40,7 @@ use scanpay_types::IdempotencyKey;
 use serde_json::json;
 use sqlx::PgPool;
 
-use crate::domain::registration::Registration;
+use crate::domain::{branch::ContactChange, registration::Registration};
 
 /// The staff scope that registers businesses (decided by Mwapsam 27 Dec 2026).
 pub(crate) const REGISTER_BUSINESS: &str = "register_business";
@@ -98,6 +107,14 @@ pub async fn create_organization(
                 .bind(organization.trading_name())
                 .bind(staff_id)
                 .bind(request.tpin().as_str()),
+            )
+            .await?;
+            registration::set_first_branch(
+                tx,
+                &ContactChange {
+                    phone: request.branch_phone().cloned().map(Some),
+                    address: request.branch_address().cloned().map(Some),
+                },
             )
             .await?;
             let (claim, expires_at) = registration::insert_claim(

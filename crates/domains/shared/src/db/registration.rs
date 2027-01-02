@@ -14,7 +14,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{HOLDS_GRANT, REGISTER_BUSINESS};
-use crate::domain::registration::{CLAIM_VALID_DAYS, Correction, EndReason};
+use crate::domain::{
+    branch::{BranchAddress, ContactChange},
+    registration::{CLAIM_VALID_DAYS, Correction, EndReason},
+};
 
 /// A pending founding claim as its owner sees it: the details ScanPay
 /// registered, for them to check before accepting.
@@ -27,6 +30,9 @@ pub struct FoundingClaim {
     pub tpin: String,
     pub product: String,
     pub expires_at: String,
+    /// The first branch's contact details, if staff recorded them (slice 2d).
+    pub branch_phone: Option<String>,
+    pub branch_address: Option<String>,
 }
 
 /// The signed-in user's pending, unexpired claims, addressed to their own
@@ -40,7 +46,7 @@ pub async fn my_founding_claims(
         .fetch_all(
             sqlx::query_as(
                 "SELECT id AS founding_claim_id, organization_id, legal_name, trading_name, tpin, \
-                    product, \
+                    product, branch_phone, branch_address, \
                     to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                         AS expires_at \
              FROM shared.founding_claims \
@@ -205,6 +211,39 @@ pub async fn accept_founding_claim(
     .await
 }
 
+/// Changes the default branch's contact details where `change` names them
+/// (slice 2d), before a claim copies them.
+pub(crate) async fn set_first_branch(
+    tx: &mut CommandTx<Shared>,
+    change: &ContactChange,
+) -> Result<(), sqlx::Error> {
+    if change.is_empty() {
+        return Ok(());
+    }
+    let organization = tx.organization_id().as_uuid();
+    tx.execute(
+        sqlx::query(
+            "UPDATE shared.branches SET phone = CASE WHEN $2 THEN $3 ELSE phone END, \
+                 address = CASE WHEN $4 THEN $5 ELSE address END, version = version + 1 \
+             WHERE organization_id = $1 AND is_default",
+        )
+        .bind(organization)
+        .bind(change.phone.is_some())
+        .bind(change.phone.iter().flatten().next().map(PhoneE164::as_str))
+        .bind(change.address.is_some())
+        .bind(
+            change
+                .address
+                .iter()
+                .flatten()
+                .next()
+                .map(BranchAddress::as_str),
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
 /// A founding claim to write: the owner's phone and the registered details.
 pub(crate) struct NewClaim<'a> {
     pub phone: &'a str,
@@ -216,7 +255,8 @@ pub(crate) struct NewClaim<'a> {
 }
 
 /// Writes a pending claim in the handle's organization, valid
-/// `CLAIM_VALID_DAYS` from now: its id and expiry (RFC 3339, UTC).
+/// `CLAIM_VALID_DAYS` from now, with a copy of the default branch's contact
+/// details for the owner to check: its id and expiry (RFC 3339, UTC).
 pub(crate) async fn insert_claim(
     tx: &mut CommandTx<Shared>,
     claim: NewClaim<'_>,
@@ -229,9 +269,11 @@ pub(crate) async fn insert_claim(
                 "WITH t AS (SELECT clock_timestamp() AS at) \
                  INSERT INTO shared.founding_claims \
                  (id, organization_id, phone_e164, legal_name, trading_name, tpin, product, \
-                  status, created_by_user_id, created_at, expires_at, version) \
+                  status, created_by_user_id, created_at, expires_at, version, \
+                  branch_phone, branch_address) \
                  SELECT $1, $2, $3, $4, $5, $6, $7, 'pending', $8, at, \
-                        at + make_interval(days => $9), 1 FROM t \
+                        at + make_interval(days => $9), 1, b.phone, b.address \
+                 FROM t JOIN shared.branches b ON b.organization_id = $2 AND b.is_default \
                  RETURNING to_char(expires_at AT TIME ZONE 'UTC', \
                                    'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
             )
@@ -555,7 +597,8 @@ pub async fn issue_founding_claim(
 const CORRECTED: &str = "details corrected";
 
 /// `correct_registration` (slice R2): staff holding `register_business`
-/// replace a registration's names, product and TPIN while its claim is
+/// replace a registration's names, product and TPIN, and the first branch's
+/// phone and address where named (slice 2d), while its claim is
 /// pending. The organization is updated, and the pending claim is ended
 /// (`cancelled`, "details corrected") and reissued to the same phone with
 /// the corrected details, valid 30 days from now. `claim_not_pending` when
@@ -625,6 +668,7 @@ pub async fn correct_registration(
                     .bind(correction.tpin().as_str()),
                 )
                 .await?;
+                set_first_branch(tx, correction.first_branch()).await?;
                 end_claim(tx, pending, "cancelled", Some(staff), Some(CORRECTED)).await?;
                 let (claim, expires_at) = insert_claim(
                     tx,

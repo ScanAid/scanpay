@@ -20,6 +20,8 @@
 //! - `POST /v1/till-sessions/{id}/close`: count and close; a variance holds
 //!   the session in `counting` and answers `409 variance_needs_approval`.
 //! - `GET /v1/till-sessions/current`: the till's live session.
+//! - `GET /v1/till-sessions/disconnected`: sessions left open on tills whose
+//!   device was revoked, which an Owner or Manager closes from elsewhere.
 //!
 //! Tokens, challenges, signatures and bodies are never logged.
 
@@ -38,14 +40,14 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use scanpay_retail::{db as retail, domain::till_session::cash_amount};
 use scanpay_shared::{
-    db::cashier,
+    db::{cashier, review_alert::review_alert_phones},
     domain::{
         auth::AuthKey,
         cashier::{CHALLENGE_VALID_FOR, CashierChallenge},
         pin::PinPepper,
     },
 };
-use scanpay_tx::{CommandError, Completed, Outcome};
+use scanpay_tx::{Cashier, CommandError, Completed, Outcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -54,10 +56,12 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{cashier, signed_in},
+    caller::{cashier, reader, signed_in},
     client::TrustedProxies,
     error::{self, invalid_request, refuse, request_id, unauthenticated},
     limits::{Limits, SignInLimits},
+    pin::{Acting, ApproverBody, acting},
+    sign_in::OtpDelivery,
 };
 
 /// A challenge and a signature, or an amount; anything larger is refused.
@@ -73,6 +77,8 @@ pub struct PosState {
     /// Requests from a till with no token, per client address.
     pub till_limits: SignInLimits,
     pub trusted_proxies: TrustedProxies,
+    /// Texts managers when a till can't close (slice 2f).
+    pub delivery: OtpDelivery,
 }
 
 pub fn routes(state: PosState) -> Router {
@@ -85,6 +91,7 @@ pub fn routes(state: PosState) -> Router {
         .route("/v1/tills/{id}/sessions", post(open))
         .route("/v1/till-sessions/{id}/close", post(close))
         .route("/v1/till-sessions/current", get(current))
+        .route("/v1/till-sessions/disconnected", get(disconnected))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(state)
 }
@@ -105,6 +112,10 @@ pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "till_still_connected" => (
+            StatusCode::CONFLICT,
+            "that till is still connected; finish there, or revoke its device first",
+        ),
         "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
         "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
         "pin_locked" => (
@@ -178,6 +189,10 @@ pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
             StatusCode::CONFLICT,
             "this till session has open restaurant orders; cancel each one first",
         ),
+        "guest_orders_waiting" => (
+            StatusCode::CONFLICT,
+            "a guest's order waits to be confirmed; confirm or refuse each one first",
+        ),
         "open_bills_remain" => (
             StatusCode::CONFLICT,
             "this till session has unpaid restaurant bills; pay or void each one first",
@@ -185,6 +200,10 @@ pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "open_ticket_sales_remain" => (
             StatusCode::CONFLICT,
             "this till session has open ticket sales; pay or void each one first",
+        ),
+        "held_sales_remain" => (
+            StatusCode::CONFLICT,
+            "offline sales of this cashier wait for review; an Owner or Manager decides each one first",
         ),
         "currency_mismatch" => (
             StatusCode::BAD_REQUEST,
@@ -449,6 +468,8 @@ async fn open(
 struct CloseBody {
     currency: String,
     counted_cash_minor: i64,
+    /// The Owner or Manager closing a disconnected till from another one.
+    approver: Option<ApproverBody>,
 }
 
 async fn close(
@@ -457,8 +478,8 @@ async fn close(
     Path(till_session_id): Path<Uuid>,
     body: Result<Json<CloseBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&state.pool, &state.limits, &headers).await {
-        Ok(cashier) => cashier,
+    let caller = match reader(&state.pool, &state.limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -471,16 +492,51 @@ async fn close(
         Ok(counted) => counted,
         Err(err) => return refusal(&headers, err.code()),
     };
-    let closed = retail::close_till_session(
+    let acting = acting(
         &state.pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        till_session_id,
-        counted,
-    )
-    .await;
-    command_response(&headers, "close_till_session", closed, |result| {
+        &state.pepper,
+        caller,
+        body.approver.as_ref(),
+        &headers,
+        "close_disconnected_till",
+        refusal,
+    );
+    let (command, closed) = match acting.await {
+        Ok(Acting::Cashier(cashier)) => {
+            let closed = retail::close_till_session(
+                &state.pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                till_session_id,
+                counted,
+            )
+            .await;
+            if let Ok(Completed {
+                outcome: Outcome::Refused(code),
+                ..
+            }) = &closed
+                && code == "held_sales_remain"
+            {
+                alert_managers(&state, cashier, request_id(&headers), till_session_id);
+            }
+            ("close_till_session", closed)
+        }
+        Ok(Acting::Elsewhere(by)) => (
+            "close_disconnected_till",
+            retail::close_disconnected_till(
+                &state.pool,
+                by.decider(),
+                key,
+                request_id(&headers),
+                till_session_id,
+                counted,
+            )
+            .await,
+        ),
+        Err(response) => return *response,
+    };
+    command_response(&headers, command, closed, |result| {
         if result["state"] == "closed" {
             return (StatusCode::OK, Json(result)).into_response();
         }
@@ -492,6 +548,54 @@ async fn close(
         body["request_id"] = json!(request_id(&headers));
         (StatusCode::CONFLICT, Json(body)).into_response()
     })
+}
+
+/// Texts each Owner and Manager, once a session, that its cashier can't close
+/// until their offline sales are decided. In its own task, so the answer never
+/// waits on it or changes with it; a failure, or a shutdown, loses the text
+/// only: the sales stay in the review queue.
+fn alert_managers(state: &PosState, cashier: Cashier, request_id: &str, session: Uuid) {
+    let OtpDelivery::Sender(sender) = &state.delivery else {
+        return;
+    };
+    let (pool, sender, request_id) = (state.pool.clone(), sender.clone(), request_id.to_owned());
+    tokio::spawn(async move {
+        let phones = async {
+            if !retail::first_held_sales_refusal(&pool, &cashier, &request_id, session).await? {
+                return Ok(vec![]);
+            }
+            review_alert_phones(&pool, &cashier).await
+        };
+        match phones.await {
+            Ok(phones) => {
+                for phone in &phones {
+                    // The sender logs a failure, without the number.
+                    let _ = sender.alert(phone).await;
+                }
+            }
+            Err::<_, CommandError>(_) => warn!("managers not told of a till's held sales"),
+        }
+    });
+}
+
+async fn disconnected(State(state): State<PosState>, headers: HeaderMap) -> Response {
+    let caller = match reader(&state.pool, &state.limits, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    let listed = retail::disconnected_till_sessions(&state.pool, caller.as_disconnected_reader());
+    match listed.await {
+        Ok(sessions) => {
+            (StatusCode::OK, Json(json!({ "till_sessions": sessions }))).into_response()
+        }
+        Err(CommandError::Refused(code)) => refusal(&headers, code),
+        Err(CommandError::Database(err)) => {
+            error::internal(&headers, &err, "disconnected_till_sessions")
+        }
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
 }
 
 async fn current(State(state): State<PosState>, headers: HeaderMap) -> Response {
@@ -521,6 +625,7 @@ impl PosState {
             pepper: PinPepper::new(&[8; 32]).unwrap(),
             till_limits: SignInLimits::unlimited(),
             trusted_proxies: TrustedProxies::default(),
+            delivery: OtpDelivery::Unavailable,
         }
     }
 }
@@ -563,6 +668,7 @@ mod tests {
             pepper: PinPepper::new(&[8; 32]).unwrap(),
             till_limits: SignInLimits::unlimited(),
             trusted_proxies: TrustedProxies::default(),
+            delivery: OtpDelivery::Unavailable,
         };
         crate::app(routes(state)).layer(axum::extract::connect_info::MockConnectInfo(
             SocketAddr::from(([10, 8, 0, 1], 4000)),

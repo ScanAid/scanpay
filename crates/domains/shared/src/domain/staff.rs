@@ -12,7 +12,7 @@ pub const INVITATION_VALID_DAYS: i32 = 7;
 pub enum StaffScope {
     /// Register a business for its owner's phone (slice R).
     RegisterBusiness,
-    /// Staff actions on Owners (slice S, not built).
+    /// Staff actions on Owners (slice S).
     ManageOwners,
 }
 

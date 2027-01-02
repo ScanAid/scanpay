@@ -9,8 +9,10 @@ mod devices;
 mod docs;
 mod error;
 mod exports;
+mod guest;
 mod limits;
 mod organizations;
+mod owner_actions;
 mod pin;
 mod pos;
 mod products;
@@ -18,6 +20,7 @@ mod receipts;
 mod refunds;
 mod reports;
 mod restaurant_bills;
+mod restaurant_guests;
 mod restaurant_menu;
 mod restaurant_modifiers;
 mod restaurant_orders;
@@ -217,12 +220,13 @@ fn api_routes(
     sign_in::routes(SignInState {
         pool: pool.clone(),
         key: key.clone(),
-        delivery,
+        delivery: delivery.clone(),
         limits: sign_in_limits.clone(),
         trusted_proxies: trusted_proxies.clone(),
     })
     .merge(organizations::routes(api.clone()))
     .merge(staff::routes(api.clone()))
+    .merge(owner_actions::routes(api.clone(), delivery.clone()))
     .merge(sessions::routes(api.clone()))
     .merge(branches::routes(api.clone()))
     .merge(customers::routes(api.clone()))
@@ -236,12 +240,27 @@ fn api_routes(
     .merge(transit_routes::routes(api.clone()))
     .merge(transit_fares::routes(api.clone()))
     .merge(transit_trips::routes(api.clone()))
-    .merge(transit_tickets::routes(api.clone(), recorded_tenders))
-    .merge(restaurant_bills::routes(api.clone(), recorded_tenders))
+    .merge(transit_tickets::routes(
+        api.clone(),
+        recorded_tenders,
+        pepper.clone(),
+    ))
+    .merge(restaurant_bills::routes(
+        api.clone(),
+        recorded_tenders,
+        pepper.clone(),
+    ))
+    .merge(restaurant_guests::routes(api.clone(), pepper.clone()))
+    .merge(guest::routes(guest::GuestState {
+        pool: pool.clone(),
+        limits: limits::GuestLimits::default(),
+        trusted_proxies: trusted_proxies.clone(),
+        recorded_tenders,
+    }))
     .merge(restaurant_menu::routes(api.clone()))
     .merge(restaurant_modifiers::routes(api.clone()))
-    .merge(restaurant_orders::routes(api.clone()))
-    .merge(sales::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_orders::routes(api.clone(), pepper.clone()))
+    .merge(sales::routes(api.clone(), recorded_tenders, pepper.clone()))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone(), pepper.clone()))
     .merge(reports::routes(api.clone()))
@@ -264,6 +283,7 @@ fn api_routes(
         pepper: pepper.clone(),
         till_limits: sign_in_limits,
         trusted_proxies,
+        delivery,
     }))
 }
 
@@ -752,6 +772,10 @@ mod tests {
         }
     }
 }
+
+/// Ordering by a restaurant's guests, through the router the server mounts.
+#[cfg(test)]
+mod guest_ordering;
 
 /// R8's cross-organization suite over the whole router.
 #[cfg(test)]

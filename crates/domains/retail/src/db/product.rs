@@ -3,9 +3,9 @@
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint,
-    HandlerFuture, ReadTx, SignedIn, domain::Retail,
+    HandlerFuture, Outcome, ReadTx, SignedIn, domain::Retail,
 };
-use scanpay_types::{IdempotencyKey, new_id};
+use scanpay_types::{Currency, IdempotencyKey, new_id};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::stock::{STOCK_BRANCH, one_branch, stock_branch};
 use crate::domain::product::{NewProduct, ProductChange, ProductFields, ProductFilter};
+use crate::domain::product_import::{BadRow, ImportRow, ProductFile};
 
 /// DEC-31: Owner and Manager create and edit products and prices.
 const MANAGE: &str = "catalogue.manage";
@@ -217,6 +218,217 @@ pub async fn create_product(
             })
         })
         .await
+}
+
+/// What an import came to.
+#[derive(Debug)]
+pub enum Imported {
+    /// The command's outcome. Nothing else was added with it.
+    Done(Completed),
+    /// Nothing was added: every bad row of the file, by row.
+    BadRows(Vec<BadRow>),
+    /// Nothing was added: this key was refused for rows the shop had, and it
+    /// has none of them any more. The refusal stays with the key, so the file
+    /// needs a new one.
+    KeyRefused,
+}
+
+/// The stored refusal of an import whose products the shop already has.
+const TAKEN: &str = "import_rows_taken";
+
+/// `import_products` (slice 2e; POS-10; Mwapsam, 2 Jan 2027): permission
+/// `catalogue.manage`. Adds every product of a file in one transaction, or
+/// none: one bad row stops the file, and every bad row is named, both what the
+/// file shows alone and what the shop already has (`sku_taken`,
+/// `barcode_taken`, and `name_taken` for a row with neither code, which
+/// nothing else would tell from one added before). So sending a file again
+/// adds nothing twice, whatever its key; with the same key and file the stored
+/// answer is returned. One audit record names the import; the file is never
+/// kept (D-13).
+pub async fn import_products(
+    pool: &PgPool,
+    editor: impl Into<ProductEditor<'_>>,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    file: ProductFile,
+) -> Result<Imported, CommandError> {
+    let editor = editor.into();
+    let ProductFile { rows, mut bad } = file;
+    if bad.is_empty() {
+        let done = add_products(pool, editor, key, correlation_id, &rows).await?;
+        if !matches!(&done.outcome, Outcome::Refused(code) if code == TAKEN) {
+            return Ok(Imported::Done(done));
+        }
+    }
+    bad.extend(taken(pool, editor, &rows).await?);
+    if bad.is_empty() {
+        return Ok(Imported::KeyRefused);
+    }
+    bad.sort_unstable();
+    Ok(Imported::BadRows(bad))
+}
+
+/// The columns of `rows`, one array each, as `unnest` takes them.
+struct Columns {
+    names: Vec<String>,
+    prices: Vec<i64>,
+    skus: Vec<Option<String>>,
+    barcodes: Vec<Option<String>>,
+}
+
+impl Columns {
+    fn of(rows: &[ImportRow]) -> Self {
+        let products = || rows.iter().map(|row| &row.product);
+        Self {
+            names: products().map(|p| p.name().to_owned()).collect(),
+            prices: products().map(NewProduct::unit_price_minor).collect(),
+            skus: products().map(|p| p.sku().map(str::to_owned)).collect(),
+            barcodes: products().map(|p| p.barcode().map(str::to_owned)).collect(),
+        }
+    }
+}
+
+async fn add_products(
+    pool: &PgPool,
+    editor: ProductEditor<'_>,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    rows: &[ImportRow],
+) -> Result<Completed, CommandError> {
+    let mut canonical = Vec::new();
+    for row in rows {
+        canonical.extend(row.product.canonical());
+        canonical.push(b'\n');
+    }
+    let command = Command::new(
+        "import_products",
+        key,
+        Fingerprint::new(1, &canonical),
+        correlation_id,
+    );
+    let creator = editor.user_id();
+    editor
+        .run(pool, MANAGE, command, |tx: &mut CommandTx<Retail>| {
+            let columns = Columns::of(rows);
+            Box::pin(async move {
+                let org = tx.organization_id().as_uuid();
+                // Imports of one shop take turns, so two can't both find a name
+                // free; the unique indexes settle SKUs and barcodes.
+                tx.execute(
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                        .bind(format!("import_products:{org}")),
+                )
+                .await?;
+                let name_held: bool = tx
+                    .fetch_scalar(
+                        sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM retail.products p \
+                             JOIN unnest($1::text[], $2::text[], $3::text[]) \
+                                  AS f (name, sku, barcode) \
+                               ON lower(p.name) = lower(f.name) \
+                             WHERE f.sku IS NULL AND f.barcode IS NULL)",
+                        )
+                        .bind(&columns.names)
+                        .bind(&columns.skus)
+                        .bind(&columns.barcodes),
+                    )
+                    .await?;
+                if name_held {
+                    return Ok(Decision::Refuse { code: TAKEN });
+                }
+                let ids: Vec<Uuid> = columns.names.iter().map(|_| new_id()).collect();
+                let inserted = tx
+                    .execute(
+                        sqlx::query(
+                            "INSERT INTO retail.products \
+                             (id, organization_id, name, active, unit_price_minor, currency, sku, \
+                              barcode, created_by_user_id, created_at, updated_at, version) \
+                             SELECT f.id, $1, f.name, true, f.price, $2, f.sku, f.barcode, $3, \
+                                    t.now, t.now, 1 \
+                             FROM unnest($4::uuid[], $5::text[], $6::bigint[], $7::text[], \
+                                         $8::text[]) AS f (id, name, price, sku, barcode), \
+                                  (SELECT clock_timestamp() AS now) t \
+                             ON CONFLICT DO NOTHING",
+                        )
+                        .bind(org)
+                        .bind(Currency::Zmw.as_str())
+                        .bind(creator)
+                        .bind(&ids)
+                        .bind(&columns.names)
+                        .bind(&columns.prices)
+                        .bind(&columns.skus)
+                        .bind(&columns.barcodes),
+                    )
+                    .await?;
+                if inserted != ids.len() as u64 {
+                    // Rolled back whole, with the refusal stored.
+                    return Ok(Decision::Refuse { code: TAKEN });
+                }
+                let import = new_id();
+                Ok(Decision::Commit {
+                    result: json!({ "import_id": import, "products_added": inserted }),
+                    audit: Audit::new("import_products", "product_import", import),
+                    events: vec![],
+                })
+            })
+        })
+        .await
+}
+
+/// Which of `rows` the shop already has, and by what.
+async fn taken(
+    pool: &PgPool,
+    editor: ProductEditor<'_>,
+    rows: &[ImportRow],
+) -> Result<Vec<BadRow>, CommandError> {
+    let mut tx = match editor {
+        ProductEditor::Member(member) => {
+            ReadTx::<Retail>::begin_member(pool, member, Some(MANAGE)).await?
+        }
+        ProductEditor::Terminal(cashier) => {
+            ReadTx::<Retail>::begin_pos(pool, cashier, Some(MANAGE)).await?
+        }
+    };
+    let columns = Columns::of(rows);
+    let held: Vec<(i64, bool, bool)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT * FROM ( \
+                   SELECT f.n, \
+                     EXISTS (SELECT 1 FROM retail.products p WHERE p.sku = f.sku) AS sku, \
+                     EXISTS (SELECT 1 FROM retail.products p WHERE p.barcode = f.barcode) \
+                       AS barcode \
+                   FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS f (sku, barcode, n)) h \
+                 WHERE h.sku OR h.barcode",
+            )
+            .bind(&columns.skus)
+            .bind(&columns.barcodes),
+        )
+        .await?;
+    let names: Vec<(i64,)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT DISTINCT f.n \
+                 FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY \
+                      AS f (name, sku, barcode, n) \
+                 JOIN retail.products p ON lower(p.name) = lower(f.name) \
+                 WHERE f.sku IS NULL AND f.barcode IS NULL",
+            )
+            .bind(&columns.names)
+            .bind(&columns.skus)
+            .bind(&columns.barcodes),
+        )
+        .await?;
+    tx.finish().await?;
+    let at = |n: i64| usize::try_from(n - 1).ok().and_then(|i| rows.get(i));
+    let coded = held
+        .into_iter()
+        .map(|(n, sku, _)| (n, if sku { "sku_taken" } else { "barcode_taken" }));
+    let named = names.into_iter().map(|(n,)| (n, "name_taken"));
+    Ok(coded
+        .chain(named)
+        .filter_map(|(n, code)| at(n).map(|row| BadRow { row: row.row, code }))
+        .collect())
 }
 
 /// Whether a product of the session organization other than `except` holds

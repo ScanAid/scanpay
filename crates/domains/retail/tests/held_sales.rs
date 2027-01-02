@@ -35,17 +35,43 @@ async fn accept_with(
     sale: Uuid,
     stock: Option<db::StockDecision>,
 ) -> Result<Completed, CommandError> {
-    db::accept_held_sale(&pool().await, who, key(), "req-review", sale, stock, None).await
+    db::accept_held_sale(
+        &pool().await,
+        who,
+        confirmed(who, "accept_held_sale").await,
+        "req-review",
+        sale,
+        stock,
+        None,
+    )
+    .await
 }
 
 /// Accepts it as made by `maker`.
 async fn accept_by(who: &SignedIn, sale: Uuid, maker: Uuid) -> Result<Completed, CommandError> {
     let pool = pool().await;
-    db::accept_held_sale(&pool, who, key(), "req", sale, None, Some(maker)).await
+    db::accept_held_sale(
+        &pool,
+        who,
+        confirmed(who, "accept_held_sale").await,
+        "req",
+        sale,
+        None,
+        Some(maker),
+    )
+    .await
 }
 
 async fn reject(who: &SignedIn, sale: Uuid, reason: &str) -> Result<Completed, CommandError> {
-    db::reject_held_sale(&pool().await, who, key(), "req-review", sale, reason).await
+    db::reject_held_sale(
+        &pool().await,
+        who,
+        confirmed(who, "reject_held_sale").await,
+        "req-review",
+        sale,
+        reason,
+    )
+    .await
 }
 
 /// Two sodas sold at `price` each, paid with `received` (the figures follow).
@@ -149,6 +175,8 @@ async fn pos22_a_closed_session_holds_the_sale_and_bad_figures_or_references_are
         "a held sale holds its reference"
     );
     assert_eq!(first["reasons"], json!(["too_old", "price_changed"]));
+    // The cashier's own waiting sale is decided before the till is closed.
+    succeeded(reject(&shop.manager_in, wrong.sale_id, "not our sale").await);
 
     succeeded(
         db::close_till_session(
@@ -212,7 +240,7 @@ async fn pos22_a_manager_accepts_a_held_sale_at_the_price_paid_and_it_is_flagged
     let again = db::accept_held_sale(
         &pool().await,
         &shop.manager_in,
-        key(),
+        confirmed(&shop.manager_in, "accept_held_sale").await,
         "req",
         changed.sale_id,
         None,
@@ -262,7 +290,7 @@ async fn pos22_accepting_waits_for_an_open_session_and_a_retry_replays() {
         .await,
     );
     let session = uuid(&opened, "till_session_id");
-    let k1 = key();
+    let k1 = confirmed(&shop.manager_in, "accept_held_sale").await;
     let first = succeeded(
         db::accept_held_sale(
             &pool().await,
@@ -340,7 +368,15 @@ async fn pos22_only_an_owner_or_manager_reviews_and_never_the_one_who_synced_it(
         "not_permitted"
     );
     assert!(matches!(
-        db::list_held_sales(&pool().await, &cashier_in, None, None, 50, None).await,
+        db::list_held_sales(
+            &pool().await,
+            db::SaleReader::Member(&cashier_in),
+            None,
+            None,
+            50,
+            None
+        )
+        .await,
         Err(CommandError::Refused("not_permitted"))
     ));
 
@@ -368,6 +404,7 @@ async fn pos22_only_an_owner_or_manager_reviews_and_never_the_one_who_synced_it(
             cash_received: k(2_800),
             change: k(0),
         },
+        till_session_id: None,
     };
     let held = succeeded(db::sync_sale(&pool().await, &at, "req", &own).await);
     assert_eq!(held["status"], "held_for_review");
@@ -392,9 +429,16 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     hold(&shop, &b).await;
     succeeded(reject(&shop.manager_in, a.sale_id, "no").await);
 
-    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let all = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(all.held.len(), 2);
     assert_eq!(
         all.held[0]["sale_id"],
@@ -408,7 +452,7 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     assert!(all.next_cursor.is_none());
     let open = db::list_held_sales(
         &pool().await,
-        &shop.manager_in,
+        db::SaleReader::Member(&shop.manager_in),
         Some("held"),
         None,
         50,
@@ -418,15 +462,29 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     .unwrap();
     assert_eq!(open.held.len(), 1);
     assert_eq!(open.held[0]["sale_id"], b.sale_id.to_string());
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 1, None)
-        .await
-        .unwrap();
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.held.len(), 1);
     assert_eq!(page.next_cursor, Some(a.sale_id));
 
-    let theirs = db::list_held_sales(&pool().await, &other.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let theirs = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&other.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(theirs.held.is_empty());
     assert_eq!(
         refused(accept(&other.manager_in, b.sale_id).await),
@@ -501,8 +559,8 @@ async fn expected_in(session: Uuid) -> i64 {
 async fn accountability_an_accepted_sale_waits_for_its_makers_own_session() {
     let shop = offline_shop(500).await;
     let sale = at_price(&shop, HOUR_MS, 1, 1_400).await;
-    hold(&shop, &sale).await;
     close(&shop, &shop.cashier, shop.till_session, 10_000).await;
+    hold(&shop, &sale).await;
 
     let next = member(shop.org, 509, "cashier").await;
     let next = at_till(&pool().await, &next, shop.org, shop.cashier.till_id()).await;
@@ -557,7 +615,15 @@ async fn handed_over(shop: &Shop, n: u32, closed: i32, opened: i32) -> (scanpay_
 
 /// The makers the review queue offers for the sale.
 async fn possible_makers(shop: &Shop, sale: Uuid) -> Vec<String> {
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None).await;
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await;
     let held = page.unwrap().held;
     let row = held.iter().find(|h| h["sale_id"] == sale.to_string());
     let makers = row.unwrap()["possible_maker_user_ids"]
@@ -673,8 +739,16 @@ async fn accountability_one_who_may_have_made_a_sale_never_decides_whose_it_is()
     ] {
         let pool = pool().await;
         let who = &shop.manager_in;
-        let accepted =
-            db::accept_held_sale(&pool, who, key(), "req", sale.sale_id, None, maker).await;
+        let accepted = db::accept_held_sale(
+            &pool,
+            who,
+            confirmed(who, "accept_held_sale").await,
+            "req",
+            sale.sale_id,
+            None,
+            maker,
+        )
+        .await;
         assert_eq!(refused(accepted), "self_review", "{maker:?}");
     }
     succeeded(accept_by(&shop.owner, sale.sale_id, named).await);
@@ -823,8 +897,8 @@ async fn accountability_a_sale_stays_with_the_branch_its_till_was_in() {
     let shop = offline_shop(580).await;
     let pool = pool().await;
     let sale = at_price(&shop, HOUR_MS, 1, 1_400).await;
-    hold(&shop, &sale).await;
     close(&shop, &shop.cashier, shop.till_session, 10_000).await;
+    hold(&shop, &sale).await;
     let (first, second, _) = second_branch(&shop, 589).await;
     for branch in [first, second] {
         let of = (shop.soda, Some(branch));
@@ -887,7 +961,15 @@ async fn accountability_reconciling_puts_the_cash_where_it_was_taken() {
             made_by,
         };
         let (pool, who) = (pool().await, &shop.manager_in);
-        db::resolve_held_sale(&pool, who, key(), "req", sale.sale_id, resolve).await
+        db::resolve_held_sale(
+            &pool,
+            who,
+            confirmed(who, "resolve_held_sale").await,
+            "req",
+            sale.sale_id,
+            resolve,
+        )
+        .await
     };
     assert_eq!(refused(reconcile(None).await), "maker_unclear");
     assert_eq!(
@@ -1143,7 +1225,7 @@ async fn resolve_with(
     db::resolve_held_sale(
         &pool().await,
         who,
-        key(),
+        confirmed(who, "resolve_held_sale").await,
         "req-resolve",
         sale,
         db::Resolve {
@@ -1278,7 +1360,7 @@ async fn v17_a_retry_of_a_resolution_replays_and_records_nothing_twice() {
     let sale = two_sodas(&shop, 60_000, 1).await;
     online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
     hold(&shop, &sale).await;
-    let retry_key = key();
+    let retry_key = confirmed(&shop.manager_in, "resolve_held_sale").await;
     let go = || async {
         db::resolve_held_sale(
             &pool().await,
@@ -1608,9 +1690,16 @@ async fn pos23_a_held_sale_is_found_by_its_provisional_reference_whatever_its_st
     let find = |reference: String| {
         let manager = shop.manager_in.clone();
         async move {
-            db::list_held_sales(&pool().await, &manager, None, None, 50, Some(&reference))
-                .await
-                .unwrap()
+            db::list_held_sales(
+                &pool().await,
+                db::SaleReader::Member(&manager),
+                None,
+                None,
+                50,
+                Some(&reference),
+            )
+            .await
+            .unwrap()
         }
     };
     let found = find(first.provisional_ref.clone()).await;
@@ -1621,9 +1710,16 @@ async fn pos23_a_held_sale_is_found_by_its_provisional_reference_whatever_its_st
     assert_eq!(rejected.held.len(), 1);
     assert_eq!(rejected.held[0]["status"], "rejected");
     assert!(find("P-NOSUCH-000009".into()).await.held.is_empty());
-    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let all = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(all.held.len(), 2);
 }
 
@@ -1650,11 +1746,12 @@ async fn v17_accepting_a_sale_takes_the_till_before_the_stock_levels() {
     let accepting = {
         let (reviewer, sale) = (shop.manager_in.clone(), old.sale_id);
         let pool = pool().await;
+        let accept_key = confirmed(&reviewer, "accept_held_sale").await;
         tokio::spawn(async move {
             db::accept_held_sale(
                 &pool,
                 &reviewer,
-                key(),
+                accept_key,
                 "req-review",
                 sale,
                 Some(db::StockDecision::Skip),
@@ -1719,6 +1816,7 @@ async fn held_at(cashier: &scanpay_tx::Cashier, till: Uuid, soda: Uuid, counter:
             cash_received: k(2_800),
             change: k(0),
         },
+        till_session_id: None,
     };
     let held = succeeded(db::sync_sale(&pool().await, cashier, "req", &sale).await);
     assert_eq!(held["status"], "held_for_review", "{held}");
@@ -1764,4 +1862,344 @@ async fn pos22_a_sole_member_reviews_their_own_held_sales_and_only_while_alone()
         refused(reject(&owner_in, third, "mine").await),
         "self_review"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2f (decided 27 Dec 2026 and 1 Jan 2027): a sale names the till
+// session it was made in, and a till isn't closed while its cashier's own
+// sales wait.
+// ---------------------------------------------------------------------------
+
+/// The sale as made in `session`, as the app says.
+fn made_in(mut sale: OfflineSale, session: Uuid) -> OfflineSale {
+    sale.till_session_id = Some(session);
+    sale
+}
+
+async fn sync_as(who: &scanpay_tx::Cashier, sale: &OfflineSale) -> Value {
+    succeeded(db::sync_sale(&pool().await, who, "req", sale).await)
+}
+
+/// The sale's row in the review queue.
+async fn queued(shop: &Shop, sale: Uuid) -> Value {
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await;
+    let held = page.unwrap().held;
+    let row = held.into_iter().find(|h| h["sale_id"] == sale.to_string());
+    row.unwrap()
+}
+
+async fn count_till(
+    who: &scanpay_tx::Cashier,
+    session: Uuid,
+    counted: i64,
+) -> Result<Completed, CommandError> {
+    db::close_till_session(&pool().await, who, key(), "req", session, k(counted)).await
+}
+
+/// Ann sold 40 minutes ago, in her session; the device's clock is 30 minutes
+/// fast, which puts the sale in Ben's. Ben uploads it: not his.
+#[tokio::test]
+async fn accountability_a_fast_clock_never_moves_a_sale_into_the_next_cashiers_session() {
+    let shop = offline_shop(2000).await;
+    let sale = two_sodas(&shop, 10 * MINUTE_MS, 1).await;
+    let (ben, his) = handed_over(&shop, 2009, 25, 20).await;
+    let sale = made_in(sale, shop.till_session);
+    let held = sync_as(&ben, &sale).await;
+    assert_eq!(held["reasons"], json!(["made_by_unverified"]), "{held}");
+    assert_eq!(expected_in(his).await, 1_000, "never on Ben's");
+    // Nobody is taken to have made it, and the last cashier can be named.
+    assert_eq!(
+        refused(accept(&shop.manager_in, sale.sale_id).await),
+        "maker_unclear"
+    );
+    let ann = shop.cashier.user_id();
+    assert_eq!(
+        refused(accept_by(&shop.manager_in, sale.sale_id, ann).await),
+        "session_not_makers"
+    );
+    close(&shop, &ben, his, 1_000).await;
+    let hers = open(&shop.cashier, 2_000).await;
+    let done = succeeded(accept_by(&shop.manager_in, sale.sale_id, ann).await);
+    assert_eq!(uuid(&done, "till_session_id"), hers);
+    assert_eq!(done["review_flags"], json!(["made_by_unverified"]));
+}
+
+/// Even one possible maker isn't taken to have made a sale whose session
+/// didn't check out.
+#[tokio::test]
+async fn accountability_an_unverified_sale_is_nobodys_until_the_reviewer_says() {
+    let shop = offline_shop(2010).await;
+    let sale = made_in(two_sodas(&shop, HOUR_MS, 1).await, Uuid::now_v7());
+    let held = hold(&shop, &sale).await;
+    assert_eq!(held["reasons"], json!(["made_by_unverified"]));
+    let ann = shop.cashier.user_id();
+    let row = queued(&shop, sale.sale_id).await;
+    assert_eq!(row["possible_maker_user_ids"], json!([ann]));
+    assert_eq!(row["maker_user_id"], Value::Null);
+    assert_eq!(row["till_session_id"], Value::Null);
+    assert_eq!(
+        refused(accept(&shop.manager_in, sale.sale_id).await),
+        "maker_unclear"
+    );
+    let done = succeeded(accept_by(&shop.manager_in, sale.sale_id, ann).await);
+    assert_eq!(uuid(&done, "till_session_id"), shop.till_session);
+}
+
+/// Another till's session, another organization's and an unknown one are
+/// answered alike; so is the till's own when the sale's time isn't in it.
+#[tokio::test]
+async fn accountability_a_session_that_does_not_check_out_holds_the_sale() {
+    let shop = offline_shop(2020).await;
+    let stranger = offline_shop(2030).await;
+    let mut sales = vec![];
+    for (counter, minutes) in [(1, 60), (2, 60), (3, 60), (4, 71), (5, 69)] {
+        sales.push(two_sodas(&shop, minutes * MINUTE_MS, counter).await);
+    }
+    let (_, _, there) = second_branch(&shop, 2029).await;
+    let other_till = db::current_till_session(&pool().await, &there.cashier).await;
+    let other_till = other_till.unwrap().unwrap().till_session_id;
+    let mut answers = vec![];
+    for (n, session) in [Uuid::now_v7(), stranger.till_session, other_till]
+        .into_iter()
+        .enumerate()
+    {
+        let sale = made_in(sales[n].clone(), session);
+        let mut held = hold(&shop, &sale).await;
+        for own in ["sale_id", "provisional_reference", "made_at_ms"] {
+            held.as_object_mut().unwrap().remove(own);
+        }
+        answers.push(held);
+    }
+    assert_eq!(answers[0]["reasons"], json!(["made_by_unverified"]));
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+
+    set_times(shop.till_session, 60, None).await;
+    let early = made_in(sales[3].clone(), shop.till_session);
+    assert_eq!(
+        hold(&shop, &early).await["reasons"],
+        json!(["made_by_unverified"])
+    );
+    // A clock up to 10 minutes out is allowed for.
+    let near = made_in(sales[4].clone(), shop.till_session);
+    let done = succeeded(sync(&shop, &near).await);
+    assert_eq!(uuid(&done, "till_session_id"), shop.till_session);
+}
+
+/// A session that is closed, being counted, or someone else's takes no sale,
+/// but still says who made it.
+#[tokio::test]
+async fn accountability_the_session_named_says_who_made_the_sale() {
+    let shop = offline_shop(2040).await;
+    let ann = shop.cashier.user_id();
+    let sale = two_sodas(&shop, 30 * MINUTE_MS, 1).await;
+    let (ben, his) = handed_over(&shop, 2049, 25, 20).await;
+    let sale = made_in(sale, shop.till_session);
+    let held = sync_as(&ben, &sale).await;
+    assert_eq!(held["reasons"], json!(["session_closed"]));
+    let row = queued(&shop, sale.sale_id).await;
+    assert_eq!(row["till_session_id"], json!(shop.till_session));
+    assert_eq!(row["maker_user_id"], json!(ann));
+    // Ben uploaded it, so he may have made it: the claim is no proof.
+    let possible = possible_makers(&shop, sale.sale_id).await;
+    assert!(
+        possible.contains(&ben.user_id().to_string()),
+        "{possible:?}"
+    );
+    assert!(possible.contains(&ann.to_string()), "{possible:?}");
+    // No maker_unclear: it is Ann's, and waits for her.
+    assert_eq!(
+        refused(accept(&shop.manager_in, sale.sale_id).await),
+        "session_not_makers"
+    );
+
+    // Ben's own session, while it is counted.
+    let counted = made_in(two_sodas(&shop, 15 * MINUTE_MS, 2).await, his);
+    assert_eq!(
+        succeeded(count_till(&ben, his, 999).await)["state"],
+        "counting"
+    );
+    let held = sync_as(&ben, &counted).await;
+    assert_eq!(held["reasons"], json!(["session_closed"]));
+    assert_eq!(
+        queued(&shop, counted.sale_id).await["maker_user_id"],
+        json!(ben.user_id())
+    );
+    close(&shop, &ben, his, 1_000).await;
+    let hers = open(&shop.cashier, 2_000).await;
+    let done = succeeded(accept(&shop.manager_in, sale.sale_id).await);
+    assert_eq!(uuid(&done, "till_session_id"), hers);
+    assert_eq!(uuid(&done, "created_by_user_id"), ann);
+}
+
+/// The reviewer can still say someone else made it, and the audit keeps whom;
+/// one who uploaded a sale, or may have made it, still decides nothing.
+#[tokio::test]
+async fn accountability_a_named_session_is_a_claim_the_reviewer_can_overrule() {
+    let shop = offline_shop(2050).await;
+    let till = shop.cashier.till_id();
+    let takeover = at_till(&pool().await, &shop.manager, shop.org, till).await;
+    let sale = made_in(at_price(&shop, HOUR_MS, 1, 1_400).await, shop.till_session);
+    let held = sync_as(&takeover, &sale).await;
+    assert_eq!(held["reasons"], json!(["price_changed", "session_closed"]));
+    assert_eq!(
+        refused(accept(&shop.manager_in, sale.sale_id).await),
+        "self_review"
+    );
+    let manager = takeover.user_id();
+    assert_eq!(
+        refused(accept_by(&shop.owner, sale.sale_id, manager).await),
+        "session_not_makers"
+    );
+    // Ann's session takes it only as Ann's.
+    let done = succeeded(accept(&shop.owner, sale.sale_id).await);
+    assert_eq!(uuid(&done, "created_by_user_id"), shop.cashier.user_id());
+
+    // Overruled, it goes on the session of whom the reviewer names.
+    let second = made_in(at_price(&shop, HOUR_MS, 2, 1_400).await, shop.till_session);
+    close(&shop, &shop.cashier, shop.till_session, 12_800).await;
+    sync_as(&takeover, &second).await;
+    let theirs = open(&takeover, 500).await;
+    let done = succeeded(accept_by(&shop.owner, second.sale_id, manager).await);
+    assert_eq!(uuid(&done, "till_session_id"), theirs);
+    let reason = audited_reason("accept_held_sale", second.sale_id).await;
+    assert!(reason.unwrap().contains(&manager.to_string()));
+}
+
+/// The id of the session is part of the sale: a retry replays, and the same
+/// sale with another session, or none, is a different request.
+#[tokio::test]
+async fn v17_a_retry_names_the_same_session() {
+    let shop = offline_shop(2060).await;
+    let sale = made_in(two_sodas(&shop, HOUR_MS, 1).await, shop.till_session);
+    let first = succeeded(sync(&shop, &sale).await);
+    assert_eq!(first["state"], "completed", "{first}");
+    assert_eq!(succeeded(sync(&shop, &sale).await), first);
+    for other in [None, Some(Uuid::now_v7())] {
+        let mut changed = sale.clone();
+        changed.till_session_id = other;
+        assert!(matches!(
+            sync(&shop, &changed).await,
+            Err(CommandError::IdempotencyConflict)
+        ));
+    }
+}
+
+/// A cashier's own waiting sale is decided before their till is closed,
+/// whether it names its session or (an older app) has one possible maker.
+#[tokio::test]
+async fn accountability_a_till_is_not_closed_while_its_cashiers_own_sales_wait() {
+    for (n, named) in [(2070, true), (2080, false)] {
+        let shop = offline_shop(n).await;
+        let mut waiting = at_price(&shop, HOUR_MS, 1, 1_400).await;
+        let mut second = at_price(&shop, HOUR_MS, 2, 1_400).await;
+        if named {
+            waiting = made_in(waiting, shop.till_session);
+            second = made_in(second, shop.till_session);
+        }
+        hold(&shop, &waiting).await;
+        hold(&shop, &second).await;
+        let (key, pool) = (key(), pool().await);
+        let close =
+            || db::close_till_session(&pool, &shop.cashier, key, "req", shop.till_session, k(1));
+        assert_eq!(refused(close().await), "held_sales_remain");
+        assert_eq!(refused(close().await), "held_sales_remain", "stored");
+        // Whoever closes it: the sale is its opener's.
+        let till = shop.cashier.till_id();
+        let takeover = at_till(&pool, &shop.manager, shop.org, till).await;
+        assert_eq!(
+            refused(count_till(&takeover, shop.till_session, 10_000).await),
+            "held_sales_remain"
+        );
+        succeeded(accept(&shop.manager_in, waiting.sale_id).await);
+        assert_eq!(
+            refused(count_till(&shop.cashier, shop.till_session, 12_800).await),
+            "held_sales_remain",
+            "one still waits"
+        );
+        succeeded(reject(&shop.manager_in, second.sale_id, "not a sale").await);
+        let done = succeeded(count_till(&shop.cashier, shop.till_session, 12_800).await);
+        assert_eq!(done["state"], "closed");
+    }
+}
+
+/// Only the cashier's own sales stop their close: not another's, not one
+/// whose maker is unclear, not one from a branch the till has left.
+#[tokio::test]
+async fn accountability_another_cashiers_waiting_sale_never_stops_a_close() {
+    let shop = offline_shop(2090).await;
+    let hers = made_in(at_price(&shop, HOUR_MS, 1, 1_400).await, shop.till_session);
+    let unclear = at_price(&shop, HOUR_MS, 2, 1_400).await;
+    let (ben, his) = handed_over(&shop, 2099, 25, 20).await;
+    sync_as(&ben, &unclear).await;
+    close(&shop, &ben, his, 1_000).await;
+    let again = open(&shop.cashier, 1_000).await;
+    close(&shop, &shop.cashier, again, 1_000).await;
+    let held = succeeded(sync(&shop, &hers).await);
+    assert_eq!(held["reasons"], json!(["price_changed", "session_closed"]));
+
+    // Ann's own sale, but the till has moved: it can't go on this session.
+    let (_, second, _) = second_branch(&shop, 2098).await;
+    let pool = pool().await;
+    let till = shop.cashier.till_id();
+    succeeded(db::move_till(&pool, &shop.owner, key(), "req", till, second).await);
+    let there = open(&shop.cashier, 1_000).await;
+    assert_eq!(
+        refused(accept(&shop.manager_in, hers.sale_id).await),
+        "till_in_another_branch"
+    );
+    close(&shop, &shop.cashier, there, 1_000).await;
+}
+
+/// A count already under way takes no sale, so a sale that comes in during
+/// it never keeps the cashier from counting again.
+#[tokio::test]
+async fn accountability_a_recount_is_never_stopped_by_a_waiting_sale() {
+    let shop = offline_shop(2100).await;
+    assert_eq!(
+        succeeded(count_till(&shop.cashier, shop.till_session, 9_999).await)["state"],
+        "counting"
+    );
+    let sale = made_in(two_sodas(&shop, HOUR_MS, 1).await, shop.till_session);
+    hold(&shop, &sale).await;
+    close(&shop, &shop.cashier, shop.till_session, 10_000).await;
+}
+
+/// A close and an upload at the same moment: either the sale is on the
+/// session and counted, or it waits; a session is never closed with its own
+/// sale waiting that came before the close.
+#[tokio::test]
+async fn accountability_a_close_and_an_upload_at_once_never_lose_a_sale() {
+    for n in 0..6 {
+        let shop = offline_shop(2110 + 10 * n).await;
+        // Held for its price, so the upload puts nothing on the session.
+        let sale = made_in(at_price(&shop, HOUR_MS, 1, 1_400).await, shop.till_session);
+        let (held, closed) = tokio::join!(sync(&shop, &sale), async {
+            // Lets the upload come first in half of them.
+            tokio::time::sleep(std::time::Duration::from_millis(40 * u64::from(n % 2))).await;
+            count_till(&shop.cashier, shop.till_session, 10_000).await
+        });
+        let reasons = succeeded(held)["reasons"].clone();
+        match closed.unwrap().outcome {
+            scanpay_tx::Outcome::Succeeded(done) => {
+                assert_eq!(done["state"], "closed");
+                assert_eq!(
+                    reasons,
+                    json!(["price_changed", "session_closed"]),
+                    "the close came first, and the upload saw it"
+                );
+            }
+            scanpay_tx::Outcome::Refused(code) => {
+                assert_eq!(code, "held_sales_remain");
+                assert_eq!(reasons, json!(["price_changed"]));
+            }
+        }
+    }
 }

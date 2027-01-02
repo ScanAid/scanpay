@@ -5,6 +5,10 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+# A table's code is URL-safe base64 of 16 random bytes.
+base64 = "0.22.1"
+csv.workspace = true
+getrandom = "0.3.4"
 scanpay-tx.workspace = true
 scanpay-types.workspace = true
 serde = { workspace = true }

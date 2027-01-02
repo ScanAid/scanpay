@@ -1,4 +1,4 @@
-//! Sends sign-in codes by SMS through Africa's Talking, sandbox or live
+//! Sends sign-in codes, and alerts to managers, by SMS through Africa's Talking, sandbox or live
 //! (owner, 18 Dec 2026).
 
 use scanpay_shared::domain::auth::{OTP_VALID_FOR, OtpCode};
@@ -6,7 +6,7 @@ use scanpay_sms::AfricasTalking;
 use scanpay_types::PhoneE164;
 use tracing::warn;
 
-use crate::sign_in::{CodeNotSent, CodeSender, SendFuture};
+use crate::sign_in::{CodeNotSent, CodeSender, MovedNumber, SendFuture};
 
 pub struct SmsCodeSender(pub AfricasTalking);
 
@@ -19,12 +19,46 @@ fn message(code: &OtpCode) -> String {
     )
 }
 
+/// What a manager is texted when a till can't close (wording Proposed; owned
+/// by 03). No name, number, amount or shop: a phone may be read by others.
+const REVIEW_ALERT: &str = "Scanpay: a till can't close until an offline sale is checked. \
+     Open Scanpay, or go to the till, to accept or reject it.";
+
+/// What a moved account's two numbers are texted (slice S; wording
+/// approved by Mwapsam 2 Jan 2027; owned by 03). Neither names the other number, the person or the business.
+const MOVED_FROM: &str = "Scanpay: this number no longer signs in to its Scanpay account. \
+     If you didn't ask for this, contact Scanpay now.";
+const MOVED_TO: &str = "Scanpay: your account now uses this number. Sign in with it, then set \
+     your PIN again. If you didn't ask for this, contact Scanpay now.";
+
 impl CodeSender for SmsCodeSender {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a> {
         Box::pin(async move {
             self.0.send(phone, &message(code)).await.map_err(|err| {
                 // The kind and HTTP status only: never the phone, code or key.
                 warn!(provider = "africas_talking", error = %err, "sign-in code not sent");
+                CodeNotSent
+            })
+        })
+    }
+
+    fn alert<'a>(&'a self, phone: &'a PhoneE164) -> SendFuture<'a> {
+        Box::pin(async move {
+            self.0.send(phone, REVIEW_ALERT).await.map_err(|err| {
+                warn!(provider = "africas_talking", error = %err, "review alert not sent");
+                CodeNotSent
+            })
+        })
+    }
+
+    fn number_moved<'a>(&'a self, phone: &'a PhoneE164, which: MovedNumber) -> SendFuture<'a> {
+        let text = match which {
+            MovedNumber::Old => MOVED_FROM,
+            MovedNumber::New => MOVED_TO,
+        };
+        Box::pin(async move {
+            self.0.send(phone, text).await.map_err(|err| {
+                warn!(provider = "africas_talking", error = %err, "moved number not told");
                 CodeNotSent
             })
         })
@@ -74,13 +108,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_review_alert_is_one_plain_message() {
+        assert!(REVIEW_ALERT.is_ascii() && REVIEW_ALERT.len() <= 160);
+        assert!(!REVIEW_ALERT.contains(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn slice_s_the_moved_number_texts_are_one_plain_message_each() {
+        for text in [MOVED_FROM, MOVED_TO] {
+            assert!(text.is_ascii() && text.len() <= 160, "{}", text.len());
+            assert!(!text.contains(|c: char| c.is_ascii_digit()));
+        }
+    }
+
     #[tokio::test]
     async fn an_accepted_message_is_sent_and_a_rejected_one_is_not() {
         let phone = PhoneE164::parse("+260971234567").unwrap();
         let code: OtpCode = "042917".parse().unwrap();
         let ok = sender(&fake(StatusCode::CREATED).await);
         assert!(ok.send(&phone, &code).await.is_ok());
+        assert!(ok.alert(&phone).await.is_ok());
         let refused = sender(&fake(StatusCode::UNAUTHORIZED).await);
         assert!(refused.send(&phone, &code).await.is_err());
+        assert!(refused.alert(&phone).await.is_err());
     }
 }

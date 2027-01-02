@@ -21,15 +21,15 @@ use scanpay_retail::{
         transit::{FareAmount, Leg, RouteName, RouteStops, SeatNo, Seats, TicketRequest},
     },
 };
-use scanpay_tx::{Cashier, CommandError, Completed, SignedIn, testing};
+use scanpay_tx::{Cashier, CommandError, Completed, SignedIn, Terminal, testing};
 use scanpay_types::{Currency, OrganizationId, Product};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod common;
 use common::{
-    HOUR_MS, at_till, backdate_open_sessions, id_at, k, key, member, now_ms, options, pool,
-    refused, signed_in, succeeded, superuser, user, uuid,
+    HOUR_MS, at_till, backdate_open_sessions, confirmed, id_at, k, key, member, now_ms, options,
+    pool, refused, signed_in, succeeded, superuser, user, uuid,
 };
 
 struct Depot {
@@ -177,6 +177,7 @@ async fn made(
             cash_received: k(50_000),
             change: k(50_000 - total),
         },
+        till_session_id: None,
     }
 }
 
@@ -191,11 +192,27 @@ async fn hold(depot: &Depot, sale: &OfflineTicketSale) -> Value {
 }
 
 async fn accept(who: &SignedIn, sale: Uuid) -> Result<Completed, CommandError> {
-    db::accept_held_ticket_sale(&pool().await, who, key(), "req-review", sale, None).await
+    db::accept_held_ticket_sale(
+        &pool().await,
+        who,
+        confirmed(who, "accept_held_ticket_sale").await,
+        "req-review",
+        sale,
+        None,
+    )
+    .await
 }
 
 async fn reject(who: &SignedIn, sale: Uuid, reason: &str) -> Result<Completed, CommandError> {
-    db::reject_held_ticket_sale(&pool().await, who, key(), "req-review", sale, reason).await
+    db::reject_held_ticket_sale(
+        &pool().await,
+        who,
+        confirmed(who, "reject_held_ticket_sale").await,
+        "req-review",
+        sale,
+        reason,
+    )
+    .await
 }
 
 async fn offline_flags(org: OrganizationId, sale: Uuid) -> Vec<String> {
@@ -545,6 +562,58 @@ async fn v17_a_manager_accepts_a_held_sale_over_the_seats_at_the_price_paid_and_
     );
 }
 
+/// Slice 2f, as for a Retail sale: the manager's PIN at the till, or a step-up
+/// on their own phone; a cashier's PIN decides nothing.
+#[tokio::test]
+async fn slice_2f_a_managers_pin_at_the_till_decides_a_held_ticket_sale() {
+    let (pool, depot) = (pool().await, depot(1200).await);
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let (kept, dropped) = (
+        made(
+            &depot,
+            trip,
+            80 * HOUR_MS,
+            1,
+            vec![ticket(15_000, false, None)],
+        )
+        .await,
+        made(
+            &depot,
+            trip,
+            80 * HOUR_MS,
+            2,
+            vec![ticket(15_000, false, None)],
+        )
+        .await,
+    );
+    hold(&depot, &kept).await;
+    hold(&depot, &dropped).await;
+    let (kept, dropped) = (kept.sale_id, dropped.sale_id);
+    let queue = db::list_held_ticket_sales(
+        &pool,
+        db::SaleReader::Terminal(&depot.conductor),
+        Some("held"),
+        None,
+        10,
+    );
+    assert_eq!(queue.await.unwrap().held.len(), 2);
+
+    let conductor = Terminal::at_till(&depot.conductor, depot.conductor.user_id());
+    let by_cashier = db::accept_held_ticket_sale(&pool, &conductor, key(), "req", kept, None).await;
+    assert_eq!(refused(by_cashier), "not_permitted");
+    let who = &depot.manager;
+    let unconfirmed = db::accept_held_ticket_sale(&pool, who, key(), "req", kept, None).await;
+    assert_eq!(refused(unconfirmed), "step_up_required");
+    let unconfirmed = db::reject_held_ticket_sale(&pool, who, key(), "req", kept, "no").await;
+    assert_eq!(refused(unconfirmed), "step_up_required");
+
+    let manager = Terminal::at_till(&depot.conductor, depot.manager.user_id());
+    let accepted = db::accept_held_ticket_sale(&pool, &manager, key(), "req", kept, None).await;
+    assert_eq!(succeeded(accepted)["status"], "paid");
+    let rejected = db::reject_held_ticket_sale(&pool, &manager, key(), "req", dropped, "no").await;
+    assert_eq!(succeeded(rejected)["status"], "rejected");
+}
+
 #[tokio::test]
 async fn v17_a_rejection_keeps_a_record_and_never_makes_a_sale() {
     let depot = depot(160).await;
@@ -649,9 +718,15 @@ async fn v17_the_queue_lists_held_ticket_sales_and_is_the_organizations_own() {
     .await;
     hold(&depot, &first).await;
     hold(&depot, &second).await;
-    let page = db::list_held_ticket_sales(&pool().await, &depot.manager, Some("held"), None, 1)
-        .await
-        .unwrap();
+    let page = db::list_held_ticket_sales(
+        &pool().await,
+        db::SaleReader::Member(&depot.manager),
+        Some("held"),
+        None,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.held.len(), 1);
     assert_eq!(
         page.held[0]["sale_id"],
@@ -663,7 +738,7 @@ async fn v17_the_queue_lists_held_ticket_sales_and_is_the_organizations_own() {
     assert_eq!(page.held[0]["reasons"], json!(["too_old", "fare_changed"]));
     let rest = db::list_held_ticket_sales(
         &pool().await,
-        &depot.manager,
+        db::SaleReader::Member(&depot.manager),
         Some("held"),
         page.next_cursor,
         10,
@@ -672,9 +747,15 @@ async fn v17_the_queue_lists_held_ticket_sales_and_is_the_organizations_own() {
     .unwrap();
     assert_eq!(rest.held.len(), 1);
     assert_eq!(rest.next_cursor, None);
-    let theirs = db::list_held_ticket_sales(&pool().await, &other.manager, None, None, 10)
-        .await
-        .unwrap();
+    let theirs = db::list_held_ticket_sales(
+        &pool().await,
+        db::SaleReader::Member(&other.manager),
+        None,
+        None,
+        10,
+    )
+    .await
+    .unwrap();
     assert!(theirs.held.is_empty());
     assert_eq!(
         refused(accept(&other.manager, first.sale_id).await),
@@ -702,6 +783,7 @@ async fn v2_offline_ticket_sales_are_refused_outside_transit() {
             cash_received: k(15_000),
             change: k(0),
         },
+        till_session_id: None,
     };
     assert_eq!(
         refused(db::sync_ticket_sale(&pool, &cashier, "req", &sale).await),
@@ -717,7 +799,6 @@ async fn accountability_an_accepted_ticket_sale_waits_for_its_makers_own_session
     let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
     let one = || vec![ticket(15_000, false, None)];
     let sale = made(&depot, trip, 73 * HOUR_MS, 1, one()).await;
-    hold(&depot, &sale).await;
     let unsent = made(&depot, trip, HOUR_MS, 2, one()).await;
     let session = db::current_till_session(&pool, &depot.conductor).await;
     let session = session.unwrap().unwrap().till_session_id;
@@ -725,6 +806,7 @@ async fn accountability_an_accepted_ticket_sale_waits_for_its_makers_own_session
     let closed =
         db::close_till_session(&pool, &depot.conductor, key(), "req", session, k(10_000)).await;
     assert_eq!(succeeded(closed)["state"], "closed");
+    hold(&depot, &sale).await;
 
     let next = at_till(
         &pool,
@@ -748,13 +830,28 @@ async fn accountability_an_accepted_ticket_sale_waits_for_its_makers_own_session
     let named = |maker| {
         let (pool, who) = (pool.clone(), &depot.manager);
         async move {
-            db::accept_held_ticket_sale(&pool, who, key(), "req", unsent.sale_id, Some(maker)).await
+            db::accept_held_ticket_sale(
+                &pool,
+                who,
+                confirmed(who, "accept_held_ticket_sale").await,
+                "req",
+                unsent.sale_id,
+                Some(maker),
+            )
+            .await
         }
     };
     let last = depot.conductor.user_id();
     assert_eq!(refused(named(last).await), "session_not_makers");
     assert_eq!(refused(named(Uuid::now_v7()).await), "not_a_possible_maker");
-    let page = db::list_held_ticket_sales(&pool, &depot.manager, None, None, 50).await;
+    let page = db::list_held_ticket_sales(
+        &pool,
+        db::SaleReader::Member(&depot.manager),
+        None,
+        None,
+        50,
+    )
+    .await;
     let held = page.unwrap().held;
     let row = held
         .iter()
@@ -809,4 +906,166 @@ async fn accountability_one_who_may_have_made_a_ticket_sale_rejects_it_only_when
         reason.as_deref(),
         Some("the reviewer may have made this sale; nobody else here could review it")
     );
+}
+
+/// Puts a till session's start and end at these many minutes ago.
+async fn set_times(session: Uuid, opened: i32, closed: Option<i32>) {
+    sqlx::query(
+        "UPDATE retail.till_sessions SET \
+           opened_at = clock_timestamp() - make_interval(mins => $2), \
+           closed_at = clock_timestamp() - make_interval(mins => $3) WHERE id = $1",
+    )
+    .bind(session)
+    .bind(opened)
+    .bind(closed)
+    .execute(&mut no_triggers().await)
+    .await
+    .unwrap();
+}
+
+const MINUTE_MS: i64 = 60_000;
+
+/// The same for ticket sales as for Retail's (slice 2f): the session a sale
+/// names says who made it, whatever the clock says, and one that doesn't
+/// check out is never anyone's until a reviewer names them.
+#[tokio::test]
+async fn accountability_a_ticket_sale_goes_by_the_session_it_was_made_in() {
+    let depot = depot(950).await;
+    let pool = pool().await;
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let one = || vec![ticket(15_000, false, None)];
+    let till = depot.conductor.till_id();
+    let session = db::current_till_session(&pool, &depot.conductor).await;
+    let hers = session.unwrap().unwrap().till_session_id;
+
+    // On her own open session it is paid, and a retry replays.
+    let mut own = made(&depot, trip, HOUR_MS, 1, one()).await;
+    own.till_session_id = Some(hers);
+    let paid = succeeded(sync(&depot, &own).await);
+    assert_eq!(paid["status"], "paid", "{paid}");
+    assert_eq!(succeeded(sync(&depot, &own).await), paid);
+    let mut other = own.clone();
+    other.till_session_id = None;
+    assert!(matches!(
+        sync(&depot, &other).await,
+        Err(CommandError::IdempotencyConflict)
+    ));
+
+    let closed =
+        db::close_till_session(&pool, &depot.conductor, key(), "req", hers, k(25_000)).await;
+    assert_eq!(succeeded(closed)["state"], "closed");
+    set_times(hers, 200, Some(25)).await;
+    let next = member(depot.org, 959, "cashier").await;
+    let next = at_till(&pool, &next, depot.org, till).await;
+    let opened = db::open_till_session(&pool, &next, key(), "req", till, k(1_000)).await;
+    let his = uuid(&succeeded(opened), "till_session_id");
+    set_times(his, 20, None).await;
+
+    // Made on hers 40 minutes ago; a clock 30 minutes fast says 10.
+    let mut fast = made(&depot, trip, 10 * MINUTE_MS, 2, one()).await;
+    fast.till_session_id = Some(hers);
+    let held = succeeded(db::sync_ticket_sale(&pool, &next, "req", &fast).await);
+    assert_eq!(held["reasons"], json!(["made_by_unverified"]), "{held}");
+    assert_eq!(
+        refused(accept(&depot.manager, fast.sale_id).await),
+        "maker_unclear"
+    );
+    // One whose time fits is hers without anyone saying so.
+    let mut fits = made(&depot, trip, HOUR_MS, 3, one()).await;
+    fits.till_session_id = Some(hers);
+    let held = succeeded(db::sync_ticket_sale(&pool, &next, "req", &fits).await);
+    assert_eq!(held["reasons"], json!(["session_closed"]), "{held}");
+    assert_eq!(
+        refused(accept(&depot.manager, fits.sale_id).await),
+        "session_not_makers"
+    );
+    let page = db::list_held_ticket_sales(
+        &pool,
+        db::SaleReader::Member(&depot.manager),
+        None,
+        None,
+        50,
+    )
+    .await;
+    let rows = page.unwrap().held;
+    let row = |sale: Uuid| {
+        let row = rows.iter().find(|h| h["sale_id"] == sale.to_string());
+        let row = row.unwrap();
+        (row["till_session_id"].clone(), row["maker_user_id"].clone())
+    };
+    let ann = depot.conductor.user_id();
+    assert_eq!(row(fits.sale_id), (json!(hers), json!(ann)));
+    assert_eq!(row(fast.sale_id), (Value::Null, Value::Null));
+
+    // Neither keeps the next conductor from closing; each keeps her.
+    let count = async |who: &Cashier, session, counted| {
+        db::close_till_session(&pool, who, key(), "req", session, k(counted)).await
+    };
+    assert_eq!(succeeded(count(&next, his, 1_000).await)["state"], "closed");
+    let opened = db::open_till_session(&pool, &depot.conductor, key(), "req", till, k(0)).await;
+    let again = uuid(&succeeded(opened), "till_session_id");
+    assert_eq!(
+        refused(count(&depot.conductor, again, 0).await),
+        "held_sales_remain"
+    );
+    let done = succeeded(accept(&depot.manager, fits.sale_id).await);
+    assert_eq!(done["status"], "paid", "{done}");
+    assert_eq!(
+        offline_flags(depot.org, fits.sale_id).await,
+        ["session_closed"]
+    );
+    let named = db::accept_held_ticket_sale(
+        &pool,
+        &depot.manager,
+        confirmed(&depot.manager, "accept_held_ticket_sale").await,
+        "req",
+        fast.sale_id,
+        Some(ann),
+    );
+    succeeded(named.await);
+    assert_eq!(
+        offline_flags(depot.org, fast.sale_id).await,
+        ["made_by_unverified"]
+    );
+    assert_eq!(
+        succeeded(count(&depot.conductor, again, 30_000).await)["state"],
+        "closed"
+    );
+}
+
+/// As for a Retail sale (review of PR 35): a second Manager doesn't take a
+/// Manager's ticket sale past the Owner by naming the conductor.
+#[tokio::test]
+async fn slice_2f_naming_a_conductor_does_not_get_around_the_owner() {
+    let depot = depot(960).await;
+    let pool = pool().await;
+    let trip = trip(&depot, "2099-01-01T08:00:00Z", 10, false).await;
+    let till = depot.conductor.till_id();
+    let session = db::current_till_session(&pool, &depot.conductor).await;
+    let session = session.unwrap().unwrap().till_session_id;
+    let close = async |who: &Cashier, session, counted| {
+        succeeded(db::close_till_session(&pool, who, key(), "req", session, k(counted)).await);
+    };
+    let open = async |who: &Cashier| {
+        let opened = db::open_till_session(&pool, who, key(), "req", till, k(0)).await;
+        uuid(&succeeded(opened), "till_session_id")
+    };
+    close(&depot.conductor, session, 10_000).await;
+    let manager = at_till(&pool, &depot.manager_user, depot.org, till).await;
+    let theirs = open(&manager).await;
+    let one = || vec![ticket(15_000, false, None)];
+    let mut sale = made(&depot, trip, 0, 1, one()).await;
+    sale.till_session_id = Some(theirs);
+    close(&manager, theirs, 0).await;
+    open(&depot.conductor).await;
+    hold(&depot, &sale).await;
+
+    let second = signed_in(&pool, &member(depot.org, 969, "manager").await, depot.org).await;
+    let named = async |who: &SignedIn| {
+        let key = confirmed(who, "accept_held_ticket_sale").await;
+        let conductor = Some(depot.conductor.user_id());
+        db::accept_held_ticket_sale(&pool, who, key, "req", sale.sale_id, conductor).await
+    };
+    assert_eq!(refused(named(&second).await), "owner_required");
+    assert_eq!(succeeded(named(&depot.owner).await)["status"], "paid");
 }

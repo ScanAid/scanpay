@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::receipt_shop::shop_parts;
 use super::sale::SaleReader;
 use super::transit_ticket::sale_json_text;
 
@@ -32,19 +33,21 @@ const BY_NUMBER: &str = "SELECT b.id, ts.opened_by_user_id FROM retail.transit_t
      WHERE b.receipt_number = $1 AND b.status = 'paid'";
 
 /// What a receipt adds to the ticket sale (`$1`): when it was issued, the
-/// organization's trading name (else its legal name), the till, and how often
+/// shop's details as they were then (slice 2d), the till, and how often
 /// it has been reprinted. The trip, route and stops are on each ticket.
-const RECEIPT_PARTS: &str = "SELECT json_build_object( \
+const RECEIPT_PARTS: &str = concat!(
+    "SELECT json_build_object( \
        'issued_at', to_char(b.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-       'organization_name', (SELECT coalesce(o.trading_name, o.legal_name) \
-                             FROM shared.organization_v1 o), \
-       'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
+       ",
+    shop_parts!("b.receipt_number"),
+    "'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
        'reprint_count', (SELECT count(*) FROM retail.transit_ticket_sale_reprints p \
                          WHERE p.organization_id = b.organization_id AND p.sale_id = b.id) \
      )::text \
      FROM retail.transit_ticket_sales b \
      JOIN retail.tills t ON t.organization_id = b.organization_id AND t.id = b.till_id \
-     WHERE b.id = $1";
+     WHERE b.id = $1"
+);
 
 fn parse(text: &str) -> Result<Value, sqlx::Error> {
     serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e)))

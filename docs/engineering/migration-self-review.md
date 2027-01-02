@@ -1838,3 +1838,219 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** As before: a level's row is locked by its update, in product order within a branch |
 | 9 | A new migration; no earlier one is edited. **Backfill** as in the register. Forward-only. **Not compatible with an older API** (11 of its 12 stock tests fail), so the API is stopped for it: `docs/runbooks/deploy-order.md` |
 | 10 | Pending: complete on the pull request |
+
+### `20270103000000`: the session an offline sale was made in
+
+- **Status:** Drafted by Claude on 1 Jan 2027 from the evidence below. **Approved by Mwapsam 1 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** one cashier's cash must never land on another's. Who made an offline sale is worked out today from who uploaded it and the device's clock, so a fast clock can move it into the next cashier's session. The app will name the session instead (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270103000000_retail_offline_sale_sessions.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | No role and no grant. The producer's INSERT covers the new column and it can't update it (tested) |
+| 4 | RLS unchanged: both held tables already force it. No function is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** A waiting sale names a session of its own till and organization, or none (foreign key). It never changes. One whose session didn't check out (`made_by_unverified`) names none, so nobody is taken to have made it |
+| 6 | **Changes to existing objects:** a nullable column and two constraints on each held table; the reasons and flags checks on four tables replaced, every earlier value kept (tested); a unique key on `till_sessions`, which can't fail since `id` is already unique; `held_sales_decided_once` replaced to cover the new column. Transit's own `decided_once` is unchanged: it has never compared columns, and the column grant stops the change |
+| 7 | Tests: 5 in `offline_sale_session_tables.rs`, seen failing without the migration, then passing; one of them upgrades a database that already holds waiting sales. The full run of 2 Jan 2027, with the commands built on it: 1,791 tests passed, 0 failed, on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** It briefly locks `till_sessions`, the two held tables and the two offline tables while it checks the rows and builds three indexes; all are small. Run it when shops are quiet |
+| 9 | A new migration; no earlier one is edited. **No backfill:** sales already waiting name no session and are decided as today. Forward-only. Run it before the API that names sessions: `docs/runbooks/deploy-order.md`. 04 §8.4 updated |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000000`: branch phone and address
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** each branch's phone and address go on its receipts, and the Owner keeps them right (slice 2d, decided 27 Dec 2026).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000000_shared_branch_contact_details.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table. Two nullable columns on `branches` and on `founding_claims`; one contract view, `shared.receipt_shop_v1` |
+| 3 | `shared_producer` may update the two new branch columns; `retail_producer` may read the view, which `shared_contract` owns. No new role |
+| 4 | RLS: Both tables already force it. The view filters on the context organization and is a security barrier. Nothing is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** A phone is E.164; an address is 1 to 200 characters, trimmed, with no control character; a founding claim's copy never changes |
+| 6 | **Changes to existing objects:** `founding_claims_transition` replaced to cover the two new columns; every earlier rule is unchanged |
+| 7 | Tests: `branch_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** `ADD COLUMN` without a default, so each lock is momentary |
+| 9 | A new migration; no earlier one is edited. No backfill: existing branches and claims have neither. Run it before the new API, which reads the columns |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000001`: a receipt keeps the shop's details
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** a reprint must show the name, TPIN, phone and address the receipt was issued with (slice 2d).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000001_retail_receipt_shops.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. One table, `receipt_shops`: one row a receipt number, for Retail, Restaurant and Transit alike, because all three number from the till's one series |
+| 3 | `retail_producer` may read and insert; nobody may update or delete (R3) |
+| 4 | RLS: Enabled and forced, with the `own_organization` policy |
+| 5 | **Rules held by the schema.** One row a number in an organization; the till is the same organization's (foreign key). The branch is checked by the command only: no foreign key crosses schemas |
+| 6 | **Changes to existing objects:** None |
+| 7 | Tests: `receipt_shop_tables.rs`, `receipts.rs`, `restaurant_bill_receipts.rs`, `restaurant_bill_shares.rs`, `transit_ticket_receipts.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Inserted in the transaction that issues the number, under the till's lock |
+| 9 | A new migration; no earlier one is edited. No backfill: receipts issued before have no row and show the details empty (decided by Mwapsam 2 Jan 2027). Run it before the new API, which can't issue a receipt without it |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000002`: a step-up for a held offline sale
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** deciding a held offline sale on one's own phone takes a fresh check for each decision (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000002_shared_step_up_held_sales.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | `retail_producer` may execute `shared.consume_step_up`, which retail's commands now use. **Look at this grant:** the function consumes only the context user's own step-up, for the session, organization, action and key given |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** The list of commands a step-up can be for gains five; every earlier one is kept |
+| 6 | **Changes to existing objects:** One CHECK constraint replaced |
+| 7 | Tests: `step_up_tables.rs`, `held_sales_at_till.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Re-checking the constraint reads `step_up_results`, which is small |
+| 9 | A new migration; no earlier one is edited. No backfill. **The API that follows refuses a decision sent without a step-up or a PIN**: see `docs/runbooks/deploy-order.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000003`: whom to text when a till can't close
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** each Owner and Manager is texted once when a cashier's held sales stop a close (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000003_shared_review_alert_phones.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table; one function, `shared.review_alert_phones()` |
+| 3 | Owned by `shared_auth`; only `shared_producer` may execute it. PUBLIC is revoked |
+| 4 | RLS: **SECURITY DEFINER**, because phones are readable by `shared_auth` only. It takes no argument, pins `search_path`, writes nothing, and returns the verified phones of active Owners and Managers of the context organization; with none in context it returns none |
+| 5 | **Rules held by the schema.** None |
+| 6 | **Changes to existing objects:** None |
+| 7 | Tests: `review_alert_tables.rs`, and `slice_2f_managers_are_texted_once_when_held_sales_stop_a_close`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Reads only |
+| 9 | A new migration; no earlier one is edited. No backfill |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000004`: which tills are still connected
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** an Owner or Manager closes a lost till's session from elsewhere, and only once its device is revoked (slice 2c; open items decided by Mwapsam 2 Jan 2027).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000004_shared_disconnected_tills.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table; one contract view, `shared.connected_tills_v1`: organization and till ids, no device |
+| 3 | `retail_producer` may read the view, which `shared_contract` owns and could already read `devices` |
+| 4 | RLS: The view filters on the context organization and is a security barrier; `devices` keeps its forced policy beneath it |
+| 5 | **Rules held by the schema.** The list of commands a step-up can be for gains four; every earlier one is kept |
+| 6 | **Changes to existing objects:** One CHECK constraint replaced |
+| 7 | Tests: `disconnected_tills.rs`, `step_up_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** The view is read once in the command. A device enrolled on that till at that very moment doesn't stop the close; the session's own lock still lets only one close or sale win |
+| 9 | A new migration; no earlier one is edited. No backfill. Run it before the new API |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000005`: a count made elsewhere
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** an Owner or Manager counting a lost till isn't in any cashier session there, and the count must not be put down to another till's cashier (slice 2c).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000005_retail_counts_elsewhere.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | No change |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** `till_session_counts.cashier_session_ref` may be null. `counted_by_user_id` stays required, and the audit record names the session and device used |
+| 6 | **Changes to existing objects:** One `NOT NULL` dropped. A shop's table, but no row changes |
+| 7 | Tests: `disconnected_tills.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Momentary lock |
+| 9 | A new migration; no earlier one is edited. No backfill. Forward-only: once a null exists, the constraint can't return |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000006`: an approval that needs a step-up
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** approving a lost till's difference on one's own phone takes a second check, as the decision of 27 Dec 2026 says (slice 2c).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000006_workflow_approval_needs_step_up.sql`, in the `workflow` schema only |
+| 2 | Opens with the guard. No new table; one column, `approval_requests.needs_step_up`, false by default |
+| 3 | The producer's INSERT covers it, and it can't update it |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** Only a till variance may carry it, and it never changes |
+| 6 | **Changes to existing objects:** `approval_requests_transition` replaced to cover the column; every earlier rule is unchanged |
+| 7 | Tests: `slice_2c_a_disconnected_tills_difference_is_approved_with_a_step_up` in `variance_approval.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** A default that isn't volatile, so the table isn't rewritten |
+| 9 | A new migration; no earlier one is edited. No backfill: no earlier request is about a lost till. **Stop old workers first:** one would open the request without the flag, so it could be approved with no second check |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000007`: guests order from their phones
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** V32, M3. Its design was approved by Mwapsam on 31 Dec 2026 (`docs/decisions/2026-12-31-restaurant-menu-guest-ordering-migration-design.md`); this is the migration that design allows to be drafted.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000007_retail_restaurant_guest_ordering.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. Six tables: `restaurant_guest_settings`, `restaurant_table_codes`, `restaurant_sittings`, `restaurant_guest_phones`, `restaurant_guest_orders`, `restaurant_guest_order_lines` |
+| 3 | `retail_producer` selects and inserts, and updates only the columns a decision changes; no delete. Guest order lines are never updated |
+| 4 | RLS forced on all six, by organization. **Two more read policies, for review:** `presented_code` shows the one table code a request presents, and `presented_token` the one phone whose token's hash it presents, before the organization is known. Each is tied to a setting only `crates/tx` sets |
+| 5 | **Rules held by the schema.** One setting a branch, whose till is active and in it. One working code a table. One live sitting a table, on its branch's guest-order till. A phone joins one sitting, is confirmed once and blocked once, and has one order waiting. A guest order is decided once, and accepted whole: each of its lines once on the table's own order, with one kitchen ticket, in the same transaction. A sitting closes only with its order paid or cancelled and nothing waiting. No name, number or location of a guest is stored, and the token only as a hash |
+| 6 | **Changes to existing objects (Restaurant only):** who recorded an order line, sent a ticket or made a bill share may be empty when a guest did, and exactly one of the two is always named. **A new trigger refuses an order at a table of another branch than its till's**, for staff too; the command already did. No table a shop or a Transit operator uses changes |
+| 7 | Tests: `restaurant_guest_tables.rs` (tables, roles, isolation, and an upgrade over a running order), `restaurant_guests.rs` (the commands). Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Partial unique indexes settle two phones starting a table, two orders waiting and two codes. Order lines, tickets and shares are locked while their checks are validated: run it when restaurants are closed |
+| 9 | A new migration; no earlier one is edited. No backfill: every existing row was made by staff. Forward-only |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000008`: ScanPay staff actions on Owners
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: it lets ScanPay staff change who can sign in to a business.**
+- **Why:** slice S, decided by Mwapsam on 27 Dec 2026 (`docs/decisions/2026-12-27-android-design-alignment.md`).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000008_shared_owner_actions.sql`, in the `shared` schema only. Organization needed no migration: its transitions already carry an approval's id |
+| 2 | Opens with the guard. One table, `owner_actions`; two functions owned by `shared_auth`, `organization_owners` and `move_owner_number` |
+| 3 | `shared_producer` selects, inserts, and updates only the decision and the ending; no delete. **New rights for `shared_auth`, for review:** insert and delete `user_identifiers`, revoke `user_credentials` and `user_sessions`, delete `member_pins`, and lock `users`. Nobody can act as `shared_auth` but through its functions |
+| 4 | RLS forced. Staff holding `manage_owners` read every action, and write only in their own name in the business the action is for. The worker, with no user, ends an approved one. The same staff may now read `organizations` when no business is in context, to find one by its id |
+| 5 | **Rules held by the schema.** The one who decides is never the one who asked, nor the Owner concerned (CHECK, and again inside `move_owner_number`). One open action a business. A lost number is checked in person. An action is decided once and ended once (trigger). Only how identity was checked is stored, never a document or its number |
+| 6 | **Changes to existing objects:** new grants and policies only, listed in 3 and 4. **Moving a number deletes the old `user_identifiers` row**, so nothing that looks up a verified number can find it; the old number is kept on the action |
+| 7 | Tests: `owner_action_tables.rs`, `owner_actions.rs` in shared and in organization, `sign_in.rs` (the old number can't sign in), and the worker's `dispatch.rs` end to end. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Commands lock the business; organization rechecks the two Owners under its own lock. A sign-in, refresh or business selection under way when a number moves ends before it and is revoked with the rest, or is refused after it |
+| 9 | A new migration; no earlier one is edited. No backfill. Update the worker with the API: an older worker has no consumer for an approved action |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000009`: which users own which businesses
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open. **For the independent reviewer, read this one closely: its policy lets the contract role read active Owners across businesses.**
+- **Why:** ScanPay staff find a business by its Owner's number (decided by Mwapsam 2 Jan 2027).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000009_organization_active_owners_view.sql`, in the `organization` schema only |
+| 2 | Opens with the guard. One view, `active_owners_v1`, owned by `organization_contract` |
+| 3 | SELECT on the view for `shared_auth` only; no producer can read it (`slice_s_no_runtime_role_reads_owners_across_businesses`) |
+| 4 | **One new policy on `memberships`, for `organization_contract`:** rows of active Owners, and only when no organization is in context. The role's other views over `memberships` filter by organization or by user themselves, so they show what they did; the same test checks `member_permissions_v1` |
+| 5 | The view holds an organization id and a user id: no name, number or role |
+| 6 | No existing table, view, function or grant changes |
+| 7 | Tests: `business_lookup_tables.rs`, seen failing without the migration. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | Read only; no locking or ordering concern |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000010`: finding a business by an Owner's number
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** as `20270104000009`. A TPIN needs no function: `manage_owners` staff already read `organizations` (`20270104000008`).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000010_shared_business_lookup.sql`, in the `shared` schema only. It reads organization through `active_owners_v1`, never its tables |
+| 2 | Opens with the guard. Two functions owned by `shared_auth`: `businesses_owned_by_phone` and `owners_of_businesses` |
+| 3 | EXECUTE for `shared_producer` only, revoked from PUBLIC. No new table right for any role |
+| 4 | Each function checks `holds_staff_scope('manage_owners')` itself and answers nobody else. Both are empty while an organization is in context |
+| 5 | They give ids and Owners' names, never a number. An unknown number, a Manager's and a suspended Owner's all find nothing |
+| 6 | **One existing constraint widened:** `command_keys_platform_kinds` also allows `look_up_business`; its other kinds are as `20261228000007` left them |
+| 7 | Tests: `business_lookup_tables.rs` (roles), `business_lookup.rs` in shared (audit, retries, a revoked grant), `owner_actions.rs` in the API. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | Replacing the constraint locks `shared.command_keys` while it checks every row; run it when shops are quiet, with the rest of `20270104…` |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API works on it unchanged |
+| 10 | Pending: complete on the pull request |

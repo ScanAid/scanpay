@@ -3,6 +3,8 @@
 //! - `GET /v1/reports/sales`: totals per day.
 //! - `GET /v1/reports/products`: totals per product, most sales first.
 //! - `GET /v1/reports/cashiers`: totals per member, most sales first.
+//! - `GET /v1/reports/rejected-sales`: the offline sales rejected, read from
+//!   the sales themselves, so without the worker's delay.
 //!
 //! Each covers `from` to `to`, whole days in Africa/Lusaka, both included.
 //! They read retail's daily totals, which the worker fills, so a report
@@ -44,6 +46,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/reports/sales", get(sales))
         .route("/v1/reports/products", get(products))
         .route("/v1/reports/cashiers", get(cashiers))
+        .route("/v1/reports/rejected-sales", get(rejected_sales))
         .route("/v1/reports/rebuild", post(rebuild))
         .with_state(api)
 }
@@ -152,6 +155,36 @@ async fn cashiers(
             json!({ "cashiers": rows, "next_cursor": next_cursor }),
         ),
         Err(err) => failure(&headers, err, "cashiers_report"),
+    }
+}
+
+async fn rejected_sales(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<PagedQuery>, QueryRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Some((query, (period, limit))) = paged(query) else {
+        return invalid_request(&headers);
+    };
+    match db::rejected_sales_report(
+        &pool,
+        &signed_in,
+        period,
+        query.branch_id,
+        query.cursor,
+        limit,
+    )
+    .await
+    {
+        Ok(ReportPage { rows, next_cursor }) => report(
+            period,
+            json!({ "rejected_sales": rows, "next_cursor": next_cursor }),
+        ),
+        Err(err) => failure(&headers, err, "rejected_sales_report"),
     }
 }
 

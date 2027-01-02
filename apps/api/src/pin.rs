@@ -24,11 +24,12 @@ use axum::{
     routing::post,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use scanpay_retail::db::Decider;
 use scanpay_shared::{
     db::pin::{self, PinAttempt, PinCheck, PinSignIn, PinUnlock, UnlockAttempt},
     domain::pin::{Pin, PinPepper},
 };
-use scanpay_tx::{Cashier, CommandError, Completed, Outcome, Terminal};
+use scanpay_tx::{Cashier, CommandError, Completed, Outcome, SignedIn, Terminal};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -37,7 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::signed_in,
+    caller::{Reader, signed_in},
     client::client_address,
     error::{self, invalid_request, refuse, request_id, unauthenticated},
     limits::SignInStep,
@@ -369,6 +370,76 @@ pub(crate) async fn approver_at_till(
     }
 }
 
+/// Who decides something only a manager may: the holder of their own token,
+/// or the member whose PIN was just checked at the till.
+pub(crate) enum Deciding {
+    Member(SignedIn),
+    AtTill(Terminal),
+}
+
+impl Deciding {
+    pub(crate) fn decider(&self) -> Decider<'_> {
+        match self {
+            Self::Member(member) => member.into(),
+            Self::AtTill(at_till) => at_till.into(),
+        }
+    }
+}
+
+/// Who `caller` decides `command` as: themselves with their own token, which
+/// takes no `approver`, or at a till the `approver`, whom a cashier token
+/// must send ([`approver_at_till`]).
+pub(crate) async fn deciding(
+    pool: &sqlx::PgPool,
+    pepper: &PinPepper,
+    caller: Reader,
+    approver: Option<&ApproverBody>,
+    headers: &HeaderMap,
+    command: &'static str,
+    refusal: fn(&HeaderMap, &str) -> Response,
+) -> Result<Deciding, Box<Response>> {
+    match (caller, approver) {
+        (Reader::Member(member), None) => Ok(Deciding::Member(member)),
+        (Reader::Terminal(cashier), Some(approver)) => {
+            approver_at_till(pool, pepper, &cashier, approver, headers, command, refusal)
+                .await
+                .map(Deciding::AtTill)
+        }
+        _ => Err(Box::new(invalid_request(headers))),
+    }
+}
+
+/// The key a route checks an `approver`'s PIN with, as an extension. Never
+/// logged.
+#[derive(Clone)]
+pub(crate) struct Pepper(pub(crate) PinPepper);
+
+/// Who acts on something at a till: the cashier signed in there, or an Owner
+/// or Manager clearing a disconnected till from elsewhere (slice 2c).
+pub(crate) enum Acting {
+    Cashier(Cashier),
+    Elsewhere(Deciding),
+}
+
+/// A cashier token without an `approver` acts at its own till; anything else
+/// is as for [`deciding`].
+pub(crate) async fn acting(
+    pool: &sqlx::PgPool,
+    pepper: &PinPepper,
+    caller: Reader,
+    approver: Option<&ApproverBody>,
+    headers: &HeaderMap,
+    command: &'static str,
+    refusal: fn(&HeaderMap, &str) -> Response,
+) -> Result<Acting, Box<Response>> {
+    match (caller, approver) {
+        (Reader::Terminal(cashier), None) => Ok(Acting::Cashier(cashier)),
+        (caller, approver) => deciding(pool, pepper, caller, approver, headers, command, refusal)
+            .await
+            .map(Acting::Elsewhere),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -416,6 +487,7 @@ mod tests {
             pepper: PinPepper::new(&[8; 32]).unwrap(),
             till_limits: SignInLimits::unlimited(),
             trusted_proxies: TrustedProxies::default(),
+            delivery: crate::sign_in::OtpDelivery::Unavailable,
         };
         crate::app(pos::routes(state))
             .layer(MockConnectInfo(SocketAddr::from(([10, 9, 0, 1], 4000))))

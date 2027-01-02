@@ -57,6 +57,21 @@ pub struct CodeNotSent;
 /// sandbox or live (`crate::sms`).
 pub trait CodeSender: Send + Sync {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a>;
+
+    /// Texts a manager that an offline sale waits for them and a till can't
+    /// close until it is decided (slice 2f).
+    fn alert<'a>(&'a self, phone: &'a PhoneE164) -> SendFuture<'a>;
+
+    /// Texts a number that ScanPay staff moved an account from it, or to it
+    /// (slice S).
+    fn number_moved<'a>(&'a self, phone: &'a PhoneE164, which: MovedNumber) -> SendFuture<'a>;
+}
+
+/// Which of a moved account's two numbers is texted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovedNumber {
+    Old,
+    New,
 }
 
 /// How codes reach people (decided 17 Dec 2026).
@@ -391,6 +406,14 @@ mod tests {
                 .push((phone.as_str().to_owned(), code.as_str().to_owned()));
             Box::pin(async { Ok(()) })
         }
+
+        fn alert<'a>(&'a self, _: &'a PhoneE164) -> SendFuture<'a> {
+            unreachable!("sign-in alerts nobody")
+        }
+
+        fn number_moved<'a>(&'a self, _: &'a PhoneE164, _: MovedNumber) -> SendFuture<'a> {
+            unreachable!("sign-in moves no number")
+        }
     }
 
     impl Captured {
@@ -420,6 +443,14 @@ mod tests {
 
     impl CodeSender for Failing {
         fn send<'a>(&'a self, _: &'a PhoneE164, _: &'a OtpCode) -> SendFuture<'a> {
+            Box::pin(async { Err(CodeNotSent) })
+        }
+
+        fn alert<'a>(&'a self, _: &'a PhoneE164) -> SendFuture<'a> {
+            Box::pin(async { Err(CodeNotSent) })
+        }
+
+        fn number_moved<'a>(&'a self, _: &'a PhoneE164, _: MovedNumber) -> SendFuture<'a> {
             Box::pin(async { Err(CodeNotSent) })
         }
     }

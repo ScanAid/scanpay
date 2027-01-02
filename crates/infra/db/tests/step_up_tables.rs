@@ -194,6 +194,38 @@ async fn step_up_results_are_owned_by_scanpay_owner_with_rls_forced() {
     assert_eq!((function_owner.as_str(), definer), ("shared_auth", true));
 }
 
+/// Retail's commands take one too (slice 2f), and only the context user's.
+#[tokio::test]
+async fn retail_consumes_only_the_context_users_step_up() {
+    let org = id(9_020);
+    let own = seed_user(21, &org).await;
+    let other = seed_user(22, &org).await;
+    let mut conn = producer("shared", Some(&own), None).await;
+    StepUp {
+        action: "accept_held_sale",
+        ..StepUp::new(2_100, &own, &org)
+    }
+    .insert(&mut conn)
+    .await
+    .unwrap();
+    let mut retail = producer("retail", Some(&other), Some(&org)).await;
+    assert!(
+        !consume(&mut retail, &own, "accept_held_sale", 12_100, 1)
+            .await
+            .unwrap(),
+        "another user's"
+    );
+    let mut retail = producer("retail", Some(&own), Some(&org)).await;
+    for expected in [true, false] {
+        let taken = consume(&mut retail, &own, "accept_held_sale", 12_100, 2).await;
+        assert_eq!(taken.unwrap(), expected, "once");
+    }
+    let read = sqlx::query("SELECT 1 FROM shared.step_up_results")
+        .execute(&mut retail)
+        .await;
+    assert_eq!(code(read).as_deref(), Some("42501"), "never read directly");
+}
+
 #[tokio::test]
 async fn a_user_records_step_ups_only_for_their_own_session_in_its_organization() {
     let org = id(9_001);
@@ -248,6 +280,21 @@ async fn a_user_records_step_ups_only_for_their_own_session_in_its_organization(
     .insert(&mut conn)
     .await
     .expect("suspending or removing an Owner takes a step-up (TEAM-05)");
+    for (challenge, action) in (106..).zip([
+        "accept_held_sale",
+        "reject_held_sale",
+        "resolve_held_sale",
+        "accept_held_ticket_sale",
+        "reject_held_ticket_sale",
+    ]) {
+        StepUp {
+            action,
+            ..StepUp::new(challenge, &own, &org)
+        }
+        .insert(&mut conn)
+        .await
+        .expect("deciding a held sale takes a step-up (slice 2f)");
+    }
     assert_eq!(
         code(
             StepUp {
@@ -527,13 +574,13 @@ async fn an_expired_step_up_or_one_whose_key_or_session_ended_is_not_consumed() 
 }
 
 #[tokio::test]
-async fn only_organization_and_workflow_consume_and_neither_reads_the_table() {
+async fn only_the_domains_with_a_step_up_consume_and_none_reads_the_table() {
     let org = id(9_008);
     let own = seed_user(10, &org).await;
     assert_eq!(
         code(
             consume(
-                &mut producer("retail", Some(&own), Some(&org)).await,
+                &mut producer("messaging", Some(&own), Some(&org)).await,
                 &own,
                 "change_member_role",
                 1,
@@ -543,9 +590,9 @@ async fn only_organization_and_workflow_consume_and_neither_reads_the_table() {
         )
         .as_deref(),
         Some("42501"),
-        "retail has no step-up command"
+        "messaging has no step-up command"
     );
-    for domain in ["organization", "workflow"] {
+    for domain in ["organization", "workflow", "retail"] {
         assert_eq!(
             code(
                 producer(domain, Some(&own), Some(&org))

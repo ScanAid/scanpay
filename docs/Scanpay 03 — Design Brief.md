@@ -125,6 +125,7 @@ The payment screens are the product's most important design work; every state in
 - Unverified or suspended merchants: payment is blocked with a clear message, never just a warning.
 - Provider credentials are entered only in the provider’s own prompt (mobile-money PIN) or the card processor’s secure fields; Scanpay never shows a field for them. App passcodes and biometrics only unlock Scanpay; biometric data never leaves the device.
 - Lock-screen notifications are generic; details shown after unlock (NOT-04).
+- **Text to Owners and Managers when a cashier can't close their till (Proposed wording, 2 Jan 2027; slice 2f):** “Scanpay: a till can't close until an offline sale is checked. Open Scanpay, or go to the till, to accept or reject it.” It names no shop, person or amount.
 - Security events (new device, number change) shown in an account activity list.
 
 ## 4. Key screens by domain and gate

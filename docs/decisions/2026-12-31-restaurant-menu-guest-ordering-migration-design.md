@@ -83,7 +83,7 @@ Changes to what exists: order lines and kitchen tickets must name the staff memb
 
 **The till:** guest orders are taken only while the chosen till's session is `open`; counting the drawer stops them at once. A till with an unfinished order or unpaid bill already can't close; an order waiting for confirmation will hold it too (`guest_orders_waiting`). Choosing another till moves new sittings only.
 
-**Security:** the code gives the organization, the way a till's connect code does; nothing from the guest names one. A guest can reach only their own sitting. A new transaction runner in `crates/tx` sets the guest and organization, with no staff permission. Limits per code, phone and address; at most 20 lines an order and one waiting order a phone (Proposed). Codes and tokens are never logged.
+**Security:** the code gives the organization, the way a till's connect code does; nothing from the guest names one. A guest can reach only their own sitting. A new transaction runner in `crates/tx` sets the guest and organization, with no staff permission. Limits per code, phone and address; at most 20 lines an order and one waiting order a phone (approved by Mwapsam 2 Jan 2027). Codes and tokens are never logged.
 
 **Payment:** no table, state or call here starts a payment. A guest's share only tells staff who is paying what; money is recorded by staff, as a recorded tender, or as cash for a whole bill. A test will prove that no guest call can record a payment. Paying online would be a Phase 5 migration after G5.
 

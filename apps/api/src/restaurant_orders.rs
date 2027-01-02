@@ -11,7 +11,7 @@
 //! then calls retail. Nothing here logs a name or a reason.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
@@ -22,6 +22,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use scanpay_retail::db;
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use tracing::info;
@@ -31,6 +32,7 @@ use crate::{
     bearer::idempotency_key,
     caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    pin::{ApproverBody, Pepper, approver_at_till},
 };
 
 /// An id, a product and a quantity, or a reason; anything larger is refused
@@ -40,7 +42,7 @@ const BODY_LIMIT: usize = 4 * 1024;
 // Kept one route a line: `every_route_is_documented_in_the_openapi_document`
 // reads each path from the line that mounts it.
 #[rustfmt::skip]
-pub fn routes(api: Api) -> Router {
+pub fn routes(api: Api, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/restaurant/orders", post(open).get(list))
         .route("/v1/restaurant/orders/{id}", get(read))
@@ -51,6 +53,7 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/restaurant/orders/{id}/tickets", post(send_ticket).get(tickets))
         .route("/v1/restaurant/tickets", get(feed))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(Extension(Pepper(pepper)))
         .with_state(api)
 }
 
@@ -121,6 +124,8 @@ const FEED_LIMIT_MAX: u32 = 200;
 #[serde(deny_unknown_fields)]
 struct CancelBody {
     reason: String,
+    /// The Owner or Manager clearing a disconnected till from another one.
+    approver: Option<ApproverBody>,
 }
 
 /// A quantity outside `u32` is as invalid as 0; retail refuses both
@@ -129,12 +134,30 @@ fn quantity_of(quantity: i64) -> u32 {
     u32::try_from(quantity).unwrap_or(0)
 }
 
-fn refusal(headers: &HeaderMap, code: &str) -> Response {
+pub(crate) fn refusal(headers: &HeaderMap, code: &str) -> Response {
     let (status, message) = match code {
         "organization_not_selected" => (StatusCode::FORBIDDEN, "select an organization first"),
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "till_still_connected" => (
+            StatusCode::CONFLICT,
+            "that till is still connected; finish there, or revoke its device first",
+        ),
+        "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
+        ),
         "product_not_enabled" => (
             StatusCode::FORBIDDEN,
             "this organization doesn't run Restaurant",
@@ -218,7 +241,7 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
     refuse(headers, status, code, message)
 }
 
-fn missing_key(headers: &HeaderMap) -> Response {
+pub(crate) fn missing_key(headers: &HeaderMap) -> Response {
     refuse(
         headers,
         StatusCode::BAD_REQUEST,
@@ -473,6 +496,7 @@ async fn remove_line(
 
 async fn cancel(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<CancelBody>, JsonRejection>,
@@ -492,8 +516,35 @@ async fn cancel(
     };
     // At the till with a cashier token, or (V5, 27 Dec 2026) from the
     // workspace with a member's own token holding `till.manage`.
-    let cancelled = match &caller {
-        Reader::Terminal(cashier) => {
+    // Or (slice 2c) from another till, for one that is disconnected, with an
+    // Owner's or Manager's PIN.
+    let cancelled = match (&caller, &body.approver) {
+        (Reader::Terminal(cashier), Some(approver)) => {
+            let at_till = approver_at_till(
+                &pool,
+                &pepper,
+                cashier,
+                approver,
+                &headers,
+                "cancel_disconnected_order",
+                refusal,
+            );
+            let at_till = match at_till.await {
+                Ok(at_till) => at_till,
+                Err(response) => return *response,
+            };
+            db::cancel_disconnected_order(
+                &pool,
+                &at_till,
+                key,
+                request_id(&headers),
+                order_id,
+                &body.reason,
+            )
+            .await
+        }
+        (Reader::Member(_), Some(_)) => return invalid_request(&headers),
+        (Reader::Terminal(cashier), None) => {
             db::cancel_order(
                 &pool,
                 cashier,
@@ -504,7 +555,7 @@ async fn cancel(
             )
             .await
         }
-        Reader::Member(signed_in) => {
+        (Reader::Member(signed_in), None) => {
             db::cancel_order_as_member(
                 &pool,
                 signed_in,
@@ -667,7 +718,7 @@ mod tests {
         let pos = PosState::for_tests(pool.clone());
         let api = crate::caller::Api::for_tests(pool);
         crate::app(
-            super::routes(api.clone())
+            super::routes(api.clone(), pos.pepper.clone())
                 .merge(crate::restaurant_menu::routes(api.clone()))
                 .merge(crate::restaurant_tables::routes(api))
                 .merge(pos::routes(pos)),

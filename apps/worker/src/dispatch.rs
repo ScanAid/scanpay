@@ -42,6 +42,18 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_shared::consumers::membership_changed,
         },
         Consumer {
+            event_type: "owner_action.approved",
+            event_version: 1,
+            name: "organization.apply_owner_action",
+            consume: scanpay_organization::consumers::owner_action_approved,
+        },
+        Consumer {
+            event_type: "owner_action.ended",
+            event_version: 1,
+            name: "shared.end_owner_action",
+            consume: scanpay_shared::consumers::owner_action_ended,
+        },
+        Consumer {
             event_type: "till_session.variance_held",
             event_version: 1,
             name: "workflow.request_variance_approval",
@@ -268,6 +280,54 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pending, 0);
+    }
+
+    /// Slice S, end to end: staff ask, a second one approves, organization
+    /// suspends the Owner and shared closes the action.
+    #[tokio::test]
+    async fn slice_s_an_approved_suspension_is_carried_out_and_closed() {
+        use scanpay_shared::domain::{owner_action::OwnerActionRequest, registration::EndReason};
+
+        let options = testing::database("scanpay_worker_owner_actions_test").await;
+        let app = testing::app_pool(&options, 2).await;
+        let owners = [
+            testing::seed_user(&options, 1).await,
+            testing::seed_user(&options, 2).await,
+        ];
+        let org = testing::seed_organization(&options, owners[0].user_id, "active").await;
+        testing::seed_member(&options, org, owners[1].user_id, "owner", "active").await;
+        let mut staff = Vec::new();
+        for n in [3, 4] {
+            let seeded = testing::seed_user(&options, n).await;
+            testing::seed_staff_grant(&options, seeded.user_id, "manage_owners").await;
+            staff.push(authenticate(&app, &seeded.token).await.unwrap().unwrap());
+        }
+        let key = || Uuid::now_v7().to_string().parse().unwrap();
+        let reason = EndReason::parse("asked by the other Owner").unwrap();
+        let owner = owners[0].user_id;
+        let check = "document_and_call_back";
+        let request = OwnerActionRequest::new(owner, "suspend", None, check, &reason).unwrap();
+        let (one, two) = (&staff[0], &staff[1]);
+        db::request_owner_action(&app, one, key(), "req", org.as_uuid(), &request)
+            .await
+            .unwrap();
+        let action = db::owner_actions(&app, one).await.unwrap()[0].owner_action_id;
+        db::approve_owner_action(&app, two, key(), "req", action)
+            .await
+            .unwrap();
+        let active = async || {
+            let owners = db::organization_owners(&app, one, org.as_uuid()).await;
+            owners.unwrap().owners.len()
+        };
+        assert_eq!(active().await, 2, "approved, not yet carried out");
+
+        let worker = testing::worker_pool(&options, 3).await;
+        let consumers = consumers();
+        while dispatch_one(&worker, &consumers).await.unwrap().is_some() {}
+        assert_eq!(active().await, 1);
+        let action = &db::owner_actions(&app, one).await.unwrap()[0];
+        assert_eq!(action.status, "applied");
+        assert!(action.ended_at.is_some());
     }
 
     #[tokio::test]

@@ -12,20 +12,25 @@
 //! workspace with a member token (27 Dec 2026); lines change only at the
 //! till. A cancel tells the kitchen when it has seen the order.
 //!
-//! Lock order (TX-6): the till session, then the order, then (for an order
-//! at a table) never the table again: the table is locked first, only to open.
+//! A table whose guests order by phone (V32, M3) is served from every till of
+//! its branch: [`served_at`]. Only its own till cancels it.
+//!
+//! Lock order (TX-6): the till session, then the table (only to open), then
+//! the order, then its guests' sitting (`restaurant_guest.rs`).
 //! A line's answers then share the menu's lock.
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    SignedIn, Terminal, domain::Retail,
 };
 use scanpay_types::{IdempotencyKey, Product};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decider::{Decider, disconnected_till};
 use super::organization_product::{require_product, require_product_for_read};
+use super::restaurant_guest::close_sitting_of;
 use super::restaurant_kitchen::tell_kitchen_cancelled;
 use super::restaurant_menu::{is_off_today, offered, share_menu};
 use crate::domain::restaurant_kitchen::check_cut;
@@ -42,6 +47,24 @@ const CREATE: &str = "sale.create";
 /// numbers, so an order with a lot of churn can reach it before it has 200
 /// lines at once.
 const LAST_LINE_NO: i16 = 1000;
+
+/// Whether the till `$till` serves order `o` of session `ts`: its own till
+/// does, and, for a table that orders by phone (V32, M3), every till of the
+/// branch. Its bill is still paid only at its own.
+macro_rules! served_at {
+    ($till:literal) => {
+        concat!(
+            "(ts.till_id = ",
+            $till,
+            " OR (EXISTS (SELECT 1 FROM retail.restaurant_sittings gs \
+                           WHERE gs.organization_id = o.organization_id AND gs.order_id = o.id) \
+                  AND ts.branch_ref = (SELECT b.branch_ref FROM retail.tills b WHERE b.id = ",
+            $till,
+            ")))"
+        )
+    };
+}
+pub(super) use served_at;
 
 /// The latest record of each line, without the removed ones.
 macro_rules! active_lines {
@@ -140,12 +163,16 @@ async fn shown(tx: &mut CommandTx<Retail>, order: Uuid) -> Result<Value, sqlx::E
     parse(&text)
 }
 
-/// Locks the order at this till (`order_not_found` for another till's or
-/// another organization's) and says who opened it and whether it is open.
+/// Locks the order for this till (`order_not_found` for one another till
+/// serves or another organization's) and says who opened it and whether it is
+/// open.
 struct LockedOrder {
     status: OrderStatus,
     opener: Uuid,
     session_currency: String,
+    branch: Uuid,
+    /// Whether this is the order's own till, and not one that only serves it.
+    own_till: bool,
 }
 
 async fn lock_order(
@@ -153,20 +180,23 @@ async fn lock_order(
     till: Uuid,
     order: Uuid,
 ) -> Result<Option<LockedOrder>, sqlx::Error> {
-    let row: Option<(String, Uuid, String)> = tx
+    let row: Option<(String, Uuid, String, Uuid, bool)> = tx
         .fetch_optional(
-            sqlx::query_as(
-                "SELECT o.status, o.created_by_user_id, ts.currency::text \
+            sqlx::query_as(concat!(
+                "SELECT o.status, o.created_by_user_id, ts.currency::text, ts.branch_ref, \
+                        ts.till_id = $2 \
                  FROM retail.restaurant_orders o \
                  JOIN retail.till_sessions ts \
                    ON ts.id = o.till_session_id AND ts.organization_id = o.organization_id \
-                 WHERE o.id = $1 AND ts.till_id = $2 FOR UPDATE OF o",
-            )
+                 WHERE o.id = $1 AND ",
+                served_at!("$2"),
+                " FOR UPDATE OF o"
+            ))
             .bind(order)
             .bind(till),
         )
         .await?;
-    let Some((status, opener, session_currency)) = row else {
+    let Some((status, opener, session_currency, branch, own_till)) = row else {
         return Ok(None);
     };
     let status = OrderStatus::parse(&status)
@@ -175,6 +205,8 @@ async fn lock_order(
         status,
         opener,
         session_currency,
+        branch,
+        own_till,
     }))
 }
 
@@ -194,16 +226,16 @@ async fn lock_open_order(
 }
 
 /// One modifier on a line, as the list had it when chosen.
-type ChosenModifier = (Uuid, String, i64);
+pub(super) type ChosenModifier = (Uuid, String, i64);
 
 /// The latest record of a line that has not been removed, or the line about
 /// to be added: its product as it was added, its quantity, its modifiers and
 /// its answers.
-struct LineNow {
-    product_ref: Uuid,
-    product_name: String,
+pub(super) struct LineNow {
+    pub(super) product_ref: Uuid,
+    pub(super) product_name: String,
     unit_price_minor: i64,
-    quantity: i32,
+    pub(super) quantity: i32,
     modifiers: Vec<ChosenModifier>,
     answers: Vec<Answer>,
 }
@@ -304,15 +336,18 @@ impl LineNow {
     /// A unit with its modifiers and answers is within K1,000,000, or
     /// `unit_price_too_high`.
     fn check_price(&self) -> Result<(), &'static str> {
+        self.unit_price().map(|_| ())
+    }
+
+    /// One unit with its modifiers and answers.
+    pub(super) fn unit_price(&self) -> Result<i64, &'static str> {
         let changes: Vec<i64> = self
             .modifiers
             .iter()
             .map(|m| m.2)
             .chain(self.answers.iter().map(|a| a.price_change_minor))
             .collect();
-        unit_price_with(self.unit_price_minor, &changes)
-            .map(|_| ())
-            .map_err(|refusal| refusal.code())
+        unit_price_with(self.unit_price_minor, &changes).map_err(|refusal| refusal.code())
     }
 }
 
@@ -325,14 +360,22 @@ fn ids_canonical(ids: &[Uuid]) -> String {
 
 /// Who is acting, copied out of the cashier so a handler owns it.
 #[derive(Clone, Copy)]
-struct Actor {
-    user: Uuid,
+pub(super) struct Actor {
+    pub(super) user: Uuid,
     device: Uuid,
     session: Uuid,
 }
 
+/// Who a line record is by: staff at a till, or a guest's order and its line
+/// (V32, M3).
+#[derive(Clone, Copy)]
+pub(super) enum Recorder {
+    Staff(Actor),
+    Guest { order: Uuid, line_no: i16 },
+}
+
 impl Actor {
-    fn of(cashier: &Cashier) -> Self {
+    pub(super) fn of(cashier: &Cashier) -> Self {
         Self {
             user: cashier.user_id(),
             device: cashier.device_id(),
@@ -341,13 +384,27 @@ impl Actor {
     }
 }
 
-struct NextRecord {
-    seq: i32,
-    line_no: i16,
+pub(super) struct NextRecord {
+    pub(super) seq: i32,
+    pub(super) line_no: i16,
     active: i64,
 }
 
-async fn next_record(tx: &mut CommandTx<Retail>, order: Uuid) -> Result<NextRecord, sqlx::Error> {
+impl NextRecord {
+    /// Whether the order takes another line, or `too_many_lines`.
+    pub(super) fn check_room(&self) -> Result<(), OrderRefusal> {
+        check_room_for_a_line(self.active as usize)?;
+        if self.line_no > LAST_LINE_NO {
+            return Err(OrderRefusal::TooManyLines);
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn next_record(
+    tx: &mut CommandTx<Retail>,
+    order: Uuid,
+) -> Result<NextRecord, sqlx::Error> {
     let (seq, line_no, active): (i32, i16, i64) = tx
         .fetch_optional(
             sqlx::query_as(
@@ -370,7 +427,7 @@ async fn next_record(tx: &mut CommandTx<Retail>, order: Uuid) -> Result<NextReco
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record_line(
+pub(super) async fn record_line(
     tx: &mut CommandTx<Retail>,
     order: Uuid,
     seq: i32,
@@ -379,16 +436,20 @@ async fn record_line(
     line: &LineNow,
     quantity: Option<i32>,
     reason: Option<&str>,
-    actor: Actor,
+    recorder: Recorder,
 ) -> Result<(), sqlx::Error> {
     let organization = tx.organization_id().as_uuid();
+    let (staff, guest) = match recorder {
+        Recorder::Staff(actor) => (Some(actor), None),
+        Recorder::Guest { order, line_no } => (None, Some((order, line_no))),
+    };
     tx.execute(
         sqlx::query(
             "INSERT INTO retail.restaurant_order_lines \
                (organization_id, order_id, seq, line_no, action, product_ref, product_name, \
                 unit_price_minor, quantity, recorded_by_user_id, device_ref, \
-                cashier_session_ref, reason, recorded_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, \
+                cashier_session_ref, reason, guest_order_id, guest_line_no, recorded_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                      clock_timestamp())",
         )
         .bind(organization)
@@ -400,10 +461,12 @@ async fn record_line(
         .bind(&line.product_name)
         .bind(line.unit_price_minor)
         .bind(quantity)
-        .bind(actor.user)
-        .bind(actor.device)
-        .bind(actor.session)
-        .bind(reason),
+        .bind(staff.map(|actor| actor.user))
+        .bind(staff.map(|actor| actor.device))
+        .bind(staff.map(|actor| actor.session))
+        .bind(reason)
+        .bind(guest.map(|(order, _)| order))
+        .bind(guest.map(|(_, line_no)| line_no)),
     )
     .await?;
     if action != "remove" && !line.modifiers.is_empty() {
@@ -461,6 +524,121 @@ async fn record_line(
         .await?;
     }
     Ok(())
+}
+
+/// Writes a new open order in a session the caller holds locked, with the
+/// session's next call number.
+pub(super) async fn insert_open_order(
+    tx: &mut CommandTx<Retail>,
+    order_id: Uuid,
+    session_id: Uuid,
+    table_id: Option<Uuid>,
+    actor: Actor,
+) -> Result<(), sqlx::Error> {
+    // One open at a time per session, so the call numbers don't collide.
+    let organization = tx.organization_id().as_uuid();
+    tx.execute(
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("restaurant_order_call:{organization}:{session_id}")),
+    )
+    .await?;
+    let call_number: i32 = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "SELECT (COALESCE(max(call_number), 0) + 1)::int \
+                 FROM retail.restaurant_orders WHERE till_session_id = $1",
+            )
+            .bind(session_id),
+        )
+        .await?;
+    tx.execute(
+        sqlx::query(
+            "INSERT INTO retail.restaurant_orders \
+               (id, organization_id, till_session_id, table_id, call_number, \
+                created_by_user_id, device_ref, cashier_session_ref, status, \
+                created_at, version) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', clock_timestamp(), 1)",
+        )
+        .bind(order_id)
+        .bind(organization)
+        .bind(session_id)
+        .bind(table_id)
+        .bind(call_number)
+        .bind(actor.user)
+        .bind(actor.device)
+        .bind(actor.session),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Whether the table has an open or billed order. Read under the table's lock.
+pub(super) async fn table_is_busy(
+    tx: &mut CommandTx<Retail>,
+    table: Uuid,
+) -> Result<bool, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM retail.restaurant_orders \
+             WHERE table_id = $1 AND status IN ('open', 'billed'))",
+        )
+        .bind(table),
+    )
+    .await
+}
+
+/// A line of `product` as the menu has it now, or why it can't be ordered:
+/// `product_not_found`, `product_inactive`, `currency_mismatch`,
+/// `dish_off_today` (in `branch`), `modifier_not_found`, `option_not_found`,
+/// `answer_repeated`, `choice_required`, `unit_price_too_high`.
+pub(super) async fn price_line(
+    tx: &mut CommandTx<Retail>,
+    branch: Uuid,
+    currency: &str,
+    product: Uuid,
+    quantity: i32,
+    modifiers: &[Uuid],
+    options: &[Uuid],
+) -> Result<Result<LineNow, &'static str>, sqlx::Error> {
+    let found: Option<(String, i64, String, bool)> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT name, unit_price_minor, currency::text, active \
+                 FROM retail.products WHERE id = $1",
+            )
+            .bind(product),
+        )
+        .await?;
+    let Some((product_name, unit_price_minor, product_currency, active)) = found else {
+        return Ok(Err("product_not_found"));
+    };
+    if !active {
+        return Ok(Err("product_inactive"));
+    }
+    if product_currency != currency {
+        return Ok(Err("currency_mismatch"));
+    }
+    share_menu(tx).await?;
+    if is_off_today(tx, branch, product).await? {
+        return Ok(Err("dish_off_today"));
+    }
+    let modifiers = match chosen_modifiers(tx, modifiers).await? {
+        Ok(chosen) => chosen,
+        Err(code) => return Ok(Err(code)),
+    };
+    let answers = match answer(&offered(tx, product).await?, options) {
+        Ok(answers) => answers,
+        Err(refusal) => return Ok(Err(refusal.code())),
+    };
+    let line = LineNow {
+        product_ref: product,
+        product_name,
+        unit_price_minor,
+        quantity,
+        modifiers,
+        answers,
+    };
+    Ok(line.check_price().map(|()| line))
 }
 
 /// `open_order` (V5): permission `sale.create`, at the cashier's till, keyed
@@ -544,53 +722,11 @@ pub async fn open_order(
                         Some("closed") => return refuse("table_closed"),
                         Some(_) => {}
                     }
-                    let busy: bool = tx
-                        .fetch_scalar(
-                            sqlx::query_scalar(
-                                "SELECT EXISTS (SELECT 1 FROM retail.restaurant_orders \
-                                 WHERE table_id = $1 AND status = 'open')",
-                            )
-                            .bind(table),
-                        )
-                        .await?;
-                    if busy {
+                    if table_is_busy(tx, table).await? {
                         return refuse("table_has_open_order");
                     }
                 }
-                // One open at a time per session, so the call numbers don't collide.
-                let organization = tx.organization_id().as_uuid();
-                tx.execute(
-                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                        .bind(format!("restaurant_order_call:{organization}:{session_id}")),
-                )
-                .await?;
-                let call_number: i32 = tx
-                    .fetch_scalar(
-                        sqlx::query_scalar(
-                            "SELECT (COALESCE(max(call_number), 0) + 1)::int \
-                             FROM retail.restaurant_orders WHERE till_session_id = $1",
-                        )
-                        .bind(session_id),
-                    )
-                    .await?;
-                tx.execute(
-                    sqlx::query(
-                        "INSERT INTO retail.restaurant_orders \
-                           (id, organization_id, till_session_id, table_id, call_number, \
-                            created_by_user_id, device_ref, cashier_session_ref, status, \
-                            created_at, version) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', clock_timestamp(), 1)",
-                    )
-                    .bind(order_id)
-                    .bind(organization)
-                    .bind(session_id)
-                    .bind(table_id)
-                    .bind(call_number)
-                    .bind(actor.user)
-                    .bind(actor.device)
-                    .bind(actor.session),
-                )
-                .await?;
+                insert_open_order(tx, order_id, session_id, table_id, actor).await?;
                 Ok(Decision::Commit {
                     result: shown(tx, order_id).await?,
                     audit: Audit::new("open_order", "restaurant_order", order_id),
@@ -723,53 +859,23 @@ pub async fn add_order_line_with_choices(
                     Err(code) => return refuse(code),
                 };
                 let next = next_record(tx, order_id).await?;
-                if let Err(refusal) = check_room_for_a_line(next.active as usize) {
+                if let Err(refusal) = next.check_room() {
                     return refuse(refusal.code());
                 }
-                if next.line_no > LAST_LINE_NO {
-                    return refuse(OrderRefusal::TooManyLines.code());
-                }
-                let product: Option<(String, i64, String, bool)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT name, unit_price_minor, currency::text, active \
-                             FROM retail.products WHERE id = $1",
-                        )
-                        .bind(product_id),
-                    )
-                    .await?;
-                let Some((name, price, product_currency, active)) = product else {
-                    return refuse("product_not_found");
-                };
-                if !active {
-                    return refuse("product_inactive");
-                }
-                if product_currency != locked.session_currency {
-                    return refuse("currency_mismatch");
-                }
-                share_menu(tx).await?;
-                if is_off_today(tx, order_id, product_id).await? {
-                    return refuse("dish_off_today");
-                }
-                let chosen = match chosen_modifiers(tx, &modifiers).await? {
-                    Ok(chosen) => chosen,
+                let line = match price_line(
+                    tx,
+                    locked.branch,
+                    &locked.session_currency,
+                    product_id,
+                    quantity as i32,
+                    &modifiers,
+                    &options,
+                )
+                .await?
+                {
+                    Ok(line) => line,
                     Err(code) => return refuse(code),
                 };
-                let answers = match answer(&offered(tx, product_id).await?, &options) {
-                    Ok(answers) => answers,
-                    Err(refusal) => return refuse(refusal.code()),
-                };
-                let line = LineNow {
-                    product_ref: product_id,
-                    product_name: name,
-                    unit_price_minor: price,
-                    quantity: quantity as i32,
-                    modifiers: chosen,
-                    answers,
-                };
-                if let Err(code) = line.check_price() {
-                    return refuse(code);
-                }
                 record_line(
                     tx,
                     order_id,
@@ -779,7 +885,7 @@ pub async fn add_order_line_with_choices(
                     &line,
                     Some(quantity as i32),
                     None,
-                    actor,
+                    Recorder::Staff(actor),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -891,7 +997,7 @@ pub async fn set_order_line_quantity_with_reason(
                     &line,
                     Some(quantity as i32),
                     reason.as_deref(),
-                    actor,
+                    Recorder::Staff(actor),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -1009,7 +1115,7 @@ pub async fn set_order_line_modifiers(
                     &line,
                     quantity,
                     None,
-                    actor,
+                    Recorder::Staff(actor),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -1086,7 +1192,7 @@ pub async fn set_order_line_choices(
                     &line,
                     quantity,
                     None,
-                    actor,
+                    Recorder::Staff(actor),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -1170,7 +1276,7 @@ pub async fn remove_order_line_with_reason(
                     &line,
                     None,
                     reason.as_deref(),
-                    actor,
+                    Recorder::Staff(actor),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -1226,6 +1332,9 @@ pub async fn cancel_order(
                     Ok(locked) => locked,
                     Err(code) => return refuse(code),
                 };
+                if !locked.own_till {
+                    return refuse("order_not_found");
+                }
                 // As for closing a till session: its opener, or anyone at
                 // the till holding `till.manage` (finding 3, 26 Dec 2026).
                 let opener = locked.opener == user;
@@ -1254,6 +1363,7 @@ pub async fn cancel_order(
                     Some(actor.session),
                 )
                 .await?;
+                close_sitting_of(tx, order_id, user, "The table's order was cancelled").await?;
                 Ok(Decision::Commit {
                     result: shown(tx, order_id).await?,
                     audit: Audit::new("cancel_order", "restaurant_order", order_id),
@@ -1294,53 +1404,106 @@ pub async fn cancel_order_as_member(
         signed_in,
         "till.manage",
         command,
-        |tx: &mut CommandTx<Retail>| {
-            let reason = reason.clone();
-            Box::pin(async move {
-                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
-                    return Ok(refusal);
-                }
-                let status: Option<(String,)> = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT status FROM retail.restaurant_orders WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(order_id),
-                    )
-                    .await?;
-                let Some((status,)) = status else {
-                    return refuse("order_not_found");
-                };
-                let status = OrderStatus::parse(&status)
-                    .map_err(|_| sqlx::Error::Protocol("an order has an unknown status".into()))?;
-                if let Err(refusal) = check_open(status) {
-                    return refuse(refusal.code());
-                }
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.restaurant_orders \
-                         SET status = 'cancelled', cancel_reason = $2, cancelled_by_user_id = $3, \
-                             cancelled_at = clock_timestamp(), version = version + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(order_id)
-                    .bind(&reason)
-                    .bind(user),
-                )
-                .await?;
-                tell_kitchen_cancelled(tx, order_id, &reason, user, None, None).await?;
-                Ok(Decision::Commit {
-                    result: shown(tx, order_id).await?,
-                    audit: Audit::new("cancel_order", "restaurant_order", order_id),
-                    events: vec![],
-                })
-            })
-        },
+        |tx: &mut CommandTx<Retail>| Box::pin(cancel_anywhere(tx, user, order_id, reason.clone())),
     )
     .await
 }
 
-/// One order of the cashier's till, as it stands, or none (also for another
+/// `cancel_disconnected_order` (slice 2c; Mwapsam, 2 Jan 2027): permission
+/// `till.manage`, at another till with the Owner's or Manager's PIN: cancels
+/// an open order of a disconnected till, so its session can close. On their
+/// own phone they use [`cancel_order_as_member`], whose refusals these are,
+/// with `till_still_connected` while the till has an active device.
+pub async fn cancel_disconnected_order(
+    pool: &PgPool,
+    at_till: &Terminal,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    order_id: Uuid,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let reason = cancel_reason(reason).map_err(refused)?;
+    let decider = Decider::AtTill(at_till);
+    let canonical = format!("{order_id}|{reason}{}", decider.fingerprint());
+    let command = Command::new(
+        "cancel_disconnected_order",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = at_till.user_id();
+    decider
+        .run(
+            pool,
+            "till.manage",
+            command,
+            move |tx: &mut CommandTx<Retail>| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let till = disconnected_till(
+                        tx,
+                        "SELECT ts.till_id FROM retail.restaurant_orders o \
+                     JOIN retail.till_sessions ts ON ts.id = o.till_session_id WHERE o.id = $1",
+                        order_id,
+                        "order_not_found",
+                    )
+                    .await?;
+                    match till {
+                        Ok(_) => cancel_anywhere(tx, user, order_id, reason).await,
+                        Err(code) => refuse(code),
+                    }
+                })
+            },
+        )
+        .await
+}
+
+/// Cancels an open order of any till, for a member holding `till.manage`.
+async fn cancel_anywhere(
+    tx: &mut CommandTx<Retail>,
+    user: Uuid,
+    order_id: Uuid,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+        return Ok(refusal);
+    }
+    let status: Option<(String,)> = tx
+        .fetch_optional(
+            sqlx::query_as("SELECT status FROM retail.restaurant_orders WHERE id = $1 FOR UPDATE")
+                .bind(order_id),
+        )
+        .await?;
+    let Some((status,)) = status else {
+        return refuse("order_not_found");
+    };
+    let status = OrderStatus::parse(&status)
+        .map_err(|_| sqlx::Error::Protocol("an order has an unknown status".into()))?;
+    if let Err(refusal) = check_open(status) {
+        return refuse(refusal.code());
+    }
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_orders \
+                         SET status = 'cancelled', cancel_reason = $2, cancelled_by_user_id = $3, \
+                             cancelled_at = clock_timestamp(), version = version + 1 \
+                         WHERE id = $1",
+        )
+        .bind(order_id)
+        .bind(&reason)
+        .bind(user),
+    )
+    .await?;
+    tell_kitchen_cancelled(tx, order_id, &reason, user, None, None).await?;
+    close_sitting_of(tx, order_id, user, "The table's order was cancelled").await?;
+    Ok(Decision::Commit {
+        result: shown(tx, order_id).await?,
+        audit: Audit::new("cancel_order", "restaurant_order", order_id),
+        events: vec![],
+    })
+}
+
+/// One order this till serves, as it stands, or none (also for another
 /// till's or another organization's). `product_not_enabled` outside
 /// Restaurant.
 pub async fn get_order(
@@ -1352,7 +1515,7 @@ pub async fn get_order(
     require_product_for_read(&mut tx, Product::Restaurant).await?;
     let text: Option<(String,)> = tx
         .fetch_optional(
-            sqlx::query_as(concat!(order_json!(), " AND ts.till_id = $2"))
+            sqlx::query_as(concat!(order_json!(), " AND ", served_at!("$2")))
                 .bind(order_id)
                 .bind(cashier.till_id()),
         )

@@ -169,6 +169,23 @@ pub async fn verify_otp_and_enroll(
     let (user_id, new_user) = match found {
         Some((user_id, status)) if status == "active" => {
             tx.act_as_user(user_id).await?;
+            // Held until this ends: if ScanPay staff moved the account to
+            // another number meanwhile (slice S), this one signs nobody in.
+            let still_theirs: Option<(i32,)> = tx
+                .fetch_optional(
+                    sqlx::query_as(
+                        "SELECT 1 FROM shared.user_identifiers \
+                         WHERE user_id = $1 AND kind = 'phone' AND value_e164 = $2 \
+                           AND verified_at IS NOT NULL FOR KEY SHARE",
+                    )
+                    .bind(user_id)
+                    .bind(enrollment.phone.as_str()),
+                )
+                .await?;
+            if still_theirs.is_none() {
+                tx.commit().await?;
+                return Ok(Err(SignInRefusal::OtpInvalid));
+            }
             (user_id, false)
         }
         Some(_) => {
@@ -370,9 +387,11 @@ pub async fn select_organization(
     let calling: Option<(Uuid, Uuid)> = tx
         .fetch_optional(
             sqlx::query_as(
+                // Held, so a revocation waits for the new session and ends
+                // it too, or is seen here.
                 "SELECT device_credential_id, family_id FROM shared.user_sessions \
                  WHERE id = $1 AND rotated_at IS NULL AND revoked_at IS NULL \
-                   AND expires_at > clock_timestamp()",
+                   AND expires_at > clock_timestamp() FOR SHARE",
             )
             .bind(caller.session_id()),
         )

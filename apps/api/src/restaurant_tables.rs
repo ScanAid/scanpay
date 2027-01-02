@@ -154,6 +154,12 @@ fn respond(
                     "table_has_open_order",
                     "this table has an open order; finish or cancel it first",
                 ),
+                "guest_orders_waiting" => refuse(
+                    headers,
+                    StatusCode::CONFLICT,
+                    "guest_orders_waiting",
+                    "a guest's order waits at this table; confirm or refuse it first",
+                ),
                 "version_conflict" => refuse(
                     headers,
                     StatusCode::CONFLICT,

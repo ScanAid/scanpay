@@ -54,5 +54,6 @@ On the host:
 - A deploy user in the `docker` group whose `~/.ssh/authorized_keys` holds the deploy key's public half. The workflow copies the script to `/tmp` with `scp`, then runs it with `bash`, so a `command=` restriction would have to allow both. Restricting the key further is a follow-up.
 - `git fetch origin main` works for that user in `STAGING_DEPLOY_DIR`. The repository is read with the host's own credential, never with the GitHub secret.
 - `curl` is installed.
+- `.env` sets `POS_RECORDED_TENDERS=true` (Mwapsam, 2 Jan 2027, staging only). A person adds the line, then recreates the API (`docker compose --profile staging up -d --no-deps api`) or lets the next deploy do it. The preflight doesn't check it: without the line, recorded and split tenders stay off. Steps and record: `docs/engineering/staging-verification-checklist.md`, V5 and section C.
 
 Record the setup, including who holds the deploy key, in `docs/engineering/secret-rotation-record.md`.

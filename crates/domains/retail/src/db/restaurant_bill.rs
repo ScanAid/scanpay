@@ -35,9 +35,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decider::{Decider, disconnected_till};
 use super::organization_product::{require_product, require_product_for_read};
+use super::receipt_shop::issue_receipt_number;
 use super::restaurant_bill_share::takes_split_payments;
-use super::restaurant_order::OrderPage;
+use super::restaurant_guest::close_sitting_of;
+use super::restaurant_order::{OrderPage, served_at};
 use super::sale::{canonical_tender, currency};
 use super::stock::{take_out_billed, take_out_split};
 use crate::domain::restaurant_bill::{
@@ -45,7 +48,7 @@ use crate::domain::restaurant_bill::{
     check_part_tender, equal_parts, settle_bill_tender, void_reason,
 };
 use crate::domain::restaurant_order::{OrderStatus, check_open};
-use crate::domain::sale::{SaleLine, Settlement, TenderIntent, TenderKind, receipt_number};
+use crate::domain::sale::{SaleLine, Settlement, TenderIntent, TenderKind};
 use crate::domain::tax::{self, TaxRate};
 
 pub(super) const CREATE: &str = "sale.create";
@@ -191,6 +194,8 @@ type LiveLine = (i16, Uuid, String, i64, i32, i32, i64);
 /// An open order of this till, locked and ready to bill.
 struct Billing {
     session_id: Uuid,
+    /// The order's own till: where the bill is paid, wherever it is made.
+    till_id: Uuid,
     currency: Currency,
     lines: Vec<LiveLine>,
     total: Money,
@@ -200,6 +205,7 @@ struct Billing {
 /// Who produces a bill, from the cashier session.
 #[derive(Clone, Copy)]
 struct Producer {
+    /// Where they are, which may only serve the order (V32, M3).
     till: Uuid,
     user: Uuid,
     device: Uuid,
@@ -243,20 +249,21 @@ async fn prepare_billing(
     till: Uuid,
     order_id: Uuid,
 ) -> Result<Result<Billing, &'static str>, sqlx::Error> {
-    let session: Option<(Uuid,)> = tx
+    let session: Option<(Uuid, Uuid)> = tx
         .fetch_optional(
-            sqlx::query_as(
-                "SELECT o.till_session_id FROM retail.restaurant_orders o \
+            sqlx::query_as(concat!(
+                "SELECT o.till_session_id, ts.till_id FROM retail.restaurant_orders o \
                  JOIN retail.till_sessions ts \
                    ON ts.id = o.till_session_id \
                   AND ts.organization_id = o.organization_id \
-                 WHERE o.id = $1 AND ts.till_id = $2",
-            )
+                 WHERE o.id = $1 AND ",
+                served_at!("$2")
+            ))
             .bind(order_id)
             .bind(till),
         )
         .await?;
-    let Some((session_id,)) = session else {
+    let Some((session_id, till_id)) = session else {
         return Ok(Err("order_not_found"));
     };
     let (session_state, session_currency): (String, String) = tx
@@ -334,6 +341,7 @@ async fn prepare_billing(
         .transpose()?;
     Ok(Ok(Billing {
         session_id,
+        till_id,
         currency,
         lines,
         total,
@@ -377,7 +385,7 @@ async fn insert_bill(
         .bind(organization)
         .bind(order_id)
         .bind(billing.session_id)
-        .bind(producer.till)
+        .bind(billing.till_id)
         .bind(billing.currency.as_str())
         .bind(part.total.amount_minor())
         .bind(tax_rate_bp)
@@ -810,31 +818,6 @@ pub(super) async fn insert_tender(
     Ok(())
 }
 
-/// The next number of the till's receipt series (shared with sales), under
-/// the till's lock.
-pub(super) async fn issue_receipt_number(
-    tx: &mut CommandTx<Retail>,
-    till: Uuid,
-) -> Result<String, sqlx::Error> {
-    let (till_code, seq): (String, i64) = tx
-        .fetch_optional(
-            sqlx::query_as(
-                "SELECT code, next_receipt_seq FROM retail.tills WHERE id = $1 FOR UPDATE",
-            )
-            .bind(till),
-        )
-        .await?
-        .ok_or_else(|| sqlx::Error::Protocol("a bill's till is missing".into()))?;
-    tx.execute(
-        sqlx::query(
-            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 WHERE id = $1",
-        )
-        .bind(till),
-    )
-    .await?;
-    Ok(receipt_number(&till_code, seq))
-}
-
 /// Marks a bill whose payments now cover it paid, under `number`. If it is
 /// the order's last, closes the order and takes its products out of stock.
 /// Returns the event to publish.
@@ -884,6 +867,7 @@ pub(super) async fn complete_bill(
             None => take_out_billed(tx, bill_id, user).await?,
             Some(_) => take_out_split(tx, bill.order_id, bill_id, user).await?,
         }
+        close_sitting_of(tx, bill.order_id, user, "The bill was paid").await?;
     }
     let (cash_minor, recorded_minor): (i64, i64) = tx
         .fetch_optional(
@@ -1053,77 +1037,131 @@ pub async fn void_bill(
         cashier,
         CREATE,
         command,
-        |tx: &mut CommandTx<Retail>| {
-            let reason = reason.clone();
-            Box::pin(async move {
-                if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
-                    return Ok(refusal);
-                }
-                let Some(bill) = lock_bill(tx, till, bill_id).await? else {
-                    return refuse("bill_not_found");
-                };
-                let producer = bill.producer == user;
-                let manages = !producer && holds_till_manage(tx, user).await?;
-                // A split is voided whole, so a tender on any part counts.
-                let tenders = match bill.split_id {
-                    None => bill.tenders,
-                    Some(split) => {
-                        tx.execute(
-                            sqlx::query(
-                                "SELECT 1 FROM retail.restaurant_bills WHERE split_id = $1 \
+        |tx: &mut CommandTx<Retail>| Box::pin(void_at(tx, till, user, bill_id, reason.clone())),
+    )
+    .await
+}
+
+/// `void_disconnected_bill` (slice 2c; Mwapsam, 2 Jan 2027): an Owner or Manager
+/// voids what a disconnected till left open, so its session can close, on
+/// their own phone with a step-up (`step_up_required`) or at another till with
+/// their PIN. By [`void_bill`]'s rules, and `till_still_connected` while the
+/// till has an active device.
+pub async fn void_disconnected_bill(
+    pool: &PgPool,
+    decider: impl Into<Decider<'_>>,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    bill_id: Uuid,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let decider = decider.into();
+    let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let canonical = format!("{bill_id}\n{reason}{}", decider.fingerprint());
+    let command = Command::new(
+        "void_disconnected_bill",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = decider.user_id();
+    decider
+        .run(
+            pool,
+            "till.manage",
+            command,
+            move |tx: &mut CommandTx<Retail>| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let till = disconnected_till(
+                        tx,
+                        "SELECT till_id FROM retail.restaurant_bills WHERE id = $1",
+                        bill_id,
+                        "bill_not_found",
+                    )
+                    .await?;
+                    match till {
+                        Ok(till) => void_at(tx, till, user, bill_id, reason).await,
+                        Err(code) => refuse(code),
+                    }
+                })
+            },
+        )
+        .await
+}
+
+/// The void itself, of a bill of `till`, as [`void_bill`] says.
+async fn void_at(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+    user: Uuid,
+    bill_id: Uuid,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    if let Some(refusal) = require_product(tx, Product::Restaurant).await? {
+        return Ok(refusal);
+    }
+    let Some(bill) = lock_bill(tx, till, bill_id).await? else {
+        return refuse("bill_not_found");
+    };
+    let producer = bill.producer == user;
+    let manages = !producer && holds_till_manage(tx, user).await?;
+    // A split is voided whole, so a tender on any part counts.
+    let tenders = match bill.split_id {
+        None => bill.tenders,
+        Some(split) => {
+            tx.execute(
+                sqlx::query(
+                    "SELECT 1 FROM retail.restaurant_bills WHERE split_id = $1 \
                                  ORDER BY part_no FOR UPDATE",
-                            )
-                            .bind(split),
-                        )
-                        .await?;
-                        tx.fetch_scalar(
-                            sqlx::query_scalar(
-                                "SELECT count(*) FROM retail.restaurant_bill_tenders t \
+                )
+                .bind(split),
+            )
+            .await?;
+            tx.fetch_scalar(
+                sqlx::query_scalar(
+                    "SELECT count(*) FROM retail.restaurant_bill_tenders t \
                                  JOIN retail.restaurant_bills b \
                                    ON b.organization_id = t.organization_id AND b.id = t.bill_id \
                                  WHERE b.split_id = $1",
-                            )
-                            .bind(split),
-                        )
-                        .await?
-                    }
-                };
-                if let Err(refusal) = check_may_void(bill.status, tenders, producer, manages) {
-                    return refuse(refusal.code());
-                }
-                if live_shares(tx, bill_id).await? > 0 {
-                    return refuse(BillRefusal::BillHasShares.code());
-                }
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.restaurant_bills \
+                )
+                .bind(split),
+            )
+            .await?
+        }
+    };
+    if let Err(refusal) = check_may_void(bill.status, tenders, producer, manages) {
+        return refuse(refusal.code());
+    }
+    if live_shares(tx, bill_id).await? > 0 {
+        return refuse(BillRefusal::BillHasShares.code());
+    }
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_bills \
                          SET status = 'voided', void_reason = $2, voided_by_user_id = $3, \
                              voided_at = clock_timestamp(), version = version + 1 \
                          WHERE id = $1 OR (split_id IS NOT NULL AND split_id = $4)",
-                    )
-                    .bind(bill_id)
-                    .bind(&reason)
-                    .bind(user)
-                    .bind(bill.split_id),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.restaurant_orders SET status = 'open', version = version + 1 \
-                         WHERE id = $1",
-                    )
-                    .bind(bill.order_id),
-                )
-                .await?;
-                Ok(Decision::Commit {
-                    result: shown(tx, bill_id).await?,
-                    audit: Audit::new("void_bill", "restaurant_bill", bill_id),
-                    events: vec![],
-                })
-            })
-        },
+        )
+        .bind(bill_id)
+        .bind(&reason)
+        .bind(user)
+        .bind(bill.split_id),
     )
-    .await
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.restaurant_orders SET status = 'open', version = version + 1 \
+                         WHERE id = $1",
+        )
+        .bind(bill.order_id),
+    )
+    .await?;
+    Ok(Decision::Commit {
+        result: shown(tx, bill_id).await?,
+        audit: Audit::new("void_bill", "restaurant_bill", bill_id),
+        events: vec![],
+    })
 }
 
 /// One bill of the cashier's till, as it stands, or none (also for another

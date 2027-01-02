@@ -9,7 +9,10 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    db::{self, team::RoleChangeDecision},
+    db::{
+        self,
+        team::{OwnerActionApproved, RoleChangeDecision},
+    },
     domain::OrganizationCreated,
 };
 
@@ -115,6 +118,30 @@ pub fn approval_decided<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Consume
         )
         .await;
         finish(event, "apply_role_change", result)
+    })
+}
+
+/// shared's `owner_action.approved` v1 (slice S): ScanPay staff's suspension
+/// or removal of an Owner, approved by a second staff member, is rechecked
+/// and carried out, or lapses.
+pub fn owner_action_approved<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let payload = &event.payload;
+        let approved = OwnerActionApproved {
+            owner_action_id: uuid_field(payload, "owner_action_id")?,
+            owner_user_id: uuid_field(payload, "owner_user_id")?,
+            remove: match payload.get("kind").and_then(Value::as_str) {
+                Some("remove") => true,
+                Some("suspend") => false,
+                _ => return Err(ConsumeError::Malformed),
+            },
+            version: event.aggregate_version,
+        };
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let (id, correlation) = (event.event_id, &event.correlation_id);
+        let result =
+            db::team::apply_owner_action(pool, organization, id, correlation, approved).await;
+        finish(event, "apply_owner_action", result)
     })
 }
 
