@@ -85,6 +85,15 @@ SELECT organization_id, count(*) FROM shared.branches GROUP BY 1 HAVING count(*)
 
 Run it **before** the API that takes `till_session_id` on an offline sale: that API reads the new column and answers `500` for held sales without it. An older API and worker work on it unchanged. It briefly locks the till sessions and the offline sale tables; run it when shops are quiet. Don't go back to an older API while sales that named a session still wait: it ignores the session and works out who made them from the clock again.
 
+## `20270104000000` to `20270104000006` (shop details, held sales at the till, lost tills)
+
+Run all seven **before** the new API: it can't issue a receipt, close a till or decide a held sale without them. **Stop every worker first:** an old worker would open a lost till's approval request without saying it needs a second check. An older API works on them unchanged.
+
+Two things clients notice at once:
+
+- **Deciding a held offline sale** (accept, reject, resolve; Retail and Transit) is refused `step_up_required` on a person's own phone until the app asks for a step-up first, and at a till needs the manager's PIN. Before this, a member's token was enough. A Manager's own sale now needs an Owner (`owner_required`).
+- **Receipts issued before** show no TPIN, phone or address, for good (decided by Mwapsam 2 Jan 2027). Ask each Owner to fill in their branches' phone and address once it is live, or new receipts lack them too.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

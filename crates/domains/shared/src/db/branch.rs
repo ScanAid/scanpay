@@ -1,18 +1,18 @@
 //! Branches (04 §8.0.2; U6, decided 23 Dec 2026): `create_branch`,
-//! `rename_branch`, `close_branch`, `change_connect_ref` (slice 2b) and the list. Every organization has a default branch from
+//! `update_branch`, `close_branch`, `change_connect_ref` (slice 2b) and the list. Every organization has a default branch from
 //! the moment it exists (a trigger); roles stay organization-wide.
 
 use scanpay_tx::{
     Audit, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx, SignedIn,
     domain::Shared,
 };
-use scanpay_types::{IdempotencyKey, new_id};
+use scanpay_types::{IdempotencyKey, PhoneE164, new_id};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::branch::{BranchName, NewBranch};
+use crate::domain::branch::{BranchAddress, BranchChange, BranchName, NewBranch};
 
 /// DEC-31 (U6): Owner creates and renames branches.
 const MANAGE: &str = "branch.manage";
@@ -28,6 +28,9 @@ pub struct Branch {
     /// What a terminal types with its 6-digit code to connect here (slice
     /// 2b): unique across Scanpay, changed only by the Owner.
     pub connect_ref: String,
+    /// Printed on the branch's receipts from now on (slice 2d).
+    pub phone: Option<String>,
+    pub address: Option<String>,
 }
 
 /// `create_branch`: permission `branch.manage`. The branch starts `active`
@@ -86,6 +89,8 @@ pub async fn create_branch(
                     status: "active".to_owned(),
                     is_default: false,
                     connect_ref,
+                    phone: None,
+                    address: None,
                 };
                 Ok(Decision::Commit {
                     result: json!(branch),
@@ -98,33 +103,42 @@ pub async fn create_branch(
     .await
 }
 
-/// `rename_branch`: permission `branch.manage`. The default branch may be
-/// renamed; a closed one may not (`branch_closed`). A branch that isn't the
-/// session organization's (row-level security hides it) is refused
-/// `branch_not_found`, and the refusal is stored.
-pub async fn rename_branch(
+/// `update_branch` (slice 2d; `rename_branch` until then): permission
+/// `branch.manage`. Changes the name, the phone and the address, each left as
+/// it is unless named. The default branch may change; a closed one may not
+/// (`branch_closed`). A branch that isn't the session organization's
+/// (row-level security hides it) is refused `branch_not_found`, and the
+/// refusal is stored. Receipts already issued keep their details.
+///
+/// The command key stays `rename_branch`, and a name alone keeps its
+/// fingerprint, so a rename retried across the deploy still replays.
+pub async fn update_branch(
     pool: &PgPool,
     signed_in: &SignedIn,
     key: IdempotencyKey,
     correlation_id: &str,
     branch_id: Uuid,
-    name: &BranchName,
+    change: &BranchChange,
 ) -> Result<Completed, CommandError> {
     let mut canonical = branch_id.as_bytes().to_vec();
-    canonical.extend_from_slice(name.as_str().as_bytes());
-    let command = Command::new(
-        "rename_branch",
-        key,
-        Fingerprint::new(1, &canonical),
-        correlation_id,
-    );
+    let (action, fingerprint) = match (change.name(), change.contact().is_empty()) {
+        (Some(name), true) => {
+            canonical.extend_from_slice(name.as_str().as_bytes());
+            ("rename_branch", Fingerprint::new(1, &canonical))
+        }
+        _ => {
+            canonical.extend_from_slice(&change.canonical());
+            ("update_branch", Fingerprint::new(2, &canonical))
+        }
+    };
+    let command = Command::new("rename_branch", key, fingerprint, correlation_id);
     CommandTx::run_member(
         pool,
         signed_in,
         MANAGE,
         command,
         |tx: &mut CommandTx<Shared>| {
-            let name = name.clone();
+            let change = change.clone();
             Box::pin(async move {
                 let found = tx
                     .fetch_optional(
@@ -147,27 +161,101 @@ pub async fn rename_branch(
                     }
                     Some(_) => {}
                 }
+                let contact = change.contact();
                 let branch: Branch = tx
                     .fetch_optional(
                         sqlx::query_as(
-                            "UPDATE shared.branches SET name = $2, version = version + 1 \
+                            "UPDATE shared.branches SET name = coalesce($2, name), \
+                                 phone = CASE WHEN $3 THEN $4 ELSE phone END, \
+                                 address = CASE WHEN $5 THEN $6 ELSE address END, \
+                                 version = version + 1 \
                              WHERE id = $1 \
-                             RETURNING id AS branch_id, code, name, status, is_default, connect_ref",
+                             RETURNING id AS branch_id, code, name, status, is_default, \
+                                       connect_ref, phone, address",
                         )
                         .bind(branch_id)
-                        .bind(name.as_str()),
+                        .bind(change.name().map(BranchName::as_str))
+                        .bind(contact.phone.is_some())
+                        .bind(contact.phone.iter().flatten().next().map(PhoneE164::as_str))
+                        .bind(contact.address.is_some())
+                        .bind(
+                            contact
+                                .address
+                                .iter()
+                                .flatten()
+                                .next()
+                                .map(BranchAddress::as_str),
+                        ),
                     )
                     .await?
                     .ok_or(sqlx::Error::RowNotFound)?;
                 Ok(Decision::Commit {
                     result: json!(branch),
-                    audit: Audit::new("rename_branch", "branch", branch_id),
+                    audit: Audit::new(action, "branch", branch_id),
                     events: vec![],
                 })
             })
         },
     )
     .await
+}
+
+/// What ScanPay registered about the business: only ScanPay changes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct BusinessDetails {
+    pub legal_name: String,
+    pub trading_name: Option<String>,
+    pub tpin: Option<String>,
+}
+
+/// One branch, with the business's registration for whoever holds
+/// `branch.manage` (the Owner); `None` for anyone else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchDetail {
+    #[serde(flatten)]
+    pub branch: Branch,
+    pub business: Option<BusinessDetails>,
+}
+
+/// `GET /v1/branches/{id}` (slice 2d): any active member reads a branch of
+/// the session organization; `None` if it has no such branch.
+pub async fn read_branch(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    branch_id: Uuid,
+) -> Result<Option<BranchDetail>, CommandError> {
+    let mut tx = ReadTx::<Shared>::begin_member(pool, signed_in, None).await?;
+    let branch: Option<Branch> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT id AS branch_id, code, name, status, is_default, connect_ref, \
+                        phone, address \
+                 FROM shared.branches WHERE id = $1",
+            )
+            .bind(branch_id),
+        )
+        .await?;
+    let Some(branch) = branch else {
+        tx.finish().await?;
+        return Ok(None);
+    };
+    let business: Option<BusinessDetails> = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT o.legal_name, o.trading_name, o.tpin \
+                 FROM shared.organizations o \
+                 JOIN shared.branches b ON b.organization_id = o.id AND b.id = $1 \
+                 WHERE EXISTS (SELECT 1 FROM organization.member_permissions_v1 m \
+                               WHERE m.user_id = $2 AND m.membership_status = 'active' \
+                                 AND m.permission_code = $3)",
+            )
+            .bind(branch_id)
+            .bind(signed_in.user_id())
+            .bind(MANAGE),
+        )
+        .await?;
+    tx.finish().await?;
+    Ok(Some(BranchDetail { branch, business }))
 }
 
 /// `close_branch` (U6, decided 23 Dec 2026; closing, 24 Dec 2026):
@@ -243,7 +331,8 @@ pub async fn close_branch(
                         sqlx::query_as(
                             "UPDATE shared.branches SET status = 'closed', version = version + 1 \
                              WHERE id = $1 \
-                             RETURNING id AS branch_id, code, name, status, is_default, connect_ref",
+                             RETURNING id AS branch_id, code, name, status, is_default, connect_ref, \
+                                       phone, address",
                         )
                         .bind(branch_id),
                     )
@@ -318,7 +407,8 @@ pub async fn change_connect_ref(
                             "UPDATE shared.branches SET connect_ref = shared.new_connect_ref(), \
                                  connect_ref_changed_at = clock_timestamp(), version = version + 1 \
                              WHERE id = $1 \
-                             RETURNING id AS branch_id, code, name, status, is_default, connect_ref",
+                             RETURNING id AS branch_id, code, name, status, is_default, connect_ref, \
+                                       phone, address",
                         )
                         .bind(branch_id),
                     )
@@ -350,7 +440,7 @@ pub async fn list_branches(
     let mut tx = ReadTx::<Shared>::begin_member(pool, signed_in, None).await?;
     let branches = tx
         .fetch_all(sqlx::query_as(
-            "SELECT id AS branch_id, code, name, status, is_default, connect_ref \
+            "SELECT id AS branch_id, code, name, status, is_default, connect_ref, phone, address \
              FROM shared.branches \
              ORDER BY is_default DESC, code LIMIT 500",
         ))

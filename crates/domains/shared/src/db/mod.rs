@@ -8,6 +8,7 @@ pub mod device;
 pub mod outbox;
 pub mod pin;
 pub mod registration;
+pub mod review_alert;
 pub mod staff;
 pub mod step_up;
 
@@ -31,7 +32,7 @@ use scanpay_types::IdempotencyKey;
 use serde_json::json;
 use sqlx::PgPool;
 
-use crate::domain::registration::Registration;
+use crate::domain::{branch::ContactChange, registration::Registration};
 
 /// The staff scope that registers businesses (decided by Mwapsam 27 Dec 2026).
 pub(crate) const REGISTER_BUSINESS: &str = "register_business";
@@ -98,6 +99,14 @@ pub async fn create_organization(
                 .bind(organization.trading_name())
                 .bind(staff_id)
                 .bind(request.tpin().as_str()),
+            )
+            .await?;
+            registration::set_first_branch(
+                tx,
+                &ContactChange {
+                    phone: request.branch_phone().cloned().map(Some),
+                    address: request.branch_address().cloned().map(Some),
+                },
             )
             .await?;
             let (claim, expires_at) = registration::insert_claim(

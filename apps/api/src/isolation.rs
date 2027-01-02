@@ -234,6 +234,11 @@ impl Client {
             .header("authorization", bearer)
             .header("idempotency-key", Uuid::now_v7().to_string());
         let body = match body {
+            // A string is a file, sent as it is.
+            Some(Value::String(file)) => {
+                request = request.header("content-type", "text/csv");
+                Body::from(file)
+            }
             Some(body) => {
                 request = request.header("content-type", "application/json");
                 Body::from(body.to_string())
@@ -661,6 +666,19 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             Some(json!({"currency": "ZMW", "float_minor": 0})),
         )
         .await;
+    // A's SKU and barcode are free in B, so a file holding them names nothing of
+    // A's.
+    let file = "name,price,sku,barcode\nSoda,15,soda-500,6001234567890\n";
+    let imported = client
+        .send(
+            Some("/v1/products/import"),
+            "POST",
+            "/v1/products/import",
+            &b_bearer,
+            Some(json!(file)),
+        )
+        .await;
+    assert_eq!(imported.status, StatusCode::CREATED, "{}", imported.text());
     let nobody = || Uuid::now_v7().to_string();
     let theirs = [
         till.as_str(),
@@ -733,6 +751,15 @@ async fn r08_no_operation_reaches_another_organizations_records() {
                 &format!("/v1/branches/{}", nobody()),
                 Some(json!({"name": "Mine now"})),
             ),
+            &b_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "GET",
+            "/v1/branches/{id}",
+            (&format!("/v1/branches/{branch}"), None),
+            (&format!("/v1/branches/{}", nobody()), None),
             &b_bearer,
         )
         .await;
@@ -2032,6 +2059,10 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             .lists_none(operation, &uri, &b_bearer, &[theirs])
             .await;
     }
+    let uri = format!("/v1/reports/rejected-sales?{days}");
+    client
+        .lists_none("/v1/reports/rejected-sales", &uri, &b_bearer, &[&held_a])
+        .await;
     // B rebuilding its totals leaves A's alone.
     let rebuilt = client
         .send(
@@ -2200,6 +2231,98 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             (&format!("/v1/approvals/{}/view", nobody()), Some(by)),
             &b_pos,
         )
+        .await;
+    // Slice 2f: nor does their PIN at their own till decide A's held sale.
+    for (decision, fields) in [
+        ("accept", json!({})),
+        ("reject", json!({ "reason": "no" })),
+        (
+            "resolve",
+            json!({ "resolution": "new_sale", "reason": "no" }),
+        ),
+    ] {
+        let mut body = fields;
+        body["approver"] = json!({ "user_id": b_owner.user_id, "pin": "3691" });
+        client
+            .as_unknown(
+                "POST",
+                &format!("/v1/sync/held/{{id}}/{decision}"),
+                (
+                    &format!("/v1/sync/held/{held_a}/{decision}"),
+                    Some(body.clone()),
+                ),
+                (
+                    &format!("/v1/sync/held/{}/{decision}", nobody()),
+                    Some(body),
+                ),
+                &b_pos,
+            )
+            .await;
+    }
+    // Slice 2c: a lost till of A's, its device revoked with a session open. B
+    // neither finds it nor clears it, with their PIN at a till or on their phone.
+    let lost = testing::seed_till(&options, a).await;
+    let (lost_pos, lost_device, _) = at_till(&options, &a_cashier, a, lost).await;
+    let float = json!({"currency": "ZMW", "float_minor": 0});
+    let lost_session = client
+        .own(
+            "POST",
+            &format!("/v1/tills/{lost}/sessions"),
+            &lost_pos,
+            Some(float),
+        )
+        .await["till_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uri = format!("/v1/devices/{lost_device}");
+    client.own("DELETE", &uri, &a_bearer, None).await;
+    let elsewhere = "/v1/till-sessions/disconnected";
+    let listed = client.own("GET", elsewhere, &a_bearer, None).await;
+    assert!(listed.to_string().contains(&lost_session), "{listed}");
+    for bearer in [&b_bearer, &b_pos] {
+        client
+            .lists_none(elsewhere, elsewhere, bearer, &[&lost_session])
+            .await;
+    }
+    let count = json!({"currency": "ZMW", "counted_cash_minor": 0});
+    for (bearer, approver) in [
+        (&b_bearer, None),
+        (
+            &b_pos,
+            Some(json!({ "user_id": b_owner.user_id, "pin": "3691" })),
+        ),
+    ] {
+        for (operation, theirs, fields) in [
+            (
+                "/v1/till-sessions/{id}/close",
+                lost_session.as_str(),
+                &count,
+            ),
+            (
+                "/v1/sales/{id}/void",
+                open_sale.as_str(),
+                &json!({"reason": "lost"}),
+            ),
+        ] {
+            let mut body = fields.clone();
+            if let Some(approver) = &approver {
+                body["approver"] = approver.clone();
+            }
+            let unknown = operation.replace("{id}", &nobody().to_string());
+            client
+                .as_unknown(
+                    "POST",
+                    operation,
+                    (&operation.replace("{id}", theirs), Some(body.clone())),
+                    (&unknown, Some(body)),
+                    bearer,
+                )
+                .await;
+        }
+    }
+    client
+        .lists_none("/v1/sync/held", "/v1/sync/held", &b_pos, &[&held_a])
         .await;
     for decision in ["approve", "reject"] {
         let reason = json!({"reason": "not mine"});
@@ -2844,6 +2967,14 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             "/v1/transit/sync/held",
             "/v1/transit/sync/held",
             &f_bearer,
+            &[&e_held],
+        )
+        .await;
+    client
+        .lists_none(
+            "/v1/transit/sync/held",
+            "/v1/transit/sync/held",
+            &f_pos,
             &[&e_held],
         )
         .await;

@@ -1,10 +1,10 @@
-//! `POST /v1/branches`, `GET /v1/branches`, `PATCH /v1/branches/{id}` and
+//! `POST /v1/branches`, `GET /v1/branches`, `GET` and `PATCH /v1/branches/{id}` and
 //! `POST /v1/branches/{id}/close`, `POST /v1/branches/{id}/connect-ref` (slice 2b): an organization's branches (04 §8.0.2; U6, decided 23 Dec 2026).
 //!
 //! Creating, renaming and closing need `branch.manage` (Owner only); any active member
 //! may list. Roles stay organization-wide: a branch attributes and filters, it
 //! never limits what a member may do. The organization comes from the session
-//! (R-01). Names are never logged.
+//! (R-01). Names, phones and addresses are never logged.
 
 use axum::{
     Json, Router,
@@ -14,13 +14,14 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, post},
 };
 use scanpay_shared::{
     db::branch,
-    domain::branch::{BranchName, NewBranch},
+    domain::branch::{BranchAddress, BranchChange, BranchName, ContactChange, NewBranch},
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
+use scanpay_types::PhoneE164;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::{error, info};
@@ -32,13 +33,13 @@ use crate::{
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
 
-/// A code and a name; anything larger is refused before parsing.
+/// A name, a phone and an address; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 4 * 1024;
 
 pub fn routes(api: Api) -> Router {
     Router::new()
         .route("/v1/branches", get(list).post(create))
-        .route("/v1/branches/{id}", patch(rename))
+        .route("/v1/branches/{id}", get(detail).patch(update))
         .route("/v1/branches/{id}/close", post(close))
         .route("/v1/branches/{id}/connect-ref", post(change_connect_ref))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -54,8 +55,46 @@ struct CreateBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RenameBody {
-    name: String,
+struct UpdateBody {
+    #[serde(default, deserialize_with = "given")]
+    name: Option<String>,
+    /// Left out, it stays; `null` removes it. The address too.
+    #[serde(default, deserialize_with = "given")]
+    phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    address: Option<Option<String>>,
+}
+
+/// Wraps a field that was sent, `null` included, in `Some`, so that leaving
+/// it out (the default, `None`) means something else.
+pub(crate) fn given<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The contact details of a request, or the refusal code and message of the
+/// first bad one (slice 2d).
+pub(crate) fn contact_change(
+    phone: Option<Option<&str>>,
+    address: Option<Option<&str>>,
+) -> Result<ContactChange, (&'static str, String)> {
+    let phone = phone
+        .map(|phone| phone.map(PhoneE164::parse).transpose())
+        .transpose()
+        .map_err(|_| {
+            (
+                "invalid_phone",
+                "the branch's phone is an E.164 number, such as +260211234567".to_owned(),
+            )
+        })?;
+    let address = address
+        .map(|address| address.map(BranchAddress::parse).transpose())
+        .transpose()
+        .map_err(|err| (err.code(), err.to_string()))?;
+    Ok(ContactChange { phone, address })
 }
 
 /// The member-authorization refusals (05 TX-5), all 403.
@@ -214,11 +253,11 @@ async fn create(
     )
 }
 
-async fn rename(
+async fn update(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
-    body: Result<Json<RenameBody>, JsonRejection>,
+    body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> Response {
     let signed_in = match signed_in(&pool, &limits, &headers).await {
         Ok(signed_in) => signed_in,
@@ -230,7 +269,7 @@ async fn rename(
     let (Ok(Path(branch_id)), Ok(Json(body))) = (id, body) else {
         return invalid_request(&headers);
     };
-    let name = match BranchName::parse(&body.name) {
+    let name = match body.name.as_deref().map(BranchName::parse).transpose() {
         Ok(name) => name,
         Err(err) => {
             return refuse(
@@ -241,18 +280,30 @@ async fn rename(
             );
         }
     };
-    let result = branch::rename_branch(
+    let contact = match contact_change(
+        body.phone.as_ref().map(Option::as_deref),
+        body.address.as_ref().map(Option::as_deref),
+    ) {
+        Ok(contact) => contact,
+        Err((code, message)) => {
+            return refuse(&headers, StatusCode::BAD_REQUEST, code, &message);
+        }
+    };
+    let Some(change) = BranchChange::new(name, contact) else {
+        return invalid_request(&headers);
+    };
+    let result = branch::update_branch(
         &pool,
         &signed_in,
         key,
         request_id(&headers),
         branch_id,
-        &name,
+        &change,
     )
     .await;
     respond(
         &headers,
-        "rename_branch",
+        "update_branch",
         &organization_of(&signed_in),
         StatusCode::OK,
         result,
@@ -322,6 +373,35 @@ async fn list(State(Api { pool, limits }): State<Api>, headers: HeaderMap) -> Re
         Ok(branches) => (StatusCode::OK, Json(json!({ "branches": branches }))).into_response(),
         Err(CommandError::Refused(code)) => not_allowed(&headers, code),
         Err(CommandError::Database(err)) => error::internal(&headers, &err, "list_branches"),
+        Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
+            unauthenticated(&headers)
+        }
+    }
+}
+
+/// Slice 2d: one branch; the Owner also sees what ScanPay registered.
+async fn detail(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let signed_in = match signed_in(&pool, &limits, &headers).await {
+        Ok(signed_in) => signed_in,
+        Err(response) => return *response,
+    };
+    let Ok(Path(branch_id)) = id else {
+        return invalid_request(&headers);
+    };
+    match branch::read_branch(&pool, &signed_in, branch_id).await {
+        Ok(Some(branch)) => (StatusCode::OK, Json(branch)).into_response(),
+        Ok(None) => refuse(
+            &headers,
+            StatusCode::NOT_FOUND,
+            "branch_not_found",
+            "no such branch here",
+        ),
+        Err(CommandError::Refused(code)) => not_allowed(&headers, code),
+        Err(CommandError::Database(err)) => error::internal(&headers, &err, "read_branch"),
         Err(CommandError::Unauthenticated | CommandError::IdempotencyConflict) => {
             unauthenticated(&headers)
         }
@@ -1079,6 +1159,202 @@ mod tests {
             )
             .await,
             "invalid_idempotency_key"
+        );
+    }
+
+    // Contact details, PATCH and GET /v1/branches/{id} (slice 2d) -----------
+
+    async fn detail(router: &Router, bearer: &str, branch: &str) -> Response<Body> {
+        let uri = format!("/v1/branches/{branch}");
+        send(router, "GET", &uri, Some(bearer), None, "").await
+    }
+
+    async fn default_branch(router: &Router, bearer: &str) -> String {
+        json_body(list(router, Some(bearer)).await).await["branches"][0]["branch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn slice_2d_the_owner_sets_and_clears_a_branchs_phone_and_address() {
+        let router = router().await;
+        let owner = user(90).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let id = default_branch(&router, &bearer).await;
+
+        let before = json_body(detail(&router, &bearer, &id).await).await;
+        assert_eq!(before["phone"], Value::Null);
+        assert_eq!(before["address"], Value::Null);
+
+        let body = json!({ "phone": "0211 234567", "address": "  Plot 5, Cairo Road " });
+        let response = rename(&router, &bearer, 90, &id, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let changed = json_body(response).await;
+        assert_eq!(changed["phone"], "+260211234567");
+        assert_eq!(changed["address"], "Plot 5, Cairo Road");
+        assert_eq!(changed["name"], before["name"], "what isn't sent stays");
+
+        let again = json_body(rename(&router, &bearer, 90, &id, body).await).await;
+        assert_eq!(again, changed, "a retry repeats the answer");
+        for other in [
+            json!({ "phone": "0211 234568", "address": "Plot 5, Cairo Road" }),
+            json!({ "phone": "0211 234567" }),
+            json!({ "name": "Cairo Road" }),
+        ] {
+            assert_eq!(
+                refusal(
+                    rename(&router, &bearer, 90, &id, other).await,
+                    StatusCode::CONFLICT
+                )
+                .await,
+                "idempotency_conflict"
+            );
+        }
+
+        // Renaming the old way still works and leaves the details alone.
+        let renamed =
+            json_body(rename(&router, &bearer, 91, &id, json!({ "name": "Town" })).await).await;
+        assert_eq!(renamed["name"], "Town");
+        assert_eq!(renamed["phone"], "+260211234567");
+
+        // null clears one and leaves the other.
+        let cleared =
+            json_body(rename(&router, &bearer, 92, &id, json!({ "phone": null })).await).await;
+        assert_eq!(cleared["phone"], Value::Null);
+        assert_eq!(cleared["address"], "Plot 5, Cairo Road");
+        let listed = json_body(list(&router, Some(&bearer)).await).await;
+        assert_eq!(listed["branches"][0], cleared);
+
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM shared.audit_records WHERE organization_id = $1 \
+             AND action = 'update_branch' AND outcome = 'succeeded'",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+        assert_eq!(audited, 2, "both changes of the details");
+    }
+
+    #[tokio::test]
+    async fn slice_2d_bad_contact_details_are_400_with_their_code() {
+        let router = router().await;
+        let owner = user(93).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let id = default_branch(&router, &bearer).await;
+        for (n, (body, code)) in (93..).zip([
+            (json!({}), "invalid_request"),
+            (json!({ "name": null }), "invalid_request"),
+            (json!({ "code": "B02" }), "invalid_request"),
+            (json!({ "phone": "0971" }), "invalid_phone"),
+            (json!({ "address": "  " }), "branch_address_required"),
+            (
+                json!({ "address": "x".repeat(201) }),
+                "branch_address_too_long",
+            ),
+            (
+                json!({ "address": "a\nb" }),
+                "address_has_control_character",
+            ),
+        ]) {
+            let response = rename(&router, &bearer, n, &id, body.clone()).await;
+            assert_eq!(
+                refusal(response, StatusCode::BAD_REQUEST).await,
+                code,
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slice_2d_only_the_owner_changes_the_details_or_sees_the_registration() {
+        let router = router().await;
+        let (owner, other) = (user(101).await, user(102).await);
+        let (org, other_org) = (organization(&owner).await, organization(&other).await);
+        let bearer = bound(&owner, org).await;
+        sqlx::query("UPDATE shared.organizations SET tpin = '1002003004' WHERE id = $1")
+            .bind(org.as_uuid())
+            .execute(&mut superuser().await)
+            .await
+            .unwrap();
+        let id = default_branch(&router, &bearer).await;
+        let details = json!({ "phone": "0211234567" });
+
+        let seen = json_body(detail(&router, &bearer, &id).await).await;
+        assert_eq!(seen["business"]["tpin"], "1002003004");
+        assert!(seen["business"]["legal_name"].is_string(), "{seen}");
+
+        for (n, role) in [(103, "manager"), (104, "cashier")] {
+            let member = user(n).await;
+            testing::seed_member(&options().await, org, member.user_id, role, "active").await;
+            let who = bound(&member, org).await;
+            assert_eq!(
+                refusal(
+                    rename(&router, &who, n, &id, details.clone()).await,
+                    StatusCode::FORBIDDEN
+                )
+                .await,
+                "not_permitted",
+                "{role}"
+            );
+            let seen = json_body(detail(&router, &who, &id).await).await;
+            assert_eq!(seen["branch_id"], id.as_str());
+            assert_eq!(seen["business"], Value::Null, "{role}");
+        }
+
+        let theirs = bound(&other, other_org).await;
+        for response in [
+            detail(&router, &theirs, &id).await,
+            rename(&router, &theirs, 105, &id, details).await,
+            detail(&router, &bearer, "0193b3a0-0000-7000-8000-00000000ffff").await,
+        ] {
+            assert_eq!(
+                refusal(response, StatusCode::NOT_FOUND).await,
+                "branch_not_found"
+            );
+        }
+        assert_eq!(
+            refusal(
+                detail(&router, &bearer, "not-a-uuid").await,
+                StatusCode::BAD_REQUEST
+            )
+            .await,
+            "invalid_request"
+        );
+        assert_eq!(
+            refusal(
+                detail(&router, "Bearer nope", &id).await,
+                StatusCode::UNAUTHORIZED
+            )
+            .await,
+            "unauthenticated"
+        );
+        assert_eq!(
+            refusal(
+                detail(&router, &other.bearer, &id).await,
+                StatusCode::FORBIDDEN
+            )
+            .await,
+            "organization_not_selected"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_2d_a_closed_branchs_details_are_final() {
+        let router = router().await;
+        let owner = user(106).await;
+        let org = organization(&owner).await;
+        let bearer = bound(&owner, org).await;
+        let made = json_body(create(&router, &bearer, 106, kitwe()).await).await;
+        let id = made["branch_id"].as_str().unwrap();
+        close(&router, &bearer, 107, id).await;
+        let response = rename(&router, &bearer, 108, id, json!({ "address": "Plot 5" })).await;
+        assert_eq!(
+            refusal(response, StatusCode::CONFLICT).await,
+            "branch_closed"
         );
     }
 }

@@ -16,7 +16,7 @@
 //! registration right (slice R2): cancel a claim with a reason
 //! (`POST /v1/founding-claims/{id}/cancel`), issue a new one, after a
 //! cancellation or an expiry (`POST /v1/organizations/{id}/founding-claims`),
-//! or correct the names, product and TPIN, which reissues the open claim
+//! or correct the names, product, TPIN and first branch's contact details, which reissues the open claim
 //! (`PATCH /v1/organizations/{id}/registration`).
 //!
 //! Staff holding `register_business` also read what they registered (slice
@@ -55,6 +55,7 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
+    branches::{contact_change, given},
     caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
 };
@@ -85,6 +86,9 @@ struct CreateBody {
     product: Option<String>,
     owner_phone: String,
     tpin: String,
+    /// The first branch's, for its receipts (slice 2d).
+    branch_phone: Option<String>,
+    branch_address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +111,11 @@ struct CorrectBody {
     /// `retail` when left out, as on registration.
     product: Option<String>,
     tpin: String,
+    /// The first branch's: left out, they stay; `null` removes one.
+    #[serde(default, deserialize_with = "given")]
+    branch_phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    branch_address: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +177,15 @@ async fn create(
         Ok(tpin) => tpin,
         Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
     };
-    let request = Registration::new(organization, owner_phone, tpin);
+    let first_branch = match contact_change(
+        body.branch_phone.as_deref().map(Some),
+        body.branch_address.as_deref().map(Some),
+    ) {
+        Ok(contact) => contact,
+        Err((code, message)) => return bad_request(&headers, code, &message),
+    };
+    let request = Registration::new(organization, owner_phone, tpin)
+        .with_first_branch(first_branch.phone.flatten(), first_branch.address.flatten());
 
     let result =
         db::create_organization(&pool, &signed_in, key, request_id(&headers), &request).await;
@@ -450,7 +467,14 @@ async fn correct(
         Ok(tpin) => tpin,
         Err(err) => return bad_request(&headers, err.code(), &err.to_string()),
     };
-    let correction = Correction::new(organization, tpin);
+    let first_branch = match contact_change(
+        body.branch_phone.as_ref().map(Option::as_deref),
+        body.branch_address.as_ref().map(Option::as_deref),
+    ) {
+        Ok(contact) => contact,
+        Err((code, message)) => return bad_request(&headers, code, &message),
+    };
+    let correction = Correction::new(organization, tpin).with_first_branch(first_branch);
     let result = db::correct_registration(
         &pool,
         &signed_in,
@@ -1807,6 +1831,99 @@ mod tests {
                 "unauthenticated",
                 "{uri}"
             );
+        }
+    }
+
+    // The first branch's phone and address (slice 2d) -----------------------
+
+    async fn first_branch(org: &str) -> (Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT phone, address FROM shared.branches \
+             WHERE organization_id = $1::uuid AND is_default",
+        )
+        .bind(org)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn slice_2d_staff_record_the_first_branchs_contact_details_and_the_owner_sees_them() {
+        let router = router().await;
+        let registrar = staff(950).await;
+        let owner = user(951).await;
+        let body = json!({
+            "legal_name": "Kabwe Traders Ltd",
+            "owner_phone": testing::seeded_phone(951),
+            "branch_phone": "0215 123456",
+            "branch_address": " Plot 9, Independence Avenue ",
+        });
+        let response = create(&router, &registrar, &key(950), body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let org = json_body(response).await["organization_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (phone, address) = ("+260215123456", "Plot 9, Independence Avenue");
+        assert_eq!(
+            first_branch(&org).await,
+            (Some(phone.into()), Some(address.into()))
+        );
+        let mine = || async {
+            json_body(read(&router, &owner, "/v1/me/founding-claims").await).await
+                ["founding_claims"][0]
+                .clone()
+        };
+        let claim = mine().await;
+        assert_eq!(claim["branch_phone"], phone);
+        assert_eq!(claim["branch_address"], address);
+
+        // A correction that doesn't name them keeps them; one that does
+        // replaces or clears them, on the branch and on the new claim.
+        let response = correct(&router, &registrar, &org, 951, correction()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(mine().await["branch_phone"], phone);
+        let mut body = correction();
+        body["branch_phone"] = Value::Null;
+        body["branch_address"] = json!("Plot 10");
+        let response = correct(&router, &registrar, &org, 952, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let claim = mine().await;
+        assert_eq!(claim["branch_phone"], Value::Null);
+        assert_eq!(claim["branch_address"], "Plot 10");
+        assert_eq!(first_branch(&org).await, (None, Some("Plot 10".into())));
+
+        // A claim issued again carries them too.
+        let id = claim["founding_claim_id"].as_str().unwrap();
+        let response = cancel(&router, &registrar, id, 953).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = issue(&router, &registrar, &org, 951, 954).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(mine().await["branch_address"], "Plot 10");
+    }
+
+    #[tokio::test]
+    async fn slice_2d_the_contact_details_are_optional_and_checked() {
+        let router = router().await;
+        let registrar = staff(955).await;
+        let org = json_body(create(&router, &registrar, &key(955), kabwe()).await).await;
+        assert_eq!(
+            first_branch(org["organization_id"].as_str().unwrap()).await,
+            (None, None)
+        );
+        for (n, (field, value, code)) in (956..).zip([
+            ("branch_phone", json!("0971"), "invalid_phone"),
+            ("branch_address", json!(" "), "branch_address_required"),
+            (
+                "branch_address",
+                json!("x".repeat(201)),
+                "branch_address_too_long",
+            ),
+        ]) {
+            let mut body = kabwe();
+            body[field] = value;
+            let response = create(&router, &registrar, &key(n), body).await;
+            assert_eq!(refusal(response, StatusCode::BAD_REQUEST).await, code);
         }
     }
 }

@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 mod common;
 use common::{
-    at_till, k, key, member, on_hand, options, pool, product, refused, signed_in, succeeded,
-    superuser, user, uuid,
+    at_till, k, key, member, on_hand, options, pool, product, refused, shop_address, signed_in,
+    succeeded, superuser, user, uuid,
 };
 
 struct Cafe {
@@ -694,6 +694,7 @@ async fn v32_two_at_once_never_take_the_same_money() {
 async fn v32_each_payments_receipt_is_found_by_its_own_number() {
     let cafe = cafe(180).await;
     let pool = pool().await;
+    shop_address(cafe.org, "Plot 1").await;
     let (_, bill) = billed(&cafe, &[(cafe.bream, 2)]).await;
     let (first, _) = made(&cafe.waiter, bill, ShareRequest::Equal(2)).await;
     let (second, _) = made(&cafe.waiter, bill, ShareRequest::All).await;
@@ -720,6 +721,7 @@ async fn v32_each_payments_receipt_is_found_by_its_own_number() {
     assert_eq!(uuid(&again["share"], "share_id"), first);
     assert_eq!(again["reprint"]["reprint_no"], 1);
 
+    shop_address(cafe.org, "Plot 2").await;
     let two = succeeded(pay(&cafe.host, bill, second, card(5_000)).await);
     let two = two["share"]["receipt_number"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -727,6 +729,9 @@ async fn v32_each_payments_receipt_is_found_by_its_own_number() {
         second,
         "the bill's number is the last payment's"
     );
+    // Slice 2d: each payment's receipt keeps the details it was issued with.
+    assert_eq!(receipt(&one).await["branch_address"], "Plot 1");
+    assert_eq!(receipt(&two).await["branch_address"], "Plot 2");
     let other = succeeded(reprint(&two).await);
     assert_eq!(other["reprint"]["reprint_no"], 1, "its own first reprint");
     assert_eq!(other["reprint_count"], 1);

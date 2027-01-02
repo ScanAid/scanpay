@@ -33,6 +33,9 @@ pub struct HeldVariance {
     pub currency: String,
     pub variance_minor: i64,
     pub counted_by_user_id: Uuid,
+    /// The count closed a till whose device is gone (slice 2c), so approving
+    /// it on one's own phone takes a step-up, as the count did.
+    pub till_disconnected: bool,
 }
 
 /// `request_variance_approval`: a system command keyed by the
@@ -50,6 +53,9 @@ pub async fn request_variance_approval(
     canonical.extend_from_slice(held.currency.as_bytes());
     canonical.extend_from_slice(&held.variance_minor.to_be_bytes());
     canonical.extend_from_slice(held.counted_by_user_id.as_bytes());
+    if held.till_disconnected {
+        canonical.extend_from_slice(b"till_disconnected");
+    }
     let command = SystemCommand::new(
         "request_variance_approval",
         event_id,
@@ -80,8 +86,9 @@ pub async fn request_variance_approval(
                     sqlx::query(
                         "INSERT INTO workflow.approval_requests \
                          (id, organization_id, kind, subject_id, subject_ref, currency, \
-                          amount_minor, requested_by_user_id, status, created_at, version) \
-                         VALUES ($1, $2, 'till_variance', $3, $4, $5, $6, $7, 'pending', \
+                          amount_minor, requested_by_user_id, needs_step_up, status, \
+                          created_at, version) \
+                         VALUES ($1, $2, 'till_variance', $3, $4, $5, $6, $7, $8, 'pending', \
                                  clock_timestamp(), 1)",
                     )
                     .bind(id)
@@ -90,7 +97,8 @@ pub async fn request_variance_approval(
                     .bind(held.count_id)
                     .bind(&held.currency)
                     .bind(held.variance_minor)
-                    .bind(held.counted_by_user_id),
+                    .bind(held.counted_by_user_id)
+                    .bind(held.till_disconnected),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -536,7 +544,17 @@ pub async fn view_approval_at_till(
 
 /// A request as `decide_approval` locks it: status, kind, subject id and
 /// ref, requester, subject user and version.
-type Pending = (String, String, Uuid, Uuid, Uuid, Option<Uuid>, bool, i32);
+type Pending = (
+    String,
+    String,
+    Uuid,
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    bool,
+    bool,
+    i32,
+);
 
 /// What an approver decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,7 +616,7 @@ pub async fn decide_approval(
         APPROVE,
         command,
         move |tx: &mut CommandTx<Workflow>| {
-            Box::pin(decide(tx, approval_id, verdict, reason.clone()))
+            Box::pin(decide(tx, approval_id, verdict, reason.clone(), false))
         },
     )
     .await
@@ -640,18 +658,21 @@ pub async fn decide_approval_at_till(
         APPROVE,
         command,
         move |tx: &mut CommandTx<Workflow>| {
-            Box::pin(decide(tx, approval_id, verdict, reason.clone()))
+            Box::pin(decide(tx, approval_id, verdict, reason.clone(), true))
         },
     )
     .await
 }
 
-/// The decision itself, for the member the command runs for.
+/// The decision itself, for the member the command runs for. A request that
+/// needs a step-up takes one to approve, unless their PIN was just checked
+/// `at_till`.
 async fn decide(
     tx: &mut CommandTx<Workflow>,
     approval_id: Uuid,
     verdict: Verdict,
     reason: String,
+    at_till: bool,
 ) -> Result<Decision, sqlx::Error> {
     let approver = tx
         .user_id()
@@ -660,7 +681,7 @@ async fn decide(
         .fetch_optional(
             sqlx::query_as(
                 "SELECT status, kind, subject_id, subject_ref, requested_by_user_id, \
-                        subject_user_id, ends_membership, version \
+                        subject_user_id, ends_membership, needs_step_up, version \
                  FROM workflow.approval_requests WHERE id = $1 FOR UPDATE",
             )
             .bind(approval_id),
@@ -674,6 +695,7 @@ async fn decide(
         requester,
         subject_user,
         ends_membership,
+        needs_step_up,
         version,
     )) = request
     else {
@@ -752,6 +774,11 @@ async fn decide(
                 code: "self_approval",
             });
         }
+    }
+    if needs_step_up && !at_till && verdict == Verdict::Approve && !tx.consume_step_up().await? {
+        return Ok(Decision::Refuse {
+            code: "step_up_required",
+        });
     }
     let decided = verdict.status();
     tx.execute(

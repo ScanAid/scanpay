@@ -504,6 +504,11 @@ async fn pos15_a_refund_is_requested_approved_then_paid_out_and_cash_up_subtract
         expected_cash_of(current.till_session_id).await,
         10_000 + 5_500 - 3_000
     );
+    assert_eq!(
+        (current.expected_cash_minor, current.cash_refunds_paid_minor),
+        (None, 3_000),
+        "a cashier sees what they paid back, not what to find"
+    );
     let closed = succeeded(
         db::close_till_session(&pool, &shop.cashier, key(), "req", shop.session, k(12_500)).await,
     );

@@ -467,3 +467,77 @@ async fn u6_the_till_view_shows_each_tills_branch_to_shared() {
             .unwrap();
     assert_eq!(seen, [("T1".to_owned(), default)]);
 }
+
+// Contact details (slice 2d, migration 20270104000000) ----------------------
+
+#[tokio::test]
+async fn slice_2d_a_branchs_contact_details_are_checked_and_stay_in_its_organization() {
+    let one = seed_organization(9_140).await;
+    let two = seed_organization(9_141).await;
+    let (mine, _) = default_branch(&one).await;
+    let (theirs, _) = default_branch(&two).await;
+    let mut conn = producer("shared", &one).await;
+    let set = async |conn: &mut PgConnection, branch: &str, phone: &str, address: &str| {
+        sqlx::query(
+            "UPDATE shared.branches SET phone = $2, address = $3, version = version + 1 \
+             WHERE id = $1::uuid",
+        )
+        .bind(branch)
+        .bind(phone)
+        .bind(address)
+        .execute(conn)
+        .await
+    };
+    let good = set(&mut conn, &mine, "+260211234567", "Plot 5").await;
+    assert_eq!(good.unwrap().rows_affected(), 1);
+    let elsewhere = set(&mut conn, &theirs, "+260211234567", "Plot 5").await;
+    assert_eq!(elsewhere.unwrap().rows_affected(), 0, "R8");
+    for (phone, address) in [
+        ("0211234567", "Plot 5"),
+        ("+260211234567", ""),
+        ("+260211234567", " Plot 5"),
+        ("+260211234567", "a\nb"),
+        ("+260211234567", &"x".repeat(201)),
+    ] {
+        let bad = set(&mut conn, &mine, phone, address).await;
+        assert_eq!(code(bad).as_deref(), Some("23514"), "{phone} {address:?}");
+    }
+}
+
+#[tokio::test]
+async fn slice_2d_receipt_shop_v1_gives_retail_its_own_shops_details_only() {
+    let one = seed_organization(9_142).await;
+    seed_organization(9_143).await;
+    let mut admin = superuser().await;
+    sqlx::query("UPDATE shared.organizations SET tpin = '1002003004' WHERE id = $1::uuid")
+        .bind(&one)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE shared.branches SET phone = '+260211234567', address = 'Plot 5' WHERE organization_id = $1::uuid")
+        .bind(&one)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    const READ: &str = "SELECT business_name, tpin, branch_phone, branch_address \
+                        FROM shared.receipt_shop_v1";
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let mut retail = producer("retail", &one).await;
+    let rows: Vec<Row> = sqlx::query_as(READ).fetch_all(&mut retail).await.unwrap();
+    assert_eq!(
+        rows,
+        [(
+            "Test".to_owned(),
+            Some("1002003004".to_owned()),
+            Some("+260211234567".to_owned()),
+            Some("Plot 5".to_owned())
+        )],
+        "the trading name, and nobody else's row"
+    );
+    let mut nowhere = producer("retail", "").await;
+    let rows: Vec<Row> = sqlx::query_as(READ).fetch_all(&mut nowhere).await.unwrap();
+    assert!(rows.is_empty(), "no context, no rows");
+    let mut organization = producer("organization", &one).await;
+    let refused = sqlx::query(READ).fetch_all(&mut organization).await;
+    assert_eq!(code(refused).as_deref(), Some("42501"));
+}

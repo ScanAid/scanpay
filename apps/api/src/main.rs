@@ -217,7 +217,7 @@ fn api_routes(
     sign_in::routes(SignInState {
         pool: pool.clone(),
         key: key.clone(),
-        delivery,
+        delivery: delivery.clone(),
         limits: sign_in_limits.clone(),
         trusted_proxies: trusted_proxies.clone(),
     })
@@ -236,12 +236,20 @@ fn api_routes(
     .merge(transit_routes::routes(api.clone()))
     .merge(transit_fares::routes(api.clone()))
     .merge(transit_trips::routes(api.clone()))
-    .merge(transit_tickets::routes(api.clone(), recorded_tenders))
-    .merge(restaurant_bills::routes(api.clone(), recorded_tenders))
+    .merge(transit_tickets::routes(
+        api.clone(),
+        recorded_tenders,
+        pepper.clone(),
+    ))
+    .merge(restaurant_bills::routes(
+        api.clone(),
+        recorded_tenders,
+        pepper.clone(),
+    ))
     .merge(restaurant_menu::routes(api.clone()))
     .merge(restaurant_modifiers::routes(api.clone()))
-    .merge(restaurant_orders::routes(api.clone()))
-    .merge(sales::routes(api.clone(), recorded_tenders))
+    .merge(restaurant_orders::routes(api.clone(), pepper.clone()))
+    .merge(sales::routes(api.clone(), recorded_tenders, pepper.clone()))
     .merge(receipts::routes(api.clone()))
     .merge(refunds::routes(api.clone(), pepper.clone()))
     .merge(reports::routes(api.clone()))
@@ -264,6 +272,7 @@ fn api_routes(
         pepper: pepper.clone(),
         till_limits: sign_in_limits,
         trusted_proxies,
+        delivery,
     }))
 }
 

@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 mod common;
 use common::{
-    at_till, k, key, member, options, pool, product, refused, shop, signed_in, succeeded,
-    superuser, user, uuid,
+    at_till, k, key, member, options, pool, product, refused, shop, shop_address, signed_in,
+    succeeded, superuser, user, uuid,
 };
 
 struct Cafe {
@@ -118,7 +118,10 @@ async fn reprint_with(
 #[tokio::test]
 async fn pos08_a_paid_bills_receipt_is_found_by_its_number() {
     let cafe = cafe(10).await;
+    shop_address(cafe.org, "Plot 1").await;
     let (bill, number) = paid_bill(&cafe).await;
+    // Slice 2d: later changes never reach a receipt already issued.
+    shop_address(cafe.org, "Plot 2").await;
 
     let receipt = read(SaleReader::Member(&cafe.owner), &number)
         .await
@@ -133,6 +136,9 @@ async fn pos08_a_paid_bills_receipt_is_found_by_its_number() {
     assert_eq!(receipt["till"]["code"], cafe.till_code.as_str());
     assert!(receipt["organization_name"].is_string(), "{receipt}");
     assert!(receipt["issued_at"].is_string(), "{receipt}");
+    assert_eq!(receipt["tpin"], "1002003004");
+    assert_eq!(receipt["branch_phone"], "+260211234567");
+    assert_eq!(receipt["branch_address"], "Plot 1");
     assert_eq!(receipt["lines"][0]["product_name"], "Soda");
     assert_eq!(receipt["tenders"][0]["change_minor"], 2_000);
     assert_eq!(receipt["reprint_count"], 0);

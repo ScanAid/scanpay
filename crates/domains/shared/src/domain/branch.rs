@@ -2,12 +2,15 @@
 //! and `rename_branch` requests. A branch code is short and upper case, like a
 //! till's; the table's CHECKs say the same.
 
+use scanpay_types::PhoneE164;
 use serde::Serialize;
 
 /// The longest branch name, in characters (Proposed, 05 §2).
 const NAME_MAX_CHARS: usize = 80;
 /// The longest branch code (Proposed, 05 §2).
 const CODE_MAX_CHARS: usize = 8;
+/// The longest branch address, in characters (Proposed, 05 §2).
+const ADDRESS_MAX_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BranchError {
@@ -19,6 +22,12 @@ pub enum BranchError {
     NameTooLong,
     #[error("the branch name contains a control character")]
     ControlCharacter,
+    #[error("an address can't be blank; send null to remove it")]
+    AddressRequired,
+    #[error("the address is longer than 200 characters")]
+    AddressTooLong,
+    #[error("the address contains a control character")]
+    AddressControlCharacter,
 }
 
 impl BranchError {
@@ -29,6 +38,9 @@ impl BranchError {
             Self::NameRequired => "branch_name_required",
             Self::NameTooLong => "branch_name_too_long",
             Self::ControlCharacter => "name_has_control_character",
+            Self::AddressRequired => "branch_address_required",
+            Self::AddressTooLong => "branch_address_too_long",
+            Self::AddressControlCharacter => "address_has_control_character",
         }
     }
 }
@@ -88,7 +100,8 @@ impl NewBranch {
 }
 
 /// A validated new branch name for `rename_branch`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
 pub struct BranchName(String);
 
 impl BranchName {
@@ -98,6 +111,76 @@ impl BranchName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// A branch's address as its receipts print it: one line, trimmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct BranchAddress(String);
+
+impl BranchAddress {
+    pub fn parse(address: &str) -> Result<Self, BranchError> {
+        let address = address.trim();
+        if address.is_empty() {
+            return Err(BranchError::AddressRequired);
+        }
+        if address.chars().any(char::is_control) {
+            return Err(BranchError::AddressControlCharacter);
+        }
+        if address.chars().count() > ADDRESS_MAX_CHARS {
+            return Err(BranchError::AddressTooLong);
+        }
+        Ok(Self(address.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Changes to a branch's contact details (slice 2d). The outer `None` leaves
+/// a detail as it is; `Some(None)` removes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ContactChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<Option<PhoneE164>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<Option<BranchAddress>>,
+}
+
+impl ContactChange {
+    pub fn is_empty(&self) -> bool {
+        self.phone.is_none() && self.address.is_none()
+    }
+}
+
+/// A validated `update_branch` request: at least one change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<BranchName>,
+    #[serde(flatten)]
+    contact: ContactChange,
+}
+
+impl BranchChange {
+    /// `None` if nothing changes.
+    pub fn new(name: Option<BranchName>, contact: ContactChange) -> Option<Self> {
+        (name.is_some() || !contact.is_empty()).then_some(Self { name, contact })
+    }
+
+    pub fn name(&self) -> Option<&BranchName> {
+        self.name.as_ref()
+    }
+
+    pub fn contact(&self) -> &ContactChange {
+        &self.contact
+    }
+
+    /// The request in canonical form, for its fingerprint (05 TX-7).
+    pub fn canonical(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("strings always serialize")
     }
 }
 
@@ -137,5 +220,34 @@ mod tests {
             Err(BranchError::ControlCharacter)
         );
         assert_eq!(BranchName::parse(" Kitwe ").unwrap().as_str(), "Kitwe");
+    }
+
+    #[test]
+    fn an_address_is_trimmed_short_and_printable() {
+        assert_eq!(BranchAddress::parse(" Plot 5 ").unwrap().as_str(), "Plot 5");
+        assert!(BranchAddress::parse(&"é".repeat(200)).is_ok());
+        for (bad, error) in [
+            ("  ".to_owned(), BranchError::AddressRequired),
+            ("x".repeat(201), BranchError::AddressTooLong),
+            ("a\nb".to_owned(), BranchError::AddressControlCharacter),
+        ] {
+            assert_eq!(BranchAddress::parse(&bad), Err(error));
+        }
+    }
+
+    #[test]
+    fn a_change_tells_leaving_a_detail_from_removing_it() {
+        assert_eq!(BranchChange::new(None, ContactChange::default()), None);
+        let change = |contact| BranchChange::new(None, contact).unwrap().canonical();
+        let removed = change(ContactChange {
+            phone: Some(None),
+            ..Default::default()
+        });
+        assert_eq!(removed, br#"{"phone":null}"#);
+        let address = change(ContactChange {
+            address: Some(Some(BranchAddress::parse("Plot 5").unwrap())),
+            ..Default::default()
+        });
+        assert_eq!(address, br#"{"address":"Plot 5"}"#);
     }
 }

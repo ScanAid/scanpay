@@ -3,13 +3,15 @@
 
 use scanpay_tx::{
     Audit, Cashier, Command, CommandError, CommandTx, Completed, Decision, Fingerprint, ReadTx,
-    SignedIn, domain::Retail,
+    domain::Retail,
 };
 use scanpay_types::{Currency, IdempotencyKey, Money};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use super::decider::Decider;
 use super::organization_product::require_product;
+use super::sale::SaleReader;
 use scanpay_types::Product;
 use uuid::Uuid;
 
@@ -561,11 +563,16 @@ const MAY_HAVE_MADE: &str =
 pub(super) async fn dropped_by(
     tx: &mut CommandTx<Retail>,
     possible: &[Uuid],
+    presumed: Option<Uuid>,
     reviewer: Uuid,
     self_reviewed: bool,
 ) -> Result<Result<Option<&'static str>, &'static str>, sqlx::Error> {
     if self_reviewed {
         return Ok(Ok(Some(SELF_REVIEWED)));
+    }
+    let makers = presumed.map_or_else(|| possible.to_vec(), |maker| vec![maker]);
+    if an_owner_decides(tx, &makers, possible, reviewer).await? {
+        return Ok(Err("owner_required"));
     }
     if !possible.contains(&reviewer) {
         return Ok(Ok(None));
@@ -741,6 +748,7 @@ macro_rules! made_in_branch {
         )
     };
 }
+pub(super) use made_in_branch;
 
 /// Whether a held sale of `$table` could still go on the open till session $1
 /// and nobody else's: it is its opener's, of its till and its branch.
@@ -783,6 +791,61 @@ pub(super) async fn own_sales_wait(
         .bind(session),
     )
     .await
+}
+
+/// The rejected sales of `$table` made in till session $1, or that may have
+/// been when the sale names no session that checks out. `$2`: whether to show
+/// what they came to.
+macro_rules! rejected_in {
+    ($table:literal, $kind:literal, $resolution:literal) => {
+        concat!(
+            "SELECT h.sale_id, json_build_object('sale_id', h.sale_id, 'kind', '",
+            $kind,
+            "', 'provisional_reference', h.provisional_ref, \
+               'made_at_ms', (extract(epoch FROM h.made_at) * 1000)::bigint, \
+               'currency', h.currency, \
+               'payable_minor', CASE WHEN $2 THEN h.payable_minor END, \
+               'reject_reason', h.reject_reason, 'resolution', ",
+            $resolution,
+            ")::text AS shown \
+             FROM ",
+            $table,
+            " h JOIN retail.till_sessions s ON s.till_id = h.till_id \
+             WHERE s.id = $1 AND h.status = 'rejected' \
+               AND (h.till_session_ref = s.id \
+                    OR (h.till_session_ref IS NULL AND h.made_at >= s.opened_at \
+                        AND (s.closed_at IS NULL OR h.made_at <= s.closed_at)))"
+        )
+    };
+}
+
+/// The rejected offline sales of `session`, Retail's and Transit's, newest
+/// first, named at its cash-up. `amounts`: whether the caller may see what
+/// they came to, as for the variance.
+pub(super) async fn rejected_in(
+    tx: &mut CommandTx<Retail>,
+    session: Uuid,
+    amounts: bool,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let rows: Vec<(Uuid, String)> = tx
+        .fetch_all(
+            sqlx::query_as(concat!(
+                rejected_in!("retail.held_sales", "sale", "h.resolution"),
+                " UNION ALL ",
+                rejected_in!(
+                    "retail.transit_held_ticket_sales",
+                    "ticket_sale",
+                    "NULL::text"
+                ),
+                " ORDER BY 1 DESC"
+            ))
+            .bind(session)
+            .bind(amounts),
+        )
+        .await?;
+    rows.iter()
+        .map(|(_, text)| serde_json::from_str(text).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+        .collect()
 }
 
 /// Where a synced sale was made.
@@ -867,11 +930,45 @@ pub(super) async fn maker_of(
     if possible.contains(&reviewer) && !sole_active_member(tx).await? {
         return Ok(Err("self_review"));
     }
-    Ok(match named {
+    let maker = match named {
         None => presumed.ok_or("maker_unclear"),
         Some(named) if possible.contains(&named) => Ok(named),
         Some(_) => Err("not_a_possible_maker"),
-    })
+    };
+    if let Ok(maker) = maker
+        && an_owner_decides(tx, &[maker], possible, reviewer).await?
+    {
+        return Ok(Err("owner_required"));
+    }
+    Ok(maker)
+}
+
+/// Whether the decision is an Owner's and `reviewer` isn't one: one of
+/// `makers`, other than them, is a Manager, whose own sale another Manager
+/// doesn't decide (slice 2f). Not when no active Owner is free to (each may
+/// have made it too), so nothing waits for somebody who can't come.
+async fn an_owner_decides(
+    tx: &mut CommandTx<Retail>,
+    makers: &[Uuid],
+    possible: &[Uuid],
+    reviewer: Uuid,
+) -> Result<bool, sqlx::Error> {
+    tx.fetch_scalar(
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                                WHERE user_id = $3 AND role_code = 'owner') \
+                AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                            WHERE user_id = ANY ($1) AND user_id <> $3 \
+                              AND role_code = 'manager') \
+                AND EXISTS (SELECT 1 FROM organization.member_permissions_v1 \
+                            WHERE role_code = 'owner' AND membership_status = 'active' \
+                              AND user_id <> ALL ($2))",
+        )
+        .bind(makers)
+        .bind(possible)
+        .bind(reviewer),
+    )
+    .await
 }
 
 /// The till's open session and its currency, if the sale's maker opened it,
@@ -1062,16 +1159,25 @@ async fn make_sale_from_held(
 /// count already holds it (`Skip`: its units are not taken out again, and
 /// the reviewer is kept in `stock_skips`) or not (`Deduct`). Send the
 /// decision with a new `Idempotency-Key`. Audited.
+///
+/// The reviewer decides on their own phone, with a step-up for this command
+/// and key (`step_up_required`), or at a till with their PIN ([`Decider`]; slice
+/// 2f). A Manager's own sale is an Owner's to decide (`owner_required`).
 pub async fn accept_held_sale(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    decider: impl Into<Decider<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
     stock: Option<StockDecision>,
     made_by: Option<Uuid>,
 ) -> Result<Completed, CommandError> {
-    let canonical = format!("{sale_id}{}", decisions(stock, made_by));
+    let decider = decider.into();
+    let canonical = format!(
+        "{sale_id}{}{}",
+        decisions(stock, made_by),
+        decider.fingerprint()
+    );
     let command = Command::new(
         "accept_held_sale",
         key,
@@ -1080,13 +1186,9 @@ pub async fn accept_held_sale(
     )
     .sensitive()
     .target("held_sale", sale_id);
-    let reviewer = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        REVIEW,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let reviewer = decider.user_id();
+    decider
+        .run(pool, REVIEW, command, move |tx: &mut CommandTx<Retail>| {
             Box::pin(async move {
                 // Retail's lifecycle only (POS-26).
                 if let Some(refusal) = require_product(tx, Product::Retail).await? {
@@ -1169,9 +1271,8 @@ pub async fn accept_held_sale(
                     events,
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// `reject_held_sale` (POS-22; V17): permission `sync.review`, sensitive,
@@ -1182,31 +1283,30 @@ pub async fn accept_held_sale(
 /// provisional receipt stays the customer's, so the shop settles it itself.
 /// Stored refusals: `held_sale_not_found`, `held_sale_not_open`,
 /// `self_review` (who uploaded it, and one who may have made it while someone
-/// else could review it: [`dropped_by`]). Audited.
+/// else could review it: [`dropped_by`]), `owner_required` and
+/// `step_up_required` (as for [`accept_held_sale`]). Audited.
 pub async fn reject_held_sale(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    decider: impl Into<Decider<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
     reason: &str,
 ) -> Result<Completed, CommandError> {
     let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let decider = decider.into();
+    let canonical = format!("{sale_id}\n{reason}{}", decider.fingerprint());
     let command = Command::new(
         "reject_held_sale",
         key,
-        Fingerprint::new(1, format!("{sale_id}\n{reason}").as_bytes()),
+        Fingerprint::new(1, canonical.as_bytes()),
         correlation_id,
     )
     .sensitive()
     .target("held_sale", sale_id);
-    let reviewer = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        REVIEW,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let reviewer = decider.user_id();
+    decider
+        .run(pool, REVIEW, command, move |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
                 // Retail's lifecycle only (POS-26).
@@ -1227,10 +1327,11 @@ pub async fn reject_held_sale(
                     return refuse("self_review");
                 }
                 let possible = &held.possible_makers;
-                let note = match dropped_by(tx, possible, reviewer, self_reviewed).await? {
-                    Ok(note) => note,
-                    Err(code) => return refuse(code),
-                };
+                let note =
+                    match dropped_by(tx, possible, held.maker, reviewer, self_reviewed).await? {
+                        Ok(note) => note,
+                        Err(code) => return refuse(code),
+                    };
                 tx.execute(
                     sqlx::query(
                         "UPDATE retail.held_sales SET status = 'rejected', \
@@ -1259,9 +1360,8 @@ pub async fn reject_held_sale(
                     events: vec![],
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// A review's optional decisions as its command fingerprint takes them;
@@ -1398,10 +1498,11 @@ async fn same_transaction(
 /// take the cash), `till_in_another_branch` (`NewSale`), `maker_unclear`, `not_a_possible_maker` (both, as for
 /// [`accept_held_sale`]), `stock_decision_required` (`Reconcile`, `NewSale`: a count came
 /// after the sale; see [`accept_held_sale`]). Two reviewers at once: the second sees
-/// `held_sale_not_open`. Audited.
+/// `held_sale_not_open`. `owner_required` and `step_up_required` are as for
+/// [`accept_held_sale`]. Audited.
 pub async fn resolve_held_sale(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    decider: impl Into<Decider<'_>>,
     key: IdempotencyKey,
     correlation_id: &str,
     sale_id: Uuid,
@@ -1414,10 +1515,12 @@ pub async fn resolve_held_sale(
         made_by,
     } = resolve;
     let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let decider = decider.into();
     let canonical = format!(
-        "{sale_id}\n{}\n{reason}{}",
+        "{sale_id}\n{}\n{reason}{}{}",
         resolution.requested(),
-        decisions(stock, made_by)
+        decisions(stock, made_by),
+        decider.fingerprint()
     );
     let command = Command::new(
         "resolve_held_sale",
@@ -1427,13 +1530,9 @@ pub async fn resolve_held_sale(
     )
     .sensitive()
     .target("held_sale", sale_id);
-    let reviewer = signed_in.user_id();
-    CommandTx::run_member(
-        pool,
-        signed_in,
-        REVIEW,
-        command,
-        move |tx: &mut CommandTx<Retail>| {
+    let reviewer = decider.user_id();
+    decider
+        .run(pool, REVIEW, command, move |tx: &mut CommandTx<Retail>| {
             let reason = reason.clone();
             Box::pin(async move {
                 // Retail's lifecycle only (POS-26).
@@ -1486,7 +1585,8 @@ pub async fn resolve_held_sale(
                             if resolution == Resolution::Duplicate {
                                 let possible = &held.possible_makers;
                                 let dropped =
-                                    dropped_by(tx, possible, reviewer, self_reviewed).await?;
+                                    dropped_by(tx, possible, held.maker, reviewer, self_reviewed)
+                                        .await?;
                                 match dropped {
                                     Ok(Some(note)) => review = Some(note.to_owned()),
                                     Ok(None) => {}
@@ -1654,9 +1754,8 @@ pub async fn resolve_held_sale(
                     events,
                 })
             })
-        },
-    )
-    .await
+        })
+        .await
 }
 
 /// A page of the review queue.
@@ -1666,7 +1765,28 @@ pub struct HeldPage {
     pub next_cursor: Option<Uuid>,
 }
 
-/// `list_held_sales` (POS-22): permission `sync.review`. Newest first (by
+/// Opens the review queue for `reader`, and the till it is limited to: a
+/// member with `sync.review` reads the organization's, a cashier signed in at
+/// a till (`sale.create`) that till's, which a manager decides there with
+/// their PIN (slice 2f).
+pub(super) async fn begin_queue(
+    pool: &PgPool,
+    reader: &SaleReader<'_>,
+) -> Result<(ReadTx<Retail>, Option<Uuid>), CommandError> {
+    Ok(match reader {
+        SaleReader::Member(signed_in) => {
+            let tx = ReadTx::begin_member(pool, signed_in, Some(REVIEW)).await?;
+            (tx, None)
+        }
+        SaleReader::Terminal(cashier) => {
+            let tx = ReadTx::begin_pos(pool, cashier, Some(CREATE)).await?;
+            (tx, Some(cashier.till_id()))
+        }
+    })
+}
+
+/// `list_held_sales` (POS-22): permission `sync.review`, or a cashier at a
+/// till for that till's ([`begin_queue`]). Newest first (by
 /// sale id, a UUID v7 made when the sale was), a page at a time, optionally
 /// only `held`, `accepted` or `rejected` ones, and optionally only those
 /// made under one provisional reference (two devices can print the same
@@ -1675,13 +1795,13 @@ pub struct HeldPage {
 /// and, once decided, who decided it, when and why.
 pub async fn list_held_sales(
     pool: &PgPool,
-    signed_in: &SignedIn,
+    reader: SaleReader<'_>,
     status: Option<&str>,
     after: Option<Uuid>,
     limit: u16,
     provisional_reference: Option<&str>,
 ) -> Result<HeldPage, CommandError> {
-    let mut tx = ReadTx::<Retail>::begin_member(pool, signed_in, Some(REVIEW)).await?;
+    let (mut tx, till) = begin_queue(pool, &reader).await?;
     let rows: Vec<(Uuid, String)> = tx
         .fetch_all(
             sqlx::query_as(
@@ -1705,12 +1825,14 @@ pub async fn list_held_sales(
                  WHERE ($1::text IS NULL OR h.status = $1) \
                    AND ($2::uuid IS NULL OR h.sale_id < $2) \
                    AND ($4::text IS NULL OR h.provisional_ref = $4) \
+                   AND ($5::uuid IS NULL OR h.till_id = $5) \
                  ORDER BY h.sale_id DESC LIMIT $3"),
             )
             .bind(status)
             .bind(after)
             .bind(i64::from(limit) + 1)
-            .bind(provisional_reference),
+            .bind(provisional_reference)
+            .bind(till),
         )
         .await?;
     tx.finish().await?;

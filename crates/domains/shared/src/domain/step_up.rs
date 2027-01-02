@@ -39,6 +39,19 @@ pub enum StepUpAction {
     /// Suspending or removing an Owner, or an Owner removing themselves
     /// (TEAM-05, decided by Mwapsam 25 Dec 2026).
     ChangeMemberStatus,
+    /// Deciding an offline sale that waits for review, on the reviewer's own
+    /// phone (slice 2f): accepting, rejecting or resolving one.
+    AcceptHeldSale,
+    RejectHeldSale,
+    ResolveHeldSale,
+    AcceptHeldTicketSale,
+    RejectHeldTicketSale,
+    /// Closing a till whose device is lost, on the manager's own phone, and
+    /// voiding what it left open (slice 2c).
+    CloseDisconnectedTill,
+    VoidDisconnectedSale,
+    VoidDisconnectedBill,
+    VoidDisconnectedTicketSale,
 }
 
 impl StepUpAction {
@@ -48,6 +61,15 @@ impl StepUpAction {
             Self::InviteMember => "invite_member",
             Self::DecideApproval => "decide_approval",
             Self::ChangeMemberStatus => "change_member_status",
+            Self::AcceptHeldSale => "accept_held_sale",
+            Self::RejectHeldSale => "reject_held_sale",
+            Self::ResolveHeldSale => "resolve_held_sale",
+            Self::AcceptHeldTicketSale => "accept_held_ticket_sale",
+            Self::RejectHeldTicketSale => "reject_held_ticket_sale",
+            Self::CloseDisconnectedTill => "close_disconnected_till",
+            Self::VoidDisconnectedSale => "void_disconnected_sale",
+            Self::VoidDisconnectedBill => "void_disconnected_bill",
+            Self::VoidDisconnectedTicketSale => "void_disconnected_ticket_sale",
         }
     }
 
@@ -57,6 +79,15 @@ impl StepUpAction {
             Self::InviteMember,
             Self::DecideApproval,
             Self::ChangeMemberStatus,
+            Self::AcceptHeldSale,
+            Self::RejectHeldSale,
+            Self::ResolveHeldSale,
+            Self::AcceptHeldTicketSale,
+            Self::RejectHeldTicketSale,
+            Self::CloseDisconnectedTill,
+            Self::VoidDisconnectedSale,
+            Self::VoidDisconnectedBill,
+            Self::VoidDisconnectedTicketSale,
         ]
         .into_iter()
         .find(|action| action.as_str() == value)
@@ -213,6 +244,17 @@ mod tests {
             (StepUpAction::InviteMember, "invite_member"),
             (StepUpAction::DecideApproval, "decide_approval"),
             (StepUpAction::ChangeMemberStatus, "change_member_status"),
+            (StepUpAction::AcceptHeldSale, "accept_held_sale"),
+            (StepUpAction::RejectHeldSale, "reject_held_sale"),
+            (StepUpAction::ResolveHeldSale, "resolve_held_sale"),
+            (
+                StepUpAction::AcceptHeldTicketSale,
+                "accept_held_ticket_sale",
+            ),
+            (
+                StepUpAction::RejectHeldTicketSale,
+                "reject_held_ticket_sale",
+            ),
         ] {
             assert_eq!(action.as_str(), kind);
             assert_eq!(StepUpAction::parse(kind), Some(action));

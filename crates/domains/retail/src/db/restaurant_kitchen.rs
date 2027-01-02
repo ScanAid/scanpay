@@ -21,6 +21,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::organization_product::{require_product, require_product_for_read};
+use super::restaurant_order::served_at;
 use crate::domain::restaurant_kitchen::{
     Change, KitchenRefusal, LineNow, LineSent, cancel_changes, changes,
 };
@@ -94,6 +95,14 @@ macro_rules! ticket_object {
                    'previous_choices', CASE WHEN prev.seq IS NULL THEN NULL ELSE ",
             choices_of!("prev.seq"),
             " END, \
+                   'note', (SELECT gl.note FROM retail.restaurant_order_lines a \
+                              JOIN retail.restaurant_guest_order_lines gl \
+                                ON gl.organization_id = a.organization_id \
+                               AND gl.guest_order_id = a.guest_order_id \
+                               AND gl.line_no = a.guest_line_no \
+                             WHERE a.organization_id = k.organization_id \
+                               AND a.order_id = k.order_id AND a.line_no = k.line_no \
+                               AND a.guest_order_id IS NOT NULL), \
                    'reason', r.reason) ORDER BY k.line_no) \
                  FROM retail.restaurant_kitchen_ticket_lines k \
                  JOIN retail.restaurant_order_lines r \
@@ -169,14 +178,16 @@ pub async fn send_order(
                 let organization = tx.organization_id().as_uuid();
                 let order: Option<(String, Uuid, Uuid)> = tx
                     .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT o.status, s.id, s.branch_ref \
+                        sqlx::query_as(concat!(
+                            "SELECT o.status, ts.id, ts.branch_ref \
                              FROM retail.restaurant_orders o \
-                             JOIN retail.till_sessions s \
-                               ON s.id = o.till_session_id \
-                              AND s.organization_id = o.organization_id \
-                             WHERE o.id = $1 AND s.till_id = $2 FOR UPDATE OF o",
-                        )
+                             JOIN retail.till_sessions ts \
+                               ON ts.id = o.till_session_id \
+                              AND ts.organization_id = o.organization_id \
+                             WHERE o.id = $1 AND ",
+                            served_at!("$2"),
+                            " FOR UPDATE OF o"
+                        ))
                         .bind(order_id)
                         .bind(till),
                     )
@@ -205,9 +216,11 @@ pub async fn send_order(
                         order_id,
                         session,
                         branch,
-                        user,
-                        device: Some(device),
-                        cashier_session: Some(cashier_session),
+                        sender: Sender::Staff {
+                            user,
+                            device: Some(device),
+                            cashier_session: Some(cashier_session),
+                        },
                         cancel_reason: None,
                     },
                     &lines,
@@ -291,15 +304,26 @@ async fn lines_of(
     Ok((now, sent))
 }
 
+/// Who a ticket is from: staff, with their device and cashier session at a
+/// till, or a guest's order (V32, M3).
+enum Sender {
+    Staff {
+        user: Uuid,
+        device: Option<Uuid>,
+        cashier_session: Option<Uuid>,
+    },
+    Guest {
+        order: Uuid,
+    },
+}
+
 /// Who sends a ticket, for which order, and (for a cancel) why.
 struct Ticket {
     organization: Uuid,
     order_id: Uuid,
     session: Uuid,
     branch: Uuid,
-    user: Uuid,
-    device: Option<Uuid>,
-    cashier_session: Option<Uuid>,
+    sender: Sender,
     /// `Some` makes it the order's cancel ticket.
     cancel_reason: Option<String>,
 }
@@ -336,6 +360,14 @@ async fn write_ticket(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let id = Uuid::now_v7();
+    let (user, device, cashier_session, guest_order) = match ticket.sender {
+        Sender::Staff {
+            user,
+            device,
+            cashier_session,
+        } => (Some(user), device, cashier_session, None),
+        Sender::Guest { order } => (None, None, None, Some(order)),
+    };
     let kind = if ticket.cancel_reason.is_some() {
         "cancel"
     } else {
@@ -346,8 +378,8 @@ async fn write_ticket(
             "INSERT INTO retail.restaurant_kitchen_tickets \
                (organization_id, id, order_id, ticket_no, branch_ref, feed_no, \
                 till_session_ref, sent_by_user_id, device_ref, cashier_session_ref, \
-                sent_at, kind, cancel_reason) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp(), $11, $12)",
+                sent_at, kind, cancel_reason, guest_order_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp(), $11, $12, $13)",
         )
         .bind(ticket.organization)
         .bind(id)
@@ -356,11 +388,12 @@ async fn write_ticket(
         .bind(ticket.branch)
         .bind(feed_no)
         .bind(ticket.session)
-        .bind(ticket.user)
-        .bind(ticket.device)
-        .bind(ticket.cashier_session)
+        .bind(user)
+        .bind(device)
+        .bind(cashier_session)
         .bind(kind)
-        .bind(ticket.cancel_reason.as_deref()),
+        .bind(ticket.cancel_reason.as_deref())
+        .bind(guest_order),
     )
     .await?;
     let line_nos: Vec<i16> = lines.iter().map(|c| c.line_no).collect();
@@ -388,6 +421,33 @@ async fn write_ticket(
     )
     .await?;
     Ok(id)
+}
+
+/// Sends the kitchen what a guest's accepted order just put on the table's
+/// order (V32, M3), with anything staff had added and not sent.
+pub(super) async fn send_guest_order(
+    tx: &mut CommandTx<Retail>,
+    order_id: Uuid,
+    session: Uuid,
+    branch: Uuid,
+    guest_order: Uuid,
+) -> Result<(), sqlx::Error> {
+    let organization = tx.organization_id().as_uuid();
+    let (now, sent) = lines_of(tx, organization, order_id).await?;
+    write_ticket(
+        tx,
+        &Ticket {
+            organization,
+            order_id,
+            session,
+            branch,
+            sender: Sender::Guest { order: guest_order },
+            cancel_reason: None,
+        },
+        &changes(&now, &sent),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Tells the kitchen an order was just cancelled (V5, decided by Mwapsam 27
@@ -430,9 +490,11 @@ pub(super) async fn tell_kitchen_cancelled(
             order_id,
             session,
             branch,
-            user,
-            device,
-            cashier_session,
+            sender: Sender::Staff {
+                user,
+                device,
+                cashier_session,
+            },
             cancel_reason: Some(reason.to_owned()),
         },
         &lines,
@@ -458,11 +520,12 @@ pub async fn list_order_tickets(
                 ticket_object!(),
                 " ORDER BY t.ticket_no)",
                 tickets_from!(),
-                "WHERE t.order_id = ord.id), '[]'::json))::text \
-                 FROM retail.restaurant_orders ord \
+                "WHERE t.order_id = $1), '[]'::json))::text \
+                 FROM retail.restaurant_orders o \
                  JOIN retail.till_sessions ts \
-                   ON ts.id = ord.till_session_id AND ts.organization_id = ord.organization_id \
-                 WHERE ord.id = $1 AND ts.till_id = $2"
+                   ON ts.id = o.till_session_id AND ts.organization_id = o.organization_id \
+                 WHERE o.id = $1 AND ",
+                served_at!("$2")
             ))
             .bind(order_id)
             .bind(cashier.till_id()),

@@ -413,3 +413,38 @@ async fn dec37_a_matching_recount_ends_the_pending_request_so_it_cannot_be_appro
         .await
         .expect("a session with no pending request is not an error");
 }
+
+#[tokio::test]
+async fn slice_2c_a_disconnected_tills_difference_is_approved_with_a_step_up() {
+    let pool = pool().await;
+    let owner = user(4000).await;
+    let org = shop(&owner).await;
+    let manager = member(org, 4001, "manager").await;
+    let as_owner = bound(&pool, &owner, org).await;
+    let open = async || {
+        let (session, count) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut event = held(org, session, count, manager.user_id);
+        event.payload["till_disconnected"] = json!(true);
+        consumers::till_session_variance_held(&pool, &event)
+            .await
+            .unwrap();
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM workflow.approval_requests WHERE subject_ref = $1",
+        )
+        .bind(count)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+    };
+    let (approval, other) = (open().await, open().await);
+    let decide = async |id, key, verdict| {
+        db::decide_approval(&pool, &as_owner, key, "req", id, verdict, &reason()).await
+    };
+    let unconfirmed = decide(approval, key(4001), Verdict::Approve).await;
+    assert_eq!(refused(unconfirmed), "step_up_required");
+    assert_eq!(status_of(approval).await, "pending");
+    testing::seed_step_up(&options().await, &as_owner, "decide_approval", key(4002)).await;
+    succeeded(decide(approval, key(4002), Verdict::Approve).await);
+    // Turning one down closes nothing, so it takes none.
+    succeeded(decide(other, key(4003), Verdict::Reject).await);
+}

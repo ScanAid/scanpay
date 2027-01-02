@@ -57,6 +57,10 @@ pub struct CodeNotSent;
 /// sandbox or live (`crate::sms`).
 pub trait CodeSender: Send + Sync {
     fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a>;
+
+    /// Texts a manager that an offline sale waits for them and a till can't
+    /// close until it is decided (slice 2f).
+    fn alert<'a>(&'a self, phone: &'a PhoneE164) -> SendFuture<'a>;
 }
 
 /// How codes reach people (decided 17 Dec 2026).
@@ -391,6 +395,10 @@ mod tests {
                 .push((phone.as_str().to_owned(), code.as_str().to_owned()));
             Box::pin(async { Ok(()) })
         }
+
+        fn alert<'a>(&'a self, _: &'a PhoneE164) -> SendFuture<'a> {
+            unreachable!("sign-in alerts nobody")
+        }
     }
 
     impl Captured {
@@ -420,6 +428,10 @@ mod tests {
 
     impl CodeSender for Failing {
         fn send<'a>(&'a self, _: &'a PhoneE164, _: &'a OtpCode) -> SendFuture<'a> {
+            Box::pin(async { Err(CodeNotSent) })
+        }
+
+        fn alert<'a>(&'a self, _: &'a PhoneE164) -> SendFuture<'a> {
             Box::pin(async { Err(CodeNotSent) })
         }
     }

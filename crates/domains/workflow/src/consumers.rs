@@ -37,6 +37,11 @@ fn held(payload: &Value) -> Result<HeldVariance, ConsumeError> {
         currency,
         variance_minor,
         counted_by_user_id: uuid_field(payload, "counted_by_user_id")?,
+        // Absent from an ordinary count, and from events before slice 2c.
+        till_disconnected: match payload.get("till_disconnected") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(ConsumeError::Malformed)?,
+        },
     })
 }
 

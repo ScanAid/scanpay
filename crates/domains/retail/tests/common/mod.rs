@@ -75,6 +75,14 @@ pub fn key() -> IdempotencyKey {
     Uuid::now_v7().to_string().parse().unwrap()
 }
 
+/// A fresh key for `who`'s command `action`, with their step-up on it, as the
+/// app asks for before a decision on the member's own phone.
+pub async fn confirmed(who: &SignedIn, action: &str) -> IdempotencyKey {
+    let key = key();
+    testing::seed_step_up(&options().await, who, action, key).await;
+    key
+}
+
 pub fn k(ngwee: i64) -> Money {
     cash_amount(ngwee, "ZMW").unwrap()
 }
@@ -354,6 +362,24 @@ pub fn id_at(ms: i64) -> Uuid {
 
 pub fn rand_bits() -> u64 {
     Uuid::now_v7().as_u128() as u64 & 0x3fff_ffff_ffff_ffff
+}
+
+pub async fn shop_address(org: OrganizationId, address: &str) {
+    let mut conn = superuser().await;
+    sqlx::query("UPDATE shared.organizations SET tpin = '1002003004' WHERE id = $1")
+        .bind(org.as_uuid())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE shared.branches SET phone = '+260211234567', address = $2 \
+         WHERE organization_id = $1",
+    )
+    .bind(org.as_uuid())
+    .bind(address)
+    .execute(&mut conn)
+    .await
+    .unwrap();
 }
 
 pub async fn till_code(org: OrganizationId) -> String {

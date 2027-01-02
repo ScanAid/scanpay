@@ -28,9 +28,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::SaleReader;
+use super::decider::{Decider, disconnected_till};
 use super::organization_product::{require_product, require_product_for_read};
+use super::receipt_shop::issue_receipt_number;
 use super::sale::{canonical_tender, currency};
-use crate::domain::sale::{TenderIntent, TenderKind, receipt_number};
+use crate::domain::sale::{TenderIntent, TenderKind};
 use crate::domain::tax::{self, TaxRate};
 use crate::domain::transit::{Leg, SeatNo, TicketRequest};
 use crate::domain::transit_ticket::{
@@ -690,24 +692,7 @@ pub(super) async fn complete_ticket_sale(
     sale_id: Uuid,
     total: Money,
 ) -> Result<Event, sqlx::Error> {
-    let (till_code, seq): (String, i64) = tx
-        .fetch_optional(
-            sqlx::query_as(
-                "SELECT code, next_receipt_seq FROM retail.tills \
-                 WHERE id = $1 FOR UPDATE",
-            )
-            .bind(till),
-        )
-        .await?
-        .ok_or_else(|| sqlx::Error::Protocol("a ticket sale's till is missing".into()))?;
-    tx.execute(
-        sqlx::query(
-            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-             WHERE id = $1",
-        )
-        .bind(till),
-    )
-    .await?;
+    let number = issue_receipt_number(tx, till).await?;
     tx.execute(
         sqlx::query(
             "UPDATE retail.transit_ticket_sales \
@@ -716,7 +701,7 @@ pub(super) async fn complete_ticket_sale(
              WHERE id = $1",
         )
         .bind(sale_id)
-        .bind(receipt_number(&till_code, seq)),
+        .bind(number),
     )
     .await?;
     tx.execute(
@@ -786,49 +771,103 @@ pub async fn void_ticket_sale(
         cashier,
         CREATE,
         command,
-        |tx: &mut CommandTx<Retail>| {
-            let reason = reason.clone();
-            Box::pin(async move {
-                if let Some(refusal) = require_product(tx, Product::Transit).await? {
-                    return Ok(refusal);
-                }
-                let Some(sale) = lock_sale(tx, till, sale_id).await? else {
-                    return refuse("ticket_sale_not_found");
-                };
-                let creator = sale.creator == user;
-                let manages = !creator && holds_till_manage(tx, user).await?;
-                if let Err(refusal) = check_may_void(sale.status, sale.tenders, creator, manages) {
-                    return refuse(refusal.code());
-                }
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.transit_ticket_sales \
+        |tx: &mut CommandTx<Retail>| Box::pin(void_at(tx, till, user, sale_id, reason.clone())),
+    )
+    .await
+}
+
+/// `void_disconnected_ticket_sale` (slice 2c; Mwapsam, 2 Jan 2027): an Owner or Manager
+/// voids what a disconnected till left open, so its session can close, on
+/// their own phone with a step-up (`step_up_required`) or at another till with
+/// their PIN. By [`void_ticket_sale`]'s rules, and `till_still_connected` while the
+/// till has an active device.
+pub async fn void_disconnected_ticket_sale(
+    pool: &PgPool,
+    decider: impl Into<Decider<'_>>,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let decider = decider.into();
+    let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let canonical = format!("{sale_id}\n{reason}{}", decider.fingerprint());
+    let command = Command::new(
+        "void_disconnected_ticket_sale",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    );
+    let user = decider.user_id();
+    decider
+        .run(
+            pool,
+            "till.manage",
+            command,
+            move |tx: &mut CommandTx<Retail>| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let till = disconnected_till(
+                        tx,
+                        "SELECT till_id FROM retail.transit_ticket_sales WHERE id = $1",
+                        sale_id,
+                        "ticket_sale_not_found",
+                    )
+                    .await?;
+                    match till {
+                        Ok(till) => void_at(tx, till, user, sale_id, reason).await,
+                        Err(code) => refuse(code),
+                    }
+                })
+            },
+        )
+        .await
+}
+
+/// The void itself, of a sale of `till`, as [`void_ticket_sale`] says.
+async fn void_at(
+    tx: &mut CommandTx<Retail>,
+    till: Uuid,
+    user: Uuid,
+    sale_id: Uuid,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    if let Some(refusal) = require_product(tx, Product::Transit).await? {
+        return Ok(refusal);
+    }
+    let Some(sale) = lock_sale(tx, till, sale_id).await? else {
+        return refuse("ticket_sale_not_found");
+    };
+    let creator = sale.creator == user;
+    let manages = !creator && holds_till_manage(tx, user).await?;
+    if let Err(refusal) = check_may_void(sale.status, sale.tenders, creator, manages) {
+        return refuse(refusal.code());
+    }
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.transit_ticket_sales \
                          SET status = 'voided', void_reason = $2, voided_by_user_id = $3, \
                              voided_at = clock_timestamp(), version = version + 1 \
                          WHERE id = $1",
-                    )
-                    .bind(sale_id)
-                    .bind(&reason)
-                    .bind(user),
-                )
-                .await?;
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.transit_tickets SET status = 'voided', \
-                         version = version + 1 WHERE sale_id = $1",
-                    )
-                    .bind(sale_id),
-                )
-                .await?;
-                Ok(Decision::Commit {
-                    result: shown(tx, sale_id).await?,
-                    audit: Audit::new("void_ticket_sale", "transit_ticket_sale", sale_id),
-                    events: vec![],
-                })
-            })
-        },
+        )
+        .bind(sale_id)
+        .bind(&reason)
+        .bind(user),
     )
-    .await
+    .await?;
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.transit_tickets SET status = 'voided', \
+                         version = version + 1 WHERE sale_id = $1",
+        )
+        .bind(sale_id),
+    )
+    .await?;
+    Ok(Decision::Commit {
+        result: shown(tx, sale_id).await?,
+        audit: Audit::new("void_ticket_sale", "transit_ticket_sale", sale_id),
+        events: vec![],
+    })
 }
 
 /// One ticket sale of the cashier's till, as it stands, or none (also for

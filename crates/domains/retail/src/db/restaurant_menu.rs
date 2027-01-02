@@ -186,23 +186,19 @@ pub(super) async fn offered(
         .collect())
 }
 
-/// Whether the dish is off today in the order's branch.
+/// Whether the dish is off today in `branch`.
 pub(super) async fn is_off_today(
     tx: &mut CommandTx<Retail>,
-    order: Uuid,
+    branch: Uuid,
     product: Uuid,
 ) -> Result<bool, sqlx::Error> {
     tx.fetch_scalar(
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM retail.restaurant_menu_absences a \
-               JOIN retail.till_sessions s \
-                 ON s.organization_id = a.organization_id AND s.branch_ref = a.branch_ref \
-               JOIN retail.restaurant_orders o \
-                 ON o.organization_id = s.organization_id AND o.till_session_id = s.id \
-             WHERE o.id = $1 AND a.product_ref = $2 AND a.ended_at IS NULL \
+             WHERE a.branch_ref = $1 AND a.product_ref = $2 AND a.ended_at IS NULL \
                AND a.day = (clock_timestamp() AT TIME ZONE 'Africa/Lusaka')::date)",
         )
-        .bind(order)
+        .bind(branch)
         .bind(product),
     )
     .await

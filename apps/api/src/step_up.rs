@@ -185,6 +185,27 @@ async fn step_up(
     }
 }
 
+/// Records a step-up by the holder of `bearer` for their command `action` with
+/// idempotency key `key`, as `POST /v1/sessions/step-up` does, for tests of
+/// the commands that take one.
+#[cfg(test)]
+pub(crate) async fn stepped_up(
+    options: &sqlx::postgres::PgConnectOptions,
+    bearer: &str,
+    action: &str,
+    key: &str,
+) {
+    use scanpay_tx::testing;
+
+    let pool = testing::app_pool(options, 1).await;
+    let token: scanpay_tx::AccessToken = bearer.strip_prefix("Bearer ").unwrap().parse().unwrap();
+    let caller = scanpay_tx::authenticate(&pool, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    testing::seed_step_up(options, &caller, action, key.parse().unwrap()).await;
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{

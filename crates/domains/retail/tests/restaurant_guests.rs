@@ -1,0 +1,836 @@
+//! V32, M3 (decided by Mwapsam 31 Dec 2026): guests order from their own
+//! phones with the code on their table. A phone's first order waits for staff;
+//! later ones go straight to the kitchen. A guest may hold a share of their
+//! table's bill, and never starts or records a payment. Against real
+//! PostgreSQL with the real roles.
+//!
+//! Needs `SCANPAY_TEST_ADMIN_URL`. Uses `scanpay_retail_restaurant_guests_test`.
+
+use scanpay_retail::{
+    db::{self, CodeFor},
+    domain::{
+        product::ProductChange,
+        restaurant::TableName,
+        restaurant_bill_share::{ShareItem, ShareRequest},
+        restaurant_guest::{GuestLine, GuestSetting},
+        sale::{RecordedMethod, TenderIntent, TenderKind},
+    },
+};
+use scanpay_tx::{
+    Cashier, CommandError, Completed, GuestCaller, GuestToken, SignedIn, authenticate_guest,
+    find_table_code, testing,
+};
+use scanpay_types::{OrganizationId, Product};
+use serde_json::Value;
+use uuid::Uuid;
+
+mod common;
+use common::{
+    at_till, k, key, member, options, pool, product, refused, signed_in, succeeded, superuser,
+    user, uuid,
+};
+
+struct Cafe {
+    org: OrganizationId,
+    owner: SignedIn,
+    branch: Uuid,
+    till: Uuid,
+    session: Uuid,
+    /// Opened the till that takes guests' orders.
+    host: Cashier,
+    /// At another till of the branch, whose session isn't open.
+    waiter: Cashier,
+    soda: Uuid,
+    bream: Uuid,
+    table: Uuid,
+    code: String,
+}
+
+async fn table(owner: &SignedIn, name: &str) -> Uuid {
+    let name = TableName::parse(name).unwrap();
+    let made = db::create_restaurant_table(&pool().await, owner, key(), "req", &name, None).await;
+    uuid(&succeeded(made), "table_id")
+}
+
+async fn code(owner: &SignedIn, code_for: CodeFor) -> String {
+    let made = db::replace_table_code(&pool().await, owner, key(), "req", code_for).await;
+    succeeded(made)["code"].as_str().unwrap().to_owned()
+}
+
+async fn set(
+    owner: &SignedIn,
+    branch: Uuid,
+    version: i32,
+    setting: GuestSetting,
+) -> Result<Completed, CommandError> {
+    db::set_guest_settings(&pool().await, owner, key(), "req", branch, version, setting).await
+}
+
+/// A cafe whose guests can order, with users `n` to `n + 2`.
+async fn cafe(n: u32) -> Cafe {
+    let pool = pool().await;
+    let options = options().await;
+    let owner_user = user(n).await;
+    let org = testing::seed_organization(&options, owner_user.user_id, "active").await;
+    testing::seed_product(&options, org, Product::Restaurant).await;
+    let till = testing::seed_till(&options, org).await;
+    let other_till = testing::seed_till(&options, org).await;
+    let host = at_till(&pool, &member(org, n + 1, "cashier").await, org, till).await;
+    let waiter = at_till(&pool, &member(org, n + 2, "cashier").await, org, other_till).await;
+    let opened =
+        succeeded(db::open_till_session(&pool, &host, key(), "req", till, k(10_000)).await);
+    let owner = signed_in(&pool, &owner_user, org).await;
+    let branch: Uuid = sqlx::query_scalar("SELECT branch_ref FROM retail.tills WHERE id = $1")
+        .bind(till)
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap();
+    let table = table(&owner, "Table 1").await;
+    let code = code(&owner, CodeFor::Table(table)).await;
+    succeeded(set(&owner, branch, 0, GuestSetting::Order { till }).await);
+    Cafe {
+        org,
+        owner,
+        branch,
+        till,
+        session: uuid(&opened, "till_session_id"),
+        host,
+        waiter,
+        soda: product(org, "Soda", 1_500).await,
+        bream: product(org, "Bream", 5_000).await,
+        table,
+        code,
+    }
+}
+
+/// A new phone's token.
+fn phone() -> GuestToken {
+    let text = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    text[21..].parse().unwrap()
+}
+
+fn dish(product: Uuid, quantity: u32) -> GuestLine {
+    GuestLine {
+        product,
+        quantity,
+        modifiers: vec![],
+        options: vec![],
+        note: None,
+    }
+}
+
+/// Who the API finds behind a token and a code: the phone once it has
+/// ordered, else the code.
+async fn caller(code: &str, token: &GuestToken) -> Option<GuestCaller> {
+    let pool = pool().await;
+    if let Some(guest) = authenticate_guest(&pool, token).await.unwrap() {
+        return Some(GuestCaller::Seated(guest));
+    }
+    find_table_code(&pool, &code.parse().unwrap())
+        .await
+        .unwrap()
+        .map(GuestCaller::AtTable)
+}
+
+async fn send_as(
+    code: &str,
+    token: &GuestToken,
+    id: Uuid,
+    lines: Vec<GuestLine>,
+) -> Result<Completed, CommandError> {
+    let caller = caller(code, token).await.expect("the code works");
+    db::send_guest_order(&pool().await, &caller, token, "req", id, lines).await
+}
+
+async fn send(
+    cafe: &Cafe,
+    token: &GuestToken,
+    lines: Vec<GuestLine>,
+) -> Result<Completed, CommandError> {
+    send_as(&cafe.code, token, Uuid::now_v7(), lines).await
+}
+
+/// A phone's order that is stored, and its id.
+async fn sent(cafe: &Cafe, token: &GuestToken, lines: Vec<GuestLine>) -> Uuid {
+    uuid(&succeeded(send(cafe, token, lines).await), "guest_order_id")
+}
+
+async fn confirm(who: &Cashier, order: Uuid) -> Result<Completed, CommandError> {
+    db::confirm_guest_order(&pool().await, who, key(), "req", order).await
+}
+
+async fn refuse(who: &Cashier, order: Uuid, block: bool) -> Result<Completed, CommandError> {
+    db::refuse_guest_order(&pool().await, who, key(), "req", order, "Not seated", block).await
+}
+
+async fn sitting(token: &GuestToken) -> Value {
+    let pool = pool().await;
+    let guest = authenticate_guest(&pool, token).await.unwrap().unwrap();
+    db::read_guest_sitting(&pool, guest).await.unwrap()
+}
+
+/// The table's order, once staff confirmed someone there.
+async fn order_of(cafe: &Cafe) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM retail.restaurant_orders WHERE table_id = $1 \
+         AND status IN ('open', 'billed')",
+    )
+    .bind(cafe.table)
+    .fetch_optional(&mut superuser().await)
+    .await
+    .unwrap()
+}
+
+async fn count(cafe: &Cafe, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(cafe.org.as_uuid())
+        .fetch_one(&mut superuser().await)
+        .await
+        .unwrap()
+}
+
+/// A phone staff confirmed, with one bream ordered, and the table's order.
+async fn seated(cafe: &Cafe) -> (GuestToken, Uuid) {
+    let token = phone();
+    let first = sent(cafe, &token, vec![dish(cafe.bream, 1)]).await;
+    succeeded(confirm(&cafe.waiter, first).await);
+    (
+        token,
+        order_of(cafe).await.expect("the table has its order"),
+    )
+}
+
+#[tokio::test]
+async fn v32_a_first_order_waits_for_staff_and_the_next_goes_straight_to_the_kitchen() {
+    let cafe = cafe(10).await;
+    let pool = pool().await;
+    let token = phone();
+    let with_note = GuestLine {
+        note: Some(" No salt ".into()),
+        ..dish(cafe.bream, 2)
+    };
+    let first = succeeded(send(&cafe, &token, vec![with_note, dish(cafe.soda, 1)]).await);
+    assert_eq!(first["state"], "waiting", "{first}");
+    assert_eq!(first["total_minor"], 11_500);
+    assert_eq!(first["lines"][0]["note"], "No salt");
+    assert_eq!(order_of(&cafe).await, None, "nothing is on the table yet");
+    let feed = db::kitchen_feed(&pool, &cafe.host, 0, 10).await.unwrap();
+    assert_eq!(feed["tickets"].as_array().unwrap().len(), 0);
+    let waiting = db::list_waiting_guest_orders(&pool, &cafe.waiter).await;
+    assert_eq!(waiting.unwrap(), vec![first.clone()], "at any till here");
+
+    let id = uuid(&first, "guest_order_id");
+    let confirmed = succeeded(confirm(&cafe.waiter, id).await);
+    assert_eq!(confirmed["state"], "accepted");
+    assert_eq!(succeeded(confirm(&cafe.host, id).await), confirmed, "again");
+    let order = order_of(&cafe).await.unwrap();
+    let shown = db::get_order(&pool, &cafe.host, order)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["total_minor"], 11_500);
+    assert_eq!(shown["till_session_id"], cafe.session.to_string());
+    let feed = db::kitchen_feed(&pool, &cafe.host, 0, 10).await.unwrap();
+    let lines = feed["tickets"][0]["lines"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 2, "{feed}");
+    assert!(lines.iter().any(|l| l["note"] == "No salt"), "{feed}");
+
+    let next = succeeded(send(&cafe, &token, vec![dish(cafe.soda, 3)]).await);
+    assert_eq!(next["state"], "accepted", "no one confirms it again");
+    let shown = db::get_order(&pool, &cafe.host, order)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["total_minor"], 16_000);
+    let feed = db::kitchen_feed(&pool, &cafe.host, 0, 10).await.unwrap();
+    assert_eq!(feed["tickets"].as_array().unwrap().len(), 2);
+    let mine = sitting(&token).await;
+    assert_eq!(mine["confirmed"], true);
+    assert_eq!(mine["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(mine["bill"], Value::Null);
+}
+
+#[tokio::test]
+async fn v32_each_phone_waits_once_and_joins_the_tables_one_order() {
+    let cafe = cafe(20).await;
+    let (_, order) = seated(&cafe).await;
+    let friend = phone();
+    let theirs = succeeded(send(&cafe, &friend, vec![dish(cafe.soda, 1)]).await);
+    assert_eq!(theirs["state"], "waiting", "a new phone, unseen by staff");
+    assert_eq!(
+        refused(send(&cafe, &friend, vec![dish(cafe.soda, 1)]).await),
+        "order_waiting"
+    );
+    succeeded(confirm(&cafe.host, uuid(&theirs, "guest_order_id")).await);
+    assert_eq!(order_of(&cafe).await, Some(order));
+    let mine = sitting(&friend).await;
+    assert_eq!(
+        mine["orders"].as_array().unwrap().len(),
+        1,
+        "only this phone's: {mine}"
+    );
+}
+
+#[tokio::test]
+async fn v32_the_same_order_twice_is_one_and_an_id_is_never_reused() {
+    let cafe = cafe(30).await;
+    let (token, id) = (phone(), Uuid::now_v7());
+    let one = async |token, lines| send_as(&cafe.code, token, id, lines).await;
+    let first = succeeded(one(&token, vec![dish(cafe.soda, 1)]).await);
+    assert_eq!(
+        succeeded(one(&token, vec![dish(cafe.soda, 1)]).await),
+        first,
+        "now as a phone, no longer as a code"
+    );
+    for (token, lines) in [
+        (&token, vec![dish(cafe.soda, 2)]),
+        (&phone(), vec![dish(cafe.soda, 1)]),
+    ] {
+        assert!(matches!(
+            one(token, lines).await,
+            Err(CommandError::IdempotencyConflict)
+        ));
+    }
+    let orders = "SELECT count(*) FROM retail.restaurant_guest_orders WHERE organization_id = $1";
+    assert_eq!(count(&cafe, orders).await, 1);
+    let old: Uuid = "0193b3a7-0000-7000-8000-000000000001".parse().unwrap();
+    assert_eq!(
+        refused(send_as(&cafe.code, &phone(), old, vec![dish(cafe.soda, 1)]).await),
+        "order_id_invalid"
+    );
+}
+
+#[tokio::test]
+async fn v32_what_a_scan_cannot_order() {
+    let cafe = cafe(40).await;
+    let pool = pool().await;
+    let soda = || vec![dish(cafe.soda, 1)];
+    let menu = code(
+        &cafe.owner,
+        CodeFor::Menu {
+            branch: cafe.branch,
+        },
+    )
+    .await;
+    let by_menu = send_as(&menu, &phone(), Uuid::now_v7(), soda()).await;
+    assert_eq!(refused(by_menu), "table_code_required");
+    let nothing = send(&cafe, &phone(), vec![dish(Uuid::now_v7(), 1)]).await;
+    assert_eq!(refused(nothing), "product_not_found");
+    succeeded(
+        db::take_dish_off_today(
+            &pool,
+            &cafe.owner,
+            key(),
+            "req",
+            cafe.bream,
+            Some(cafe.branch),
+        )
+        .await,
+    );
+    let off = send(
+        &cafe,
+        &phone(),
+        vec![dish(cafe.soda, 1), dish(cafe.bream, 1)],
+    )
+    .await;
+    assert_eq!(refused(off), "dish_off_today");
+    let sittings = "SELECT count(*) FROM retail.restaurant_sittings WHERE organization_id = $1";
+    assert_eq!(
+        count(&cafe, sittings).await,
+        0,
+        "a refused order seats no one"
+    );
+
+    // A table staff already serve keeps to staff.
+    let order = Uuid::now_v7();
+    succeeded(db::open_order(&pool, &cafe.host, "req", order, Some(cafe.table)).await);
+    assert_eq!(
+        refused(send(&cafe, &phone(), soda()).await),
+        "table_served_by_staff"
+    );
+    succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", order, "left").await);
+
+    // Off, and the till not open.
+    succeeded(set(&cafe.owner, cafe.branch, 1, GuestSetting::Menu).await);
+    assert_eq!(
+        refused(send(&cafe, &phone(), soda()).await),
+        "ordering_closed"
+    );
+    let till = cafe.till;
+    succeeded(set(&cafe.owner, cafe.branch, 2, GuestSetting::Order { till }).await);
+    succeeded(
+        db::close_till_session(&pool, &cafe.host, key(), "req", cafe.session, k(10_000)).await,
+    );
+    assert_eq!(
+        refused(send(&cafe, &phone(), soda()).await),
+        "ordering_closed"
+    );
+}
+
+#[tokio::test]
+async fn v32_a_replaced_code_stops_at_once_and_who_is_seated_stays() {
+    let cafe = cafe(50).await;
+    let (token, _) = seated(&cafe).await;
+    let held = caller(&cafe.code, &phone()).await.unwrap();
+    let new = code(&cafe.owner, CodeFor::Table(cafe.table)).await;
+    assert_ne!(new, cafe.code);
+    assert!(caller(&cafe.code, &phone()).await.is_none(), "gone");
+    // Looked up just before it was replaced.
+    let late = db::send_guest_order(
+        &pool().await,
+        &held,
+        &phone(),
+        "req",
+        Uuid::now_v7(),
+        vec![dish(cafe.soda, 1)],
+    )
+    .await;
+    assert_eq!(refused(late), "code_not_found");
+    let next = succeeded(send(&cafe, &token, vec![dish(cafe.soda, 1)]).await);
+    assert_eq!(next["state"], "accepted");
+    let codes = db::list_table_codes(&pool().await, &cafe.owner, cafe.branch).await;
+    let codes = codes.unwrap();
+    assert_eq!(codes.len(), 1);
+    assert_eq!(codes[0]["code"], new);
+}
+
+#[tokio::test]
+async fn v32_a_refused_first_order_ends_the_sitting_and_a_blocked_phone_orders_no_more() {
+    let cafe = cafe(60).await;
+    let token = phone();
+    let first = sent(&cafe, &token, vec![dish(cafe.soda, 1)]).await;
+    let answer = succeeded(refuse(&cafe.waiter, first, false).await);
+    assert_eq!(answer["state"], "refused");
+    assert_eq!(answer["refuse_reason"], "Not seated");
+    let mine = sitting(&token).await;
+    assert_eq!(mine["state"], "closed");
+    assert_eq!(mine["orders"][0]["refuse_reason"], "Not seated");
+    assert_eq!(
+        refused(send(&cafe, &token, vec![dish(cafe.soda, 1)]).await),
+        "sitting_closed"
+    );
+    for late in [
+        refuse(&cafe.waiter, first, false).await,
+        confirm(&cafe.waiter, first).await,
+    ] {
+        assert_eq!(refused(late), "guest_order_decided");
+    }
+
+    // The table is free again. A phone blocked there stays so.
+    seated(&cafe).await;
+    let prank = phone();
+    let order = sent(&cafe, &prank, vec![dish(cafe.soda, 99)]).await;
+    succeeded(refuse(&cafe.host, order, true).await);
+    assert_eq!(
+        refused(send(&cafe, &prank, vec![dish(cafe.soda, 1)]).await),
+        "phone_blocked"
+    );
+    assert_eq!(sitting(&prank).await["state"], "open", "the others stay");
+}
+
+#[tokio::test]
+async fn v32_confirmed_and_refused_at_once_only_one_answer_stands() {
+    let cafe = cafe(70).await;
+    for _ in 0..5 {
+        let token = phone();
+        let order = sent(&cafe, &token, vec![dish(cafe.soda, 1)]).await;
+        let (yes, no) = tokio::join!(
+            confirm(&cafe.host, order),
+            refuse(&cafe.waiter, order, false)
+        );
+        let on_table = order_of(&cafe).await;
+        match sitting(&token).await["orders"][0]["state"]
+            .as_str()
+            .unwrap()
+        {
+            "accepted" => {
+                succeeded(yes);
+                assert_eq!(refused(no), "guest_order_decided");
+                let order = on_table.expect("its order is open");
+                let left =
+                    db::cancel_order(&pool().await, &cafe.host, key(), "req", order, "next round");
+                succeeded(left.await);
+            }
+            "refused" => {
+                succeeded(no);
+                assert_eq!(refused(yes), "guest_order_decided");
+                assert_eq!(on_table, None);
+            }
+            other => panic!("{other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn v32_two_phones_at_once_share_one_sitting_and_one_phone_joins_once() {
+    let cafe = cafe(80).await;
+    let (a, b) = (phone(), phone());
+    let soda = || vec![dish(cafe.soda, 1)];
+    let (one, two) = tokio::join!(send(&cafe, &a, soda()), send(&cafe, &b, soda()));
+    assert_eq!(
+        succeeded(one)["sitting_id"],
+        succeeded(two)["sitting_id"],
+        "one table, one sitting"
+    );
+
+    // One phone, two first orders, both looked up before either joined.
+    let other = table(&cafe.owner, "Table 2").await;
+    let other = code(&cafe.owner, CodeFor::Table(other)).await;
+    let token = phone();
+    let scanned = caller(&other, &token).await.unwrap();
+    let pool = pool().await;
+    let order = || db::send_guest_order(&pool, &scanned, &token, "req", Uuid::now_v7(), soda());
+    let (one, two) = tokio::join!(order(), order());
+    let (stored, second) = match one.as_ref().map(|c| &c.outcome) {
+        Ok(scanpay_tx::Outcome::Succeeded(_)) => (one, two),
+        _ => (two, one),
+    };
+    succeeded(stored);
+    assert_eq!(refused(second), "order_waiting");
+}
+
+#[tokio::test]
+async fn v32_a_price_changed_while_waiting_is_never_charged_unseen() {
+    let cafe = cafe(90).await;
+    let order = sent(&cafe, &phone(), vec![dish(cafe.soda, 1)]).await;
+    let dearer = ProductChange::parse(1, None, Some(2_000), None, None, None).unwrap();
+    succeeded(
+        db::update_product(&pool().await, &cafe.owner, key(), "req", cafe.soda, &dearer).await,
+    );
+    assert_eq!(
+        refused(confirm(&cafe.host, order).await),
+        "guest_order_changed"
+    );
+    assert_eq!(order_of(&cafe).await, None, "nothing of it is kept");
+    succeeded(refuse(&cafe.host, order, false).await);
+}
+
+#[tokio::test]
+async fn v32_a_guest_holds_a_share_and_only_staff_record_its_payment() {
+    let cafe = cafe(100).await;
+    let pool = pool().await;
+    let (token, order) = seated(&cafe).await;
+    let friend = phone();
+    let theirs = sent(&cafe, &friend, vec![dish(cafe.soda, 1)]).await;
+    let hold = async |token: &GuestToken, what, recorded| {
+        let guest = authenticate_guest(&pool, token).await.unwrap().unwrap();
+        db::hold_guest_share(&pool, guest, key(), "req", what, recorded).await
+    };
+    let bream = ShareRequest::Items(vec![ShareItem {
+        line_no: 1,
+        unit_no: 1,
+        shared_by: 1,
+    }]);
+    assert_eq!(
+        refused(hold(&token, bream.clone(), true).await),
+        "bill_not_found"
+    );
+    let bill = succeeded(db::produce_bill(&pool, &cafe.waiter, key(), "req", order).await);
+    let bill = uuid(&bill, "bill_id");
+    assert_eq!(
+        refused(hold(&friend, bream.clone(), true).await),
+        "phone_not_confirmed"
+    );
+    assert_eq!(refused(confirm(&cafe.host, theirs).await), "order_not_open");
+    assert_eq!(
+        refused(send(&cafe, &token, vec![dish(cafe.soda, 1)]).await),
+        "order_has_bill"
+    );
+    let held = succeeded(hold(&token, bream.clone(), true).await);
+    assert_eq!(held["state"], "held");
+    assert_eq!(held["amount_minor"], 5_000);
+    assert_eq!(
+        refused(hold(&token, ShareRequest::Equal(2), true).await),
+        "share_already_held"
+    );
+    let mine = sitting(&token).await;
+    assert_eq!(mine["bill"]["remaining_minor"], 5_000);
+    assert_eq!(mine["bill"]["shares"][0]["mine"], true);
+    assert_eq!(sitting(&friend).await["bill"]["shares"][0]["mine"], false);
+    let tenders = "SELECT count(*) FROM retail.restaurant_bill_tenders WHERE organization_id = $1";
+    assert_eq!(count(&cafe, tenders).await, 0, "a hold pays nothing");
+
+    let card = TenderIntent {
+        payable: k(5_000),
+        amount: None,
+        kind: TenderKind::Recorded {
+            method: RecordedMethod::Card,
+            reference: None,
+        },
+    };
+    let share = uuid(&held, "share_id");
+    succeeded(db::pay_bill_share(&pool, &cafe.host, key(), "req", bill, share, card, true).await);
+    let mine = sitting(&token).await;
+    assert_eq!(
+        mine["state"], "closed",
+        "paid in full, so the table is free"
+    );
+    assert_eq!(mine["bill"]["remaining_minor"], 0);
+    assert_eq!(
+        sitting(&friend).await["orders"][0]["state"],
+        "refused",
+        "one still waiting goes with it"
+    );
+    assert_eq!(refused(hold(&token, bream, true).await), "sitting_closed");
+}
+
+#[tokio::test]
+async fn v32_a_waiting_order_holds_the_till_and_the_table_until_it_is_answered() {
+    let cafe = cafe(110).await;
+    let pool = pool().await;
+    let first = succeeded(send(&cafe, &phone(), vec![dish(cafe.soda, 1)]).await);
+    let sitting_id = uuid(&first, "sitting_id");
+    let close = || db::close_till_session(&pool, &cafe.host, key(), "req", cafe.session, k(10_000));
+    assert_eq!(refused(close().await), "guest_orders_waiting");
+    let table = db::close_restaurant_table(&pool, &cafe.owner, key(), "req", cafe.table, 1).await;
+    assert_eq!(refused(table), "guest_orders_waiting");
+    let end = |who| db::close_sitting(&pool, who, key(), "req", sitting_id, "No one is there");
+    assert_eq!(succeeded(end(&cafe.waiter).await)["state"], "closed");
+    assert_eq!(refused(end(&cafe.waiter).await), "sitting_closed");
+    succeeded(close().await);
+}
+
+#[tokio::test]
+async fn v32_a_confirmed_table_ends_with_its_order_not_by_hand() {
+    let cafe = cafe(120).await;
+    let pool = pool().await;
+    let (token, order) = seated(&cafe).await;
+    let id = uuid(&sitting(&token).await, "sitting_id");
+    let by_hand = db::close_sitting(&pool, &cafe.host, key(), "req", id, "left").await;
+    assert_eq!(refused(by_hand), "sitting_has_order");
+    // Any till of the branch serves it, but only its own cancels it.
+    succeeded(db::add_order_line(&pool, &cafe.waiter, key(), "req", order, cafe.soda, 1).await);
+    let elsewhere = db::cancel_order(&pool, &cafe.waiter, key(), "req", order, "left").await;
+    assert_eq!(refused(elsewhere), "order_not_found");
+    succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", order, "left").await);
+    assert_eq!(sitting(&token).await["state"], "closed");
+}
+
+#[tokio::test]
+async fn v32_no_one_reaches_another_branch_or_organization() {
+    let cafe = cafe(130).await;
+    let theirs = self::cafe(135).await;
+    let pool = pool().await;
+    let order = sent(&cafe, &phone(), vec![dish(cafe.soda, 1)]).await;
+    let sitting_id: Uuid =
+        sqlx::query_scalar("SELECT sitting_id FROM retail.restaurant_guest_orders WHERE id = $1")
+            .bind(order)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+
+    // A till moved to a second branch of the same organization.
+    let branch = Uuid::now_v7();
+    let mut conn = superuser().await;
+    sqlx::query(
+        "INSERT INTO shared.branches \
+         (id, organization_id, code, name, status, is_default, created_by_user_id, created_at, \
+          version) \
+         VALUES ($1, $2, 'B02', 'Second', 'active', false, $2, clock_timestamp(), 1)",
+    )
+    .bind(branch)
+    .bind(cafe.org.as_uuid())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let far = testing::seed_till(&options().await, cafe.org).await;
+    sqlx::query("UPDATE retail.tills SET branch_ref = $1 WHERE id = $2")
+        .bind(branch)
+        .bind(far)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let far_cashier = at_till(
+        &pool,
+        &member(cafe.org, 139, "cashier").await,
+        cafe.org,
+        far,
+    )
+    .await;
+    for who in [&far_cashier, &theirs.host] {
+        assert_eq!(refused(confirm(who, order).await), "guest_order_not_found");
+        assert_eq!(
+            refused(refuse(who, order, true).await),
+            "guest_order_not_found"
+        );
+        let end = db::close_sitting(&pool, who, key(), "req", sitting_id, "x").await;
+        assert_eq!(refused(end), "sitting_not_found");
+        let waiting = db::list_waiting_guest_orders(&pool, who).await.unwrap();
+        assert!(waiting.is_empty());
+    }
+    // Nor does another organization's dish, table, till or branch.
+    let dish = send(&theirs, &phone(), vec![dish(cafe.soda, 1)]).await;
+    assert_eq!(refused(dish), "product_not_found");
+    let code_for = CodeFor::Table(cafe.table);
+    let code = db::replace_table_code(&pool, &theirs.owner, key(), "req", code_for).await;
+    assert_eq!(refused(code), "table_not_found");
+    let code_for = CodeFor::Menu {
+        branch: cafe.branch,
+    };
+    let code = db::replace_table_code(&pool, &theirs.owner, key(), "req", code_for).await;
+    assert_eq!(refused(code), "branch_not_found");
+    let till = cafe.till;
+    for (owner, branch, want) in [
+        (&theirs.owner, cafe.branch, "branch_not_found"),
+        (&theirs.owner, theirs.branch, "till_not_found"),
+        (&cafe.owner, branch, "till_not_found"),
+    ] {
+        let set = set(owner, branch, 1, GuestSetting::Order { till }).await;
+        assert_eq!(refused(set), want);
+    }
+    let codes = db::list_table_codes(&pool, &theirs.owner, cafe.branch).await;
+    assert!(codes.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn v32_settings_start_off_and_change_by_version_and_permission() {
+    let cafe = cafe(140).await;
+    let pool = pool().await;
+    let conflict = set(&cafe.owner, cafe.branch, 0, GuestSetting::Off).await;
+    assert_eq!(refused(conflict), "version_conflict");
+    let menu = succeeded(set(&cafe.owner, cafe.branch, 1, GuestSetting::Menu).await);
+    assert_eq!(menu["mode"], "menu");
+    assert_eq!(menu["till_id"], Value::Null);
+    assert_eq!(menu["version"], 2);
+    let all = db::list_guest_settings(&pool, &cafe.owner).await.unwrap();
+    assert_eq!(all, vec![menu]);
+
+    let cashier = signed_in(&pool, &member(cafe.org, 143, "cashier").await, cafe.org).await;
+    assert!(
+        set(&cashier, cafe.branch, 2, GuestSetting::Off)
+            .await
+            .is_err()
+    );
+    assert!(
+        db::replace_table_code(&pool, &cashier, key(), "req", CodeFor::Table(cafe.table))
+            .await
+            .is_err()
+    );
+    assert!(db::list_guest_settings(&pool, &cashier).await.is_err());
+    assert!(
+        db::list_table_codes(&pool, &cashier, cafe.branch)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn v32_the_menu_says_what_is_sold_today_and_whether_the_table_can_order() {
+    let cafe = cafe(150).await;
+    let pool = pool().await;
+    let read = async |code: &str| {
+        let code = find_table_code(&pool, &code.parse().unwrap()).await;
+        db::read_guest_menu(&pool, &code.unwrap().unwrap()).await
+    };
+    succeeded(
+        db::take_dish_off_today(
+            &pool,
+            &cafe.owner,
+            key(),
+            "req",
+            cafe.bream,
+            Some(cafe.branch),
+        )
+        .await,
+    );
+    let menu = read(&cafe.code).await.unwrap();
+    assert_eq!(menu["table_name"], "Table 1");
+    assert_eq!(menu["ordering"], "open");
+    let off: Vec<_> = menu["dishes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["name"].as_str().unwrap(), d["off_today"] == true))
+        .collect();
+    assert_eq!(off, [("Bream", true), ("Soda", false)]);
+    let board = code(
+        &cafe.owner,
+        CodeFor::Menu {
+            branch: cafe.branch,
+        },
+    )
+    .await;
+    let board_menu = read(&board).await.unwrap();
+    assert_eq!(board_menu["ordering"], "menu_only");
+    assert_eq!(board_menu["table_name"], Value::Null);
+
+    let order = Uuid::now_v7();
+    succeeded(db::open_order(&pool, &cafe.host, "req", order, Some(cafe.table)).await);
+    assert_eq!(
+        read(&cafe.code).await.unwrap()["ordering"],
+        "served_by_staff"
+    );
+    succeeded(db::cancel_order(&pool, &cafe.host, key(), "req", order, "left").await);
+    succeeded(
+        db::close_till_session(&pool, &cafe.host, key(), "req", cafe.session, k(10_000)).await,
+    );
+    assert_eq!(read(&cafe.code).await.unwrap()["ordering"], "closed");
+    succeeded(set(&cafe.owner, cafe.branch, 1, GuestSetting::Off).await);
+    assert!(matches!(
+        read(&cafe.code).await,
+        Err(CommandError::Refused("guest_menu_off"))
+    ));
+}
+
+#[tokio::test]
+async fn v32_an_organization_no_longer_a_restaurant_is_refused_everywhere() {
+    let cafe = cafe(160).await;
+    let pool = pool().await;
+    let token = phone();
+    let order = sent(&cafe, &token, vec![dish(cafe.soda, 1)]).await;
+    testing::clear_product(&options().await, cafe.org).await;
+    testing::seed_product(&options().await, cafe.org, Product::Retail).await;
+    let guest = authenticate_guest(&pool, &token).await.unwrap().unwrap();
+    let share = ShareRequest::Equal(2);
+    let scanned = find_table_code(&pool, &cafe.code.parse().unwrap()).await;
+    for answer in [
+        send(&cafe, &token, vec![dish(cafe.soda, 1)]).await,
+        send(&cafe, &phone(), vec![dish(cafe.soda, 1)]).await,
+        confirm(&cafe.host, order).await,
+        refuse(&cafe.host, order, false).await,
+        db::hold_guest_share(&pool, guest, key(), "req", share, true).await,
+        set(&cafe.owner, cafe.branch, 1, GuestSetting::Off).await,
+        db::replace_table_code(&pool, &cafe.owner, key(), "req", CodeFor::Table(cafe.table)).await,
+        db::close_sitting(&pool, &cafe.host, key(), "req", guest.sitting_id(), "x").await,
+    ] {
+        assert_eq!(refused(answer), "product_not_enabled");
+    }
+    for answer in [
+        db::read_guest_menu(&pool, &scanned.unwrap().unwrap())
+            .await
+            .err(),
+        db::read_guest_sitting(&pool, guest).await.err(),
+        db::list_waiting_guest_orders(&pool, &cafe.host).await.err(),
+        db::list_guest_settings(&pool, &cafe.owner).await.err(),
+        db::list_table_codes(&pool, &cafe.owner, cafe.branch)
+            .await
+            .err(),
+    ] {
+        assert!(
+            matches!(answer, Some(CommandError::Refused("product_not_enabled"))),
+            "{answer:?}"
+        );
+    }
+}
+
+/// What no guest may do is not theirs to ask: every write a guest makes is
+/// audited as the phone's, and none is a payment.
+#[tokio::test]
+async fn v32_a_guests_writes_are_audited_as_the_phones() {
+    let cafe = cafe(170).await;
+    let (token, _) = seated(&cafe).await;
+    let guest = authenticate_guest(&pool().await, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let actors: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT actor_kind, actor_ref::text FROM shared.audit_records \
+         WHERE organization_id = $1 AND action = 'send_guest_order'",
+    )
+    .bind(cafe.org.as_uuid())
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(actors.len(), 1);
+    assert_eq!(actors[0].0, "guest", "{actors:?}, {}", guest.phone_id());
+}

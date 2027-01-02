@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::offline::{made_in_branch, possible_makers, presumed_maker};
 use crate::domain::report::ReportPeriod;
 
 /// DEC-31: Owner, Manager, Finance and Viewer. A Cashier reads only their own
@@ -678,6 +679,78 @@ pub async fn cashiers_report(
          FROM t \
          WHERE $3::uuid IS NULL OR (t.sales, t.id) < (SELECT c.sales, c.id FROM t c WHERE c.id = $3) \
          ORDER BY t.sales DESC, t.id DESC LIMIT $4",
+        period,
+        branch,
+        after,
+        limit,
+    )
+    .await
+}
+
+/// The rejected offline sales of `$table`, each with the day it was rejected.
+/// `maker_user_id` is who it is taken to be made by, null when that isn't
+/// clear; its branch is the one it was made in.
+macro_rules! rejected {
+    ($table:literal, $kind:literal, $resolution:literal) => {
+        concat!(
+            "SELECT h.sale_id, '",
+            $kind,
+            "' AS kind, h.till_id, h.till_session_ref, h.provisional_ref, h.made_at, \
+               h.currency, h.payable_minor, h.reasons, h.reject_reason, \
+               h.resolved_by_user_id, h.resolved_at, ",
+            $resolution,
+            " AS resolution, m.who AS maker, ",
+            made_in_branch!("h.till_id", "m.who", "h.made_at", "h.till_session_ref"),
+            " AS branch FROM ",
+            $table,
+            " h CROSS JOIN LATERAL (SELECT ",
+            presumed_maker!(),
+            " AS who) m \
+             WHERE h.status = 'rejected' \
+               AND (h.resolved_at AT TIME ZONE 'Africa/Lusaka')::date \
+                   BETWEEN $1::date AND $2::date"
+        )
+    };
+}
+
+/// The rejected sales report (`sale.read`; slice 2f): every offline sale
+/// rejected in the period, Retail's and Transit's, newest first. Its cash is in
+/// no total, so the owner sees what was dropped, by whom and why.
+pub async fn rejected_sales_report(
+    pool: &PgPool,
+    signed_in: &SignedIn,
+    period: ReportPeriod,
+    branch: Option<Uuid>,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Result<ReportPage, CommandError> {
+    page(
+        pool,
+        signed_in,
+        concat!(
+            "WITH r AS (",
+            rejected!("retail.held_sales", "sale", "h.resolution"),
+            " UNION ALL ",
+            rejected!(
+                "retail.transit_held_ticket_sales",
+                "ticket_sale",
+                "NULL::text"
+            ),
+            ") SELECT r.sale_id, json_build_object( \
+               'sale_id', r.sale_id, 'kind', r.kind, 'branch_id', r.branch, \
+               'till_id', r.till_id, 'till_session_id', r.till_session_ref, \
+               'provisional_reference', r.provisional_ref, \
+               'made_at_ms', (extract(epoch FROM r.made_at) * 1000)::bigint, \
+               'currency', r.currency, 'payable_minor', r.payable_minor, \
+               'reasons', r.reasons, 'maker_user_id', r.maker, \
+               'rejected_by_user_id', r.resolved_by_user_id, \
+               'rejected_at', to_char(r.resolved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+               'reject_reason', r.reject_reason, 'resolution', r.resolution)::text \
+             FROM r \
+             WHERE ($3::uuid IS NULL OR r.sale_id < $3) \
+               AND ($5::uuid IS NULL OR r.branch = $5) \
+             ORDER BY r.sale_id DESC LIMIT $4"
+        ),
         period,
         branch,
         after,

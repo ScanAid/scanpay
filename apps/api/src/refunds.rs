@@ -467,7 +467,7 @@ mod tests {
             routes(api.clone(), pepper())
                 .merge(crate::products::routes(api.clone()))
                 .merge(crate::stock::routes(api.clone()))
-                .merge(crate::sales::routes(api.clone(), false))
+                .merge(crate::sales::routes(api.clone(), false, pepper()))
                 .merge(crate::receipts::routes(api)),
         )
     }

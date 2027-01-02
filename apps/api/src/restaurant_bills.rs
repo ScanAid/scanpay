@@ -35,6 +35,7 @@ use scanpay_retail::{
         restaurant_bill_share::{ShareItem, ShareRequest},
     },
 };
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use tracing::info;
@@ -44,6 +45,7 @@ use crate::{
     bearer::idempotency_key,
     caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    pin::{Acting, ApproverBody, Pepper, acting},
     restaurant_orders::{LIST_LIMIT, LIST_LIMIT_MAX, ListQuery},
     sales::{TenderBody, tender_intent_with},
 };
@@ -62,7 +64,7 @@ struct RecordedTenders(bool);
 // Kept one route a line: `every_route_is_documented_in_the_openapi_document`
 // reads each path from the line that mounts it.
 #[rustfmt::skip]
-pub fn routes(api: Api, recorded_tenders: bool) -> Router {
+pub fn routes(api: Api, recorded_tenders: bool, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/restaurant/orders/{id}/bill", post(produce))
         .route("/v1/restaurant/orders/{id}/split-bill", post(split))
@@ -77,6 +79,7 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/restaurant/receipts/{number}/reprints", post(reprint))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(RecordedTenders(recorded_tenders)))
+        .layer(Extension(Pepper(pepper)))
         .with_state(api)
 }
 
@@ -84,6 +87,8 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
 #[serde(deny_unknown_fields)]
 struct VoidBody {
     reason: String,
+    /// The Owner or Manager clearing a disconnected till from another one.
+    approver: Option<ApproverBody>,
 }
 
 /// Exactly one of the two; anything else is `invalid_request`.
@@ -157,6 +162,24 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "till_still_connected" => (
+            StatusCode::CONFLICT,
+            "that till is still connected; finish there, or revoke its device first",
+        ),
+        "step_up_required" => (StatusCode::FORBIDDEN, "confirm it's you, then try again"),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
+        ),
         "product_not_enabled" => (
             StatusCode::FORBIDDEN,
             "this organization doesn't run Restaurant",
@@ -595,12 +618,13 @@ async fn pay_share(
 
 async fn void(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<VoidBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &limits, &headers).await {
-        Ok(cashier) => cashier,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -612,16 +636,44 @@ async fn void(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let voided = db::void_bill(
+    let approver = body.approver.as_ref();
+    let acting = acting(
         &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        bill_id,
-        &body.reason,
-    )
-    .await;
-    command_response(&headers, "void_bill", bill_id, voided, StatusCode::OK)
+        &pepper,
+        caller,
+        approver,
+        &headers,
+        "void_disconnected_bill",
+        refusal,
+    );
+    let (command, voided) = match acting.await {
+        Ok(Acting::Cashier(cashier)) => (
+            "void_bill",
+            db::void_bill(
+                &pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                bill_id,
+                &body.reason,
+            )
+            .await,
+        ),
+        Ok(Acting::Elsewhere(by)) => (
+            "void_disconnected_bill",
+            db::void_disconnected_bill(
+                &pool,
+                by.decider(),
+                key,
+                request_id(&headers),
+                bill_id,
+                &body.reason,
+            )
+            .await,
+        ),
+        Err(response) => return *response,
+    };
+    command_response(&headers, command, bill_id, voided, StatusCode::OK)
 }
 
 async fn receipt(
@@ -742,8 +794,8 @@ mod tests {
         let pos = PosState::for_tests(pool.clone());
         let api = crate::caller::Api::for_tests(pool);
         crate::app(
-            super::routes(api.clone(), recorded_tenders)
-                .merge(crate::restaurant_orders::routes(api))
+            super::routes(api.clone(), recorded_tenders, pos.pepper.clone())
+                .merge(crate::restaurant_orders::routes(api, pos.pepper.clone()))
                 .merge(pos::routes(pos)),
         )
     }
@@ -962,6 +1014,67 @@ mod tests {
             Some(json!({ "reason": reason })),
         )
         .await
+    }
+
+    /// Slice 2c: a lost till's bill is voided and its order cancelled from
+    /// elsewhere; while it is connected neither is.
+    #[tokio::test]
+    async fn slice_2c_a_disconnected_tills_bill_and_order_are_cleared() {
+        let router = router().await;
+        let cafe = restaurant(690).await;
+        let order = ordered(&router, &cafe, 2).await;
+        let bill = json_body(produce(&router, &cafe.waiter, order, &key()).await).await;
+        let bill = bill["bill_id"].as_str().unwrap().to_owned();
+        let uri = format!("/v1/restaurant/bills/{bill}/void");
+        let reason = json!({ "reason": "till lost" });
+        let void = async |key: &str| {
+            send(
+                &router,
+                "POST",
+                &uri,
+                Some(&cafe.owner),
+                Some(key),
+                Some(reason.clone()),
+            )
+            .await
+        };
+        let code = async |answer: Response<Body>, status| {
+            assert_eq!(answer.status(), status);
+            json_body(answer).await["code"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            code(void(&key()).await, StatusCode::CONFLICT).await,
+            "till_still_connected"
+        );
+        sqlx::query(
+            "UPDATE shared.devices d SET status = 'revoked', revoked_at = clock_timestamp(), \
+             revoked_by_user_id = d.id, version = d.version + 1 \
+             FROM retail.till_sessions s WHERE s.id = $1 AND d.till_ref = s.till_id",
+        )
+        .bind(cafe.till_session)
+        .execute(&mut PgConnection::connect_with(&options().await).await.unwrap())
+        .await
+        .unwrap();
+        assert_eq!(
+            code(void(&key()).await, StatusCode::FORBIDDEN).await,
+            "step_up_required"
+        );
+        let confirmed = key();
+        let action = "void_disconnected_bill";
+        crate::step_up::stepped_up(&options().await, &cafe.owner, action, &confirmed).await;
+        let voided = void(&confirmed).await;
+        assert_eq!(voided.status(), StatusCode::OK);
+        assert_eq!(json_body(voided).await["status"], "voided");
+        let cancelled = send(
+            &router,
+            "POST",
+            &format!("/v1/restaurant/orders/{order}/cancel"),
+            Some(&cafe.owner),
+            Some(&key()),
+            Some(reason.clone()),
+        )
+        .await;
+        assert_eq!(json_body(cancelled).await["status"], "cancelled");
     }
 
     #[tokio::test]

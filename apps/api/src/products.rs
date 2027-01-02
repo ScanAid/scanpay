@@ -12,17 +12,21 @@
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
-        rejection::{JsonRejection, PathRejection, QueryRejection},
+        rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use scanpay_retail::{
-    db::{self, ProductEditor, ProductReader},
-    domain::product::{NewProduct, ProductChange, ProductError, ProductFilter},
+    db::{self, Imported, ProductEditor, ProductReader},
+    domain::{
+        product::{NewProduct, ProductChange, ProductError, ProductFilter},
+        product_import::ProductFile,
+    },
 };
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::{Deserialize, Deserializer};
@@ -38,6 +42,9 @@ use crate::{
 
 /// A product's fields; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 4 * 1024;
+/// A product list of 5,000 rows, with room; anything larger is refused unread
+/// (Proposed).
+const IMPORT_LIMIT: usize = 2 * 1024 * 1024;
 /// Page size when none is asked for, and the most a page holds (Proposed,
 /// 05 §2).
 const PAGE_DEFAULT: u16 = 100;
@@ -48,6 +55,11 @@ pub fn routes(api: Api) -> Router {
         .route("/v1/products", get(list).post(create))
         .route("/v1/products/{id}", patch(update))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .merge(
+            Router::new()
+                .route("/v1/products/import", post(import))
+                .layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
+        )
         .with_state(api)
 }
 
@@ -246,6 +258,74 @@ async fn create(
     )
 }
 
+/// The file is the body, read whole and dropped with the request: it is stored
+/// and logged nowhere (D-13).
+async fn import(
+    State(Api { pool, limits }): State<Api>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
+        Err(response) => return *response,
+    };
+    let Some(key) = idempotency_key(&headers) else {
+        return missing_key(&headers);
+    };
+    let file = match body {
+        Ok(file) => file,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return refuse(
+                &headers,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "import_too_large",
+                "a file is at most 2 MB",
+            );
+        }
+        // Cut off on the way here: nothing was added.
+        Err(_) => return invalid_request(&headers),
+    };
+    let file = match ProductFile::parse(&file) {
+        Ok(file) => file,
+        Err(err) => {
+            return refuse(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                err.code(),
+                &err.to_string(),
+            );
+        }
+    };
+    let organization_id = caller.organization_id();
+    let imported = db::import_products(&pool, &caller, key, request_id(&headers), file).await;
+    let result = match imported {
+        Ok(Imported::BadRows(rows)) => {
+            info!(
+                command_key = "import_products",
+                organization_id,
+                refusal = "import_rows_invalid",
+                rows = rows.len()
+            );
+            let body = json!({
+                "code": "import_rows_invalid",
+                "message": "nothing was added; correct these rows and send the file again",
+                "request_id": request_id(&headers),
+                "rows": rows,
+            });
+            return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+        }
+        Ok(Imported::Done(done)) => Ok(done),
+        Err(err) => Err(err),
+    };
+    command_response(
+        &headers,
+        "import_products",
+        &organization_id,
+        result,
+        StatusCode::CREATED,
+    )
+}
+
 async fn update(
     State(Api { pool, limits }): State<Api>,
     headers: HeaderMap,
@@ -421,6 +501,72 @@ mod tests {
             .oneshot(request.body(body).unwrap())
             .await
             .unwrap()
+    }
+
+    async fn import(
+        router: &Router,
+        bearer: Option<&str>,
+        key: Option<&str>,
+        file: &str,
+    ) -> Response<Body> {
+        send(
+            router,
+            "POST",
+            "/v1/products/import",
+            bearer,
+            key,
+            Some(file),
+        )
+        .await
+    }
+
+    /// Slice 2e: success, a retry, another file under the same key, every
+    /// refusal of a file, and who may not.
+    #[tokio::test]
+    async fn pos_10_a_product_file_is_imported_whole_or_each_bad_row_is_named() {
+        let router = router().await;
+        let owner = user(7300).await;
+        let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+        let bearer = testing::seed_bound_bearer(&options().await, &owner, org).await;
+        let clerk = user(7301).await;
+        testing::seed_member(&options().await, org, clerk.user_id, "cashier", "active").await;
+        let clerk = testing::seed_bound_bearer(&options().await, &clerk, org).await;
+        let same = key(73_001);
+        let file = "name,price,barcode\nSoda,15.05,777001\nBread,25,777002\n";
+        let first = import(&router, Some(&bearer), Some(&same), file).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = json_body(first).await;
+        assert_eq!(first["products_added"], 2);
+        let again = import(&router, Some(&bearer), Some(&same), file).await;
+        assert_eq!(json_body(again).await, first);
+
+        let sent_again = import(&router, Some(&bearer), Some(&key(73_002)), file).await;
+        assert_eq!(sent_again.status(), StatusCode::BAD_REQUEST);
+        let sent_again = json_body(sent_again).await;
+        assert_eq!(sent_again["code"], "import_rows_invalid");
+        assert_eq!(
+            sent_again["rows"],
+            serde_json::json!([
+                { "row": 2, "code": "barcode_taken" },
+                { "row": 3, "code": "barcode_taken" }
+            ])
+        );
+        let huge = "x".repeat(IMPORT_LIMIT + 1);
+        let good = "name,price\nRice,10\n";
+        let (by, k) = (Some(bearer.as_str()), key(73_003));
+        for (who, key, file, status, code) in [
+            (None, Some(&k), good, 401, "unauthenticated"),
+            (by, None, good, 400, "invalid_idempotency_key"),
+            (by, Some(&k), "", 400, "import_header_invalid"),
+            (by, Some(&k), "name,price\n", 400, "import_empty"),
+            (by, Some(&k), huge.as_str(), 413, "import_too_large"),
+            (by, Some(&same), good, 409, "idempotency_conflict"),
+            (Some(&clerk), Some(&k), good, 403, "not_permitted"),
+        ] {
+            let answer = import(&router, who, key.map(String::as_str), file).await;
+            assert_eq!(answer.status().as_u16(), status, "{code}");
+            assert_eq!(json_body(answer).await["code"], code);
+        }
     }
 
     async fn create(router: &Router, bearer: &str, n: u32, body: Value) -> Response<Body> {

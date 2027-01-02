@@ -35,17 +35,43 @@ async fn accept_with(
     sale: Uuid,
     stock: Option<db::StockDecision>,
 ) -> Result<Completed, CommandError> {
-    db::accept_held_sale(&pool().await, who, key(), "req-review", sale, stock, None).await
+    db::accept_held_sale(
+        &pool().await,
+        who,
+        confirmed(who, "accept_held_sale").await,
+        "req-review",
+        sale,
+        stock,
+        None,
+    )
+    .await
 }
 
 /// Accepts it as made by `maker`.
 async fn accept_by(who: &SignedIn, sale: Uuid, maker: Uuid) -> Result<Completed, CommandError> {
     let pool = pool().await;
-    db::accept_held_sale(&pool, who, key(), "req", sale, None, Some(maker)).await
+    db::accept_held_sale(
+        &pool,
+        who,
+        confirmed(who, "accept_held_sale").await,
+        "req",
+        sale,
+        None,
+        Some(maker),
+    )
+    .await
 }
 
 async fn reject(who: &SignedIn, sale: Uuid, reason: &str) -> Result<Completed, CommandError> {
-    db::reject_held_sale(&pool().await, who, key(), "req-review", sale, reason).await
+    db::reject_held_sale(
+        &pool().await,
+        who,
+        confirmed(who, "reject_held_sale").await,
+        "req-review",
+        sale,
+        reason,
+    )
+    .await
 }
 
 /// Two sodas sold at `price` each, paid with `received` (the figures follow).
@@ -214,7 +240,7 @@ async fn pos22_a_manager_accepts_a_held_sale_at_the_price_paid_and_it_is_flagged
     let again = db::accept_held_sale(
         &pool().await,
         &shop.manager_in,
-        key(),
+        confirmed(&shop.manager_in, "accept_held_sale").await,
         "req",
         changed.sale_id,
         None,
@@ -264,7 +290,7 @@ async fn pos22_accepting_waits_for_an_open_session_and_a_retry_replays() {
         .await,
     );
     let session = uuid(&opened, "till_session_id");
-    let k1 = key();
+    let k1 = confirmed(&shop.manager_in, "accept_held_sale").await;
     let first = succeeded(
         db::accept_held_sale(
             &pool().await,
@@ -342,7 +368,15 @@ async fn pos22_only_an_owner_or_manager_reviews_and_never_the_one_who_synced_it(
         "not_permitted"
     );
     assert!(matches!(
-        db::list_held_sales(&pool().await, &cashier_in, None, None, 50, None).await,
+        db::list_held_sales(
+            &pool().await,
+            db::SaleReader::Member(&cashier_in),
+            None,
+            None,
+            50,
+            None
+        )
+        .await,
         Err(CommandError::Refused("not_permitted"))
     ));
 
@@ -395,9 +429,16 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     hold(&shop, &b).await;
     succeeded(reject(&shop.manager_in, a.sale_id, "no").await);
 
-    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let all = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(all.held.len(), 2);
     assert_eq!(
         all.held[0]["sale_id"],
@@ -411,7 +452,7 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     assert!(all.next_cursor.is_none());
     let open = db::list_held_sales(
         &pool().await,
-        &shop.manager_in,
+        db::SaleReader::Member(&shop.manager_in),
         Some("held"),
         None,
         50,
@@ -421,15 +462,29 @@ async fn pos22_the_queue_lists_held_sales_with_their_reasons_and_is_the_organiza
     .unwrap();
     assert_eq!(open.held.len(), 1);
     assert_eq!(open.held[0]["sale_id"], b.sale_id.to_string());
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 1, None)
-        .await
-        .unwrap();
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(page.held.len(), 1);
     assert_eq!(page.next_cursor, Some(a.sale_id));
 
-    let theirs = db::list_held_sales(&pool().await, &other.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let theirs = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&other.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(theirs.held.is_empty());
     assert_eq!(
         refused(accept(&other.manager_in, b.sale_id).await),
@@ -560,7 +615,15 @@ async fn handed_over(shop: &Shop, n: u32, closed: i32, opened: i32) -> (scanpay_
 
 /// The makers the review queue offers for the sale.
 async fn possible_makers(shop: &Shop, sale: Uuid) -> Vec<String> {
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None).await;
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await;
     let held = page.unwrap().held;
     let row = held.iter().find(|h| h["sale_id"] == sale.to_string());
     let makers = row.unwrap()["possible_maker_user_ids"]
@@ -676,8 +739,16 @@ async fn accountability_one_who_may_have_made_a_sale_never_decides_whose_it_is()
     ] {
         let pool = pool().await;
         let who = &shop.manager_in;
-        let accepted =
-            db::accept_held_sale(&pool, who, key(), "req", sale.sale_id, None, maker).await;
+        let accepted = db::accept_held_sale(
+            &pool,
+            who,
+            confirmed(who, "accept_held_sale").await,
+            "req",
+            sale.sale_id,
+            None,
+            maker,
+        )
+        .await;
         assert_eq!(refused(accepted), "self_review", "{maker:?}");
     }
     succeeded(accept_by(&shop.owner, sale.sale_id, named).await);
@@ -890,7 +961,15 @@ async fn accountability_reconciling_puts_the_cash_where_it_was_taken() {
             made_by,
         };
         let (pool, who) = (pool().await, &shop.manager_in);
-        db::resolve_held_sale(&pool, who, key(), "req", sale.sale_id, resolve).await
+        db::resolve_held_sale(
+            &pool,
+            who,
+            confirmed(who, "resolve_held_sale").await,
+            "req",
+            sale.sale_id,
+            resolve,
+        )
+        .await
     };
     assert_eq!(refused(reconcile(None).await), "maker_unclear");
     assert_eq!(
@@ -1146,7 +1225,7 @@ async fn resolve_with(
     db::resolve_held_sale(
         &pool().await,
         who,
-        key(),
+        confirmed(who, "resolve_held_sale").await,
         "req-resolve",
         sale,
         db::Resolve {
@@ -1281,7 +1360,7 @@ async fn v17_a_retry_of_a_resolution_replays_and_records_nothing_twice() {
     let sale = two_sodas(&shop, 60_000, 1).await;
     online_open(&shop, sale.sale_id, &[(shop.soda, 2)]).await;
     hold(&shop, &sale).await;
-    let retry_key = key();
+    let retry_key = confirmed(&shop.manager_in, "resolve_held_sale").await;
     let go = || async {
         db::resolve_held_sale(
             &pool().await,
@@ -1611,9 +1690,16 @@ async fn pos23_a_held_sale_is_found_by_its_provisional_reference_whatever_its_st
     let find = |reference: String| {
         let manager = shop.manager_in.clone();
         async move {
-            db::list_held_sales(&pool().await, &manager, None, None, 50, Some(&reference))
-                .await
-                .unwrap()
+            db::list_held_sales(
+                &pool().await,
+                db::SaleReader::Member(&manager),
+                None,
+                None,
+                50,
+                Some(&reference),
+            )
+            .await
+            .unwrap()
         }
     };
     let found = find(first.provisional_ref.clone()).await;
@@ -1624,9 +1710,16 @@ async fn pos23_a_held_sale_is_found_by_its_provisional_reference_whatever_its_st
     assert_eq!(rejected.held.len(), 1);
     assert_eq!(rejected.held[0]["status"], "rejected");
     assert!(find("P-NOSUCH-000009".into()).await.held.is_empty());
-    let all = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None)
-        .await
-        .unwrap();
+    let all = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(all.held.len(), 2);
 }
 
@@ -1653,11 +1746,12 @@ async fn v17_accepting_a_sale_takes_the_till_before_the_stock_levels() {
     let accepting = {
         let (reviewer, sale) = (shop.manager_in.clone(), old.sale_id);
         let pool = pool().await;
+        let accept_key = confirmed(&reviewer, "accept_held_sale").await;
         tokio::spawn(async move {
             db::accept_held_sale(
                 &pool,
                 &reviewer,
-                key(),
+                accept_key,
                 "req-review",
                 sale,
                 Some(db::StockDecision::Skip),
@@ -1788,7 +1882,15 @@ async fn sync_as(who: &scanpay_tx::Cashier, sale: &OfflineSale) -> Value {
 
 /// The sale's row in the review queue.
 async fn queued(shop: &Shop, sale: Uuid) -> Value {
-    let page = db::list_held_sales(&pool().await, &shop.manager_in, None, None, 50, None).await;
+    let page = db::list_held_sales(
+        &pool().await,
+        db::SaleReader::Member(&shop.manager_in),
+        None,
+        None,
+        50,
+        None,
+    )
+    .await;
     let held = page.unwrap().held;
     let row = held.into_iter().find(|h| h["sale_id"] == sale.to_string());
     row.unwrap()

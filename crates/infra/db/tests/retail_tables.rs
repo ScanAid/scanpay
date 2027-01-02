@@ -99,6 +99,7 @@ async fn every_retail_table_is_owned_by_scanpay_owner_and_forces_row_level_secur
             "product_price_changes",
             "products",
             "receipt_reprints",
+            "receipt_shops",
             "receipts",
             "report_counted",
             "restaurant_bill_line_choices",

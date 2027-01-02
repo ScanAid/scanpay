@@ -17,15 +17,15 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{refund::refunded_minor, sale::SaleReader};
+use super::{receipt_shop::shop_parts, refund::refunded_minor, sale::SaleReader};
 
 /// DEC-31: Owner, Manager and Cashier record reprints.
 const REPRINT: &str = "receipt.reprint";
 const READ: &str = "sale.read";
 
 /// A receipt as the API shows it: number, issue time, the organization's
-/// trading name (else its legal name, from shared's `organization_v1`), the
-/// till that issued it, the sale's lines and cash tender, and how often it
+/// trading name (else its legal name), TPIN, branch phone and address, all as
+/// they were when it was issued (slice 2d), the till that issued it, the sale's lines and cash tender, and how often it
 /// has been reprinted. `refunded_minor` is the cash given back so far and each
 /// line's `returned_quantity` what came back of it. `reprint` is null here; a
 /// reprint fills it in. `tax` is the sale's own rate and tax part (V23), null
@@ -37,9 +37,9 @@ macro_rules! receipt_json {
             "SELECT json_build_object( \
            'receipt_number', r.number, \
            'issued_at', to_char(r.issued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-           'organization_name', (SELECT coalesce(o.trading_name, o.legal_name) \
-                                 FROM shared.organization_v1 o), \
-           'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
+           ",
+            shop_parts!("r.number"),
+            "'till', json_build_object('till_id', t.id, 'code', t.code, 'name', t.name), \
            'sale_id', s.id, \
            'currency', s.currency, \
            'payable_minor', s.payable_minor, \

@@ -6,7 +6,10 @@
 use scanpay_types::PhoneE164;
 use serde::Serialize;
 
-use super::NewOrganization;
+use super::{
+    NewOrganization,
+    branch::{BranchAddress, ContactChange},
+};
 
 /// How long a founding claim waits for its owner, in days.
 pub const CLAIM_VALID_DAYS: i32 = 30;
@@ -51,6 +54,12 @@ pub struct Registration {
     organization: NewOrganization,
     owner_phone: PhoneE164,
     tpin: Tpin,
+    /// The first branch's (slice 2d). Left out of the canonical form when
+    /// not given, so earlier requests keep their fingerprint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_phone: Option<PhoneE164>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_address: Option<BranchAddress>,
 }
 
 impl Registration {
@@ -59,7 +68,28 @@ impl Registration {
             organization,
             owner_phone,
             tpin,
+            branch_phone: None,
+            branch_address: None,
         }
+    }
+
+    /// With the first branch's phone and address, either of them optional.
+    pub fn with_first_branch(
+        mut self,
+        phone: Option<PhoneE164>,
+        address: Option<BranchAddress>,
+    ) -> Self {
+        self.branch_phone = phone;
+        self.branch_address = address;
+        self
+    }
+
+    pub fn branch_phone(&self) -> Option<&PhoneE164> {
+        self.branch_phone.as_ref()
+    }
+
+    pub fn branch_address(&self) -> Option<&BranchAddress> {
+        self.branch_address.as_ref()
     }
 
     pub fn organization(&self) -> &NewOrganization {
@@ -133,16 +163,32 @@ impl EndReason {
 }
 
 /// A staff correction of a registration not yet accepted: the names and
-/// product (`NewOrganization`) and the TPIN, all replaced.
+/// product (`NewOrganization`) and the TPIN, all replaced, and the first
+/// branch's contact details, changed only where named (slice 2d).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Correction {
     organization: NewOrganization,
     tpin: Tpin,
+    #[serde(skip_serializing_if = "ContactChange::is_empty")]
+    first_branch: ContactChange,
 }
 
 impl Correction {
     pub fn new(organization: NewOrganization, tpin: Tpin) -> Self {
-        Self { organization, tpin }
+        Self {
+            organization,
+            tpin,
+            first_branch: ContactChange::default(),
+        }
+    }
+
+    pub fn with_first_branch(mut self, change: ContactChange) -> Self {
+        self.first_branch = change;
+        self
+    }
+
+    pub fn first_branch(&self) -> &ContactChange {
+        &self.first_branch
     }
 
     pub fn organization(&self) -> &NewOrganization {

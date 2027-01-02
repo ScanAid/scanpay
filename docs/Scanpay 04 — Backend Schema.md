@@ -770,6 +770,12 @@ Nothing is silently dropped.
 
 **The session it was made in (slice 2f; decided 27 Dec 2026 and 1 Jan 2027; migration `20270103000000`, approved by Mwapsam 1 Jan 2027; built 2 Jan 2027).** A waiting sale, Retail's (`held_sales`) or Transit's (`transit_held_ticket_sales`), can name the till session it was made in (`till_session_ref`): one of its own till, never changed. That session's opener made the sale. A sale whose session doesn't check out waits as `made_by_unverified` and names none. Sales held before this name none.
 
+**What a receipt shows of the shop (slice 2d; migrations `20270104000000`–`0001`, awaiting approval).** `shared.branches` has an optional `phone` and `address`. `retail.receipt_shops` keeps, by receipt number, the business name, TPIN, phone and address in force when a Retail, Restaurant or Transit receipt was issued, read through `shared.receipt_shop_v1`. Insert only. A receipt issued before it has no row and shows them empty.
+
+**A till whose device is gone (slice 2c; decided 27 Dec 2026 and 2 Jan 2027; migrations `20270104000004`–`0006`, awaiting approval).** Retail reads which tills still have an active device from `shared.connected_tills_v1`. For one that doesn't, `close_disconnected_till`, `void_disconnected_sale`, `void_disconnected_bill`, `cancel_disconnected_order` and `void_disconnected_ticket_sale` run as an Owner or Manager from elsewhere, by the same rules as at the till; while it has one they are `till_still_connected`. Such a count has no `cashier_session_ref`. Its `till_session.variance_held` says `till_disconnected`, and workflow keeps that as `approval_requests.needs_step_up`.
+
+**Importing products (slice 2e; no migration).** `import_products` adds a whole file's products in one transaction or none. The file isn't kept (D-13).
+
 **Phase 4: industry products (V1 amended 17 Dec 2026; Proposed).** Scanpay runs four products: Retail, Restaurant, Fuel and Transit. Each organization runs exactly one. Phase 4 builds them in order: Restaurant, then Transit, then Fuel (order set by Mwapsam, 30 Dec 2026). This section authorises no implementation and no migration, and changes nothing in Phase 1: `pos_sales` and `crates/domains/retail/src/domain/sale.rs` are the Retail product's lifecycle, not a base the other products inherit.
 
 **Industry module (governs):**

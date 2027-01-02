@@ -38,6 +38,7 @@ use scanpay_retail::{
         transit::{Leg, SeatNo, TicketRequest, TransitError},
     },
 };
+use scanpay_shared::domain::pin::PinPepper;
 use scanpay_tx::{CommandError, Completed, Outcome};
 use serde::Deserialize;
 use tracing::info;
@@ -45,8 +46,9 @@ use uuid::Uuid;
 
 use crate::{
     bearer::idempotency_key,
-    caller::{Api, Reader, cashier, reader, signed_in},
+    caller::{Api, Reader, cashier, reader},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
+    pin::{Acting, ApproverBody, Pepper, acting, deciding},
     sales::{TenderBody, tender_intent_with},
 };
 
@@ -69,7 +71,7 @@ struct RecordedTenders(bool);
 // Kept one route a line: `every_route_is_documented_in_the_openapi_document`
 // reads each path from the line that mounts it.
 #[rustfmt::skip]
-pub fn routes(api: Api, recorded_tenders: bool) -> Router {
+pub fn routes(api: Api, recorded_tenders: bool, pepper: PinPepper) -> Router {
     Router::new()
         .route("/v1/transit/ticket-sales", post(create))
         .route("/v1/transit/ticket-sales/{id}", get(read))
@@ -88,6 +90,7 @@ pub fn routes(api: Api, recorded_tenders: bool) -> Router {
         .route("/v1/transit/sync/held/{id}/reject", post(held_reject))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(Extension(RecordedTenders(recorded_tenders)))
+        .layer(Extension(Pepper(pepper)))
         .with_state(api)
 }
 
@@ -113,6 +116,8 @@ struct TicketBody {
 #[serde(deny_unknown_fields)]
 struct VoidBody {
     reason: String,
+    /// The Owner or Manager clearing a disconnected till from another one.
+    approver: Option<ApproverBody>,
 }
 
 fn refusal(headers: &HeaderMap, code: &str) -> Response {
@@ -121,6 +126,10 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "membership_inactive" => (StatusCode::FORBIDDEN, "your membership here is not active"),
         "organization_inactive" => (StatusCode::FORBIDDEN, "this organization is not active"),
         "not_permitted" => (StatusCode::FORBIDDEN, "your role can't do that"),
+        "till_still_connected" => (
+            StatusCode::CONFLICT,
+            "that till is still connected; finish there, or revoke its device first",
+        ),
         "product_not_enabled" => (
             StatusCode::FORBIDDEN,
             "this organization doesn't run Transit",
@@ -292,6 +301,23 @@ fn refusal(headers: &HeaderMap, code: &str) -> Response {
         "sale_exists" => (
             StatusCode::CONFLICT,
             "a ticket sale with this id already exists here; reject this one",
+        ),
+        "owner_required" => (
+            StatusCode::FORBIDDEN,
+            "a Manager's own sale is for an Owner to decide",
+        ),
+        "pin_invalid" => (StatusCode::UNAUTHORIZED, "that PIN isn't right"),
+        "pin_locked" => (
+            StatusCode::FORBIDDEN,
+            "this PIN is locked; sign in on your own phone and set it again, or ask a manager",
+        ),
+        "pin_not_set" => (
+            StatusCode::FORBIDDEN,
+            "no PIN yet; set one on your own phone first",
+        ),
+        "pin_rate_limited" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many wrong PINs at this till; try again later",
         ),
         "held_sale_not_found" => (StatusCode::NOT_FOUND, "no such held ticket sale here"),
         "held_sale_not_open" => (
@@ -468,12 +494,13 @@ async fn tender(
 
 async fn void(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     path: Result<Path<Uuid>, PathRejection>,
     body: Result<Json<VoidBody>, JsonRejection>,
 ) -> Response {
-    let cashier = match cashier(&pool, &limits, &headers).await {
-        Ok(cashier) => cashier,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Some(key) = idempotency_key(&headers) else {
@@ -485,22 +512,44 @@ async fn void(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
-    let voided = db::void_ticket_sale(
+    let approver = body.approver.as_ref();
+    let acting = acting(
         &pool,
-        &cashier,
-        key,
-        request_id(&headers),
-        sale_id,
-        &body.reason,
-    )
-    .await;
-    command_response(
+        &pepper,
+        caller,
+        approver,
         &headers,
-        "void_ticket_sale",
-        sale_id,
-        voided,
-        StatusCode::OK,
-    )
+        "void_disconnected_ticket_sale",
+        refusal,
+    );
+    let (command, voided) = match acting.await {
+        Ok(Acting::Cashier(cashier)) => (
+            "void_ticket_sale",
+            db::void_ticket_sale(
+                &pool,
+                &cashier,
+                key,
+                request_id(&headers),
+                sale_id,
+                &body.reason,
+            )
+            .await,
+        ),
+        Ok(Acting::Elsewhere(by)) => (
+            "void_disconnected_ticket_sale",
+            db::void_disconnected_ticket_sale(
+                &pool,
+                by.decider(),
+                key,
+                request_id(&headers),
+                sale_id,
+                &body.reason,
+            )
+            .await,
+        ),
+        Err(response) => return *response,
+    };
+    command_response(&headers, command, sale_id, voided, StatusCode::OK)
 }
 
 async fn read_ticket(
@@ -827,8 +876,8 @@ async fn held_list(
     headers: HeaderMap,
     query: Result<Query<HeldQuery>, QueryRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Ok(Query(query)) = query else {
@@ -844,7 +893,7 @@ async fn held_list(
     }
     match db::list_held_ticket_sales(
         &pool,
-        &signed_in,
+        caller.as_sale_reader(),
         query.status.as_deref(),
         query.cursor,
         limit,
@@ -866,23 +915,36 @@ async fn held_list(
     }
 }
 
-/// Who made a held ticket sale, when that isn't clear (optional body).
+/// Who made a held ticket sale, when that isn't clear, and at a till who
+/// decides (optional body).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AcceptBody {
-    made_by_user_id: Uuid,
+    made_by_user_id: Option<Uuid>,
+    /// At a till only: the member deciding, and their PIN.
+    approver: Option<ApproverBody>,
+}
+
+/// Why a held ticket sale is rejected.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectBody {
+    reason: String,
+    /// At a till only: the member deciding, and their PIN.
+    approver: Option<ApproverBody>,
 }
 
 /// `POST /v1/transit/sync/held/{id}/accept`: makes a held ticket sale a
 /// paid sale (V17).
 async fn held_accept(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Ok(Path(sale_id)) = id else {
@@ -891,17 +953,36 @@ async fn held_accept(
     let Some(key) = idempotency_key(&headers) else {
         return missing_key(&headers);
     };
-    let made_by = if body.is_empty() {
-        None
+    // No body at all is no decision; a body holds at least one.
+    let (made_by, approver) = if body.is_empty() {
+        (None, None)
     } else {
         match serde_json::from_slice::<AcceptBody>(&body) {
-            Ok(body) => Some(body.made_by_user_id),
-            Err(_) => return invalid_request(&headers),
+            Ok(AcceptBody {
+                made_by_user_id: None,
+                approver: None,
+            })
+            | Err(_) => return invalid_request(&headers),
+            Ok(body) => (body.made_by_user_id, body.approver),
         }
+    };
+    let deciding = match deciding(
+        &pool,
+        &pepper,
+        caller,
+        approver.as_ref(),
+        &headers,
+        "accept_held_ticket_sale",
+        refusal,
+    )
+    .await
+    {
+        Ok(deciding) => deciding,
+        Err(response) => return *response,
     };
     let accepted = db::accept_held_ticket_sale(
         &pool,
-        &signed_in,
+        deciding.decider(),
         key,
         request_id(&headers),
         sale_id,
@@ -921,12 +1002,13 @@ async fn held_accept(
 /// a reason; it never becomes a sale (V17).
 async fn held_reject(
     State(Api { pool, limits }): State<Api>,
+    Extension(Pepper(pepper)): Extension<Pepper>,
     headers: HeaderMap,
     id: Result<Path<Uuid>, PathRejection>,
-    body: Result<Json<VoidBody>, JsonRejection>,
+    body: Result<Json<RejectBody>, JsonRejection>,
 ) -> Response {
-    let signed_in = match signed_in(&pool, &limits, &headers).await {
-        Ok(signed_in) => signed_in,
+    let caller = match reader(&pool, &limits, &headers).await {
+        Ok(caller) => caller,
         Err(response) => return *response,
     };
     let Ok(Path(sale_id)) = id else {
@@ -938,9 +1020,23 @@ async fn held_reject(
     let Ok(Json(body)) = body else {
         return invalid_request(&headers);
     };
+    let deciding = match deciding(
+        &pool,
+        &pepper,
+        caller,
+        body.approver.as_ref(),
+        &headers,
+        "reject_held_ticket_sale",
+        refusal,
+    )
+    .await
+    {
+        Ok(deciding) => deciding,
+        Err(response) => return *response,
+    };
     let rejected = db::reject_held_ticket_sale(
         &pool,
-        &signed_in,
+        deciding.decider(),
         key,
         request_id(&headers),
         sale_id,
@@ -975,6 +1071,8 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    use crate::step_up::stepped_up;
+
     static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
 
     async fn options() -> PgConnectOptions {
@@ -992,6 +1090,7 @@ mod tests {
         crate::app(super::routes(
             crate::caller::Api::for_tests(pool().await),
             false,
+            scanpay_shared::domain::pin::PinPepper::new(&[8; 32]).unwrap(),
         ))
     }
 
@@ -2242,7 +2341,23 @@ mod tests {
         );
         let body = json!({ "reason": "not ours" });
         let owner = Some(depot.owner.as_str());
-        let rejected = send(&router, "POST", &reject, owner, Some(&key()), Some(body)).await;
+        let reject_key = key();
+        stepped_up(
+            &options().await,
+            &depot.owner,
+            "reject_held_ticket_sale",
+            &reject_key,
+        )
+        .await;
+        let rejected = send(
+            &router,
+            "POST",
+            &reject,
+            owner,
+            Some(&reject_key),
+            Some(body),
+        )
+        .await;
         assert_eq!(rejected.status(), StatusCode::OK);
 
         let mut bad_ref = offline_body(depot.trip, now, "P-NOPE-1", 15_000, false);
@@ -2330,6 +2445,13 @@ mod tests {
         let maker = list["held"][0]["possible_maker_user_ids"][0].clone();
         let name = async |body: Value| {
             let (owner, key) = (Some(depot.owner.as_str()), key());
+            stepped_up(
+                &options().await,
+                &depot.owner,
+                "accept_held_ticket_sale",
+                &key,
+            )
+            .await;
             send(&router, "POST", &named, owner, Some(&key), Some(body)).await
         };
         assert_eq!(
@@ -2357,6 +2479,13 @@ mod tests {
             "invalid_idempotency_key"
         );
         let accept_key = key();
+        stepped_up(
+            &options().await,
+            &depot.owner,
+            "accept_held_ticket_sale",
+            &accept_key,
+        )
+        .await;
         let accepted = send(
             &router,
             "POST",
@@ -2417,12 +2546,20 @@ mod tests {
             .await,
             "reason_required"
         );
+        let reject_key = key();
+        stepped_up(
+            &options().await,
+            &depot.owner,
+            "reject_held_ticket_sale",
+            &reject_key,
+        )
+        .await;
         let rejected = send(
             &router,
             "POST",
             &reject,
             Some(&depot.owner),
-            Some(&key()),
+            Some(&reject_key),
             Some(json!({ "reason": "duplicate" })),
         )
         .await;

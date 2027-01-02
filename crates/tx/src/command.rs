@@ -23,7 +23,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use crate::{
-    Cashier, Domain, SignedIn, TRANSACTION_TIMEOUT, Terminal,
+    Cashier, Domain, GuestCaller, SignedIn, TRANSACTION_TIMEOUT, Terminal,
     domain::{Commerce, Organization, Retail, Shared, Workflow},
     sealed::Sealed,
 };
@@ -126,7 +126,7 @@ async fn audit_refusal(
     .bind(organization_id.map(|o| o.as_uuid()))
     .bind(producer)
     .bind(actor.kind())
-    .bind(actor.user_id())
+    .bind(actor.reference())
     .bind(actor.session_id())
     .bind(actor.device_id())
     .bind(command.kind)
@@ -187,6 +187,11 @@ enum Actor {
         device_id: Uuid,
         cashier_session_id: Option<Uuid>,
     },
+    /// Someone at a restaurant table (V32, M3): no user. Their phone, once it
+    /// has joined a sitting.
+    Guest {
+        phone_id: Option<Uuid>,
+    },
     System,
 }
 
@@ -194,7 +199,16 @@ impl Actor {
     fn kind(self) -> &'static str {
         match self {
             Actor::User { .. } | Actor::Cashier { .. } | Actor::Terminal { .. } => "user",
+            Actor::Guest { .. } => "guest",
             Actor::System => "system",
+        }
+    }
+
+    /// Who an audit record or an event names: the user, or the guest's phone.
+    fn reference(self) -> Option<Uuid> {
+        match self {
+            Actor::Guest { phone_id } => phone_id,
+            other => other.user_id(),
         }
     }
 
@@ -203,7 +217,7 @@ impl Actor {
             Actor::User { user_id, .. }
             | Actor::Cashier { user_id, .. }
             | Actor::Terminal { user_id, .. } => Some(user_id),
-            Actor::System => None,
+            Actor::Guest { .. } | Actor::System => None,
         }
     }
 
@@ -216,14 +230,14 @@ impl Actor {
             Actor::Terminal {
                 cashier_session_id, ..
             } => cashier_session_id,
-            Actor::System => None,
+            Actor::Guest { .. } | Actor::System => None,
         }
     }
 
     fn device_id(self) -> Option<Uuid> {
         match self {
             Actor::Cashier { device_id, .. } | Actor::Terminal { device_id, .. } => Some(device_id),
-            Actor::User { .. } | Actor::System => None,
+            Actor::User { .. } | Actor::Guest { .. } | Actor::System => None,
         }
     }
 }
@@ -366,7 +380,7 @@ impl<D: Domain> CommandTx<D> {
     }
 
     /// The signed-in user the command runs for; `None` for a system
-    /// command.
+    /// command or a guest's.
     pub fn user_id(&self) -> Option<Uuid> {
         self.actor.user_id()
     }
@@ -449,7 +463,7 @@ impl<D: Domain> CommandTx<D> {
         .bind(self.organization_id.map(|o| o.as_uuid()))
         .bind(D::NAME)
         .bind(self.actor.kind())
-        .bind(self.actor.user_id())
+        .bind(self.actor.reference())
         .bind(self.actor.session_id())
         .bind(self.actor.device_id())
         .bind(audit.action)
@@ -485,7 +499,7 @@ impl<D: Domain> CommandTx<D> {
         .bind(correlation_id)
         .bind(self.causation_id)
         .bind(self.actor.kind())
-        .bind(self.actor.user_id())
+        .bind(self.actor.reference())
         .bind(&event.payload)
         .execute(&mut *self.tx)
         .await?;
@@ -500,6 +514,65 @@ impl<D: Domain> CommandTx<D> {
 /// `Arc` for anything shared with the caller.
 pub type HandlerFuture<'t> =
     Pin<Box<dyn Future<Output = Result<Decision, sqlx::Error>> + Send + 't>>;
+
+impl CommandTx<Retail> {
+    /// Runs a command for a guest at a restaurant table (V32, M3; 05 TX-5):
+    /// as retail's producer, in the organization their table code or phone
+    /// token names, with no user in the context, no membership and no
+    /// permission. An organization that isn't active is refused
+    /// `organization_inactive`. So its handlers give a guest nothing but the
+    /// table they sit at: each checks, under its locks, that the code still
+    /// works or the sitting is still open, and reaches only that table's
+    /// rows. Keyed in the organization to no user; the audit record's actor is
+    /// `guest`, naming the phone once it has joined. Serialization failures
+    /// and deadlocks rerun the whole command (R-09).
+    pub async fn run_guest<F>(
+        pool: &PgPool,
+        caller: &GuestCaller,
+        command: Command,
+        mut handler: F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Retail>) -> HandlerFuture<'t> + Send,
+    {
+        let mut attempt = 1;
+        loop {
+            match Self::attempt_guest(pool, caller, &command, &mut handler).await {
+                Err(CommandError::Database(err))
+                    if attempt < MAX_ATTEMPTS && is_retryable(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(jitter()).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn attempt_guest<F>(
+        pool: &PgPool,
+        caller: &GuestCaller,
+        command: &Command,
+        handler: &mut F,
+    ) -> Result<Completed, CommandError>
+    where
+        F: for<'t> FnMut(&'t mut CommandTx<Retail>) -> HandlerFuture<'t> + Send,
+    {
+        let organization_id = caller.organization_id();
+        let actor = Actor::Guest {
+            phone_id: caller.phone_id(),
+        };
+        let mut tx = pool.begin().await?;
+        sqlx::query(Retail::SET_ROLE).execute(&mut *tx).await?;
+        sqlx::query(TRANSACTION_TIMEOUT).execute(&mut *tx).await?;
+        sqlx::query("SELECT set_config('app.organization_id', $1, true)")
+            .bind(organization_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let refusal = organization_refusal(&mut tx).await?;
+        Self::keyed(tx, organization_id, actor, refusal, command, handler).await
+    }
+}
 
 impl CommandTx<Shared> {
     /// Runs a command that comes before any organization exists, keyed to the
@@ -664,9 +737,10 @@ impl CommandTx<Shared> {
 
 impl<D: KeyTable> CommandTx<D> {
     /// Runs a system command in `organization_id`, as `D`'s producer: no user, no session and
-    /// no authorization, because no one asked for it; an event did, and only
-    /// the worker's consumer of that event calls this. Keyed by the event's
-    /// id (Organization 0.4 §5.0), so a redelivery replays the stored
+    /// no authorization, because no one asked for it; an event did. The worker's
+    /// consumer of that event calls this, and so does the API, once for each
+    /// till session whose close held offline sales stop (slice 2f). Keyed by
+    /// the event's id (Organization 0.4 §5.0), so a redelivery replays the stored
     /// outcome. Serialization failures and deadlocks rerun the whole command
     /// (R-09).
     pub async fn run_system<F>(
@@ -959,6 +1033,17 @@ pub(crate) async fn cashier_refusal(
         Some((true, _, device_id)) if device_id == cashier.device_id() => None,
         _ => Some("session_not_active"),
     })
+}
+
+/// `organization_inactive` unless the transaction's organization is active:
+/// all there is to check for a guest, who holds no membership (V32, M3).
+pub(crate) async fn organization_refusal(
+    tx: &mut Transaction<'static, Postgres>,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM shared.organization_v1")
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok((status.as_deref() != Some("active")).then_some("organization_inactive"))
 }
 
 /// What authorization found, in TX-5's order.

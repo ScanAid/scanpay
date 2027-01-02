@@ -1856,3 +1856,129 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 8 | **Concurrency.** It briefly locks `till_sessions`, the two held tables and the two offline tables while it checks the rows and builds three indexes; all are small. Run it when shops are quiet |
 | 9 | A new migration; no earlier one is edited. **No backfill:** sales already waiting name no session and are decided as today. Forward-only. Run it before the API that names sessions: `docs/runbooks/deploy-order.md`. 04 §8.4 updated |
 | 10 | Pending: complete on the pull request |
+
+### `20270104000000`: branch phone and address
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** each branch's phone and address go on its receipts, and the Owner keeps them right (slice 2d, decided 27 Dec 2026).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000000_shared_branch_contact_details.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table. Two nullable columns on `branches` and on `founding_claims`; one contract view, `shared.receipt_shop_v1` |
+| 3 | `shared_producer` may update the two new branch columns; `retail_producer` may read the view, which `shared_contract` owns. No new role |
+| 4 | RLS: Both tables already force it. The view filters on the context organization and is a security barrier. Nothing is SECURITY DEFINER |
+| 5 | **Rules held by the schema.** A phone is E.164; an address is 1 to 200 characters, trimmed, with no control character; a founding claim's copy never changes |
+| 6 | **Changes to existing objects:** `founding_claims_transition` replaced to cover the two new columns; every earlier rule is unchanged |
+| 7 | Tests: `branch_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** `ADD COLUMN` without a default, so each lock is momentary |
+| 9 | A new migration; no earlier one is edited. No backfill: existing branches and claims have neither. Run it before the new API, which reads the columns |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000001`: a receipt keeps the shop's details
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** a reprint must show the name, TPIN, phone and address the receipt was issued with (slice 2d).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000001_retail_receipt_shops.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. One table, `receipt_shops`: one row a receipt number, for Retail, Restaurant and Transit alike, because all three number from the till's one series |
+| 3 | `retail_producer` may read and insert; nobody may update or delete (R3) |
+| 4 | RLS: Enabled and forced, with the `own_organization` policy |
+| 5 | **Rules held by the schema.** One row a number in an organization; the till is the same organization's (foreign key). The branch is checked by the command only: no foreign key crosses schemas |
+| 6 | **Changes to existing objects:** None |
+| 7 | Tests: `receipt_shop_tables.rs`, `receipts.rs`, `restaurant_bill_receipts.rs`, `restaurant_bill_shares.rs`, `transit_ticket_receipts.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Inserted in the transaction that issues the number, under the till's lock |
+| 9 | A new migration; no earlier one is edited. No backfill: receipts issued before have no row and show the details empty (decided by Mwapsam 2 Jan 2027). Run it before the new API, which can't issue a receipt without it |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000002`: a step-up for a held offline sale
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** deciding a held offline sale on one's own phone takes a fresh check for each decision (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000002_shared_step_up_held_sales.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | `retail_producer` may execute `shared.consume_step_up`, which retail's commands now use. **Look at this grant:** the function consumes only the context user's own step-up, for the session, organization, action and key given |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** The list of commands a step-up can be for gains five; every earlier one is kept |
+| 6 | **Changes to existing objects:** One CHECK constraint replaced |
+| 7 | Tests: `step_up_tables.rs`, `held_sales_at_till.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Re-checking the constraint reads `step_up_results`, which is small |
+| 9 | A new migration; no earlier one is edited. No backfill. **The API that follows refuses a decision sent without a step-up or a PIN**: see `docs/runbooks/deploy-order.md` |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000003`: whom to text when a till can't close
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** each Owner and Manager is texted once when a cashier's held sales stop a close (slice 2f).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000003_shared_review_alert_phones.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table; one function, `shared.review_alert_phones()` |
+| 3 | Owned by `shared_auth`; only `shared_producer` may execute it. PUBLIC is revoked |
+| 4 | RLS: **SECURITY DEFINER**, because phones are readable by `shared_auth` only. It takes no argument, pins `search_path`, writes nothing, and returns the verified phones of active Owners and Managers of the context organization; with none in context it returns none |
+| 5 | **Rules held by the schema.** None |
+| 6 | **Changes to existing objects:** None |
+| 7 | Tests: `review_alert_tables.rs`, and `slice_2f_managers_are_texted_once_when_held_sales_stop_a_close`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Reads only |
+| 9 | A new migration; no earlier one is edited. No backfill |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000004`: which tills are still connected
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** an Owner or Manager closes a lost till's session from elsewhere, and only once its device is revoked (slice 2c; open items decided by Mwapsam 2 Jan 2027).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000004_shared_disconnected_tills.sql`, in the `shared` schema only |
+| 2 | Opens with the guard. No new table; one contract view, `shared.connected_tills_v1`: organization and till ids, no device |
+| 3 | `retail_producer` may read the view, which `shared_contract` owns and could already read `devices` |
+| 4 | RLS: The view filters on the context organization and is a security barrier; `devices` keeps its forced policy beneath it |
+| 5 | **Rules held by the schema.** The list of commands a step-up can be for gains four; every earlier one is kept |
+| 6 | **Changes to existing objects:** One CHECK constraint replaced |
+| 7 | Tests: `disconnected_tills.rs`, `step_up_tables.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** The view is read once in the command. A device enrolled on that till at that very moment doesn't stop the close; the session's own lock still lets only one close or sale win |
+| 9 | A new migration; no earlier one is edited. No backfill. Run it before the new API |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000005`: a count made elsewhere
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** an Owner or Manager counting a lost till isn't in any cashier session there, and the count must not be put down to another till's cashier (slice 2c).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000005_retail_counts_elsewhere.sql`, in the `retail` schema only |
+| 2 | Opens with the guard. No new table |
+| 3 | No change |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** `till_session_counts.cashier_session_ref` may be null. `counted_by_user_id` stays required, and the audit record names the session and device used |
+| 6 | **Changes to existing objects:** One `NOT NULL` dropped. A shop's table, but no row changes |
+| 7 | Tests: `disconnected_tills.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** Momentary lock |
+| 9 | A new migration; no earlier one is edited. No backfill. Forward-only: once a null exists, the constraint can't return |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000006`: an approval that needs a step-up
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Not approved: awaiting Mwapsam.** No independent review yet; item 10 is open.
+- **Why:** approving a lost till's difference on one's own phone takes a second check, as the decision of 27 Dec 2026 says (slice 2c).
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000006_workflow_approval_needs_step_up.sql`, in the `workflow` schema only |
+| 2 | Opens with the guard. No new table; one column, `approval_requests.needs_step_up`, false by default |
+| 3 | The producer's INSERT covers it, and it can't update it |
+| 4 | RLS: Unchanged |
+| 5 | **Rules held by the schema.** Only a till variance may carry it, and it never changes |
+| 6 | **Changes to existing objects:** `approval_requests_transition` replaced to cover the column; every earlier rule is unchanged |
+| 7 | Tests: `slice_2c_a_disconnected_tills_difference_is_approved_with_a_step_up` in `variance_approval.rs`. Run locally on PostgreSQL **18.7**, not 17; CI runs 17 |
+| 8 | **Concurrency.** A default that isn't volatile, so the table isn't rewritten |
+| 9 | A new migration; no earlier one is edited. No backfill: no earlier request is about a lost till. **Stop old workers first:** one would open the request without the flag, so it could be approved with no second check |
+| 10 | Pending: complete on the pull request |

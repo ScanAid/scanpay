@@ -32,6 +32,7 @@ use crate::{
     contract::{Covered, contract},
     limits::{Limits, SignInLimits},
     sign_in::OtpDelivery,
+    step_up::stepped_up,
 };
 
 static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
@@ -113,6 +114,11 @@ impl Walk {
             request = request.header("authorization", bearer);
         }
         let body = match body {
+            // A string is a file, sent as it is.
+            Some(Value::String(file)) => {
+                request = request.header("content-type", "text/csv");
+                Body::from(file)
+            }
             Some(body) => {
                 request = request.header("content-type", "application/json");
                 Body::from(body.to_string())
@@ -603,6 +609,12 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         Some(json!({ "name": "Kitwe central" })),
     )
     .await;
+    let uri = format!("/v1/branches/{branch}");
+    let contact = json!({ "phone": "0212 123456", "address": "Plot 5, Independence Avenue" });
+    walk.expect(200, "PATCH", &uri, Some(owner_bearer), Some(contact))
+        .await;
+    walk.expect(200, "GET", &uri, Some(owner_bearer), None)
+        .await;
     walk.expect(
         200,
         "PATCH",
@@ -783,6 +795,15 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     let session = text(&session, "till_session_id");
     // The offline sales below were made "hours ago", during this session.
     backdate_session(&session).await;
+    let uri = "/v1/products/import";
+    let file = json!("name,price\nImported salt,0.29\n");
+    walk.expect(201, "POST", uri, Some(owner_bearer), Some(file.clone()))
+        .await;
+    walk.expect(400, "POST", uri, Some(owner_bearer), Some(file))
+        .await;
+    let elsewhere = "/v1/till-sessions/disconnected";
+    walk.expect(200, "GET", elsewhere, Some(owner_bearer), None)
+        .await;
     walk.expect(200, "GET", "/v1/till-sessions/current", Some(&pos), None)
         .await;
     // V23: the Owner sets the rate; the sale below keeps it and the receipt
@@ -905,20 +926,38 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
-    walk.expect(
+    let review_key = Uuid::now_v7();
+    stepped_up(
+        &options,
+        owner_bearer,
+        "accept_held_sale",
+        &review_key.to_string(),
+    )
+    .await;
+    walk.expect_keyed(
         200,
         "POST",
         &format!("/v1/sync/held/{}/accept", held_ids[0]),
         Some(owner_bearer),
         None,
+        review_key,
     )
     .await;
-    walk.expect(
+    let review_key = Uuid::now_v7();
+    stepped_up(
+        &options,
+        owner_bearer,
+        "reject_held_sale",
+        &review_key.to_string(),
+    )
+    .await;
+    walk.expect_keyed(
         200,
         "POST",
         &format!("/v1/sync/held/{}/reject", held_ids[1]),
         Some(owner_bearer),
         Some(json!({ "reason": "duplicate of a paper receipt" })),
+        review_key,
     )
     .await;
     // V17: a sale the device finished offline under the id of an online sale
@@ -965,12 +1004,21 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         )
         .await;
     assert_eq!(held_again["reasons"], json!(["sale_exists"]));
-    walk.expect(
+    let review_key = Uuid::now_v7();
+    stepped_up(
+        &options,
+        owner_bearer,
+        "resolve_held_sale",
+        &review_key.to_string(),
+    )
+    .await;
+    walk.expect_keyed(
         200,
         "POST",
         &format!("/v1/sync/held/{collided}/resolve"),
         Some(owner_bearer),
         Some(json!({ "resolution": "reconcile", "reason": "the same sale, the reply was lost" })),
+        review_key,
     )
     .await;
     // V25: a sale paid by two recorded tenders (no till cash, so cash-up below
@@ -1177,6 +1225,7 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         ("sales", "days"),
         ("products", "products"),
         ("cashiers", "cashiers"),
+        ("rejected-sales", "rejected_sales"),
     ] {
         let uri = format!("/v1/reports/{report}?{}", recent_days(&pool).await);
         let body = walk
@@ -2217,20 +2266,38 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
-    walk.expect(
+    let review_key = Uuid::now_v7();
+    stepped_up(
+        &options,
+        line_bearer,
+        "accept_held_ticket_sale",
+        &review_key.to_string(),
+    )
+    .await;
+    walk.expect_keyed(
         200,
         "POST",
         &format!("/v1/transit/sync/held/{to_accept}/accept"),
         Some(line_bearer),
         None,
+        review_key,
     )
     .await;
-    walk.expect(
+    let review_key = Uuid::now_v7();
+    stepped_up(
+        &options,
+        line_bearer,
+        "reject_held_ticket_sale",
+        &review_key.to_string(),
+    )
+    .await;
+    walk.expect_keyed(
         200,
         "POST",
         &format!("/v1/transit/sync/held/{to_reject}/reject"),
         Some(line_bearer),
         Some(json!({ "reason": "Sold twice" })),
+        review_key,
     )
     .await;
     walk.expect(

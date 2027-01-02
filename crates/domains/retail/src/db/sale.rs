@@ -27,10 +27,16 @@ use super::organization_product::require_product;
 use scanpay_types::Product;
 use uuid::Uuid;
 
-use super::{refund::refunded_minor, stock::take_out_sold, till_session::EXPECTED_CASH};
+use super::{
+    decider::{Decider, disconnected_till},
+    receipt_shop::issue_receipt_number,
+    refund::refunded_minor,
+    stock::take_out_sold,
+    till_session::EXPECTED_CASH,
+};
 use crate::domain::sale::{
     Balance, ClientFigures, SaleLine, SaleState, TenderIntent, TenderKind, check_lines,
-    check_sale_id, payable, receipt_number, settle_tender, void, void_reason,
+    check_sale_id, payable, settle_tender, void, void_reason,
 };
 use crate::domain::tax::{self, TaxRate};
 
@@ -833,24 +839,7 @@ pub(super) async fn apply_tender(
         });
     }
 
-    let (till_code, seq): (String, i64) = tx
-        .fetch_optional(
-            sqlx::query_as(
-                "SELECT code, next_receipt_seq FROM retail.tills \
-                 WHERE id = $1 FOR UPDATE",
-            )
-            .bind(sale.till_id),
-        )
-        .await?
-        .ok_or_else(|| sqlx::Error::Protocol("a till session's till is missing".into()))?;
-    tx.execute(
-        sqlx::query(
-            "UPDATE retail.tills SET next_receipt_seq = next_receipt_seq + 1 \
-         WHERE id = $1",
-        )
-        .bind(sale.till_id),
-    )
-    .await?;
+    let number = issue_receipt_number(tx, sale.till_id).await?;
     tx.execute(
         sqlx::query(
             "INSERT INTO retail.receipts \
@@ -861,7 +850,7 @@ pub(super) async fn apply_tender(
         .bind(organization)
         .bind(sale_id)
         .bind(sale.till_id)
-        .bind(receipt_number(&till_code, seq)),
+        .bind(number),
     )
     .await?;
     tx.execute(
@@ -943,99 +932,158 @@ pub async fn void_sale(
         OPERATE,
         command,
         |tx: &mut CommandTx<Retail>| {
-            let reason = reason.clone();
-            Box::pin(async move {
-                // Retail's lifecycle only (POS-26).
-                if let Some(refusal) = require_product(tx, Product::Retail).await? {
-                    return Ok(refusal);
-                }
-                let Some(sale) = lock_sale(tx, sale_id).await? else {
-                    return refuse("sale_not_found");
-                };
-                if sale.till_id != device_till {
-                    return refuse("not_permitted");
-                }
-                let held: Vec<(String,)> = tx
-                    .fetch_all(
-                        sqlx::query_as(
-                            "SELECT permission_code FROM organization.member_permissions_v1 \
-                         WHERE user_id = $1 AND membership_status = 'active' \
-                           AND permission_code IN ('sale.void', 'sale.void_own')",
-                        )
-                        .bind(user_id),
-                    )
-                    .await?;
-                let holds = |code: &str| held.iter().any(|(p,)| p == code);
-                let own = sale.creator == user_id && sale.opener == user_id;
-                if !(holds("sale.void") || (own && holds("sale.void_own"))) {
-                    return refuse("not_permitted");
-                }
-                let (recorded, cash): (bool, i64) = tx
-                    .fetch_optional(
-                        sqlx::query_as(
-                            "SELECT coalesce(bool_or(origin = 'recorded_external'), false), \
-                                    coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
-                                             0)::bigint \
-                             FROM retail.tenders WHERE sale_id = $1",
-                        )
-                        .bind(sale_id),
-                    )
-                    .await?
-                    .ok_or(sqlx::Error::RowNotFound)?;
-                if let Err(e) = void(sale.state, recorded, &reason) {
-                    return refuse(e.code());
-                }
-                // Abandoning a partly paid sale hands its cash back (V25), so the
-                // session must still hold it: a refund paid out of this session
-                // for an earlier session's sale may have spent it. Locked
-                // FOR UPDATE, like a payout, so the two take turns.
-                if cash > 0 {
-                    tx.execute(
-                        sqlx::query("SELECT 1 FROM retail.till_sessions WHERE id = $1 FOR UPDATE")
-                            .bind(sale.session_id),
-                    )
-                    .await?;
-                    let expected: i64 = tx
-                        .fetch_scalar(sqlx::query_scalar(EXPECTED_CASH).bind(sale.session_id))
-                        .await?;
-                    if expected < cash {
-                        return refuse("insufficient_cash");
-                    }
-                    tx.execute(
-                        sqlx::query(
-                            "INSERT INTO retail.cash_movements \
-                             (id, organization_id, till_session_id, kind, amount_minor, \
-                              source_ref, occurred_at) \
-                             VALUES ($1, $2, $3, 'abandon_out', $4, $5, clock_timestamp())",
-                        )
-                        .bind(new_id())
-                        .bind(tx.organization_id().as_uuid())
-                        .bind(sale.session_id)
-                        .bind(cash)
-                        .bind(sale_id),
-                    )
-                    .await?;
-                }
-                tx.execute(
-                    sqlx::query(
-                        "UPDATE retail.pos_sales SET state = 'voided', void_reason = $2, \
-                     voided_by_user_id = $3, voided_at = clock_timestamp(), \
-                     version = version + 1 WHERE id = $1",
-                    )
-                    .bind(sale_id)
-                    .bind(&reason)
-                    .bind(user_id),
-                )
-                .await?;
-                Ok(Decision::Commit {
-                    result: sale_json(tx, sale_id).await?,
-                    audit: Audit::new("void_sale", "pos_sale", sale_id),
-                    events: vec![],
-                })
-            })
+            Box::pin(void_at(tx, device_till, user_id, sale_id, reason.clone()))
         },
     )
     .await
+}
+
+/// `void_disconnected_sale` (slice 2c; Mwapsam, 2 Jan 2027): an Owner or Manager
+/// voids what a disconnected till left open, so its session can close, on
+/// their own phone with a step-up (`step_up_required`) or at another till with
+/// their PIN. By [`void_sale`]'s rules, and `till_still_connected` while the
+/// till has an active device.
+pub async fn void_disconnected_sale(
+    pool: &PgPool,
+    decider: impl Into<Decider<'_>>,
+    key: IdempotencyKey,
+    correlation_id: &str,
+    sale_id: Uuid,
+    reason: &str,
+) -> Result<Completed, CommandError> {
+    let decider = decider.into();
+    let reason = void_reason(reason).map_err(|e| CommandError::Refused(e.code()))?;
+    let canonical = format!("{sale_id}\n{reason}{}", decider.fingerprint());
+    let command = Command::new(
+        "void_disconnected_sale",
+        key,
+        Fingerprint::new(1, canonical.as_bytes()),
+        correlation_id,
+    )
+    .sensitive()
+    .target("pos_sale", sale_id);
+    let user = decider.user_id();
+    decider
+        .run(
+            pool,
+            "sale.void",
+            command,
+            move |tx: &mut CommandTx<Retail>| {
+                let reason = reason.clone();
+                Box::pin(async move {
+                    let till = disconnected_till(
+                        tx,
+                        "SELECT ts.till_id FROM retail.pos_sales s \
+                 JOIN retail.till_sessions ts ON ts.id = s.till_session_id WHERE s.id = $1",
+                        sale_id,
+                        "sale_not_found",
+                    )
+                    .await?;
+                    match till {
+                        Ok(till) => void_at(tx, till, user, sale_id, reason).await,
+                        Err(code) => refuse(code),
+                    }
+                })
+            },
+        )
+        .await
+}
+
+/// The void itself, of a sale of `device_till`, as [`void_sale`] says.
+async fn void_at(
+    tx: &mut CommandTx<Retail>,
+    device_till: Uuid,
+    user_id: Uuid,
+    sale_id: Uuid,
+    reason: String,
+) -> Result<Decision, sqlx::Error> {
+    // Retail's lifecycle only (POS-26).
+    if let Some(refusal) = require_product(tx, Product::Retail).await? {
+        return Ok(refusal);
+    }
+    let Some(sale) = lock_sale(tx, sale_id).await? else {
+        return refuse("sale_not_found");
+    };
+    if sale.till_id != device_till {
+        return refuse("not_permitted");
+    }
+    let held: Vec<(String,)> = tx
+        .fetch_all(
+            sqlx::query_as(
+                "SELECT permission_code FROM organization.member_permissions_v1 \
+                         WHERE user_id = $1 AND membership_status = 'active' \
+                           AND permission_code IN ('sale.void', 'sale.void_own')",
+            )
+            .bind(user_id),
+        )
+        .await?;
+    let holds = |code: &str| held.iter().any(|(p,)| p == code);
+    let own = sale.creator == user_id && sale.opener == user_id;
+    if !(holds("sale.void") || (own && holds("sale.void_own"))) {
+        return refuse("not_permitted");
+    }
+    let (recorded, cash): (bool, i64) = tx
+        .fetch_optional(
+            sqlx::query_as(
+                "SELECT coalesce(bool_or(origin = 'recorded_external'), false), \
+                                    coalesce(sum(amount_minor) FILTER (WHERE origin = 'cash'), \
+                                             0)::bigint \
+                             FROM retail.tenders WHERE sale_id = $1",
+            )
+            .bind(sale_id),
+        )
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    if let Err(e) = void(sale.state, recorded, &reason) {
+        return refuse(e.code());
+    }
+    // Abandoning a partly paid sale hands its cash back (V25), so the
+    // session must still hold it: a refund paid out of this session
+    // for an earlier session's sale may have spent it. Locked
+    // FOR UPDATE, like a payout, so the two take turns.
+    if cash > 0 {
+        tx.execute(
+            sqlx::query("SELECT 1 FROM retail.till_sessions WHERE id = $1 FOR UPDATE")
+                .bind(sale.session_id),
+        )
+        .await?;
+        let expected: i64 = tx
+            .fetch_scalar(sqlx::query_scalar(EXPECTED_CASH).bind(sale.session_id))
+            .await?;
+        if expected < cash {
+            return refuse("insufficient_cash");
+        }
+        tx.execute(
+            sqlx::query(
+                "INSERT INTO retail.cash_movements \
+                             (id, organization_id, till_session_id, kind, amount_minor, \
+                              source_ref, occurred_at) \
+                             VALUES ($1, $2, $3, 'abandon_out', $4, $5, clock_timestamp())",
+            )
+            .bind(new_id())
+            .bind(tx.organization_id().as_uuid())
+            .bind(sale.session_id)
+            .bind(cash)
+            .bind(sale_id),
+        )
+        .await?;
+    }
+    tx.execute(
+        sqlx::query(
+            "UPDATE retail.pos_sales SET state = 'voided', void_reason = $2, \
+                     voided_by_user_id = $3, voided_at = clock_timestamp(), \
+                     version = version + 1 WHERE id = $1",
+        )
+        .bind(sale_id)
+        .bind(&reason)
+        .bind(user_id),
+    )
+    .await?;
+    Ok(Decision::Commit {
+        result: sale_json(tx, sale_id).await?,
+        audit: Audit::new("void_sale", "pos_sale", sale_id),
+        events: vec![],
+    })
 }
 
 /// A sale of the session organization, as [`create_sale`] returns it, or
