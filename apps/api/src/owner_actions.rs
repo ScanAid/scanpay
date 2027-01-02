@@ -13,6 +13,8 @@
 //!
 //! Phones, names and bodies are never logged.
 
+use std::sync::Arc;
+
 use axum::{
     Extension, Json, Router,
     extract::{
@@ -34,6 +36,7 @@ use scanpay_types::PhoneE164;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -41,7 +44,7 @@ use crate::{
     bearer::idempotency_key,
     caller::{Api, signed_in},
     error::{self, invalid_request, refuse, request_id, unauthenticated},
-    sign_in::{MovedNumber, OtpDelivery},
+    sign_in::{CodeSender, MovedNumber, OtpDelivery},
 };
 
 const BODY_LIMIT: usize = 4 * 1024;
@@ -326,31 +329,40 @@ async fn approve(
     answer(&headers, COMMAND, StatusCode::OK, result)
 }
 
-/// Texts the old and the new number that the account moved, then the other
-/// Owners of every business the person belongs to. In its own task, once: a
+/// Texts the old and the new number that the account moved, and the other
+/// Owners of every business the person belongs to. In its own task: a
 /// failure, or a shutdown, loses the text, never the move.
 fn tell_of_move(pool: PgPool, signed_in: SignedIn, delivery: OtpDelivery, action: Uuid) {
     let OtpDelivery::Sender(sender) = delivery else {
         return;
     };
     tokio::spawn(async move {
+        let mut people = Vec::new();
         match db::moved_numbers(&pool, &signed_in, action).await {
             Ok(Some((old, new))) => {
-                // The sender logs a failure, without the number.
-                let _ = sender.number_moved(&old, MovedNumber::Old).await;
-                let _ = sender.number_moved(&new, MovedNumber::New).await;
+                people.extend([(old, MovedNumber::Old), (new, MovedNumber::New)]);
             }
             Ok(None) | Err(_) => warn!("the numbers of a moved account were not told"),
         }
         match db::co_owner_phones(&pool, &signed_in, action).await {
-            Ok(phones) => {
-                for phone in &phones {
-                    let _ = sender.number_moved(phone, MovedNumber::CoOwner).await;
-                }
-            }
+            Ok(phones) => people.extend(phones.into_iter().map(|p| (p, MovedNumber::CoOwner))),
             Err(_) => warn!("the other Owners of a moved account were not told"),
         }
+        tell_all(sender, people).await;
     });
+}
+
+/// Texts everyone at the same time, so a number that has to be tried again
+/// holds up nobody else. The sender logs a failure, without the number.
+async fn tell_all(sender: Arc<dyn CodeSender>, people: Vec<(PhoneE164, MovedNumber)>) {
+    let mut texts = JoinSet::new();
+    for (phone, which) in people {
+        let sender = sender.clone();
+        texts.spawn(async move {
+            let _ = sender.number_moved(&phone, which).await;
+        });
+    }
+    texts.join_all().await;
 }
 
 async fn reject(
@@ -404,7 +416,7 @@ async fn withdraw(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use axum::{
         body::Body,
@@ -419,7 +431,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::sign_in::{CodeSender, SendFuture};
+    use crate::sign_in::SendFuture;
 
     static PREPARED: OnceCell<PgConnectOptions> = OnceCell::const_new();
 
@@ -448,6 +460,43 @@ mod tests {
             self.0.lock().unwrap().push(told);
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// As [`Texts`], but a text to the old number never finishes.
+    #[derive(Default)]
+    struct OldNumberStuck(Texts);
+
+    impl CodeSender for OldNumberStuck {
+        fn send<'a>(&'a self, phone: &'a PhoneE164, code: &'a OtpCode) -> SendFuture<'a> {
+            self.0.send(phone, code)
+        }
+
+        fn alert<'a>(&'a self, phone: &'a PhoneE164) -> SendFuture<'a> {
+            self.0.alert(phone)
+        }
+
+        fn number_moved<'a>(&'a self, phone: &'a PhoneE164, which: MovedNumber) -> SendFuture<'a> {
+            if which == MovedNumber::Old {
+                return Box::pin(std::future::pending());
+            }
+            self.0.number_moved(phone, which)
+        }
+    }
+
+    #[tokio::test]
+    async fn slice_s_one_number_that_cannot_be_texted_holds_up_nobody_else() {
+        let sender = Arc::new(OldNumberStuck::default());
+        let people = [
+            ("+260971000001", MovedNumber::Old),
+            ("+260971000002", MovedNumber::New),
+            ("+260971000003", MovedNumber::CoOwner),
+        ]
+        .map(|(phone, which)| (PhoneE164::parse(phone).unwrap(), which));
+        let telling = tell_all(sender.clone(), people.to_vec());
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(500), telling).await;
+        assert!(waited.is_err(), "the old number is still being tried");
+        let told = sender.0.0.lock().unwrap().len();
+        assert_eq!(told, 2, "the new number and the other Owner");
     }
 
     struct Setup {
@@ -643,7 +692,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let told = shop.texts.0.lock().unwrap().clone();
+        let mut told = shop.texts.0.lock().unwrap().clone();
+        told.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             told,
             [
@@ -699,13 +749,14 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let told = shop.texts.0.lock().unwrap().clone();
+        let mut told = shop.texts.0.lock().unwrap().clone();
+        told.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             told,
             [
                 (testing::seeded_phone(60), MovedNumber::Old),
-                (testing::seeded_phone(69), MovedNumber::New),
                 (testing::seeded_phone(61), MovedNumber::CoOwner),
+                (testing::seeded_phone(69), MovedNumber::New),
             ]
         );
     }

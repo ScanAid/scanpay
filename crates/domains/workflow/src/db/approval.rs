@@ -303,7 +303,7 @@ async fn open_refund_approval(
 /// A role change asked for, as organization's `role_change.requested` v1
 /// carries it. `subject_user_id` is the member it changes (none for an
 /// invitation).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RequestedRoleChange {
     pub request_id: Uuid,
     pub requested_by_user_id: Uuid,
@@ -311,6 +311,9 @@ pub struct RequestedRoleChange {
     /// The request suspends or removes its subject: the subject never decides
     /// it, whatever the number of Owners.
     pub ends_membership: bool,
+    /// When organization recorded it, from which its seven days count; an
+    /// event from before 2 Jan 2027 doesn't say, and counts from now.
+    pub requested_at: Option<String>,
 }
 
 /// `request_role_change_approval`: a system command keyed by the
@@ -340,6 +343,7 @@ pub async fn request_role_change_approval(
         organization_id,
         command,
         move |tx: &mut CommandTx<Workflow>| {
+            let requested_at = requested.requested_at.clone();
             Box::pin(async move {
                 let id = new_id();
                 tx.execute(
@@ -349,14 +353,15 @@ pub async fn request_role_change_approval(
                           subject_user_id, ends_membership, requested_by_user_id, status, \
                           created_at, version) \
                          VALUES ($1, $2, 'member_role_change', $3, $3, $4, $6, $5, 'pending', \
-                                 clock_timestamp(), 1)",
+                                 coalesce($7::timestamptz, clock_timestamp()), 1)",
                     )
                     .bind(id)
                     .bind(tx.organization_id().as_uuid())
                     .bind(requested.request_id)
                     .bind(requested.subject_user_id)
                     .bind(requested.requested_by_user_id)
-                    .bind(requested.ends_membership),
+                    .bind(requested.ends_membership)
+                    .bind(requested_at),
                 )
                 .await?;
                 Ok(Decision::Commit {
@@ -371,7 +376,7 @@ pub async fn request_role_change_approval(
 }
 
 /// `supersede_role_change_approval`: a system command keyed by
-/// organization's `role_change.withdrawn` event id. The request's pending
+/// organization's `role_change.withdrawn` or `role_change.expired` event id. The request's pending
 /// approval ends `superseded`. Stored refusal `no_pending_request` when it
 /// has none (it was decided first).
 pub async fn supersede_role_change_approval(

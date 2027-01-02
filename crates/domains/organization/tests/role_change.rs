@@ -762,7 +762,7 @@ async fn age(request_id: Uuid, days: i32) {
 
 /// Task 32 (2 Jan 2027): a role-change request stays open for seven days.
 #[tokio::test]
-async fn team_05_a_request_older_than_seven_days_changes_nothing_and_can_be_made_again() {
+async fn team_05_after_seven_days_a_request_is_not_listed_and_can_be_made_again() {
     let pool = pool().await;
     let a = user(150).await;
     let org = shop(&a).await;
@@ -814,18 +814,54 @@ async fn team_05_a_request_older_than_seven_days_changes_nothing_and_can_be_made
         &succeeded(role_change(&pool, &as_a, 1504, manager_m, Role::Owner).await)["request_id"],
     );
     assert_eq!(request(first).await, ("expired".to_owned(), None, None));
+    let ended = events(org, "role_change.expired").await;
+    assert_eq!(ended.len(), 1, "so workflow ends its approval");
+    assert_eq!(ended[0]["request_id"], first.to_string());
     assert_eq!(request(second).await.0, "pending");
     step_up(&as_a, org, "invite_member", 1505).await;
     succeeded(invite(&pool, &as_a, 1505, 153, Role::Finance).await);
     assert_eq!(request(invited).await.0, "expired");
+    assert_eq!(events(org, "role_change.expired").await.len(), 2);
 
-    // An approval that reaches an old request lapses it.
+    // workflow judges the seven days when it is decided. An approval given in
+    // time still counts when the worker brings it late.
     age(second, 7).await;
     succeeded(decide(&pool, org, 1506, second, true, b.user_id).await);
-    let (status, _, reason) = request(second).await;
-    assert_eq!(
-        (status.as_str(), reason.as_deref()),
-        ("lapsed", Some("request_expired"))
+    assert_eq!(request(second).await.0, "applied");
+    assert_eq!(membership_of(org, manager.user_id).await.1, "owner");
+}
+
+/// The request carries when it was made, so workflow counts the same seven
+/// days; an Owner who has become the only one replaces an old request too.
+#[tokio::test]
+async fn team_05_a_sole_owners_direct_change_ends_an_old_request() {
+    let pool = pool().await;
+    let a = user(160).await;
+    let org = shop(&a).await;
+    let b = member(org, 161, "owner").await;
+    let manager = member(org, 162, "manager").await;
+    let as_a = bound(&pool, &a, org).await;
+    let (manager_m, _) = membership_of(org, manager.user_id).await;
+    step_up(&as_a, org, "change_member_role", 1600).await;
+    let old = uuid(
+        &succeeded(role_change(&pool, &as_a, 1600, manager_m, Role::Finance).await)["request_id"],
     );
-    assert_eq!(membership_of(org, manager.user_id).await.1, "manager");
+    let same_instant: bool = sqlx::query_scalar(
+        "SELECT created_at = $2::timestamptz FROM organization.role_change_requests WHERE id = $1",
+    )
+    .bind(old)
+    .bind(events(org, "role_change.requested").await[0]["requested_at"].as_str())
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap_or_default();
+    assert!(same_instant, "requested_at is when the request was made");
+
+    age(old, 7).await;
+    testing::set_member_status(&options().await, org, b.user_id, "suspended").await;
+    step_up(&as_a, org, "change_member_role", 1601).await;
+    let changed = succeeded(role_change(&pool, &as_a, 1601, manager_m, Role::Finance).await);
+    assert_eq!(changed["status"], "applied");
+    assert_eq!(request(old).await.0, "expired");
+    assert_eq!(events(org, "role_change.expired").await.len(), 1);
+    assert_eq!(events(org, "membership.role_changed").await.len(), 1);
 }

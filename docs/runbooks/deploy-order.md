@@ -114,7 +114,7 @@ Run both before the new API: after a move it reads the numbers to text through t
 
 ## `20270104000013` (role-change requests stay open for seven days)
 
-Run it before the new API and worker: asking again after seven days writes the status it adds. An older API and worker work on it unchanged, and no data is moved. Requests already waiting count from when they were made, so one older than seven days can no longer be approved once the new API runs; ask for it again.
+Run it before the new API and worker: asking again after seven days writes the status it adds. Start the new worker before the new API: an older worker has no consumer for `role_change.expired`, so the replaced request's approval would stay `pending` (it still can't be decided). An older API and worker work on the migration unchanged, and no data is moved. Requests already waiting count from when they were made, so one older than seven days can no longer be approved once the new API runs; ask for it again.
 
 ## Order
 

@@ -91,6 +91,12 @@ pub fn consumers() -> Vec<Consumer> {
             consume: scanpay_workflow::consumers::role_change_withdrawn,
         },
         Consumer {
+            event_type: "role_change.expired",
+            event_version: 1,
+            name: "workflow.supersede_expired_role_change",
+            consume: scanpay_workflow::consumers::role_change_withdrawn,
+        },
+        Consumer {
             event_type: "cash_refund.requested",
             event_version: 1,
             name: "workflow.request_refund_approval",
@@ -417,6 +423,10 @@ mod tests {
             (
                 "role_change.withdrawn",
                 &["workflow.supersede_role_change_approval"][..],
+            ),
+            (
+                "role_change.expired",
+                &["workflow.supersede_expired_role_change"][..],
             ),
             (
                 "approval.decided",

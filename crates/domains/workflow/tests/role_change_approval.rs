@@ -483,3 +483,61 @@ async fn team_05_a_role_change_older_than_seven_days_is_not_listed_or_decided() 
     }
     assert!(decided_events(org).await.is_empty());
 }
+
+/// The seven days count from when organization recorded the request, however
+/// late the worker brings it.
+#[tokio::test]
+async fn team_05_the_seven_days_count_from_when_the_change_was_asked_for() {
+    let pool = pool().await;
+    let a = user(160).await;
+    let org = testing::seed_organization(&options().await, a.user_id, "active").await;
+    let b = member(org, 161, "owner").await;
+    let as_b = bound(&pool, &b, org).await;
+    let request = Uuid::now_v7();
+    let asked_at: String = sqlx::query_scalar(
+        "SELECT to_char((clock_timestamp() - interval '7 days') AT TIME ZONE 'UTC', \
+                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let requested = event(
+        org,
+        "role_change.requested",
+        request,
+        json!({
+            "request_id": request,
+            "kind": "invitation",
+            "subject_user_id": null,
+            "requested_by_user_id": a.user_id,
+            "requested_at": asked_at,
+        }),
+    );
+    consumers::role_change_requested(&pool, &requested)
+        .await
+        .unwrap();
+    let approval: Uuid =
+        sqlx::query_scalar("SELECT id FROM workflow.approval_requests WHERE subject_id = $1")
+            .bind(request)
+            .fetch_one(&mut superuser().await)
+            .await
+            .unwrap();
+    assert!(db::list_approvals(&pool, &as_b).await.unwrap().is_empty());
+    let k = key();
+    testing::seed_step_up(&options().await, &as_b, "decide_approval", k).await;
+    assert_eq!(
+        refused(
+            db::decide_approval(
+                &pool,
+                &as_b,
+                k,
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason()
+            )
+            .await
+        ),
+        "approval_expired"
+    );
+}

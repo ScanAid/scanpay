@@ -198,6 +198,10 @@ pub fn role_change_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Co
                 payload.get("kind").and_then(Value::as_str),
                 Some("suspend" | "remove")
             ),
+            requested_at: payload
+                .get("requested_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         };
         let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
         let result = approval::request_role_change_approval(
@@ -212,8 +216,8 @@ pub fn role_change_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> Co
     })
 }
 
-/// organization's `role_change.withdrawn` v1: the request's pending
-/// approval ends (`superseded`).
+/// organization's `role_change.withdrawn` and `role_change.expired` v1: the
+/// request's pending approval ends (`superseded`).
 pub fn role_change_withdrawn<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
     Box::pin(async move {
         let request = uuid_field(&event.payload, "request_id")?;

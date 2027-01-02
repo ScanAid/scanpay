@@ -82,14 +82,16 @@ async fn active_owners(tx: &mut CommandTx<Organization>) -> Result<i64, sqlx::Er
     .await
 }
 
-/// Whether a request is open for this member or phone (`invitation`). One
-/// that nobody decided in seven days ends `expired` here, so a new one can
-/// replace it. The caller holds the head's lock.
-async fn request_pending(
+/// Makes room for a request about this member or phone (`invitation`):
+/// `None` while another is open. One that nobody decided in seven days ends
+/// `expired` here, and the caller publishes the `role_change.expired`
+/// returned, on which workflow ends its approval. The caller holds the
+/// head's lock.
+async fn make_room(
     tx: &mut CommandTx<Organization>,
     membership: Option<Uuid>,
     phone: Option<&str>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Option<Vec<Event>>, sqlx::Error> {
     let pending: Option<(Uuid, bool)> = tx
         .fetch_optional(
             sqlx::query_as(
@@ -102,11 +104,27 @@ async fn request_pending(
             .bind(phone.map(str::to_owned)),
         )
         .await?;
-    if let Some((id, true)) = pending {
-        end_request(tx, id, "expired", None, None).await?;
-        return Ok(false);
+    match pending {
+        None => Ok(Some(vec![])),
+        Some((_, false)) => Ok(None),
+        Some((id, true)) => {
+            let version = end_request(tx, id, "expired", None, None).await?;
+            Ok(Some(vec![request_over("role_change.expired", id, version)]))
+        }
     }
-    Ok(pending.is_some())
+}
+
+/// A request that ended with no decision: `role_change.withdrawn` or
+/// `role_change.expired`.
+fn request_over(event_type: &'static str, request_id: Uuid, version: i32) -> Event {
+    Event::new(
+        event_type,
+        1,
+        "role_change_request",
+        request_id,
+        i64::from(version),
+        json!({ "request_id": request_id }),
+    )
 }
 
 /// What a role-change request is about.
@@ -120,10 +138,11 @@ struct Requested<'a> {
 }
 
 /// Opens a pending request for an independent Owner (TEAM-05) and publishes
-/// `role_change.requested`, which names no phone.
+/// `role_change.requested`, which names no phone, after `events`.
 async fn open_request(
     tx: &mut CommandTx<Organization>,
     requested: Requested<'_>,
+    mut events: Vec<Event>,
 ) -> Result<Decision, sqlx::Error> {
     let org = tx.organization_id().as_uuid();
     let id = new_id();
@@ -132,23 +151,44 @@ async fn open_request(
         Some((membership, user, from)) => (Some(membership), Some(user), Some(from.code())),
         None => (None, None, None),
     };
-    tx.execute(
-        sqlx::query(
-            "INSERT INTO organization.role_change_requests \
-             (id, organization_id, kind, membership_id, from_role_code, phone_e164, \
-              to_role_code, requested_by_user_id, status, created_at, version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', clock_timestamp(), 1)",
+    // To the microsecond: workflow counts the seven days from this instant.
+    let requested_at: String = tx
+        .fetch_scalar(
+            sqlx::query_scalar(
+                "INSERT INTO organization.role_change_requests \
+                 (id, organization_id, kind, membership_id, from_role_code, phone_e164, \
+                  to_role_code, requested_by_user_id, status, created_at, version) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', clock_timestamp(), 1) \
+                 RETURNING to_char(created_at AT TIME ZONE 'UTC', \
+                                   'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+            )
+            .bind(id)
+            .bind(org)
+            .bind(kind)
+            .bind(membership)
+            .bind(from)
+            .bind(requested.phone.map(str::to_owned))
+            .bind(requested.to.code())
+            .bind(requested.requester),
         )
-        .bind(id)
-        .bind(org)
-        .bind(kind)
-        .bind(membership)
-        .bind(from)
-        .bind(requested.phone.map(str::to_owned))
-        .bind(requested.to.code())
-        .bind(requested.requester),
-    )
-    .await?;
+        .await?;
+    events.push(Event::new(
+        "role_change.requested",
+        1,
+        "role_change_request",
+        id,
+        1,
+        json!({
+            "request_id": id,
+            "kind": kind,
+            "membership_id": membership,
+            "subject_user_id": subject_user,
+            "from_role_code": from,
+            "to_role_code": requested.to.code(),
+            "requested_by_user_id": requested.requester,
+            "requested_at": requested_at,
+        }),
+    ));
     Ok(Decision::Commit {
         result: json!({
             "status": "pending_approval",
@@ -157,22 +197,7 @@ async fn open_request(
             "role_code": requested.to.code(),
         }),
         audit: Audit::new("request_role_change", "role_change_request", id),
-        events: vec![Event::new(
-            "role_change.requested",
-            1,
-            "role_change_request",
-            id,
-            1,
-            json!({
-                "request_id": id,
-                "kind": kind,
-                "membership_id": membership,
-                "subject_user_id": subject_user,
-                "from_role_code": from,
-                "to_role_code": requested.to.code(),
-                "requested_by_user_id": requested.requester,
-            }),
-        )],
+        events,
     })
 }
 
@@ -292,10 +317,14 @@ pub async fn invite_member(
                 lock_head(tx).await?;
                 let owners = active_owners(tx).await?;
                 let gated = gate(None, role, owners);
-                if gated != Gate::Direct && request_pending(tx, None, Some(&phone)).await? {
-                    return Ok(Decision::Refuse {
-                        code: "role_change_pending",
-                    });
+                let mut events = vec![];
+                if gated != Gate::Direct {
+                    let Some(ended) = make_room(tx, None, Some(&phone)).await? else {
+                        return Ok(Decision::Refuse {
+                            code: "role_change_pending",
+                        });
+                    };
+                    events = ended;
                 }
                 if pending_invitation(tx, &phone).await? == Some(false) {
                     return Ok(Decision::Refuse {
@@ -317,6 +346,7 @@ pub async fn invite_member(
                             to: role,
                             requester: inviter,
                         },
+                        events,
                     )
                     .await;
                 }
@@ -329,7 +359,7 @@ pub async fn invite_member(
                         "expires_at": expires_at,
                     }),
                     audit: Audit::new("invite_member", "invitation", id),
-                    events: vec![],
+                    events,
                 })
             })
         },
@@ -975,12 +1005,14 @@ pub async fn change_member_role(
                     });
                 }
                 let gated = gate(Some(from_role), role, active_owners(tx).await?);
+                let mut events = vec![];
                 if gated != Gate::Direct {
-                    if request_pending(tx, Some(membership_id), None).await? {
+                    let Some(ended) = make_room(tx, Some(membership_id), None).await? else {
                         return Ok(Decision::Refuse {
                             code: "role_change_pending",
                         });
-                    }
+                    };
+                    events = ended;
                     if let Some(refusal) = stepped_up(tx).await? {
                         return Ok(refusal);
                     }
@@ -995,6 +1027,7 @@ pub async fn change_member_role(
                             to: role,
                             requester: caller,
                         },
+                        events,
                     )
                     .await;
                 }
@@ -1006,6 +1039,7 @@ pub async fn change_member_role(
                 };
                 let (payload, head) =
                     set_role(tx, membership_id, user, from_role, role, actor).await?;
+                events.push(role_changed(org, head, payload));
                 Ok(Decision::Commit {
                     result: json!({
                         "status": "applied",
@@ -1013,7 +1047,7 @@ pub async fn change_member_role(
                         "role_code": role.code(),
                     }),
                     audit: Audit::new("change_member_role", "membership", membership_id),
-                    events: vec![role_changed(org, head, payload)],
+                    events,
                 })
             })
         },
@@ -1040,8 +1074,6 @@ struct PendingRequest {
     to_role_code: String,
     requested_by_user_id: Uuid,
     status: String,
-    /// Made seven days ago or more.
-    expired: bool,
 }
 
 async fn lock_request(
@@ -1051,8 +1083,7 @@ async fn lock_request(
     tx.fetch_optional(
         sqlx::query_as(
             "SELECT kind, membership_id, from_role_code, phone_e164, to_role_code, \
-                    requested_by_user_id, status, \
-                    created_at <= clock_timestamp() - interval '7 days' AS expired \
+                    requested_by_user_id, status \
              FROM organization.role_change_requests WHERE id = $1 FOR UPDATE",
         )
         .bind(request_id),
@@ -1085,13 +1116,15 @@ async fn end_request(
 
 /// `apply_role_change`: a system command keyed by the `approval.decided`
 /// event (TEAM-05). A rejection ends the request `rejected`. An approval is
-/// rechecked first and applied only if the request is less than seven days
-/// old (`request_expired`), the requester is still an active Owner and, for a role change, the member still holds the role the
+/// rechecked first and applied only if the requester is still an active
+/// Owner and, for a role change, the member still holds the role the
 /// request started from (`requester_not_owner`, `member_changed`), or, for
 /// an invitation, no invitation to that phone is pending
 /// (`invitation_pending`); otherwise the request ends `lapsed` with that
 /// reason and nothing else changes. Stored refusals: `request_not_found`
 /// (also another organization's), `request_not_pending`, `self_approval`.
+/// workflow refuses a decision after seven days, so one that arrives here
+/// late was given in time.
 pub async fn apply_role_change(
     pool: &PgPool,
     organization_id: OrganizationId,
@@ -1152,11 +1185,7 @@ pub async fn apply_role_change(
                     )
                     .await?;
                 let to = stored_role(&request.to_role_code)?;
-                let mut reason = if request.expired {
-                    Some("request_expired")
-                } else {
-                    (!still_owner).then_some("requester_not_owner")
-                };
+                let mut reason = (!still_owner).then_some("requester_not_owner");
                 if reason.is_none() && request.kind == "invitation" {
                     let phone = request.phone_e164.clone().unwrap_or_default();
                     if pending_invitation(tx, &phone).await? == Some(false) {
@@ -1379,14 +1408,7 @@ pub async fn withdraw_role_change(
                 Ok(Decision::Commit {
                     result: json!({ "request_id": request_id, "status": "withdrawn" }),
                     audit: Audit::new("withdraw_role_change", "role_change_request", request_id),
-                    events: vec![Event::new(
-                        "role_change.withdrawn",
-                        1,
-                        "role_change_request",
-                        request_id,
-                        i64::from(version),
-                        json!({ "request_id": request_id }),
-                    )],
+                    events: vec![request_over("role_change.withdrawn", request_id, version)],
                 })
             })
         },
@@ -1533,11 +1555,12 @@ pub async fn change_member_status(
                             }
                         }
                         OwnerEndingGate::OwnerApproval => {
-                            if request_pending(tx, Some(membership_id), None).await? {
+                            let Some(ended) = make_room(tx, Some(membership_id), None).await?
+                            else {
                                 return Ok(Decision::Refuse {
                                     code: "role_change_pending",
                                 });
-                            }
+                            };
                             if let Some(refusal) = stepped_up(tx).await? {
                                 return Ok(refusal);
                             }
@@ -1550,6 +1573,7 @@ pub async fn change_member_status(
                                     to: Role::Owner,
                                     requester: caller,
                                 },
+                                ended,
                             )
                             .await;
                         }
