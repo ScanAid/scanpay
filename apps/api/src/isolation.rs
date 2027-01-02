@@ -403,6 +403,37 @@ async fn superuser_scalar(sql: &'static str, first: Uuid, second: Option<Uuid>) 
     query.fetch_one(&mut conn).await.unwrap()
 }
 
+/// workflow's approval of a bill's refund, as the worker would deliver it.
+async fn approve_bill_refund(options: &PgConnectOptions, pool: &PgPool, refund: &str) {
+    let refund: Uuid = refund.parse().unwrap();
+    let (org, asker): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT organization_id, requested_by_user_id FROM retail.restaurant_bill_refunds \
+         WHERE id = $1",
+    )
+    .bind(refund)
+    .fetch_one(
+        &mut <sqlx::PgConnection as sqlx::Connection>::connect_with(options)
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    scanpay_retail::db::record_bill_refund_decision(
+        pool,
+        org.to_string().parse().unwrap(),
+        Uuid::now_v7(),
+        "isolation",
+        scanpay_retail::db::DecidedRefund {
+            approval_id: Uuid::now_v7(),
+            refund_id: refund,
+            approved: true,
+            approver_user_id: asker,
+        },
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn r08_no_operation_reaches_another_organizations_records() {
     let options = options().await;
@@ -1807,6 +1838,97 @@ async fn r08_no_operation_reaches_another_organizations_records() {
             &d_pos,
         )
         .await;
+    // Nor finds what to refund of it, asks for, reads or pays out a refund.
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/receipts/{number}/refundable",
+            (
+                &format!("/v1/restaurant/receipts/{c_number}/refundable"),
+                None,
+            ),
+            ("/v1/restaurant/receipts/B01-T99-000001/refundable", None),
+            &d_pos,
+        )
+        .await;
+    let soda_back = json!({"lines": [{"line_no": 1, "quantity": 1}], "reason": "Cold"});
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bills/{id}/refunds",
+            (
+                &format!("/v1/restaurant/bills/{c_bill}/refunds"),
+                Some(soda_back.clone()),
+            ),
+            (
+                &format!("/v1/restaurant/bills/{}/refunds", nobody()),
+                Some(soda_back.clone()),
+            ),
+            &d_pos,
+        )
+        .await;
+    let c_refund = client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/bills/{c_bill}/refunds"),
+            &c_pos,
+            Some(soda_back),
+        )
+        .await;
+    let c_refund = c_refund["refund_id"].as_str().unwrap().to_owned();
+    client
+        .as_unknown(
+            "GET",
+            "/v1/restaurant/bill-refunds/{id}",
+            (&format!("/v1/restaurant/bill-refunds/{c_refund}"), None),
+            (&format!("/v1/restaurant/bill-refunds/{}", nobody()), None),
+            &d_bearer,
+        )
+        .await;
+    client
+        .as_unknown(
+            "POST",
+            "/v1/restaurant/bill-refunds/{id}/execute",
+            (
+                &format!("/v1/restaurant/bill-refunds/{c_refund}/execute"),
+                None,
+            ),
+            (
+                &format!("/v1/restaurant/bill-refunds/{}/execute", nobody()),
+                None,
+            ),
+            &d_pos,
+        )
+        .await;
+    // Paid out, it is in C's refunds export and not in D's.
+    approve_bill_refund(&options, &pool, &c_refund).await;
+    client
+        .own(
+            "POST",
+            &format!("/v1/restaurant/bill-refunds/{c_refund}/execute"),
+            &c_pos,
+            None,
+        )
+        .await;
+    let refunds_uri = format!(
+        "/v1/exports/restaurant-bill-refunds?{}",
+        crate::contract_walk::recent_days(&pool).await
+    );
+    let own = client
+        .send(None, "GET", &refunds_uri, &c_bearer, None)
+        .await;
+    assert!(own.text().contains(&c_refund), "{}", own.text());
+    let empty = client
+        .send(
+            Some("/v1/exports/restaurant-bill-refunds"),
+            "GET",
+            &refunds_uri,
+            &d_bearer,
+            None,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.text());
+    assert_eq!(empty.text().lines().count(), 1, "{}", empty.text());
     let bills_uri = format!(
         "/v1/exports/restaurant-bills?{}",
         crate::contract_walk::recent_days(&pool).await

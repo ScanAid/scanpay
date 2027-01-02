@@ -276,6 +276,11 @@ async fn pos18_finished_records_are_indexed_in_the_order_they_finished() {
              WHERE (state = 'executed'::text)",
         ),
         (
+            "restaurant_bill_refunds_executed",
+            "retail.restaurant_bill_refunds USING btree (organization_id, executed_at, id) \
+             WHERE (state = 'executed'::text)",
+        ),
+        (
             "till_sessions_closed",
             "retail.till_sessions USING btree (organization_id, closed_at, id) \
              WHERE (state = 'closed'::text)",
@@ -412,6 +417,7 @@ async fn pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed(
     let mut conn = acting_as("retail_producer", &org).await;
     // V5: a paid Restaurant bill counts as a sale does (27 Dec 2026); V2: a
     // paid ticket sale as a sale and a paid-out ticket refund as a refund.
+    // A paid-out refund of a bill too (2 Jan 2027).
     for (kind, n) in [
         ("sale", 1),
         ("return", 2),
@@ -419,6 +425,7 @@ async fn pos17_an_item_is_counted_once_and_the_mark_is_never_changed_or_removed(
         ("bill", 5),
         ("ticket_sale", 6),
         ("ticket_refund", 7),
+        ("bill_refund", 8),
     ] {
         sqlx::query(COUNTED)
             .bind(&org)

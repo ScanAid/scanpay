@@ -123,8 +123,8 @@ pub fn till_session_variance_cleared<'a>(
     })
 }
 
-/// A refund request's payload, as retail publishes `cash_refund.requested`
-/// and `ticket_refund.requested` v1.
+/// A refund request's payload, as retail publishes `cash_refund.requested`,
+/// `ticket_refund.requested` and `bill_refund.requested` v1.
 fn requested_refund(payload: &Value) -> Result<RequestedRefund, ConsumeError> {
     let currency = payload
         .get("currency")
@@ -178,6 +178,24 @@ pub fn ticket_refund_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> 
         )
         .await;
         finish(event, "request_ticket_refund_approval", result)
+    })
+}
+
+/// retail's `bill_refund.requested` v1: opens a Restaurant bill refund's
+/// approval request (V5).
+pub fn bill_refund_requested<'a>(pool: &'a PgPool, event: &'a OutboxEvent) -> ConsumerFuture<'a> {
+    Box::pin(async move {
+        let refund = requested_refund(&event.payload)?;
+        let organization = event.organization_id.ok_or(ConsumeError::Malformed)?;
+        let result = approval::request_bill_refund_approval(
+            pool,
+            organization,
+            event.event_id,
+            &event.correlation_id,
+            refund,
+        )
+        .await;
+        finish(event, "request_bill_refund_approval", result)
     })
 }
 

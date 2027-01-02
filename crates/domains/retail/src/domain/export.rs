@@ -22,6 +22,10 @@ pub enum Export {
     /// Paid Restaurant bills, one row a bill (a split part is a bill), on the
     /// day paid (V5; Mwapsam, 27 Dec 2026).
     RestaurantBills(ReportPeriod),
+    /// Paid-out refunds of Restaurant bills, one row a dish, on the day paid
+    /// out (V5). A refund's own money and tax are on its first dish only, so
+    /// a column adds up.
+    RestaurantBillRefunds(ReportPeriod),
     /// The tickets of paid Transit ticket sales, one row a ticket, on the day
     /// its sale was paid (V2; Mwapsam, 27 Dec 2026). A sale's money and tax
     /// are on its first ticket only, so a column adds up.
@@ -37,6 +41,7 @@ impl Export {
             | Self::CashRefunds(period)
             | Self::TillSessions(period)
             | Self::RestaurantBills(period)
+            | Self::RestaurantBillRefunds(period)
             | Self::TransitTickets(period) => Some(*period),
         }
     }
@@ -148,6 +153,32 @@ impl Export {
                 "branch_id",
                 "share_receipts",
             ],
+            Self::RestaurantBillRefunds(_) => &[
+                "refund_id",
+                "bill_id",
+                "receipt_number",
+                "requested_at",
+                "requested_by_user_id",
+                "approval_id",
+                "approved_by_user_id",
+                "paid_at",
+                "paid_by_user_id",
+                "till_code",
+                "till_session_id",
+                "line_no",
+                "product_id",
+                "product_name",
+                "quantity",
+                "line_amount_minor",
+                "value_minor",
+                "amount_minor",
+                "currency",
+                "reason",
+                "tax_rate_percent",
+                "tax_minor",
+                "branch_id",
+                "bill_branch_id",
+            ],
             Self::TransitTickets(_) => &[
                 "ticket_id",
                 "sale_id",
@@ -192,6 +223,7 @@ impl Export {
             Self::CashRefunds(_) => "cash-refunds",
             Self::TillSessions(_) => "till-sessions",
             Self::RestaurantBills(_) => "restaurant-bills",
+            Self::RestaurantBillRefunds(_) => "restaurant-bill-refunds",
             Self::TransitTickets(_) => "transit-tickets",
         };
         match self.period() {

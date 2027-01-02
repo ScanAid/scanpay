@@ -433,3 +433,73 @@ async fn replica() -> PgConnection {
         .unwrap();
     conn
 }
+
+/// V5 (task 47, 2 Jan 2027): a refund of a Restaurant bill is found, seen and
+/// approved with a manager's PIN at the till, never by who asked for it.
+#[tokio::test]
+async fn v5_a_managers_pin_at_the_till_decides_a_bill_refund() {
+    let pool = pool().await;
+    let (org, waiter, cashier) = shop(&pool, 120).await;
+    let manager = member(org, 123, "manager").await;
+    let asked = async |requester: Uuid| {
+        let refund = Uuid::now_v7();
+        let event = OutboxEvent {
+            event_id: Uuid::now_v7(),
+            event_type: "bill_refund.requested".to_owned(),
+            event_version: 1,
+            producer: "retail".to_owned(),
+            organization_id: Some(org),
+            aggregate_type: "restaurant_bill_refund".to_owned(),
+            aggregate_id: refund,
+            aggregate_version: 1,
+            correlation_id: "req-bill-refund".to_owned(),
+            payload: json!({
+                "refund_id": refund,
+                "bill_id": Uuid::now_v7(),
+                "currency": "ZMW",
+                "amount_minor": 2_500,
+                "requested_by_user_id": requester,
+            }),
+            attempts: 0,
+        };
+        consumers::bill_refund_requested(&pool, &event)
+            .await
+            .unwrap();
+        let found = db::list_approvals_at_till(&pool, &cashier, refund)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].kind.as_str(), found[0].amount_minor),
+            ("bill_refund", Some(2_500))
+        );
+        found[0].approval_id
+    };
+    let at_till = Terminal::at_till(&cashier, manager.user_id);
+    let decide = async |approval: Uuid| {
+        outcome(
+            db::decide_approval_at_till(
+                &pool,
+                &at_till,
+                key(),
+                "req",
+                approval,
+                Verdict::Approve,
+                &reason(),
+            )
+            .await,
+        )
+    };
+    let approval = asked(waiter.user_id).await;
+    let seen = db::view_approval_at_till(&pool, &at_till, approval)
+        .await
+        .unwrap();
+    assert_eq!(seen.amount_minor, Some(2_500));
+    assert_eq!(decide(approval).await.unwrap()["status"], "approved");
+
+    let own = asked(manager.user_id).await;
+    assert!(
+        decide(own).await.is_err(),
+        "a manager never approves their own request"
+    );
+}

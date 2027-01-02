@@ -1871,6 +1871,56 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
         None,
     )
     .await;
+    // POS-14, POS-15: a dish of it is refunded: found by the receipt, asked
+    // for, read, and paid out.
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/receipts/{number}/refundable"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
+    let bill_refund = walk
+        .expect(
+            201,
+            "POST",
+            &format!("/v1/restaurant/bills/{bill}/refunds"),
+            Some(&cafe_pos),
+            Some(json!({ "lines": [{ "line_no": 1, "quantity": 1 }], "reason": "Cold" })),
+        )
+        .await;
+    let bill_refund = text(&bill_refund, "refund_id");
+    walk.expect(
+        200,
+        "GET",
+        &format!("/v1/restaurant/bill-refunds/{bill_refund}"),
+        Some(cafe_bearer),
+        None,
+    )
+    .await;
+    scanpay_retail::db::record_bill_refund_decision(
+        &pool,
+        cafe,
+        Uuid::now_v7(),
+        "contract-walk",
+        scanpay_retail::db::DecidedRefund {
+            approval_id: Uuid::now_v7(),
+            refund_id: bill_refund.parse().unwrap(),
+            approved: true,
+            approver_user_id: cafe_owner.user_id,
+        },
+    )
+    .await
+    .unwrap();
+    walk.expect(
+        200,
+        "POST",
+        &format!("/v1/restaurant/bill-refunds/{bill_refund}/execute"),
+        Some(&cafe_pos),
+        None,
+    )
+    .await;
     // V5: a third order of two dishes is split into two equal parts, and
     // the first part is paid on its own.
     let order = Uuid::now_v7();
@@ -2129,6 +2179,15 @@ async fn g0_7_every_documented_operation_succeeds_as_documented() {
     walk.expect(200, "GET", &bills_uri, Some(cafe_bearer), None)
         .await;
     walk.expect(403, "GET", &bills_uri, Some(owner_bearer), None)
+        .await;
+    // And their paid-out refunds.
+    let refunds_uri = format!(
+        "/v1/exports/restaurant-bill-refunds?{}",
+        recent_days(&pool).await
+    );
+    walk.expect(200, "GET", &refunds_uri, Some(cafe_bearer), None)
+        .await;
+    walk.expect(403, "GET", &refunds_uri, Some(owner_bearer), None)
         .await;
 
     // V2 in a Transit organization of its own (POS-26): a route is created

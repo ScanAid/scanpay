@@ -223,11 +223,33 @@ pub async fn request_ticket_refund_approval(
     .await
 }
 
+/// `request_bill_refund_approval`: a system command keyed by the
+/// `bill_refund.requested` event's id. Opens one pending `bill_refund`
+/// request for a Restaurant bill's refund (V5), decided as a cash refund is.
+pub async fn request_bill_refund_approval(
+    pool: &PgPool,
+    organization_id: OrganizationId,
+    event_id: Uuid,
+    correlation_id: &str,
+    refund: RequestedRefund,
+) -> Result<Completed, CommandError> {
+    open_refund_approval(
+        pool,
+        organization_id,
+        event_id,
+        correlation_id,
+        refund,
+        RefundKind::Bill,
+    )
+    .await
+}
+
 /// Which refund an approval request is for.
 #[derive(Debug, Clone, Copy)]
 enum RefundKind {
     Cash,
     Ticket,
+    Bill,
 }
 
 impl RefundKind {
@@ -235,6 +257,7 @@ impl RefundKind {
         match self {
             Self::Cash => "cash_refund",
             Self::Ticket => "ticket_refund",
+            Self::Bill => "bill_refund",
         }
     }
 
@@ -242,6 +265,7 @@ impl RefundKind {
         match self {
             Self::Cash => "request_refund_approval",
             Self::Ticket => "request_ticket_refund_approval",
+            Self::Bill => "request_bill_refund_approval",
         }
     }
 }
@@ -531,7 +555,7 @@ pub async fn list_self_approved(
 }
 
 /// The pending request for `subject_id` (a till session's variance, a cash
-/// refund), read at a till by its signed-in cashier (`till.operate`), so a
+/// refund, a Restaurant bill's refund), read at a till by its signed-in cashier (`till.operate`), so a
 /// manager's PIN can decide it there. Knowing the subject is what lets the
 /// till find it; nothing else is listed there. At most one per kind. A cash
 /// difference has no amount here unless the signed-in member holds
@@ -557,7 +581,7 @@ pub async fn list_approvals_at_till(
                             AS created_at, status \
                  FROM workflow.approval_requests \
                  WHERE status = 'pending' AND subject_id = $1 \
-                   AND kind IN ('till_variance', 'cash_refund') \
+                   AND kind IN ('till_variance', 'cash_refund', 'bill_refund') \
                  ORDER BY created_at DESC, id",
             )
             .bind(subject_id)
@@ -588,7 +612,7 @@ pub async fn view_approval_at_till(
                         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
                             AS created_at, status \
                  FROM workflow.approval_requests \
-                 WHERE id = $1 AND kind IN ('till_variance', 'cash_refund')",
+                 WHERE id = $1 AND kind IN ('till_variance', 'cash_refund', 'bill_refund')",
             )
             .bind(approval_id),
         )

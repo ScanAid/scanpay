@@ -38,6 +38,7 @@ use uuid::Uuid;
 use super::decider::{Decider, disconnected_till};
 use super::organization_product::{require_product, require_product_for_read};
 use super::receipt_shop::issue_receipt_number;
+use super::restaurant_bill_refund::bill_refund_json;
 use super::restaurant_bill_share::takes_split_payments;
 use super::restaurant_guest::close_sitting_of;
 use super::restaurant_order::{OrderPage, served_at};
@@ -137,6 +138,28 @@ macro_rules! bill_json {
                      FROM retail.restaurant_bill_shares s \
                      WHERE s.organization_id = b.organization_id AND s.bill_id = b.id \
                        AND s.state <> 'released'), '[]'::json), \
+           'refunds', COALESCE((SELECT json_agg(", bill_refund_json!(), " \
+                       ORDER BY f.requested_at, f.id) \
+                     FROM retail.restaurant_bills_refunded_together(b.organization_id, b.id) g \
+                     JOIN retail.restaurant_bill_refunds f \
+                       ON f.organization_id = b.organization_id AND f.bill_id = g.bill_id), \
+                     '[]'::json), \
+           'refundable_lines', COALESCE((SELECT json_agg(json_build_object( \
+                       'line_no', d.line_no, \
+                       'product_id', d.product_ref, \
+                       'product_name', d.product_name, \
+                       'unit_price_minor', d.unit_price_minor, \
+                       'quantity', d.quantity, \
+                       'refundable_quantity', d.quantity - COALESCE((SELECT sum(x.quantity) \
+                           FROM retail.restaurant_bills_refunded_together(b.organization_id, b.id) g \
+                           JOIN retail.restaurant_bill_refunds f \
+                             ON f.organization_id = b.organization_id AND f.bill_id = g.bill_id \
+                           JOIN retail.restaurant_bill_refund_lines x \
+                             ON x.organization_id = f.organization_id AND x.refund_id = f.id \
+                           WHERE f.state <> 'rejected' AND x.line_no = d.line_no), 0)) \
+                       ORDER BY d.line_no) \
+                     FROM retail.restaurant_bill_dishes(b.organization_id, b.id) d \
+                     WHERE b.status = 'paid'), '[]'::json), \
            'split', CASE WHEN b.split_id IS NULL THEN NULL ELSE json_build_object( \
                       'split_id', b.split_id, \
                       'kind', b.split_kind, \

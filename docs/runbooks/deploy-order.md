@@ -116,6 +116,10 @@ Run both before the new API: after a move it reads the numbers to text through t
 
 Run it before the new API and worker: asking again after seven days writes the status it adds. Start the new worker before the new API: an older worker has no consumer for `role_change.expired`, so the replaced request's approval would stay `pending` (it still can't be decided). An older API and worker work on the migration unchanged, and no data is moved. Requests already waiting count from when they were made, so one older than seven days can no longer be approved once the new API runs; ask for it again.
 
+## `20270104000014` and `20270104000015` (refunds of a Restaurant bill)
+
+Run both before the new API and worker: the new API reads the new tables whenever it shows a bill. Start the new worker before the new API. An older worker has no consumer for `bill_refund.requested`, `bill_refund.executed` or a decided `bill_refund`, and publishes them as done: the refund would get no approval, never become authorized, or never be counted. Do not ask for a bill refund until no old worker is running. If one was paid out while an old worker ran, rebuild that day (`POST /v1/reports/rebuild`). An older API and worker work on the migrations unchanged, and no data is moved. `20270104000014` locks `report_counted` and `20270104000015` `approval_requests` while each checks its rows, so run them when shops are quiet.
+
 ## Order
 
 1. Stop every worker (all of them, not one). The outbox keeps what is undelivered. Stop the API too when an entry above says so (`20270102000000` does).

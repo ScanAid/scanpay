@@ -51,7 +51,7 @@ use crate::{
 };
 
 /// Longer than any receipt number; refused unread.
-const NUMBER_MAX: usize = 40;
+pub(crate) const NUMBER_MAX: usize = 40;
 
 /// A tender's figures or a reason; anything larger is refused before parsing.
 const BODY_LIMIT: usize = 4 * 1024;

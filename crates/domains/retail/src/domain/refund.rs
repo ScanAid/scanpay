@@ -35,6 +35,8 @@ pub enum RefundRefusal {
     ExceedsRefundable,
     #[error("the refund would exceed the cash the sale kept")]
     ExceedsCashPaid,
+    #[error("another refund that isn't decided yet holds cash this one needs")]
+    OtherRefundPending,
     #[error("the refund is not authorized")]
     RefundNotAuthorized,
     #[error("the refund has already been decided")]
@@ -60,6 +62,7 @@ impl RefundRefusal {
             Self::ExceedsReturnable => "exceeds_returnable",
             Self::ExceedsRefundable => "exceeds_refundable",
             Self::ExceedsCashPaid => "exceeds_cash_paid",
+            Self::OtherRefundPending => "other_refund_pending",
             Self::RefundNotAuthorized => "refund_not_authorized",
             Self::RefundNotRequested => "refund_not_requested",
             Self::AmountInvalid => "amount_invalid",
@@ -243,6 +246,7 @@ mod tests {
             (RefundRefusal::ExceedsReturnable, "exceeds_returnable"),
             (RefundRefusal::ExceedsRefundable, "exceeds_refundable"),
             (RefundRefusal::ExceedsCashPaid, "exceeds_cash_paid"),
+            (RefundRefusal::OtherRefundPending, "other_refund_pending"),
             (RefundRefusal::RefundNotAuthorized, "refund_not_authorized"),
             (RefundRefusal::RefundNotRequested, "refund_not_requested"),
             (RefundRefusal::AmountInvalid, "amount_invalid"),

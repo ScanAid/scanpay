@@ -2325,14 +2325,15 @@ paths:
         count it approves (`subject_ref`); `amount_minor` is the variance,
         counted less expected. A `cash_refund` request names the refund in both
         (`subject_id`, `subject_ref`); `amount_minor` is the refund. A `ticket_refund`
-        request (V2) names a Transit ticket's refund the same way. A
+        request (V2) names a Transit ticket's refund the same way, and a
+        `bill_refund` request (V5) a Restaurant bill's. A
         `member_role_change` request (TEAM-05) names the role-change request in
         both and has no `currency` or `amount_minor`; it is listed only to a
         caller who also holds `team.approve` (Owner). `subject_id` narrows the
         list to one subject. At a till (slice 2; ADR-018), with the till's
         cashier token, `subject_id` is required (`invalid_request` otherwise)
-        and the list holds that subject's pending `till_variance` or
-        `cash_refund` request, so a manager's PIN can decide it there: the till
+        and the list holds that subject's pending `till_variance`,
+        `cash_refund` or `bill_refund` request, so a manager's PIN can decide it there: the till
         names a subject it knows (its till session, a refund it asked for) and
         sees nothing else. There a `till_variance` has no `amount_minor`
         unless the signed-in member holds `cash.approve`, so a cashier can't
@@ -2347,7 +2348,7 @@ paths:
         - name: subject_id
           in: query
           required: false
-          description: The till session or cash refund whose pending request to find; required with a cashier token.
+          description: The till session, cash refund or bill refund whose pending request to find; required with a cashier token.
           schema: { type: string, format: uuid }
       responses:
         "200":
@@ -2365,7 +2366,7 @@ paths:
                       required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
                       properties:
                         approval_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund, member_role_change] }
+                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund, bill_refund, member_role_change] }
                         subject_id: { type: string, format: uuid }
                         subject_ref: { type: string, format: uuid }
                         currency: { type: [string, "null"] }
@@ -2388,7 +2389,7 @@ paths:
       summary: Cash the business's only active member approved alone
       description: |
         Permission `cash.approve` (Owner, Manager; Proposed), with a member's
-        own token. The cash refunds, ticket refunds and till differences whose
+        own token. The cash refunds, ticket refunds, refunds of Restaurant bills and till differences whose
         asker also approved them, which only a business's only active member
         may do (APR-05), newest first. One they turned down isn't listed, nor
         is an approval by someone else. Offline sales they reviewed alone are
@@ -2422,7 +2423,7 @@ paths:
                       required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, approved_by_user_id, created_at, approved_at, reason]
                       properties:
                         approval_id: { type: string, format: uuid }
-                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund] }
+                        kind: { type: string, enum: [till_variance, cash_refund, ticket_refund, bill_refund] }
                         subject_id: { type: string, format: uuid, description: "The till session or the refund, as in `GET /v1/approvals`." }
                         subject_ref: { type: string, format: uuid }
                         currency: { type: string }
@@ -2457,7 +2458,7 @@ paths:
         `till_variance` (decided by Mwapsam 1 Jan 2027). Show it before asking
         the manager to approve or reject, and clear it when they finish, so
         the cashier doesn't count again to match it. Only a pending
-        `till_variance` or `cash_refund`. Permission `cash.approve`, checked
+        `till_variance`, `cash_refund` or `bill_refund`. Permission `cash.approve`, checked
         for the PIN's owner. The PIN is checked and counted on that till
         exactly as for a decision, and authorizes this one look: the decision
         carries the PIN again. Nothing else changes, so it takes no
@@ -2497,7 +2498,7 @@ paths:
                 required: [approval_id, kind, subject_id, subject_ref, currency, amount_minor, requested_by_user_id, created_at]
                 properties:
                   approval_id: { type: string, format: uuid }
-                  kind: { type: string, enum: [till_variance, cash_refund] }
+                  kind: { type: string, enum: [till_variance, cash_refund, bill_refund] }
                   subject_id: { type: string, format: uuid }
                   subject_ref: { type: string, format: uuid }
                   currency: { type: string }
@@ -2536,7 +2537,7 @@ paths:
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
         a reason. Never the requester's own request (`self_approval`, R7),
         except in an organization with exactly one active member: that member
-        approves their own `till_variance` or `cash_refund`, audited as
+        approves their own `till_variance`, `cash_refund`, `ticket_refund` or `bill_refund`, audited as
         self-approved (decided by Mwapsam 27 Dec 2026); a suspended member
         doesn't count, and a second active member brings the rule back. For a variance the worker then closes the till session with the approved count, if it is still the session's latest; otherwise the session stays in `counting` for a new count. A variance of a disconnected till, approved with one's own token, needs the same step-up as a `member_role_change` below; with a PIN at another till it doesn't. For a refund the worker marks it `authorized`, ready to pay out. A `member_role_change` request (TEAM-05) needs `team.approve` (Owner) and is never decided by its requester or by the member it changes (`self_approval`); approving it needs the approver's step-up for this command and key first (`POST /v1/sessions/step-up` with action `decide_approval`). The worker then rechecks the change and applies it, or ends the request `lapsed` if the member's role or the requester's ownership changed meanwhile. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
       operationId: approveRequest
@@ -2611,7 +2612,7 @@ paths:
         Permission `cash.approve` (Owner, Manager); sensitive and audited, with
         a reason. Never the requester's own request (`self_approval`),
         except in an organization with exactly one active member, who rejects
-        their own `till_variance` or `cash_refund`, audited as self-approved. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
+        their own `till_variance`, `cash_refund`, `ticket_refund` or `bill_refund`, audited as self-approved. A rejected variance leaves the till session in `counting`; a new count opens a new request. A rejected refund is never paid out. A decision moves no money. At a till (slice 2; ADR-018, decided by Mwapsam 26 Dec 2026): send the till's cashier token and `approver` with the deciding member's `user_id` and 4-digit `pin` (with a member's own token, `approver` is `invalid_request`; with a cashier token it is required). The PIN is checked and counted on that till before the command, as a PIN sign-in is (`pin_invalid`, also for someone who can't operate tills there, `pin_locked` at the fifth wrong in a row, the PIN only, `pin_not_set`, `pin_rate_limited` while the till is paused), and is never stored or logged. The decision then runs as that member, exactly as with their own token and with every rule above, once, while the till's cashier session is live (`session_not_active`, `device_revoked`), audited with the member, the till's cashier session and its device. A `member_role_change` still needs the member's own device step-up, so at a till its approval is `step_up_required`. The client never keeps the PIN, logs it, or puts it in an error or crash report. After a lost reply, it doesn't show an error first: it signs the cashier in again if the session ended, then sends the same request with the same Idempotency-Key and the PIN typed again, which replays a saved result and never acts twice (the PIN is never part of what the key stands for).
       operationId: rejectRequest
       security: [{ bearer: [] }, { cashier: [] }]
       parameters:
@@ -7475,6 +7476,157 @@ paths:
           description: "`idempotency_conflict`."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bills/{id}/refunds:
+    post:
+      tags: [restaurant]
+      summary: Ask for a refund of dishes of a paid Restaurant bill
+      description: |
+        Permission `refund.request` (Owner, Manager, Cashier), with the
+        cashier token of any till of the organization. Sensitive. Names
+        dishes of a paid bill (`refundable_lines`), how many of each, and why
+        (POS-14). The bill never changes, and stock stays as it is. No dish
+        goes back more often than it was billed, counting every refund that
+        wasn't rejected. The cash to pay back is what the dishes cost on the
+        bill, but never more than the cash the bill kept less its other
+        refunds that weren't rejected; the part paid by card or mobile money
+        is refunded outside Scanpay (V25). While another refund of the
+        bill waits for a decision and holds cash this one needs, this one is
+        refused `other_refund_pending`, never cut short: ask again once it is
+        decided. The parts of an equal split are
+        refunded together, against the cash they all kept, once every part is
+        paid; a part of a split by lines is refunded as a bill of its own.
+        The refund is `requested`; workflow opens a `bill_refund` approval
+        (`/v1/approvals`), decided by another member holding `cash.approve`,
+        also with a manager's PIN at the till (never the requester, unless
+        they are the organization's only active member, audited as
+        self-approved). An approval moves no money (R4). Audited as
+        `request_bill_refund`.
+      operationId: requestRestaurantBillRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The bill.
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each request. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [lines, reason]
+              properties:
+                lines:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [line_no, quantity]
+                    properties:
+                      line_no: { type: integer, minimum: 1, maximum: 1000, description: "A `line_no` of `refundable_lines`, each at most once." }
+                      quantity: { type: integer, minimum: 1, maximum: 9999 }
+                reason: { type: string, minLength: 1, maxLength: 200, example: Cold when served }
+      responses:
+        "201":
+          description: Requested; the body is the refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillRefund" } } }
+        "400":
+          description: "`invalid_idempotency_key`, `invalid_request`, `empty_return`, `too_many_lines`, `quantity_invalid`, `duplicate_line`, `reason_required`, `reason_too_long` or `reason_invalid`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`bill_not_found`, also another organization's, or `line_not_found` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`bill_not_paid` (or another part of its equal split isn't), `exceeds_returnable` (more of a dish than was billed, counting other refunds), `other_refund_pending` (a refund that isn't decided yet holds cash this one needs; ask again, with a new key, once it is) or `exceeds_cash_paid` (no cash of the bill is left to give back) (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bill-refunds/{id}:
+    get:
+      tags: [restaurant]
+      summary: One refund of a Restaurant bill
+      description: Permission `sale.read` with a member token, or `refund.request` with a cashier token. Another organization's refund is `refund_not_found`.
+      operationId: readRestaurantBillRefund
+      security: [{ bearer: [] }, { cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillRefund" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/bill-refunds/{id}/execute:
+    post:
+      tags: [restaurant]
+      summary: Pay out an approved refund of a Restaurant bill
+      description: |
+        Permission `till.operate`, sensitive, by the cashier who opened the
+        open till session on this device's till (any till of the
+        organization); no body. Only an `authorized` refund, once, while the
+        session's expected cash covers it. Records a `refund_out` cash
+        movement of the refund's amount in that session, which cash-up
+        subtracts. The reports count it on this day: its dishes as a return
+        of who approved it, in the bill's branch, and its cash as a refund of
+        who paid it out, in this till's. Publishes `bill_refund.executed`.
+        Audited as `execute_bill_refund`.
+      operationId: executeRestaurantBillRefund
+      security: [{ cashier: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A lower-case UUID, new for each payout. The same key returns the same answer.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paid out; the body is the refund.
+          content: { application/json: { schema: { $ref: "#/components/schemas/RestaurantBillRefund" } } }
+        "400":
+          description: "`invalid_idempotency_key`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`device_not_bound`, `device_revoked`, `membership_inactive`, `organization_inactive`, `not_permitted` (someone else opened the session, or the role can't operate a till) or `product_not_enabled` (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`refund_not_found`, also another organization's (stored)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`refund_not_authorized` (requested, rejected or already paid out), `session_closed`, or `insufficient_cash` (stored). `idempotency_conflict`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/receipts/{number}:
     get:
       tags: [restaurant]
@@ -7511,6 +7663,52 @@ paths:
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "404":
           description: "`receipt_not_found`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/restaurant/receipts/{number}/refundable:
+    get:
+      tags: [restaurant]
+      summary: What can be refunded of a paid bill, found by its receipt
+      description: |
+        For a customer who brings back a receipt (POS-14): at any till of the
+        organization, whichever till and cashier took the payment, with the
+        cashier token and permission `refund.request` (Owner, Manager,
+        Cashier). It answers only what `POST /v1/restaurant/bills/{id}/refunds`
+        needs: the bill's id and its dishes. The whole receipt is still read
+        by the rule of `GET /v1/restaurant/receipts/{number}`. The number may
+        also be that of one payment of a bill paid by shares (V32); the dishes
+        are the whole bill's. It records nothing.
+      operationId: readRefundableRestaurantBill
+      security: [{ cashier: [] }]
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema: { type: string, example: B01-T03-000123 }
+      responses:
+        "200":
+          description: The bill's dishes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bill_id, receipt_number, currency, refundable_lines]
+                properties:
+                  bill_id: { type: string, format: uuid }
+                  receipt_number: { type: string, example: B01-T03-000123, description: The number asked for. }
+                  currency: { type: string, enum: [ZMW] }
+                  refundable_lines: { $ref: "#/components/schemas/RestaurantRefundableLines" }
+        "401":
+          description: "`unauthenticated` (also with a member's own token) or `session_not_active`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`membership_inactive`, `organization_inactive`, `device_revoked`, `not_permitted` or `product_not_enabled`."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`receipt_not_found`, also another organization's."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: "`bill_not_paid`: others still have to pay the bill, or another part of its equal split."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
   /v1/restaurant/receipts/{number}/reprints:
@@ -8834,6 +9032,67 @@ paths:
           description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "429": { $ref: "#/components/responses/RateLimited" }
+  /v1/exports/restaurant-bill-refunds:
+    get:
+      tags: [exports]
+      summary: Paid-out refunds of Restaurant bills as CSV
+      description: |
+        Refunds of Restaurant bills paid out in the period, one row a dish,
+        oldest first (V5; POS-14, POS-15). `value_minor` (what the dishes
+        cost), `amount_minor` (the cash paid back) and `tax_minor` are the
+        whole refund's, on its first row only, so a column adds up.
+        `branch_id` is where the cash was paid out, `bill_branch_id` the
+        bill's. Only for an organization that runs Restaurant
+        (`product_not_enabled` otherwise).
+        Needs `data.export` (Owner, Manager, Finance), with a member's token.
+        The `exports` tag describes the file.
+      operationId: exportRestaurantBillRefunds
+      security: [{ bearer: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          description: The first day, `YYYY-MM-DD`, in Africa/Lusaka.
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: The last day, included. At most 366 days in all (Proposed).
+          schema: { type: string, format: date }
+        - name: branch_id
+          in: query
+          required: false
+          description: Only the refunds paid out in this branch; without it, every branch.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: |
+            The file, streamed. Columns: `refund_id`, `bill_id`, `receipt_number`, `requested_at`,
+            `requested_by_user_id`, `approval_id`, `approved_by_user_id`, `paid_at`, `paid_by_user_id`,
+            `till_code`, `till_session_id`, `line_no`, `product_id`, `product_name`, `quantity`,
+            `line_amount_minor`, `value_minor`, `amount_minor`, `currency`, `reason`,
+            `tax_rate_percent`, `tax_minor`, `branch_id`, `bill_branch_id`.
+          headers:
+            Content-Disposition:
+              required: true
+              description: An attachment, with the file's name.
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, minLength: 1 }
+        "400":
+          description: "`invalid_request`: `from` or `to` missing, not a real day, reversed or more than 366 days, or an unknown parameter."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401":
+          description: "`unauthenticated` (a till terminal's cashier token too)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "403":
+          description: "`organization_not_selected`, `membership_inactive`, `organization_inactive`, `not_permitted` (without `data.export`) or `product_not_enabled` (the organization doesn't run Restaurant)."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404":
+          description: "`branch_not_found`: `branch_id` is not one of this organization's branches."
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/RateLimited" }
   /v1/exports/transit-tickets:
     get:
       tags: [exports]
@@ -9086,8 +9345,8 @@ paths:
                 properties:
                   rebuilt:
                     type: object
-                    description: The day, and how many records of it were counted. `bills` is the paid Restaurant bills (each split part one), counted as sales; `ticket_sales` the paid Transit ticket sales, counted as sales; `ticket_refunds` the paid-out Transit ticket refunds, counted as refunds.
-                    required: [date, sales, returns, refunds, bills, ticket_sales, ticket_refunds]
+                    description: The day, and how many records of it were counted. `bills` is the paid Restaurant bills (each split part one), counted as sales; `ticket_sales` the paid Transit ticket sales, counted as sales; `ticket_refunds` the paid-out Transit ticket refunds, counted as refunds; `bill_refunds` the paid-out refunds of Restaurant bills, counted as returns and as refunds.
+                    required: [date, sales, returns, refunds, bills, ticket_sales, ticket_refunds, bill_refunds]
                     properties:
                       date: { type: string, format: date }
                       sales: { type: integer, minimum: 0 }
@@ -9096,6 +9355,7 @@ paths:
                       bills: { type: integer, minimum: 0 }
                       ticket_sales: { type: integer, minimum: 0 }
                       ticket_refunds: { type: integer, minimum: 0 }
+                      bill_refunds: { type: integer, minimum: 0 }
         "400":
           description: "`invalid_idempotency_key`, or `invalid_request`: no `date`, not a real day, or an unknown field."
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -11814,9 +12074,22 @@ components:
           minItems: 2
           maxItems: 20
           items: { $ref: "#/components/schemas/RestaurantBill" }
+    RestaurantRefundableLines:
+      type: array
+      description: "The dishes a refund can name; empty until the bill is paid. An equal part has no `lines`, so these are its order's."
+      items:
+        type: object
+        required: [line_no, product_id, product_name, unit_price_minor, quantity, refundable_quantity]
+        properties:
+          line_no: { type: integer, minimum: 1, maximum: 1000 }
+          product_id: { type: string, format: uuid }
+          product_name: { type: string }
+          unit_price_minor: { type: integer, format: int64, minimum: 1 }
+          quantity: { type: integer, minimum: 1, maximum: 9999 }
+          refundable_quantity: { type: integer, minimum: 0, maximum: 9999, description: "`quantity` less what refunds that weren't rejected hold." }
     RestaurantBill:
       type: object
-      required: [bill_id, order_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, lines, tenders, shares, split, void_reason, version, produced_at, completed_at]
+      required: [bill_id, order_id, status, currency, total_minor, paid_minor, remaining_minor, tax, receipt_number, lines, tenders, shares, refunds, refundable_lines, split, void_reason, version, produced_at, completed_at]
       properties:
         bill_id: { type: string, format: uuid }
         order_id: { type: string, format: uuid }
@@ -11891,6 +12164,11 @@ components:
           maxItems: 50
           description: "What people are paying (V32), oldest first: held and paid, not released. What is free to share is the total less these."
           items: { $ref: "#/components/schemas/RestaurantBillShare" }
+        refunds:
+          type: array
+          description: "The bill's refunds (POS-14), oldest first, in every state; the bill itself never changes. An equal split's parts are refunded together, so each part shows them all; `bill_id` says which part a refund was asked for on."
+          items: { $ref: "#/components/schemas/RestaurantBillRefund" }
+        refundable_lines: { $ref: "#/components/schemas/RestaurantRefundableLines" }
         split:
           type: [object, "null"]
           description: "The split this bill is a part of (V5); `null` for a bill of the whole order. An equal part has no lines."
@@ -11904,6 +12182,39 @@ components:
         version: { type: integer, minimum: 1 }
         produced_at: { type: string, format: date-time }
         completed_at: { type: [string, "null"], format: date-time }
+    RestaurantBillRefund:
+      type: object
+      required: [refund_id, bill_id, currency, value_minor, amount_minor, reason, state, lines, requested_by_user_id, requested_at, approval_id, decided_by_user_id, decided_at, executed_by_user_id, executed_at, till_session_id]
+      properties:
+        refund_id: { type: string, format: uuid }
+        bill_id: { type: string, format: uuid }
+        currency: { type: string, example: ZMW }
+        value_minor: { type: integer, format: int64, minimum: 1, description: "What the dishes cost on the bill, tax included." }
+        amount_minor: { type: integer, format: int64, minimum: 1, description: "The cash to pay back: `value_minor`, or less when the bill kept less cash than that after its other refunds. The rest was paid by card or mobile money and is refunded outside Scanpay (V25), which doesn't record it." }
+        reason: { type: string, minLength: 1, maxLength: 200 }
+        state: { type: string, enum: [requested, authorized, rejected, executed], description: "`authorized` means approved, not paid; only `executed` means the cash left the till." }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: object
+            required: [line_no, product_id, product_name, unit_price_minor, quantity, amount_minor]
+            properties:
+              line_no: { type: integer, minimum: 1, maximum: 1000 }
+              product_id: { type: string, format: uuid }
+              product_name: { type: string }
+              unit_price_minor: { type: integer, format: int64, minimum: 1, description: "As billed, extras included." }
+              quantity: { type: integer, minimum: 1, maximum: 9999 }
+              amount_minor: { type: integer, format: int64, minimum: 1 }
+        requested_by_user_id: { type: string, format: uuid }
+        requested_at: { type: string, format: date-time }
+        approval_id: { type: [string, "null"], format: uuid, description: The workflow approval request that decided it. }
+        decided_by_user_id: { type: [string, "null"], format: uuid }
+        decided_at: { type: [string, "null"], format: date-time }
+        executed_by_user_id: { type: [string, "null"], format: uuid }
+        executed_at: { type: [string, "null"], format: date-time }
+        till_session_id: { type: [string, "null"], format: uuid, description: The till session the cash was paid out of. }
     RestaurantBillShare:
       type: object
       required: [share_id, kind, state, amount_minor, equal, items, tax_minor, receipt_number, created_at, held_until, paid_at]

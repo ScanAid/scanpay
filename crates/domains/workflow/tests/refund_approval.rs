@@ -484,3 +484,86 @@ async fn v2_a_ticket_refund_request_opens_an_approval_another_manager_decides() 
             .is_err()
     );
 }
+
+/// V5 (task 47, 2 Jan 2027): retail's `bill_refund.requested`
+/// opens a `bill_refund` approval, decided like a cash refund's.
+#[tokio::test]
+async fn v5_a_bill_refund_request_opens_an_approval_another_manager_decides() {
+    let pool = pool().await;
+    let owner = user(70).await;
+    let org = testing::seed_organization(&options().await, owner.user_id, "active").await;
+    let cashier = member(org, 71, "cashier").await;
+    let manager = member(org, 72, "manager").await;
+    let refund = Uuid::now_v7();
+    let event = OutboxEvent {
+        event_id: Uuid::now_v7(),
+        event_type: "bill_refund.requested".to_owned(),
+        event_version: 1,
+        producer: "retail".to_owned(),
+        organization_id: Some(org),
+        aggregate_type: "restaurant_bill_refund".to_owned(),
+        aggregate_id: refund,
+        aggregate_version: 1,
+        correlation_id: "req-bill-refund".to_owned(),
+        payload: json!({
+            "refund_id": refund,
+            "bill_id": Uuid::now_v7(),
+            "currency": "ZMW",
+            "amount_minor": 2_500,
+            "requested_by_user_id": cashier.user_id,
+        }),
+        attempts: 0,
+    };
+    consumers::bill_refund_requested(&pool, &event)
+        .await
+        .unwrap();
+    consumers::bill_refund_requested(&pool, &event)
+        .await
+        .unwrap();
+    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+        "SELECT id, kind, status, amount_minor FROM workflow.approval_requests \
+         WHERE organization_id = $1 AND subject_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(refund)
+    .fetch_all(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "one request, even redelivered");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3),
+        ("bill_refund", "pending", 2_500)
+    );
+    let approval = rows[0].0;
+
+    let decided = succeeded(
+        db::decide_approval(
+            &pool,
+            &bound(&pool, &manager, org).await,
+            key(),
+            "req",
+            approval,
+            Verdict::Approve,
+            &reason(),
+        )
+        .await,
+    );
+    assert_eq!(decided["status"], "approved");
+    let published: (String, String) = sqlx::query_as(
+        "SELECT payload->>'kind', payload->>'subject_id' FROM shared.outbox_events \
+         WHERE organization_id = $1 AND event_type = 'approval.decided' \
+           AND aggregate_id = $2",
+    )
+    .bind(org.as_uuid())
+    .bind(approval)
+    .fetch_one(&mut superuser().await)
+    .await
+    .unwrap();
+    assert_eq!(published, ("bill_refund".to_owned(), refund.to_string()));
+
+    // A malformed request is dead-lettered, not opened.
+    let mut bad = event.clone();
+    bad.event_id = Uuid::now_v7();
+    bad.payload["amount_minor"] = json!(0);
+    assert!(consumers::bill_refund_requested(&pool, &bad).await.is_err());
+}

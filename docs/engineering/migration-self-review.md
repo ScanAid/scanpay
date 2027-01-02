@@ -2107,4 +2107,40 @@ Answer each item with evidence: a test name, a CI run, or "not applicable" with 
 | 7 | Tests, seen failing first: `organization_tables.rs` (6 days 23 hours refused, 7 days allowed, then a new request), `role_change.rs`, `role_change_approval.rs`. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
 | 8 | Replacing the check locks the table while it reads every row; it is small (team changes only) |
 | 9 | A new migration; no earlier one is edited. No backfill: waiting requests count from when they were made. An older API works on it unchanged |
+| 10 | Pending: **no pull request; commit `23b5f76` was pushed straight to `main`** on 2 Jan 2027, a departure from `branch-protection.md`. Mwapsam's approval came before the push. CI's result on that push is still to be recorded |
+
+### `20270104000014`: refunds of a paid Restaurant bill
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** a paid Restaurant bill couldn't be refunded (V5's "corrections after tender"). The answer on the project manager's list (task 47, 2 Jan 2027) is that it works as Retail refunds do.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000014_retail_restaurant_bill_refunds.sql`, in the `retail` schema only. Its keys point at retail's own bills and till sessions; no cross-schema key |
+| 2 | Opens with the guard. Two tables, `restaurant_bill_refunds` and `restaurant_bill_refund_lines`, two read functions and four trigger functions, owned by `scanpay_owner`; no role is created |
+| 3 | `retail_producer` only: SELECT and INSERT on both, UPDATE on the state columns of the refund alone, no DELETE. EXECUTE on the two read functions; every function revoked from PUBLIC |
+| 4 | RLS enabled and forced on both tables, with the usual own-organization policy; `r08_another_organization_sees_no_bill_refund` |
+| 5 | Money is `bigint` minor units with a currency. Checks and triggers: a paid bill, a dish of it at its price, never more of one than billed, never more cash than kept, the lines add up to the value at commit, one decision, one payout |
+| 6 | **One existing constraint widened:** `report_counted_kind_check` also allows `bill_refund`. No other existing object changes |
+| 7 | Tests, seen failing without the migration: 6 in `restaurant_bill_refund_tables.rs`, `report_tables.rs`, `retail_tables.rs`; commands in `restaurant_bill_refunds.rs`. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
+| 8 | Concurrency: a refund locks its order's row before counting, in the command and again in the trigger, so two for the same dish take turns (tested at once). Widening the constraint locks `report_counted` while it checks every row |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API and worker work on it unchanged; the new worker starts before the new API (deploy-order) |
+| 10 | Pending: complete on the pull request |
+
+### `20270104000015`: the bill refund approval kind
+
+- **Status:** Drafted by Claude on 2 Jan 2027 from the evidence below. **Approved by Mwapsam 2 Jan 2027.** No independent review yet; item 10 is open.
+- **Why:** as `20270104000014`. Its own kind, so the approvals list and `approval.decided` name it.
+
+| # | Evidence |
+| --- | --- |
+| 1 | One file, `20270104000015_workflow_bill_refund_approvals.sql`, in the `workflow` schema only |
+| 2 | Opens with the guard. Replaces `approval_requests_kind_check`; no table, function or owner changes |
+| 3 | No grant changes |
+| 4 | No policy changes; RLS stays forced |
+| 5 | The check adds `bill_refund` and keeps the other four kinds. The existing rules hold it: one pending request a subject, decided once |
+| 6 | No other existing object changes |
+| 7 | Tests, seen failing without the migration: `v5_a_bill_refund_is_a_kind_of_approval_request` in `approval_tables.rs`; also `refund_approval.rs` and `till_approval.rs` in workflow. Run locally on PostgreSQL **18**, not 17; CI runs 17 |
+| 8 | Replacing the check locks `approval_requests` while it reads every row; run it when shops are quiet |
+| 9 | A new migration; no earlier one is edited. No backfill. An older API and worker work on it unchanged |
 | 10 | Pending: complete on the pull request |

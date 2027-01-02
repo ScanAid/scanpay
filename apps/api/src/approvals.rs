@@ -9,8 +9,8 @@
 //!   member approved alone.
 //!
 //! At a till (slice 2; ADR-018): with the till's cashier token, `GET` takes
-//! `subject_id` (a till session, a cash refund) and finds its pending
-//! request; `POST /v1/approvals/{id}/view` with `approver` shows that manager
+//! `subject_id` (a till session, a cash refund, a bill's refund) and finds
+//! its pending request; `POST /v1/approvals/{id}/view` with `approver` shows that manager
 //! the amount first (1 Jan 2027: a cashier's list leaves a cash difference
 //! out); a decision carries `approver: {user_id, pin}`, the manager's PIN
 //! checked and counted on that till, and runs as that manager, once.
@@ -1063,6 +1063,75 @@ mod tests {
             .await,
             "invalid_request"
         );
+    }
+
+    /// The manager sees, then approves, a Restaurant bill's refund with their
+    /// PIN, each answer checked against the published contract.
+    #[tokio::test]
+    async fn v5_a_managers_pin_at_the_till_shows_and_approves_a_bill_refund() {
+        let options = options().await;
+        let pool = testing::app_pool(&options, 2).await;
+        let router = crate::app(routes(
+            crate::caller::Api::for_tests(pool.clone()),
+            pepper(),
+        ));
+        let owner = user(60).await;
+        let org = testing::seed_organization(&options, owner.user_id, "active").await;
+        let manager = member(org, 61, "manager").await;
+        with_pin(&pool, &manager, 61, "2580").await;
+        let cashier = member(org, 62, "cashier").await;
+        let at_till = till_with(org, &cashier, 60).await;
+        let refund = Uuid::now_v7();
+        let event = OutboxEvent {
+            event_id: Uuid::now_v7(),
+            event_type: "bill_refund.requested".to_owned(),
+            event_version: 1,
+            producer: "retail".to_owned(),
+            organization_id: Some(org),
+            aggregate_type: "restaurant_bill_refund".to_owned(),
+            aggregate_id: refund,
+            aggregate_version: 1,
+            correlation_id: "req-refund".to_owned(),
+            payload: json!({
+                "refund_id": refund,
+                "bill_id": Uuid::now_v7(),
+                "currency": "ZMW",
+                "amount_minor": 2_500,
+                "requested_by_user_id": cashier.user_id,
+            }),
+            attempts: 0,
+        };
+        scanpay_workflow::consumers::bill_refund_requested(&pool, &event)
+            .await
+            .unwrap();
+
+        let list = format!("/v1/approvals?subject_id={refund}");
+        let found = send(&router, "GET", &list, &at_till, None, None).await;
+        assert_eq!(found.status(), StatusCode::OK);
+        let found = json_body(found).await;
+        assert_eq!(found["approvals"][0]["kind"], "bill_refund");
+        let approval = found["approvals"][0]["approval_id"].as_str().unwrap();
+        let approver = json!({ "user_id": manager.user_id, "pin": "2580" });
+        let view = format!("/v1/approvals/{approval}/view");
+        let pin = json!({ "approver": approver });
+        let seen = send(&router, "POST", &view, &at_till, None, Some(pin)).await;
+        assert_eq!(seen.status(), StatusCode::OK);
+        let seen = json_body(seen).await;
+        assert_eq!(seen["kind"], "bill_refund");
+        assert_eq!(seen["amount_minor"], 2_500);
+        let approve = format!("/v1/approvals/{approval}/approve");
+        let yes = json!({ "reason": "cold food", "approver": approver });
+        let decided = send(
+            &router,
+            "POST",
+            &approve,
+            &at_till,
+            Some(&key(60)),
+            Some(yes),
+        )
+        .await;
+        assert_eq!(decided.status(), StatusCode::OK);
+        assert_eq!(json_body(decided).await["status"], "approved");
     }
 
     #[tokio::test]

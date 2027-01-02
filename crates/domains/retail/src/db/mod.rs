@@ -12,6 +12,7 @@ mod refund;
 mod report;
 mod restaurant_bill;
 mod restaurant_bill_receipt;
+mod restaurant_bill_refund;
 mod restaurant_bill_share;
 mod restaurant_guest;
 mod restaurant_guest_staff;
@@ -58,6 +59,10 @@ pub use restaurant_bill::{
     void_disconnected_bill,
 };
 pub use restaurant_bill_receipt::{read_bill_receipt, reprint_bill_receipt};
+pub use restaurant_bill_refund::{
+    execute_bill_refund, read_bill_refund, read_refundable_bill, record_bill_refund_decision,
+    request_bill_refund,
+};
 pub use restaurant_bill_share::{make_bill_share, pay_bill_share, release_bill_share};
 pub use restaurant_guest::{
     hold_guest_share, read_guest_menu, read_guest_sitting, send_guest_order, withdraw_guest_order,

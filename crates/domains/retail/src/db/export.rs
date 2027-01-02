@@ -186,6 +186,45 @@ const RESTAURANT_BILLS: &str = concat!(
      ORDER BY b.completed_at, b.id LIMIT $5"
 );
 
+/// Paid-out refunds of Restaurant bills (V5), one row a dish; the refund's
+/// value, cash and tax are on its first dish only. `branch_id` is where the
+/// cash was paid out, as a cash refund's is; `bill_branch_id` the bill's.
+const RESTAURANT_BILL_REFUNDS: &str = concat!(
+    "SELECT f.executed_at::text, f.id, l.line_no, ARRAY[ \
+       f.id::text, f.bill_id::text, b.receipt_number, ",
+    lusaka!("f.requested_at"),
+    ", f.requested_by_user_id::text, f.approval_ref::text, f.decided_by_user_id::text, ",
+    lusaka!("f.executed_at"),
+    ", f.executed_by_user_id::text, k.code, f.till_session_id::text, l.line_no::text, \
+       l.product_ref::text, l.product_name, l.quantity::text, l.amount_minor::text, \
+       CASE WHEN l.line_no = m.first THEN f.value_minor::text END, \
+       CASE WHEN l.line_no = m.first THEN f.amount_minor::text END, \
+       f.currency, f.reason, to_char(b.tax_rate_bp / 100.0, 'FM990.00'), \
+       CASE WHEN l.line_no = m.first \
+            THEN ((f.value_minor * b.tax_rate_bp * 2 + (10000 + b.tax_rate_bp)) \
+                  / (2 * (10000 + b.tax_rate_bp)))::text END, \
+       s.branch_ref::text, bs.branch_ref::text] \
+     FROM retail.restaurant_bill_refunds f \
+     JOIN retail.restaurant_bill_refund_lines l \
+       ON l.organization_id = f.organization_id AND l.refund_id = f.id \
+     CROSS JOIN LATERAL (SELECT min(x.line_no) AS first \
+                           FROM retail.restaurant_bill_refund_lines x \
+                          WHERE x.organization_id = f.organization_id \
+                            AND x.refund_id = f.id) m \
+     JOIN retail.restaurant_bills b \
+       ON b.organization_id = f.organization_id AND b.id = f.bill_id \
+     JOIN retail.till_sessions bs \
+       ON bs.organization_id = b.organization_id AND bs.id = b.till_session_id \
+     JOIN retail.till_sessions s \
+       ON s.organization_id = f.organization_id AND s.id = f.till_session_id \
+     JOIN retail.tills k ON k.organization_id = s.organization_id AND k.id = s.till_id \
+     WHERE f.state = 'executed' AND f.executed_at >= $1::timestamptz \
+       AND f.executed_at < ($4::date + 1)::timestamp AT TIME ZONE 'Africa/Lusaka' \
+       AND ($6::uuid IS NULL OR s.branch_ref = $6) \
+       AND (f.executed_at, f.id, l.line_no) > ($1::timestamptz, $2, $3) \
+     ORDER BY f.executed_at, f.id, l.line_no LIMIT $5"
+);
+
 /// The tickets of paid Transit ticket sales (V2), one row a ticket, in the
 /// order the sales were paid. Who took the payment is the till session's
 /// opener; a valid ticket of a trip no longer scheduled shows `expired`; a
@@ -289,6 +328,7 @@ impl RunningExport {
             Export::CashRefunds(_) => "export_cash_refunds",
             Export::TillSessions(_) => "export_till_sessions",
             Export::RestaurantBills(_) => "export_restaurant_bills",
+            Export::RestaurantBillRefunds(_) => "export_restaurant_bill_refunds",
             Export::TransitTickets(_) => "export_transit_tickets",
         };
         let mut scope = export.period().map_or_else(
@@ -302,7 +342,9 @@ impl RunningExport {
         // Bills are Restaurant's (V5) and tickets Transit's (V2): another
         // product's export of them is refused, and audited as refused.
         let only = match export {
-            Export::RestaurantBills(_) => Some(Product::Restaurant),
+            Export::RestaurantBills(_) | Export::RestaurantBillRefunds(_) => {
+                Some(Product::Restaurant)
+            }
             Export::TransitTickets(_) => Some(Product::Transit),
             _ => None,
         };
@@ -412,6 +454,15 @@ impl RunningExport {
             ),
             Export::RestaurantBills(period) => positioned(
                 RESTAURANT_BILLS,
+                at,
+                *id,
+                *line,
+                period.to(),
+                limit,
+                self.branch,
+            ),
+            Export::RestaurantBillRefunds(period) => positioned(
+                RESTAURANT_BILL_REFUNDS,
                 at,
                 *id,
                 *line,

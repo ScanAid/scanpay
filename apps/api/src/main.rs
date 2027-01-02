@@ -19,6 +19,7 @@ mod products;
 mod receipts;
 mod refunds;
 mod reports;
+mod restaurant_bill_refunds;
 mod restaurant_bills;
 mod restaurant_guests;
 mod restaurant_menu;
@@ -260,6 +261,7 @@ fn api_routes(
         recorded_tenders,
         pepper.clone(),
     ))
+    .merge(restaurant_bill_refunds::routes(api.clone()))
     .merge(restaurant_guests::routes(api.clone(), pepper.clone()))
     .merge(guest::routes(guest::GuestState {
         pool: pool.clone(),

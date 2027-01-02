@@ -380,7 +380,7 @@ async fn pos17_a_rebuild_counts_ticket_sales_and_refunds_and_the_late_events_add
     assert_eq!(
         done["rebuilt"],
         json!({ "date": today().await, "sales": 0, "returns": 0, "refunds": 0, "bills": 0,
-                "ticket_sales": 2, "ticket_refunds": 1 })
+                "ticket_sales": 2, "ticket_refunds": 1, "bill_refunds": 0 })
     );
     let days = sales(&depot).await;
     assert_eq!(sum(&days, "sales_count"), 2, "{days:?}");

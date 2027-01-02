@@ -27,8 +27,8 @@ const READ: &str = "sale.read";
 
 /// What a receipt number names.
 #[derive(sqlx::FromRow)]
-struct Numbered {
-    bill: Uuid,
+pub(super) struct Numbered {
+    pub(super) bill: Uuid,
     /// Who opened the bill's till session.
     opener: Uuid,
     /// The share it is the receipt of (V32), if the bill was paid by shares.
@@ -38,7 +38,7 @@ struct Numbered {
 /// The bill whose receipt, or one of whose shares' receipts, is numbered
 /// `$1`. A bill paid by shares carries its last share's number, so that
 /// number names both.
-const BY_NUMBER: &str = "SELECT b.id AS bill, ts.opened_by_user_id AS opener, s.id AS share \
+pub(super) const BY_NUMBER: &str = "SELECT b.id AS bill, ts.opened_by_user_id AS opener, s.id AS share \
      FROM retail.restaurant_bills b \
      JOIN retail.till_sessions ts \
        ON ts.organization_id = b.organization_id AND ts.id = b.till_session_id \
