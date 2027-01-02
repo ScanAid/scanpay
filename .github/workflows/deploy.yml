@@ -5,6 +5,8 @@ name: Deploy ScanPay API
 # - Automatically after CI passes on a push to main, or by hand
 #   (Actions → Deploy ScanPay API → Run workflow) for a commit already on main
 #   whose CI passed.
+# - Only a commit that reached main through a merged pull request is deployed;
+#   a direct push is refused, and so is anything merged on top of it.
 # - Every run waits for approval: the `staging` environment must have
 #   Mwapsam as a required reviewer (repository settings; not enforceable here).
 # - The host builds the image from that exact commit, tagged with its SHA,
@@ -26,6 +28,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 
 # One deploy at a time, and never cancel one halfway through a migration.
 concurrency:
@@ -80,6 +83,20 @@ jobs:
           test "$passed" -gt 0 \
             || { echo "::error::CI has not passed on main for $sha"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # main's copy of the script, so an older commit deployed by hand is
+      # checked by today's rule.
+      - name: The commit came through a merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.verify.outputs.sha }}
+          # The last direct push from before this rule (2 Jan 2027). Move it
+          # only in a pull request, and only past direct pushes that have been
+          # reviewed (docs/runbooks/staging-deploy.md).
+          REVIEWED_UP_TO: 9a38d587fb52a6538729b6a41161658cc32c1015
+        run: |
+          git show origin/main:ops/deploy/merged-only.sh > "$RUNNER_TEMP/merged-only.sh"
+          bash "$RUNNER_TEMP/merged-only.sh" "$SHA" "$REVIEWED_UP_TO"
 
       - name: The deploy settings are present
         env:
